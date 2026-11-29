@@ -19,6 +19,7 @@ dependencies = [
     "lxml>=5.2,<7.0",
     "brotli>=1.1,<2.0",      # 部分站点/代理返回 Content-Encoding: br
     "zstandard>=0.22,<1.0",  # Content-Encoding: zstd
+    "jinja2>=3.1,<4.0",      # Prompt 模板
 ]
 
 [project.optional-dependencies]

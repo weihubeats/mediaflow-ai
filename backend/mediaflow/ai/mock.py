@@ -1,10 +1,45 @@
-"""Mock Provider：零依赖离线可用，测试与未配置 API Key 时的默认实现。"""
+"""Mock Provider：零依赖离线可用，测试与未配置 API Key 时的默认实现。
+
+阶段感知：识别 Prompt 里的 [mediaflow-stage:xxx] 标记，按阶段返回结构合理的
+产物（JSON/正文），使多阶段管线在离线状态下也能完整跑通；关键数值一律从
+Prompt 里的素材原文提取回填，保证「不编造数据」的原则连 Mock 都遵守。
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 
 from mediaflow.ai.base import AIProvider, GenerateRequest, GenerateResult
+
+_STAGE_RE = re.compile(r"\[mediaflow-stage:(\w+)\]")
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?(?:%|万|亿|GB|MB|ms|k|x)?")
+
+
+def _extract_numbers(text: str, limit: int = 6) -> list[str]:
+    seen: list[str] = []
+    for token in _NUMBER_RE.findall(text or ""):
+        if token not in seen:
+            seen.append(token)
+        if len(seen) >= limit:
+            break
+    return seen or ["1"]
+
+
+def _extract_title(text: str) -> str:
+    match = re.search(r"素材标题：(.+)", text)
+    if match:
+        return match.group(1).strip()
+    match = re.search(r"文章主题：(.+)", text)
+    return match.group(1).strip() if match else "素材主题"
+
+
+def _extract_material(text: str) -> str:
+    match = re.search(r"素材正文（前 \d+ 字）：\n([\s\S]*?)(?:\n\n请输出|\n\n要求|\Z)", text)
+    if match:
+        return match.group(1).strip()
+    return text.strip()[:1500]
 
 
 class MockProvider(AIProvider):
@@ -19,13 +54,16 @@ class MockProvider(AIProvider):
         return self._model
 
     async def generate(self, request: GenerateRequest) -> GenerateResult:
-        await asyncio.sleep(self._delay)  # 模拟网络延迟
-        text = self._compose(request.prompt)
+        await asyncio.sleep(self._delay)
+        prompt = request.prompt
+        match = _STAGE_RE.search(prompt)
+        stage = match.group(1) if match else ""
+        text = self._compose(stage, prompt) if stage else self._plain(prompt)
         return GenerateResult(
             text=text,
             model=self._model,
             provider=self.name,
-            input_tokens=len(request.prompt),
+            input_tokens=len(prompt),
             output_tokens=len(text),
             finish_reason="stop",
         )
@@ -33,19 +71,149 @@ class MockProvider(AIProvider):
     async def health_check(self) -> dict:
         return {"ok": True, "message": "Mock provider 始终可用（离线演示模式）"}
 
-    def _compose(self, prompt: str) -> str:
+    # ---- 简单生成（ai_generate 等旧路径） ----
+
+    def _plain(self, prompt: str) -> str:
         head = prompt.strip().splitlines()[0][:60] if prompt.strip() else "（无提示词）"
         return (
             f"# 模拟生成：{head}\n\n"
-            "这是一篇由 Mock Provider 生成的演示文稿，用于在未配置真实 AI 服务时"
-            "跑通全流程。内容结构如下：\n\n"
-            "## 背景与动机\n\n"
-            f"围绕主题「{head}」，本段会展开背景说明与写作动机，"
-            "替换为真实 Provider 后将输出模型生成的内容。\n\n"
-            "## 核心观点\n\n"
-            "1. 观点一：先给结论，再给论据；\n"
-            "2. 观点二：用具体例子支撑；\n"
-            "3. 观点三：指出常见误区。\n\n"
-            "## 小结\n\n"
-            "Mock 输出结束。"
+            "这是由 Mock Provider 生成的演示文稿，用于在未配置真实 AI 服务时"
+            "跑通全流程。配置真实 Provider 后将输出模型生成的内容。"
         )
+
+    # ---- 阶段感知 ----
+
+    def _compose(self, stage: str, prompt: str) -> str:
+        handler = {
+            "understand": self._understand,
+            "fact_extraction": self._facts,
+            "angle_selection": self._angle,
+            "outline": self._outline,
+            "outline_review": self._outline_review,
+            "writing": self._writing,
+            "title_generation": self._titles,
+            "quality_review": self._quality,
+            "deai": self._deai,
+        }.get(stage)
+        if handler is None:
+            return "OK"
+        return handler(prompt)
+
+    def _understand(self, prompt: str) -> str:
+        material = _extract_material(prompt)
+        numbers = _extract_numbers(material)
+        title = _extract_title(prompt)
+        return json.dumps({
+            "summary": f"{title}：素材围绕核心功能与关键数据展开，可用于多角度创作。",
+            "key_points": ["核心能力与定位", "关键数据表现", "适用场景与人群"],
+            "key_data": [
+                {"value": token, "context": f"素材原文提到的数值 {token}"}
+                for token in numbers[:4]
+            ],
+            "key_entities": [re.sub(r"[^\w\u4e00-\u9fff /-]", "", title) or "素材主题"],
+            "technical_details": ["素材中提及的实现要点"],
+            "architecture": "",
+            "advantages": ["素材明确表达的优点"],
+            "limitations": [],
+            "recommended_angles": [
+                {"name": "数据驱动解读", "reason": "素材包含具体数值"},
+                {"name": "上手指南", "reason": "可操作性强"},
+            ],
+            "target_audience": "技术开发者",
+            "category": "tech_share",
+        }, ensure_ascii=False)
+
+    def _facts(self, prompt: str) -> str:
+        material = _extract_material(prompt)
+        numbers = _extract_numbers(material)
+        sentences = [s.strip() for s in re.split(r"[。！？\n]", material) if len(s.strip()) >= 8][:6]
+        return json.dumps({
+            "facts": [
+                {"fact": sentence[:60], "source_ref": "素材正文"}
+                for sentence in sentences
+            ],
+            "commands": re.findall(r"(?:^|\n)\s*\$\s*(.+)$", material)[:3],
+            "code_snippets": [],
+            "numbers": numbers,
+        }, ensure_ascii=False)
+
+    def _angle(self, prompt: str) -> str:
+        return json.dumps({
+            "angle": "数据驱动的务实解读",
+            "rationale": "素材包含具体数据，从数据切入最有说服力",
+            "hook": "从素材中最突出的数字说起",
+        }, ensure_ascii=False)
+
+    def _outline(self, prompt: str) -> str:
+        title = _extract_title(prompt)
+        target_match = re.search(r"目标字数：(\d+) 字", prompt)
+        target = int(target_match.group(1)) if target_match else 3000
+        section_lengths = [int(target * w) for w in (0.2, 0.3, 0.3, 0.2)]
+        return json.dumps({
+            "sections": [
+                {"section_id": "section-1", "title": f"{title}：它解决什么问题",
+                 "purpose": "建立认知", "key_points": ["背景与定位"],
+                 "source_references": ["素材正文"], "estimated_length": section_lengths[0]},
+                {"section_id": "section-2", "title": "核心机制拆解",
+                 "purpose": "讲清原理", "key_points": ["关键数据", "实现要点"],
+                 "source_references": ["素材正文"], "estimated_length": section_lengths[1]},
+                {"section_id": "section-3", "title": "实际使用体验",
+                 "purpose": "落地演示", "key_points": ["上手路径"],
+                 "source_references": ["素材正文"], "estimated_length": section_lengths[2]},
+                {"section_id": "section-4", "title": "总结与建议",
+                 "purpose": "收束", "key_points": ["适合谁用"],
+                 "source_references": ["素材正文"], "estimated_length": section_lengths[3]},
+            ]
+        }, ensure_ascii=False)
+
+    def _outline_review(self, prompt: str) -> str:
+        return json.dumps({"ok": True, "issues": [], "revised_outline": None}, ensure_ascii=False)
+
+    def _writing(self, prompt: str) -> str:
+        match = re.search(r"正在写：第 (\d+)/(\d+) 章 —— (.+)", prompt)
+        if match:
+            section_title = match.group(3).strip()
+            index, total = int(match.group(1)), int(match.group(2))
+        else:
+            section_title, index, total = "本节", 1, 1
+        # 忠实模式：块翻译（尽量保留原文内容）
+        chunk_match = re.search(r"原文片段：\n([\s\S]*?)(?:\n\n规则|\Z)", prompt)
+        if chunk_match and "忠实翻译" in prompt:
+            return f"### 第 {index} 部分\n\n{chunk_match.group(1).strip()}"
+        material = _extract_material(prompt)
+        numbers = _extract_numbers(material)
+        body = (
+            f"### {section_title}\n\n"
+            f"本节围绕「{section_title}」展开。"
+            + (f"素材给出的关键数据是 {numbers[0]}" if numbers else "素材内容已完整覆盖要点。")
+            + "这里展开该要点的背景与实际含义，结合上下文补充说明。"
+            * (2 if index % 2 == 0 else 1)
+        )
+        if index < total:
+            body += "\n\n下一节将继续拆解其余要点。"
+        return body
+
+    def _titles(self, prompt: str) -> str:
+        numbers = _extract_numbers(prompt, limit=2)
+        number = numbers[0] if numbers else "42%"
+        types = ["tech_value", "experience", "opinion", "question", "news"]
+        return json.dumps({
+            "titles": [
+                {"title": f"{number} 背后的工具哲学", "type": types[i % len(types)],
+                 "formula": "数字结果型" if i % 2 == 0 else "悬念缺口型",
+                 "explanation": "数字前置制造好奇缺口", "score": round(8.6 - i * 0.3, 1)}
+                for i in range(6)
+            ]
+        }, ensure_ascii=False)
+
+    def _quality(self, prompt: str) -> str:
+        return json.dumps({
+            "score": 7.5,
+            "issues": [],
+            "suggestions": ["Mock 建议：正式使用时配置真实模型获得真实质检"],
+        }, ensure_ascii=False)
+
+    def _deai(self, prompt: str) -> str:
+        # 回显文章（去掉 Prompt 头部），并象征性压缩部分套话
+        tail = prompt.split("文章全文：", 1)[-1].strip()
+        return tail if tail else "### 兜底\n\n去 AI 味输出异常"

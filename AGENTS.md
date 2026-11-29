@@ -71,3 +71,25 @@ cd frontend && npm run test && npx tsc -b && npm run build
   每级失败原因记录在 document.metadata.attempts；
 - 测试离线隔离：respx mock HTTP + conftest 的 fake_dns 替换 `_resolve_hosts`
   （respx 拦不了我们自己的 getaddrinfo）。
+
+## 多阶段生成管线（pipeline/，Prompt 02）
+
+- **阶段职责单一**：stages.py 里每个阶段只做「渲染 prompt → 调 Provider → 校验」，
+  编排/进度/取消/恢复全在 runner.py；新阶段必须注册进 STAGE_SEQUENCE + STAGE_FUNCTIONS
+  并加 STAGE_LABELS（前端渲染依赖）；
+- **AI 调用期间禁止持有事务**：阶段结果经 StageRecorder 短事务落库；
+  StageRun 记账（含渲染后 prompt 快照/模板版本/Token）在 deps.begin_ai/end_ai，
+  新 AI 阶段不要绕过这两个方法；
+- **Prompt 模板**：mediaflow/prompts/*.j2，首行必须带 `[mediaflow-stage:阶段key]`
+  标记（MockProvider 与测试 ScriptedProvider 按它路由）；写作阶段按模式选模板
+  （WRITING_TEMPLATE_BY_MODE）；DB 覆盖存 prompt_templates，编辑走 /api/v1/prompts；
+- **取消三路径都要标 CANCELLED**：PipelineCancelled（阶段间）、TaskCancelledError
+  （协作式）、asyncio.CancelledError（Worker 硬中断，标完要 re-raise）；
+- **恢复语义**：`extra.start_stage` 显式指定 → 从该阶段强制重跑（单章重生成依赖
+  此语义）；未指定 → 自然恢复，跳过已有输出的阶段。编辑大纲/单章重生成后
+  记得裁剪 start_stage 之后的阶段输出；
+- **反编造过滤**（validators.filter_fabricated_data）兼容 value/fact 两种条目字段，
+  数值 token 必须出现在素材原文；MockProvider 的数值也是从 Prompt 素材里提取
+  回填的——改 Mock 时保持这个性质；
+- **MockProvider 是阶段感知的**：未配置 Key 时管线可离线全流程跑通（对齐
+  「不配置也能跑」理念），新阶段记得在 mock._compose 里补对应 handler。

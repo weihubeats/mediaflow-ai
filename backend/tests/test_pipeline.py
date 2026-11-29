@@ -1,0 +1,473 @@
+"""多阶段管线测试：ScriptedProvider 按阶段标记返回预置 JSON。
+
+覆盖：全流程成功、阶段失败恢复、从指定阶段重生成、取消、无事务探针、
+上下文截断、四种模式模板选择、标题选择、单章重生成、Token 记账。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+
+import pytest
+
+from mediaflow.ai.base import AIProvider, GenerateRequest, GenerateResult
+
+
+class ScriptedProvider(AIProvider):
+    """按 [mediaflow-stage:xxx] 标记返回预置产物的测试 Provider（可注入失败/探针）。"""
+
+    name = "scripted"
+
+    def __init__(self, *, fail_stages: set[str] | None = None, hooks=None):
+        self.fail_stages = fail_stages or set()
+        self.hooks = hooks or {}  # stage -> callable(prompt) -> str | raises
+        self.calls: list[str] = []
+        self.prompts: dict[str, list[str]] = {}
+
+    @property
+    def model(self) -> str:
+        return "scripted-1"
+
+    async def generate(self, request: GenerateRequest) -> GenerateResult:
+        prompt = request.prompt
+        match = re.search(r"\[mediaflow-stage:(\w+)\]", prompt)
+        stage = match.group(1) if match else "unknown"
+        self.calls.append(stage)
+        self.prompts.setdefault(stage, []).append(prompt)
+        if stage in self.fail_stages:
+            raise RuntimeError(f"模拟阶段失败: {stage}")
+        hook = self.hooks.get(stage)
+        if hook is not None:
+            result_text = hook(prompt)
+            if asyncio.iscoroutine(result_text) or isinstance(result_text, asyncio.Future):
+                result_text = await result_text
+            if isinstance(result_text, str):
+                return GenerateResult(text=result_text, model=self.model, provider=self.name,
+                                      input_tokens=len(prompt), output_tokens=len(result_text))
+        return GenerateResult(text=self._canned(stage, prompt), model=self.model, provider=self.name,
+                              input_tokens=len(prompt), output_tokens=100)
+
+    async def health_check(self) -> dict:
+        return {"ok": True, "message": "scripted ok"}
+
+    def _canned(self, stage: str, prompt: str) -> str:
+        if stage == "understand":
+            return json.dumps({
+                "summary": "这是一个关于性能优化工具的素材，测试用。",
+                "key_points": ["要点一：性能提升", "要点二：易于集成", "要点三：开源"],
+                "key_data": [{"value": "42% 提升", "context": "顺序写速度提升 42%"}],
+                "key_entities": ["SQLite", "FTS5"],
+                "technical_details": ["WAL 模式"],
+                "architecture": "分层架构",
+                "advantages": ["简单"],
+                "limitations": ["单机"],
+                "recommended_angles": [{"name": "性能解读", "reason": "数据扎实"}],
+                "target_audience": "后端开发者",
+                "category": "tech_share",
+            }, ensure_ascii=False)
+        if stage == "fact_extraction":
+            return json.dumps({
+                "facts": [
+                    {"fact": "顺序写速度提升 42%", "source_ref": "第一章"},
+                    {"fact": "默认开启 WAL 模式", "source_ref": "第二章"},
+                ],
+                "commands": ["pip install demo"],
+                "code_snippets": [],
+                "numbers": ["42%", "3.54"],
+            }, ensure_ascii=False)
+        if stage == "angle_selection":
+            return json.dumps({
+                "angle": "性能数据驱动的工具解读",
+                "rationale": "素材数据具体可信",
+                "hook": "从 42% 这个数字说起",
+            }, ensure_ascii=False)
+        if stage == "outline":
+            return json.dumps({
+                "sections": [
+                    {"section_id": "section-1", "title": "认识这个工具", "purpose": "建立认知",
+                     "key_points": ["性能提升 42%"], "source_references": ["第一章"], "estimated_length": 700},
+                    {"section_id": "section-2", "title": "核心设计", "purpose": "讲清原理",
+                     "key_points": ["WAL 模式"], "source_references": ["第二章"], "estimated_length": 900},
+                    {"section_id": "section-3", "title": "上手实践", "purpose": "给行动路径",
+                     "key_points": ["pip install demo"], "source_references": ["命令"], "estimated_length": 700},
+                    {"section_id": "section-4", "title": "适合谁用", "purpose": "收束人群",
+                     "key_points": ["后端开发者"], "source_references": ["第一章"], "estimated_length": 500},
+                ]
+            }, ensure_ascii=False)
+        if stage == "outline_review":
+            return json.dumps({"ok": True, "issues": [], "revised_outline": None}, ensure_ascii=False)
+        if stage == "writing":
+            section_title = ""
+            m = re.search(r"正在写：第 (\d+)/(\d+) 章 —— (.+)", prompt)
+            if m:
+                section_title = m.group(3).strip()
+            return (
+                f"### {section_title}\n\n"
+                "本章围绕要点展开：顺序写速度提升 42% 的背后是 WAL 模式的功劳。"
+                "测试正文内容，用于验证组装与重复检测逻辑。" * 3
+            )
+        if stage == "title_generation":
+            return json.dumps({
+                "titles": [
+                    {"title": f"标题方案 {i}：42% 的性能提升从哪来", "type": "tech_value",
+                     "formula": "数字结果型", "explanation": "数字前置", "score": 8.0 + i * 0.1}
+                    for i in range(1, 7)
+                ]
+            }, ensure_ascii=False)
+        if stage == "quality_review":
+            return json.dumps({"score": 7.5, "issues": [], "suggestions": ["第二段可以更紧凑"]}, ensure_ascii=False)
+        if stage == "deai":
+            tail = prompt.split("文章全文：", 1)[-1]
+            return tail.strip() if tail.strip() else "### 兜底\n\n去 AI 味输出异常"
+        return "OK"
+
+
+@pytest.fixture()
+def scripted_provider(monkeypatch):
+    """把 runner 的 Provider 构建替换为 ScriptedProvider（记录调用）。"""
+    provider = ScriptedProvider()
+    import mediaflow.pipeline.runner as runner_mod
+
+    original = runner_mod.build_provider
+
+    def _fake_build(config):
+        return provider
+
+    monkeypatch.setattr(runner_mod, "build_provider", _fake_build)
+    provider._original_builder = original  # type: ignore[attr-defined]
+    return provider
+
+
+async def _wait_run_status(client, run_id: str, timeout: float = 15.0) -> dict:
+    for _ in range(int(timeout * 10)):
+        await asyncio.sleep(0.1)
+        run = (await client.get(f"/api/v1/pipeline/runs/{run_id}")).json()
+        if run["status"] in ("SUCCESS", "FAILED", "CANCELLED"):
+            return run
+    return run
+
+
+async def test_full_pipeline_success(client, scripted_provider):
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative",
+        "manual_text": "这是一个性能优化工具的介绍素材。顺序写速度提升 42%，默认开启 WAL 模式。",
+        "manual_title": "性能优化工具",
+        "instruction": "突出性能数据",
+        "target_words": 2000,
+    })
+    assert resp.status_code == 200
+    body = resp.json()
+    run_id = body["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+
+    assert run["status"] == "SUCCESS", run.get("error_message")
+    # 12 阶段全部完成
+    assert len(run["completed_stages"]) == 12
+    # AI 阶段有 StageRun 记录（含模板版本——第八节）；纯本地阶段无 AI 调用不记账
+    ai_stages = set(run["completed_stages"]) - {"source_analysis", "article_assembly", "final_validation"}
+    stage_keys = {s["stage_key"] for s in run["stage_runs"]}
+    assert ai_stages <= stage_keys
+    assert all(s["template_version"] for s in run["stage_runs"])
+    # 文章已创建（final 阶段落库）
+    assert run["article_id"]
+    article = (await client.get(f"/api/v1/articles/{run['article_id']}")).json()
+    assert article["content"].startswith("###")
+    assert "42%" in article["content"]
+    # 标题候选 6 个（第六节）
+    titles = run["stage_outputs"]["title_generation"]["titles"]
+    assert len(titles) == 6
+    assert {"tech_value", "opinion"} & {t["type"] for t in titles} or all(t["type"] for t in titles)
+    # Token 记账（第八节）
+    assert run["total_input_tokens"] > 0
+    # Prompt 版本记录
+    assert run["prompt_versions"]["understand"]["template"] == "understand"
+    # 文章有 AI 版本
+    versions = (await client.get(f"/api/v1/articles/{run['article_id']}/versions")).json()
+    assert versions[0]["source"] == "ai"
+
+
+async def test_stage_failure_preserves_progress_and_resume(client, scripted_provider):
+    scripted_provider.fail_stages = {"writing"}
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative",
+        "manual_text": "顺序写速度提升 42% 的测试素材。",
+        "target_words": 1500,
+    })
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "FAILED"
+    assert "阶段 writing 失败" in run["error_message"]
+    # 已成功阶段保留（第二节：不要每次失败都重新抓取/重来）
+    assert set(run["completed_stages"]) == {"source_analysis", "understand", "fact_extraction",
+                                            "angle_selection", "outline", "outline_review"}
+    understand_calls_before = scripted_provider.prompts.get("understand", []).__len__()
+
+    # 恢复：从失败阶段继续
+    scripted_provider.fail_stages = set()
+    resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/resume")
+    assert resp.status_code == 200
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS"
+    # understand 没有被重新调用（断点续跑复用输出）
+    assert len(scripted_provider.prompts.get("understand", [])) == understand_calls_before
+
+
+async def test_resume_from_specified_stage(client, scripted_provider):
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": "测试素材，速度提升 42%。", "target_words": 1200,
+    })
+    run_id = resp.json()["run"]["id"]
+    await _wait_run_status(client, run_id)
+
+    # 用户主动从 outline 重新生成（丢弃其后阶段）
+    resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/resume", json={"from_stage": "outline"})
+    assert resp.status_code == 200
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS"
+    # outline 之后阶段重跑了：writing 有新的调用，understand 没有
+    assert len(scripted_provider.prompts.get("understand", [])) == 1
+
+
+async def test_cancel_preserves_completed_stages(client, scripted_provider, fast_worker):
+    await client._transport.app.state.container.worker.stop()
+    await fast_worker.start()
+    try:
+        # writing 阶段挂起（事件等待，模拟长调用）
+        gate = asyncio.Event()
+
+        async def slow_writing(prompt: str) -> str:
+            await gate.wait()
+            return "### x\n\n内容"
+
+        scripted_provider.hooks["writing"] = slow_writing
+        resp = await client.post("/api/v1/pipeline/runs", json={
+            "mode": "creative", "manual_text": "素材 42%。", "target_words": 800,
+        })
+        run_id = resp.json()["run"]["id"]
+        task_id = resp.json()["task"]["id"]
+
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            run = (await client.get(f"/api/v1/pipeline/runs/{run_id}")).json()
+            task_now = (await client.get(f"/api/v1/tasks/{task_id}")).json()
+            if run["current_stage"] == "writing" and task_now["status"] == "RUNNING":
+                break
+        await client.post(f"/api/v1/pipeline/runs/{run_id}/cancel")
+        gate.set()
+
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            run = (await client.get(f"/api/v1/pipeline/runs/{run_id}")).json()
+            if run["status"] == "CANCELLED":
+                break
+        assert run["status"] == "CANCELLED"
+        assert {"source_analysis", "understand", "fact_extraction",
+                "angle_selection", "outline", "outline_review"} <= set(run["completed_stages"])
+        # 取消后恢复跑完
+        resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/resume")
+        run = await _wait_run_status(client, run_id)
+        assert run["status"] == "SUCCESS"
+    finally:
+        await fast_worker.stop()
+
+
+async def test_no_db_txn_during_ai_calls(client, scripted_provider):
+    """探针：AI 调用期间用独立连接写库——若管线持有事务会撞锁。"""
+    container = client._transport.app.state.container
+
+    async def probe_write(prompt: str) -> str:
+
+        from mediaflow.models.setting import Setting
+
+        async with container.session_factory() as session:
+            session.add(Setting(key=f"probe_writing_{len(scripted_provider.calls)}", value={"p": 1}))
+            await session.commit()
+        return "### 探针章节\n\n正文内容 42%。"
+
+    scripted_provider.hooks["writing"] = probe_write
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": "素材，42%。", "target_words": 600,
+    })
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS"
+
+
+async def test_context_truncation_note(client, scripted_provider):
+    """超预算素材被截断并附带系统提示（模型可见）。"""
+    long_material = "性能提升 42%。" + ("细节内容。" * 8000)
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": long_material, "target_words": 1000,
+    })
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS"
+    understand_prompt = scripted_provider.prompts["understand"][0]
+    assert "因上下文预算被截断" in understand_prompt
+    assert len(understand_prompt) < len(long_material)
+
+
+async def test_faithful_mode_skips_deai_and_uses_faithful_template(client, scripted_provider):
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "faithful",
+        "manual_text": "Original English paragraph one.\n\nOriginal English paragraph two with 42% numbers.",
+        "target_words": 1000,
+    })
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+    # 忠实模式使用 faithful 模板（第八节：记录实际使用的 Prompt 版本）
+    assert run["prompt_versions"]["writing"]["template"] == "faithful"
+    # 忠实模式跳过去 AI 味（保持忠实性）
+    assert run["stage_outputs"]["deai"]["skipped"] is True
+
+
+async def test_select_title_updates_article(client, scripted_provider):
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": "素材 42%。", "target_words": 800,
+    })
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    article_id = run["article_id"]
+
+    picked = "我选的标题：42% 之谜"
+    resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/title", json={"title": picked})
+    assert resp.status_code == 200
+    assert resp.json()["selected_title"] == picked
+    article = (await client.get(f"/api/v1/articles/{article_id}")).json()
+    assert article["title"] == picked
+
+
+async def test_edit_outline_then_continue(client, scripted_provider):
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": "素材 42%。", "target_words": 1500,
+    })
+    run_id = resp.json()["run"]["id"]
+    await _wait_run_status(client, run_id)
+
+    new_outline = {"sections": [
+        {"section_id": "section-1", "title": "新的第一章", "purpose": "p",
+         "key_points": ["42%"], "source_references": [], "estimated_length": 700},
+        {"section_id": "section-2", "title": "新的第二章", "purpose": "p",
+         "key_points": ["WAL"], "source_references": [], "estimated_length": 400},
+        {"section_id": "section-3", "title": "新的第三章", "purpose": "p",
+         "key_points": ["安装"], "source_references": [], "estimated_length": 400},
+    ]}
+    resp = await client.put(f"/api/v1/pipeline/runs/{run_id}/outline", json=new_outline)
+    assert resp.status_code == 200
+    run = resp.json()
+    assert run["stage_outputs"]["outline"]["sections"][0]["title"] == "新的第一章"
+    # 大纲之后的阶段被丢弃
+    assert "writing" not in run["stage_outputs"]
+    assert run["status"] == "PENDING"
+
+    # 继续生成
+    resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/resume")
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS"
+    writing = run["stage_outputs"]["writing"]["sections"]
+    assert [s["title"] for s in writing][:1] == ["新的第一章"]
+
+
+async def test_regenerate_single_section(client, scripted_provider):
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": "素材 42%。", "target_words": 1600,
+    })
+    run_id = resp.json()["run"]["id"]
+    await _wait_run_status(client, run_id)
+    writing_calls_before = len(scripted_provider.prompts.get("writing", []))
+
+    resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/sections/section-2/regenerate")
+    assert resp.status_code == 200
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS"
+    # 只重写了 1 个章节（第五节：允许单独重新生成某个章节）
+    assert len(scripted_provider.prompts.get("writing", [])) - writing_calls_before == 1
+    assert run["stage_outputs"]["writing"]["regenerated_only"] == "section-2"
+
+
+async def test_source_based_run_with_github_analysis(client, scripted_provider):
+    """GitHub 来源运行：source_analysis 结合 RepositoryAnalysis（第三节）。"""
+    # 直接造一个 FETCHED 的 GitHub 来源
+    from mediaflow.models.source import SOURCE_FETCHED, Source
+    from mediaflow.sources.urls import url_hash
+
+    container = client._transport.app.state.container
+    async with container.session_factory() as session:
+        source = Source(
+            url="https://github.com/o/r", url_hash=url_hash("https://github.com/o/r") + "x",
+            source_type="github", target_kind="repo", fetch_status=SOURCE_FETCHED,
+            title="o/r", content="这是仓库 README 与说明内容，速度提升 42%。",
+            analysis={
+                "project": "o/r",
+                "sections": [{"key": "project_overview", "title": "项目概览",
+                              "content": "Stars 100", "evidence": [{"kind": "api", "ref": "/repos/o/r"}]}],
+                "extracted_images": [],
+                "sampling": {"files": [{"path": "src/main.py", "category": "source", "chars": 100}]},
+                "note": "确定性报告",
+            },
+            metadata_json={"branch": "main"},
+        )
+        session.add(source)
+        await session.commit()
+        source_id = source.id
+
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "technical", "source_id": source_id, "target_words": 1500,
+        "instruction": "面向后端开发者",
+    })
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+    # technical 模式使用 technical 模板
+    assert run["prompt_versions"]["writing"]["template"] == "technical"
+    # 理解阶段的 prompt 注入了 GitHub 分析
+    understand_prompt = scripted_provider.prompts["understand"][0]
+    assert "GitHub 仓库分析" in understand_prompt
+    assert "Stars 100" in understand_prompt
+    # technical 写作 prompt 注入仓库分析报告
+    assert any("仓库分析报告" in p for p in scripted_provider.prompts.get("writing", []))
+    assert run["article_id"]
+
+
+async def test_prompt_version_recorded_and_listed(client, scripted_provider):
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": "素材 42%。", "target_words": 800,
+    })
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    pv = run["prompt_versions"]
+    assert {"understand", "outline", "writing", "title_generation", "deai"} <= set(pv)
+
+    # Prompt 管理列表（第七节）
+    listing = (await client.get("/api/v1/prompts")).json()
+    keys = {t["key"] for t in listing["templates"]}
+    assert {"understand", "outline", "article", "faithful", "titles", "deai"} <= keys
+
+    # 编辑模板 → 版本 +1，可查历史
+    current = (await client.get("/api/v1/prompts/titles")).json()
+    edited = current["content"] + "\n{# edited #}"
+    put = (await client.put("/api/v1/prompts/titles", json={"content": edited})).json()
+    assert put["version"] == current["version"] + 1
+    versions = (await client.get("/api/v1/prompts/titles/versions")).json()
+    assert versions[0]["version"] == put["version"]
+
+    # 风格规则注入（第七节）
+    await client.put("/api/v1/prompts/style-rules", json={"rules": "多用短句"})
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": "素材 42%。", "target_words": 800,
+    })
+    run_id = resp.json()["run"]["id"]
+    await _wait_run_status(client, run_id)
+    assert "多用短句" in scripted_provider.prompts["title_generation"][-1]
+
+
+async def test_invalid_run_rejected(client):
+    resp = await client.post("/api/v1/pipeline/runs", json={"mode": "creative"})
+    assert resp.status_code == 422
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "nonsense", "manual_text": "x" * 100,
+    })
+    assert resp.status_code == 422

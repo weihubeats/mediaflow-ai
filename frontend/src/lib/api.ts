@@ -181,6 +181,53 @@ export const api = {
   getSourceAnalysis: (id: string) =>
     get<import("./types").RepositoryAnalysis>(`/api/v1/sources/${id}/analysis`),
   deleteSource: (id: string) => del(`/api/v1/sources/${id}`),
+
+  // pipeline（多阶段生成）
+  createRun: (body: {
+    mode: string;
+    source_id?: string;
+    article_id?: string;
+    instruction?: string;
+    target_words?: number;
+    manual_text?: string;
+    manual_title?: string;
+    style_rules?: string;
+  }) =>
+    post<{ run: import("./types").GenerationRunItem; task: import("./types").TaskItem }>(
+      "/api/v1/pipeline/runs",
+      body,
+    ),
+  listRuns: (params: { status?: string; limit?: number } = {}) => {
+    const search = new URLSearchParams();
+    if (params.status) search.set("status", params.status);
+    search.set("limit", String(params.limit ?? 30));
+    return get<import("./types").PagedResponse<import("./types").GenerationRunItem>>(
+      `/api/v1/pipeline/runs?${search.toString()}`,
+    );
+  },
+  getRun: (id: string) => get<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}`),
+  cancelRun: (id: string) => post<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/cancel`),
+  resumeRun: (id: string, fromStage?: string) =>
+    post<{ run: import("./types").GenerationRunItem; task: import("./types").TaskItem }>(
+      `/api/v1/pipeline/runs/${id}/resume`,
+      fromStage ? { from_stage: fromStage } : {},
+    ),
+  editOutline: (id: string, outline: { sections: import("./types").OutlineSection[] }) =>
+    put<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/outline`, outline),
+  regenerateSection: (id: string, sectionId: string) =>
+    post<{ run: import("./types").GenerationRunItem; task: import("./types").TaskItem }>(
+      `/api/v1/pipeline/runs/${id}/sections/${sectionId}/regenerate`,
+    ),
+  selectTitle: (id: string, title: string) =>
+    post<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/title`, { title }),
+  stageCatalog: () =>
+    get<{ stages: import("./types").PipelineStage[] }>("/api/v1/pipeline/stages"),
+  listPrompts: () =>
+    get<{ templates: import("./types").PromptTemplateInfo[]; style_rules: string }>(
+      "/api/v1/prompts",
+    ),
+  saveStyleRules: (rules: string) =>
+    put<{ rules: string }>("/api/v1/prompts/style-rules", { rules }),
 };
 
 const put = <T>(path: string, body: unknown) =>

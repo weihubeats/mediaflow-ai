@@ -1,0 +1,38 @@
+[mediaflow-stage:writing]
+
+你是资深技术作者，正在按大纲逐章写作。
+
+文章主题：{{ title }}
+写作角度：{{ angle }}
+全文大纲：{{ outline | tojson }}
+正在写：第 {{ section_index }}/{{ section_total }} 章 —— {{ section_title }}
+本章目标字数：{{ section_length }} 字
+本章要点（事实清单内取材，禁止编造）：{{ section_key_points | tojson }}
+
+{% if previous_tail %}
+前文结尾（衔接用，禁止重复其内容）：
+{{ previous_tail }}
+{% endif %}
+{% if written_titles %}
+已写章节标题（避免重复表述）：{{ written_titles | tojson }}
+{% endif %}
+
+可用事实清单（数字与参数只能来自这里）：{{ facts | tojson }}
+素材节选（技术细节补充）：
+{{ material }}
+
+{% if style_rules %}
+个人风格规则（必须遵守）：
+{{ style_rules }}
+{% endif %}
+{% if user_requirements != "无特殊要求" %}
+用户要求：{{ user_requirements }}
+{% endif %}
+
+写作要求：
+1. 直接输出本章 Markdown 正文（### 章节小标题开头），不写整篇大标题
+2. 与前文自然衔接；不得重复前文已写的观点或句子
+3. 数字、参数、命令、版本号只能来自事实清单，禁止编造
+4. 段落间空行，代码用 ``` 围栏，列表保持格式
+
+直接输出正文，不要 JSON、不要解释。

@@ -1,0 +1,40 @@
+[mediaflow-stage:outline]
+
+你是技术文章架构师。为文章设计大纲。
+
+标题/主题：{{ title }}
+写作角度：{{ angle }}
+切入钩子：{{ hook }}
+素材摘要：{{ summary }}
+关键点：{{ key_points | tojson }}
+可用事实清单（写进 key_points 时只能用这些）：{{ facts | tojson }}
+目标字数：{{ target_words }} 字左右
+{% if style_rules %}
+个人风格规则（必须遵守）：
+{{ style_rules }}
+{% endif %}
+{% if user_requirements != "无特殊要求" %}
+用户要求：{{ user_requirements }}
+{% endif %}
+
+素材节选（供大纲引用出处）：
+{{ material }}
+
+要求：
+- 章节数量 4-8 个，按内容的天然结构设计，禁止固定套用「开头-正文-总结」三段式
+- 每章 estimated_length 之和接近目标字数
+- source_references 引用事实清单条目或素材章节名
+
+请输出严格 JSON：
+{
+  "sections": [
+    {
+      "section_id": "section-1",
+      "title": "章节标题",
+      "purpose": "这一章解决什么问题/给读者什么",
+      "key_points": ["本章要展开的要点（来自事实清单）"],
+      "source_references": ["事实条目或素材出处"],
+      "estimated_length": 600
+    }
+  ]
+}

@@ -239,3 +239,82 @@ export interface SourceInspectResult {
   error?: string;
   capabilities?: Record<string, boolean>;
 }
+
+
+// ---- 多阶段生成管线 ----
+
+export type GenerationMode = "creative" | "faithful" | "technical" | "summary";
+export type RunStatus = "PENDING" | "RUNNING" | "SUCCESS" | "FAILED" | "CANCELLED";
+
+export interface StageRunInfo {
+  stage_key: string;
+  attempt: number;
+  status: string;
+  template_key: string;
+  template_version: string;
+  model: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  output: Record<string, unknown> | null;
+  error_message: string | null;
+  input_preview: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface TitleCandidate {
+  title: string;
+  type: string;
+  formula: string;
+  explanation: string;
+  score: number;
+}
+
+export interface OutlineSection {
+  section_id: string;
+  title: string;
+  purpose: string;
+  key_points: string[];
+  source_references: string[];
+  estimated_length: number;
+}
+
+export interface GenerationRunItem {
+  id: string;
+  article_id: string | null;
+  source_id: string | null;
+  mode: GenerationMode;
+  status: RunStatus;
+  current_stage: string;
+  stage_progress: string;
+  stage_outputs: Record<string, Record<string, unknown>>;
+  completed_stages: string[];
+  config_snapshot: Record<string, unknown>;
+  prompt_versions: Record<string, { template: string; version: string }>;
+  model: string;
+  provider_name: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  instruction: string;
+  target_words: number;
+  selected_title: string | null;
+  error_message: string | null;
+  task_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  stage_runs?: StageRunInfo[];
+}
+
+export interface PipelineStage {
+  key: string;
+  label: string;
+}
+
+export interface PromptTemplateInfo {
+  key: string;
+  version: number;
+  content_hash: string;
+  is_overridden: boolean;
+  content: string;
+  file_chars: number;
+}

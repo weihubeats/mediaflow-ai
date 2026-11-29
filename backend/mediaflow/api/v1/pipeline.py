@@ -1,0 +1,146 @@
+"""生成管线 API（第九节）+ Prompt 管理 API（第七节）。"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Query, Request
+
+from mediaflow.api.deps import get_container
+from mediaflow.api.v1.tasks import task_to_item
+from mediaflow.core.errors import NotFoundError, ValidationError
+
+router = APIRouter(tags=["pipeline"])
+
+
+@router.post("/pipeline/runs")
+async def create_run(request: Request, body: dict) -> dict:
+    """创建生成运行并入队（素材三选一：source_id / article_id / manual_text）。"""
+    container = get_container(request)
+    body = body or {}
+    result = await container.pipeline_service.create_run(
+        mode=str(body.get("mode") or "creative"),
+        source_id=body.get("source_id"),
+        article_id=body.get("article_id"),
+        instruction=str(body.get("instruction") or ""),
+        target_words=int(body.get("target_words") or 3000),
+        manual_text=body.get("manual_text"),
+        manual_title=str(body.get("manual_title") or ""),
+        style_rules=str(body.get("style_rules") or ""),
+    )
+    return {
+        "run": result["run"],
+        "task": task_to_item(await container.task_service.get(result["task_id"])),
+    }
+
+
+@router.get("/pipeline/runs")
+async def list_runs(
+    request: Request,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    container = get_container(request)
+    return await container.pipeline_service.list_runs(status=status, limit=limit, offset=offset)
+
+
+@router.get("/pipeline/stages")
+async def stage_catalog(request: Request) -> dict:
+    """阶段目录（前端渲染用）。"""
+    from mediaflow.pipeline.stages import STAGE_LABELS, STAGE_SEQUENCE
+
+    return {"stages": [{"key": key, "label": STAGE_LABELS[key]} for key in STAGE_SEQUENCE]}
+
+
+@router.get("/pipeline/runs/{run_id}")
+async def get_run(run_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.pipeline_service.get_run(run_id)
+
+
+@router.post("/pipeline/runs/{run_id}/cancel")
+async def cancel_run(run_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.pipeline_service.cancel_run(run_id)
+
+
+@router.post("/pipeline/runs/{run_id}/resume")
+async def resume_run(run_id: str, request: Request, body: dict | None = None) -> dict:
+    """断点续跑；body.from_stage 指定起始阶段（用户主动重新生成）。"""
+    container = get_container(request)
+    from_stage = (body or {}).get("from_stage")
+    result = await container.pipeline_service.resume_run(run_id, from_stage=from_stage)
+    return {
+        "run": result["run"],
+        "task": task_to_item(await container.task_service.get(result["task_id"])),
+    }
+
+
+@router.put("/pipeline/runs/{run_id}/outline")
+async def edit_outline(run_id: str, request: Request, body: dict) -> dict:
+    """人工编辑大纲后继续生成（第四节：支持人工编辑大纲）。"""
+    container = get_container(request)
+    if not isinstance(body, dict) or "sections" not in body:
+        raise ValidationError('大纲格式：{"sections": [...]}')
+    return await container.pipeline_service.edit_outline(run_id, body)
+
+
+@router.post("/pipeline/runs/{run_id}/sections/{section_id}/regenerate")
+async def regenerate_section(run_id: str, section_id: str, request: Request) -> dict:
+    """单独重新生成某个章节（第五节）。"""
+    container = get_container(request)
+    result = await container.pipeline_service.regenerate_section(run_id, section_id)
+    return {
+        "run": result["run"],
+        "task": task_to_item(await container.task_service.get(result["task_id"])),
+    }
+
+
+@router.post("/pipeline/runs/{run_id}/title")
+async def select_title(run_id: str, request: Request, body: dict) -> dict:
+    """用户选择标题（第六节）。"""
+    container = get_container(request)
+    return await container.pipeline_service.select_title(run_id, str((body or {}).get("title") or ""))
+
+
+# ---- Prompt 管理（第七节：在线编辑/版本/记录） ----
+
+
+@router.get("/prompts")
+async def list_prompts(request: Request) -> dict:
+    container = get_container(request)
+    templates = await container.prompt_manager.list_templates()
+    style_rules = await container.prompt_manager.style_rules()
+    return {"templates": templates, "style_rules": style_rules}
+
+
+@router.put("/prompts/style-rules")
+async def update_style_rules(request: Request, body: dict) -> dict:
+    """个人风格规则（第七节：注入写作要求）。"""
+    container = get_container(request)
+    rules = str((body or {}).get("rules") or "")
+    return await container.prompt_manager.save_style_rules(rules)
+
+
+@router.get("/prompts/{key}")
+async def get_prompt(key: str, request: Request) -> dict:
+    container = get_container(request)
+    templates = await container.prompt_manager.list_templates()
+    for template in templates:
+        if template["key"] == key:
+            return template
+    raise NotFoundError(f"Prompt 模板不存在: {key}")
+
+
+@router.put("/prompts/{key}")
+async def update_prompt(key: str, request: Request, body: dict) -> dict:
+    container = get_container(request)
+    content = str((body or {}).get("content") or "")
+    result = await container.prompt_manager.save(key, content)
+    return result
+
+
+@router.get("/prompts/{key}/versions")
+async def prompt_versions(key: str, request: Request) -> list[dict]:
+    container = get_container(request)
+    return await container.prompt_manager.versions(key)
+

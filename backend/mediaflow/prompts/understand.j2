@@ -1,0 +1,40 @@
+[mediaflow-stage:understand]
+
+你是资深技术内容主编。请深入理解以下素材内容。
+
+素材标题：{{ title }}
+来源类型：{{ source_type }}
+{% if github_analysis %}
+GitHub 仓库分析（结构化报告，重点参考）：
+{{ github_analysis | tojson(indent=2) }}
+{% endif %}
+{% if user_requirements != "无特殊要求" %}
+用户要求：{{ user_requirements }}
+{% endif %}
+
+素材正文（前 {{ budget }} 字）：
+{{ content }}
+
+请输出严格的 JSON（不要代码块标记、不要其他文字），字段如下：
+{
+  "summary": "300 字以内的中文摘要",
+  "key_points": ["关键点（3-8 条，尊重素材，不编造）"],
+  "key_data": [
+    {"value": "素材中出现的具体数值/版本号/年份/百分比", "context": "该数值对应的上下文"}
+  ],
+  "key_entities": ["关键实体：项目名/技术/人物/公司"],
+  "technical_details": ["值得写进文章的技术细节"],
+  "architecture": "素材中体现的架构/工作原理说明（没有则空字符串）",
+  "advantages": ["素材明确表达的优点"],
+  "limitations": ["素材明确承认的局限（没有则空数组，不得臆造）"],
+  "recommended_angles": [
+    {"name": "角度名", "reason": "为什么适合"}
+  ],
+  "target_audience": "目标读者画像",
+  "category": "github_repo | tech_share | practical_tips | hot_news 之一"
+}
+
+硬性要求：
+- key_data 忠实摘录素材原文出现的具体数字，一条数字一条；素材没有数字则输出 []
+- limitations 只能来自素材原文明确表达的内容
+- 所有文本使用中文

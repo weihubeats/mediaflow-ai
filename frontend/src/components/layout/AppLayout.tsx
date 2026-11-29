@@ -6,6 +6,7 @@ import {
   ListChecks,
   Settings,
   TrendingUp,
+  WandSparkles,
 } from "lucide-react";
 import { NavLink, Outlet } from "react-router-dom";
 
@@ -17,6 +18,7 @@ const NAV_ITEMS = [
   { to: "/articles", label: "文章", icon: FileText },
   { to: "/assets", label: "素材", icon: Images },
   { to: "/sources", label: "采集", icon: Globe },
+  { to: "/studio", label: "创作", icon: WandSparkles },
   { to: "/trending", label: "热点", icon: TrendingUp },
   { to: "/tasks", label: "任务", icon: ListChecks },
   { to: "/settings", label: "设置", icon: Settings },

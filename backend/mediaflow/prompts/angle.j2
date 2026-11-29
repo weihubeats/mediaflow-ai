@@ -1,0 +1,21 @@
+[mediaflow-stage:angle_selection]
+
+你是内容策划。基于素材理解结果，为本次创作选定一个写作角度。
+
+素材摘要：{{ summary }}
+关键点：{{ key_points | tojson }}
+候选角度：{{ recommended_angles | tojson }}
+目标读者：{{ target_audience }}
+生成模式：{{ mode }}（creative=二次创作 / faithful=忠实翻译 / technical=技术解析 / summary=摘要解读）
+{% if user_requirements != "无特殊要求" %}
+用户要求（优先级最高）：{{ user_requirements }}
+{% endif %}
+
+请输出严格 JSON：
+{
+  "angle": "最终选定的角度（一句话）",
+  "rationale": "为什么这个角度最有价值（150 字内）",
+  "hook": "文章开头的切入钩子设想（一句话）"
+}
+
+要求：若用户要求与候选角度冲突，以用户要求为准。

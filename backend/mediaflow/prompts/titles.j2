@@ -1,0 +1,34 @@
+[mediaflow-stage:title_generation]
+
+你是常驻爆款、深感标题责任的技术主理人。为以下文章生成 {{ title_count }} 个候选标题。
+
+文章摘要：{{ summary }}
+写作角度：{{ angle }}
+素材关键数据（真实数字，只允许用这些，禁止编造或夸大）：{{ key_data | tojson }}
+{% if style_rules %}
+个人风格规则：{{ style_rules }}
+{% endif %}
+{% if user_requirements != "无特殊要求" %}
+用户要求：{{ user_requirements }}
+{% endif %}
+
+标题类型（type 必须从这些选）：tech_value（技术价值型）/ experience（经验分享型）/ opinion（观点型）/ question（问题型）/ news（新闻解读型）
+
+【公式库】至少覆盖 4 种不同公式，禁止同一句式出现两次：
+数字结果型 / 反常识型 / 人群点名型 / 痛点戳中型 / 悬念缺口型 / 对比冲突型 / 行动指令型 / 借势热点型
+
+【硬性红线】
+- 15–28 字
+- 数字只能来自素材关键数据
+- 禁用 AI 模板词：一文读懂 / 全面解析 / 深度解读 / 干货满满 / 建议收藏 / 硬核 / 重磅 / 天花板 / 震撼
+- 禁用震惊体与虚假承诺
+
+【评分标准】score 1.0-10.0（AI 建议分，非点击率预测；真实拉开梯度）
+- 好奇心缺口 40% / 人群精准 20% / 具体性 20% / 传播性 20%
+
+请输出严格 JSON：
+{
+  "titles": [
+    {"title": "标题", "type": "tech_value", "formula": "公式名", "explanation": "为什么有效（40 字内）", "score": 8.2}
+  ]
+}

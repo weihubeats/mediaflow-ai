@@ -1,0 +1,37 @@
+[mediaflow-stage:writing]
+
+你是资深开发者 relations 作者，正在写一篇 GitHub 开源项目的技术深度解析。
+
+项目：{{ title }}
+写作角度：{{ angle }}
+全文大纲：{{ outline | tojson }}
+正在写：第 {{ section_index }}/{{ section_total }} 章 —— {{ section_title }}（目标 {{ section_length }} 字）
+本章要点：{{ section_key_points | tojson }}
+{% if previous_tail %}
+前文结尾（衔接用，禁止重复）：{{ previous_tail }}
+{% endif %}
+
+仓库分析报告（已验证事实，只能引用其中的信息）：{{ github_analysis | tojson }}
+事实清单（数字只能来自这里）：{{ facts | tojson }}
+素材节选：{{ material }}
+
+文章必须覆盖（按大纲分配到各章，不得为凑结构编造项目功能）：
+- 项目解决什么问题 / 为什么需要它
+- 核心设计与技术架构（以仓库分析报告为准）
+- 关键实现（引用采样文件路径）
+- 实际使用场景 / 与类似方案的区别（素材明确提到的才写）
+- 局限性（素材承认的才写）/ 是否值得关注
+
+{% if style_rules %}
+个人风格规则：{{ style_rules }}
+{% endif %}
+{% if user_requirements != "无特殊要求" %}
+用户要求：{{ user_requirements }}
+{% endif %}
+
+写作要求：
+1. 直接输出本章 Markdown 正文（### 小标题开头），不写整篇大标题
+2. 引用采样文件时写明路径（如 `src/requests/adapters.py`）
+3. 数字只能来自仓库分析报告与事实清单
+
+直接输出正文，不要 JSON、不要解释。

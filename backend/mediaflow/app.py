@@ -18,12 +18,14 @@ from mediaflow.config import Settings
 from mediaflow.core.logging import setup_logging
 from mediaflow.db.engine import create_db_engine, run_migrations
 from mediaflow.db.session import make_session_factory
+from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
 from mediaflow.scheduler import MediaflowScheduler
 from mediaflow.services.ai_service import AIService
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.asset_service import AssetService
 from mediaflow.services.backup_service import BackupService
+from mediaflow.services.pipeline_service import PipelineService
 from mediaflow.services.settings_service import SettingsService
 from mediaflow.services.source_service import SourceService
 from mediaflow.services.trending_service import TrendingService
@@ -69,6 +71,8 @@ class Container:
         self.backup_service: BackupService | None = None
         self.publisher: LocalMarkdownPublisher | None = None
         self.source_service: SourceService | None = None
+        self.pipeline_service: PipelineService | None = None
+        self.prompt_manager: PromptManager | None = None
 
     async def startup(self) -> None:
         s = self.settings
@@ -109,10 +113,16 @@ class Container:
             settings_service=self.settings_service,
             storage=self.storage,
         )
+        self.pipeline_service = PipelineService(
+            self.session_factory, task_service=self.task_service
+        )
+        self.prompt_manager = PromptManager(self.session_factory)
 
         # 注册 handler 并注入依赖定位器
         import mediaflow.services.ai_service  # noqa: F401
         import mediaflow.services.asset_service  # noqa: F401
+        import mediaflow.services.pipeline_service  # noqa: F401
+        import mediaflow.services.source_service  # noqa: F401
         import mediaflow.services.trending_service  # noqa: F401
 
         set_services(self)
