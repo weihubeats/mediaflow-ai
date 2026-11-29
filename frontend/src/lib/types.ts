@@ -318,3 +318,77 @@ export interface PromptTemplateInfo {
   content: string;
   file_chars: number;
 }
+
+
+// ---- 去 AI 味引擎 ----
+
+export type DeAIIntensity = "light" | "standard" | "deep";
+export type DeAIPassStatus =
+  | "ANALYZED"
+  | "REWRITTEN"
+  | "APPLIED"
+  | "UNDONE"
+  | "REJECTED"
+  | "FAILED";
+
+export interface DeAIIssue {
+  rule_key: string;
+  category: string;
+  severity: number;
+  location: number;
+  excerpt: string;
+  message: string;
+  suggestion: string;
+  confidence: number;
+  source: string;
+}
+
+export interface DiffSegment {
+  op: "equal" | "replace" | "insert" | "delete";
+  before: string[];
+  after: string[];
+}
+
+export interface DeAIPass {
+  id: string;
+  article_id: string;
+  intensity: DeAIIntensity;
+  status: DeAIPassStatus;
+  issues: DeAIIssue[] | null;
+  rule_hits_before: number;
+  rules_config: Record<string, unknown>;
+  fact_check: {
+    passed: boolean;
+    failures: string[];
+    warnings: string[];
+    model?: string;
+    template_version?: string;
+  } | null;
+  fact_snapshot_summary: {
+    numbers: number;
+    code_blocks: number;
+    urls: number;
+    images: number;
+    inline_code: number;
+  } | null;
+  result_preview: string | null;
+  diff: DiffSegment[] | null;
+  scores: Record<string, unknown> | null;
+  rule_hits_after: number;
+  original_version_no: number | null;
+  result_version_no: number | null;
+  model: string;
+  provider_name: string;
+  error_message: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DeAIRuleInfo {
+  key: string;
+  category: string;
+  severity: number;
+  message: string;
+  suggestion: string;
+  enabled: boolean;
+}

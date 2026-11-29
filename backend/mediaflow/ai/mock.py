@@ -94,6 +94,9 @@ class MockProvider(AIProvider):
             "title_generation": self._titles,
             "quality_review": self._quality,
             "deai": self._deai,
+            "deai_analyze": self._deai_analyze,
+            "deai_rewrite": self._deai_rewrite,
+            "deai_validate": self._deai_validate,
         }.get(stage)
         if handler is None:
             return "OK"
@@ -217,3 +220,40 @@ class MockProvider(AIProvider):
         # 回显文章（去掉 Prompt 头部），并象征性压缩部分套话
         tail = prompt.split("文章全文：", 1)[-1].strip()
         return tail if tail else "### 兜底\n\n去 AI 味输出异常"
+
+    def _deai_analyze(self, prompt: str) -> str:
+        # 确定性检测：文章里真实出现的机械词都报出来（Mock 也不编位置）
+        tail = prompt.split("【文章全文】\n", 1)[-1]
+        article = tail.split("要求：", 1)[0]
+        issues = []
+        known = ["首先", "其次", "综上所述", "总而言之", "值得注意的是", "不难发现",
+                 "由此可见", "在当今快速发展的时代", "不仅如此", "让我们一起来看看",
+                 "不言而喻", "具有重要意义", "开启全新篇章", "赋能", "引领变革",
+                 "颠覆式创新", "你怎么看", "欢迎评论区", "未来可期"]
+        for index, line in enumerate(article.split("\n"), start=1):
+            for word in known:
+                if word in line:
+                    issues.append({
+                        "rule_key": f"mock_{word}", "category": "WORDING", "severity": 2,
+                        "location": index, "excerpt": line.strip()[:40],
+                        "message": f"机械表达：{word}", "suggestion": "删除或口语化", "confidence": 0.9,
+                    })
+        return json.dumps({"issues": issues[:20]}, ensure_ascii=False)
+
+    def _deai_rewrite(self, prompt: str) -> str:
+        # 回显文章，并把常见机械词简单替换（保持数字与结构不变）
+        tail = prompt.split("【文章初稿】\n", 1)[-1].strip()
+        text = tail
+        for word, repl in (("首先，", "先说"), ("其次，", "再说"), ("综上所述，", "回头看，"),
+                           ("总而言之，", "总的来说，"), ("值得注意的是，", ""), ("不难发现，", ""),
+                           ("由此可见，", ""), ("在当今快速发展的时代，", ""), ("不仅如此，", ""),
+                           ("让我们一起来看看。", ""), ("不言而喻，", "")):
+            text = text.replace(word, repl)
+        return text
+
+    def _deai_validate(self, prompt: str) -> str:
+        return json.dumps({
+            "naturalness": 7.2, "info_density": 7.0, "repetition_control": 7.5,
+            "structure": 7.8, "style_match": 7.0,
+            "comment": "Mock 评分：结构与信息密度中等，可配置真实模型获得有意义的评估",
+        }, ensure_ascii=False)

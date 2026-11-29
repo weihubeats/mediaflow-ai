@@ -93,3 +93,20 @@ cd frontend && npm run test && npx tsc -b && npm run build
   回填的——改 Mock 时保持这个性质；
 - **MockProvider 是阶段感知的**：未配置 Key 时管线可离线全流程跑通（对齐
   「不配置也能跑」理念），新阶段记得在 mock._compose 里补对应 handler。
+
+## 去 AI 味引擎（deai/，Prompt 03）
+
+- **检测与修订分离**：rule_scan（确定性）+ AI 扫描（deai_analyze）只产 Issue；
+  DeAIRewriter 只按 Issue 清单改写——两半严禁合并成一个巨型函数；
+- **FactSnapshot 是强制门**：修订前后快照比对（数字/日期/版本号/代码块/行内代码/
+  命令/链接/图片/标题层级/表格/引用），任何丢失/变化抛 FactGuardError，
+  pass 标 FAILED 保留比对详情，**绝不自动覆盖原文**；
+- **规则只是检测线索**：不可机械全删；规则可在线启停/自定义（settings:deai_rules），
+  analyze 时的规则配置随 pass 快照留档；
+- **AI Issue 的 excerpt 必须逐字存在于原文**（防位置幻觉），merge 时去重+类别白名单；
+- **强度语义**：light=只 WORDING；standard=+句式语气结尾；deep=+段落节奏
+  （标题层级与章节顺序任何强度都不许动）；
+- **版本轨迹**：应用时先存「去 AI 味前原文」版本（撤销锚点），再存「结果」独立版本
+  （source=deai）；undo 再存一个撤销版本——三步都可追溯；
+- **Diff 是行级全量 opcodes**（equal 段不压缩），否则单段 apply 会有歧义；
+- 评分明确带免责声明：模型辅助判断+确定性指标，不代表 AI 检测工具结果。

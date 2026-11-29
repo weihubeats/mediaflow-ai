@@ -1,0 +1,28 @@
+[mediaflow-stage:deai_validate]
+
+你是文章质量评估师。对这篇文章做多维评分（1-10 分，真实拉开梯度）。
+
+【文章全文】
+{{ article }}
+
+评分维度：
+- naturalness 自然程度：读起来像真人写的吗？有没有 AI 的工整与面面俱到
+- info_density 信息密度：每段是否携带具体信息（数据/例子/判断）
+- repetition_control 表达重复控制：句式、开头、用词的重复程度
+- structure 结构合理性：章节推进是否自然、详略是否得当
+- style_match 个人风格匹配度：
+{% if style_rules %}
+{{ style_rules }}
+{% else %}
+（未配置个人风格规则，按自然口语化标准评估）
+{% endif %}
+
+请输出严格 JSON：
+{
+  "naturalness": 7.0,
+  "info_density": 7.0,
+  "repetition_control": 7.0,
+  "structure": 7.0,
+  "style_match": 7.0,
+  "comment": "50 字内的总体评价"
+}

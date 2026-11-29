@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { History, ImagePlus, Save, Sparkles, UploadCloud } from "lucide-react";
+import { History, ImagePlus, Save, Sparkles, UploadCloud, WandSparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { type EditorView } from "@codemirror/view";
 import { Link, useParams } from "react-router-dom";
 
+import { DeAIPanel } from "@/components/deai/DeAIPanel";
 import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
 import { Badge, Card, CardContent, CardHeader, CardTitle, Spinner } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -41,6 +42,7 @@ export function ArticleEditorPage() {
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [versionOpen, setVersionOpen] = useState(false);
   const [versionNote, setVersionNote] = useState("");
+  const [deaiOpen, setDeaiOpen] = useState(false);
 
   const editorRef = useRef<EditorView | null>(null);
   const editorHost = useRef<HTMLDivElement | null>(null);
@@ -228,6 +230,9 @@ export function ArticleEditorPage() {
         <Button variant="outline" onClick={() => setAiOpen(true)} disabled={aiRunning}>
           <Sparkles size={14} /> AI 生成
         </Button>
+        <Button variant="outline" onClick={() => setDeaiOpen(true)}>
+          <WandSparkles size={14} /> 去 AI 味
+        </Button>
         <Button variant="outline" onClick={() => exportMutation.mutate()} disabled={exportMutation.isPending}>
           <UploadCloud size={14} /> 导出 Markdown
         </Button>
@@ -318,6 +323,22 @@ export function ArticleEditorPage() {
             </li>
           ))}
         </ul>
+      </Dialog>
+
+      {/* 去 AI 味面板 */}
+      <Dialog open={deaiOpen} onClose={() => setDeaiOpen(false)} title="去 AI 味" width="44rem">
+        <DeAIPanel
+          articleId={id}
+          onApplied={() => {
+            // 应用后刷新正文到编辑器
+            api.getArticle(id).then((fresh) => {
+              setDirty(false);
+              setTitle(fresh.title);
+              setContent(fresh.content);
+              if (editorRef.current) setEditorDoc(editorRef.current, fresh.content);
+            });
+          }}
+        />
       </Dialog>
 
       {/* AI 面板 */}

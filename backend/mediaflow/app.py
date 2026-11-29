@@ -18,6 +18,8 @@ from mediaflow.config import Settings
 from mediaflow.core.logging import setup_logging
 from mediaflow.db.engine import create_db_engine, run_migrations
 from mediaflow.db.session import make_session_factory
+from mediaflow.deai.rules_config import DeAIRulesService
+from mediaflow.deai.service import DeAIService
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
 from mediaflow.scheduler import MediaflowScheduler
@@ -73,6 +75,8 @@ class Container:
         self.source_service: SourceService | None = None
         self.pipeline_service: PipelineService | None = None
         self.prompt_manager: PromptManager | None = None
+        self.deai_service: DeAIService | None = None
+        self.deai_rules_service: DeAIRulesService | None = None
 
     async def startup(self) -> None:
         s = self.settings
@@ -117,6 +121,8 @@ class Container:
             self.session_factory, task_service=self.task_service
         )
         self.prompt_manager = PromptManager(self.session_factory)
+        self.deai_service = DeAIService(self.session_factory)
+        self.deai_rules_service = DeAIRulesService(self.session_factory)
 
         # 注册 handler 并注入依赖定位器
         import mediaflow.services.ai_service  # noqa: F401

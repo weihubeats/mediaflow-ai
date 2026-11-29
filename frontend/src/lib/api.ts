@@ -228,6 +228,25 @@ export const api = {
     ),
   saveStyleRules: (rules: string) =>
     put<{ rules: string }>("/api/v1/prompts/style-rules", { rules }),
+
+  // deai（去 AI 味）
+  deaiAnalyze: (articleId: string, intensity: string) =>
+    post<import("./types").DeAIPass>(`/api/v1/deai/articles/${articleId}/analyze`, {
+      intensity,
+    }),
+  deaiRewrite: (passId: string) =>
+    post<import("./types").DeAIPass>(`/api/v1/deai/passes/${passId}/rewrite`),
+  deaiListPasses: (articleId: string) =>
+    get<import("./types").DeAIPass[]>(`/api/v1/deai/articles/${articleId}/passes`),
+  deaiApply: (passId: string, acceptedIndexes?: number[]) =>
+    post<import("./types").DeAIPass>(`/api/v1/deai/passes/${passId}/apply`, {
+      accepted_indexes: acceptedIndexes ?? null,
+    }),
+  deaiReject: (passId: string) =>
+    post<import("./types").DeAIPass>(`/api/v1/deai/passes/${passId}/reject`),
+  deaiUndo: (passId: string) =>
+    post<import("./types").DeAIPass>(`/api/v1/deai/passes/${passId}/undo`),
+  deaiRules: () => get<Record<string, unknown>>("/api/v1/deai/rules"),
 };
 
 const put = <T>(path: string, body: unknown) =>
