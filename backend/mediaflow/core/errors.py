@@ -1,0 +1,46 @@
+"""统一业务错误。API 层捕获 MediaflowError 转成 JSON 响应。"""
+
+from __future__ import annotations
+
+
+class MediaflowError(Exception):
+    """业务错误基类。"""
+
+    status_code = 500
+    code = "internal_error"
+
+    def __init__(self, message: str, *, code: str | None = None):
+        super().__init__(message)
+        self.message = message
+        if code:
+            self.code = code
+
+
+class NotFoundError(MediaflowError):
+    status_code = 404
+    code = "not_found"
+
+
+class AlreadyExistsError(MediaflowError):
+    status_code = 409
+    code = "already_exists"
+
+
+class ValidationError(MediaflowError):
+    status_code = 422
+    code = "validation_error"
+
+
+class InvalidStateError(MediaflowError):
+    status_code = 409
+    code = "invalid_state"
+
+
+class StorageError(MediaflowError):
+    status_code = 500
+    code = "storage_error"
+
+
+class ExternalServiceError(MediaflowError):
+    status_code = 502
+    code = "external_service_error"

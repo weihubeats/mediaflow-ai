@@ -1,0 +1,135 @@
+@import "tailwindcss";
+
+@theme {
+  --color-background: #f8fafc;
+  --color-foreground: #0f172a;
+  --color-muted: #64748b;
+  --color-muted-bg: #f1f5f9;
+  --color-border: #e2e8f0;
+  --color-primary: #4f46e5;
+  --color-primary-hover: #4338ca;
+  --color-primary-fg: #ffffff;
+  --color-danger: #dc2626;
+  --color-danger-bg: #fee2e2;
+  --color-success: #16a34a;
+  --color-success-bg: #dcfce7;
+  --color-warning: #d97706;
+  --color-warning-bg: #fef3c7;
+  --color-info-bg: #dbeafe;
+  --color-info: #2563eb;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-background);
+  color: var(--color-foreground);
+  font-family:
+    system-ui,
+    -apple-system,
+    "PingFang SC",
+    "Segoe UI",
+    sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Markdown 预览排版 */
+.md-preview h1,
+.md-preview h2,
+.md-preview h3 {
+  font-weight: 600;
+  margin: 1.2em 0 0.6em;
+  line-height: 1.4;
+}
+.md-preview h1 {
+  font-size: 1.5em;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 0.3em;
+}
+.md-preview h2 {
+  font-size: 1.25em;
+}
+.md-preview h3 {
+  font-size: 1.1em;
+}
+.md-preview p {
+  margin: 0.6em 0;
+  line-height: 1.8;
+}
+.md-preview ul,
+.md-preview ol {
+  padding-left: 1.6em;
+  margin: 0.6em 0;
+  line-height: 1.8;
+}
+.md-preview ul {
+  list-style: disc;
+}
+.md-preview ol {
+  list-style: decimal;
+}
+.md-preview blockquote {
+  border-left: 3px solid var(--color-border);
+  padding-left: 1em;
+  color: var(--color-muted);
+  margin: 0.8em 0;
+}
+.md-preview code {
+  background: var(--color-muted-bg);
+  border-radius: var(--radius-sm);
+  padding: 0.15em 0.4em;
+  font-size: 0.9em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.md-preview pre {
+  background: var(--color-muted-bg);
+  border-radius: var(--radius-md);
+  padding: 0.8em 1em;
+  overflow-x: auto;
+}
+.md-preview pre code {
+  background: none;
+  padding: 0;
+}
+.md-preview img {
+  max-width: 100%;
+  border-radius: var(--radius-md);
+}
+.md-preview a {
+  color: var(--color-primary);
+}
+.md-preview table {
+  border-collapse: collapse;
+  margin: 0.8em 0;
+}
+.md-preview th,
+.md-preview td {
+  border: 1px solid var(--color-border);
+  padding: 0.4em 0.7em;
+}
+
+/* CodeMirror 容器 */
+.cm-editor {
+  height: 100%;
+  font-size: 13.5px;
+}
+.cm-editor .cm-scroller {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  line-height: 1.7;
+}
+.cm-editor.cm-focused {
+  outline: none !important;
+}
