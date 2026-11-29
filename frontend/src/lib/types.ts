@@ -30,6 +30,7 @@ export interface VersionDetail extends VersionItem {
 export interface AssetItem {
   id: string;
   article_id: string | null;
+  source_id: string | null;
   url: string;
   relative_path: string;
   filename: string;
@@ -144,4 +145,97 @@ export interface PagedResponse<T> {
   total: number;
   limit: number;
   offset: number;
+}
+
+// ---- 来源采集 ----
+
+export type SourceType = "github" | "blog" | "twitter" | "web" | "manual";
+export type SourceStatus = "PENDING" | "FETCHED" | "FAILED" | "MANUAL_REQUIRED";
+
+export interface SourceImage {
+  url: string;
+  source_path: string;
+  alt: string;
+  kind: string;
+}
+
+export interface SourceItem {
+  id: string;
+  url: string;
+  source_type: SourceType;
+  target_kind: string;
+  fetch_status: SourceStatus;
+  title: string;
+  author: string;
+  description: string;
+  content: string;
+  markdown_content: string;
+  metadata: Record<string, unknown>;
+  error_message: string | null;
+  warnings: string[];
+  task_id: string | null;
+  has_analysis: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  fetched_at: string | null;
+  document?: Record<string, unknown> | null;
+  task?: TaskItem;
+}
+
+export interface SourceImageDownloadStatus {
+  url: string;
+  alt: string;
+  kind: string;
+  source_path: string;
+  asset_url: string | null;
+}
+
+export interface AnalysisSection {
+  key: string;
+  title: string;
+  content: string;
+  evidence: Array<{ kind: string; ref: string }>;
+}
+
+export interface RepositoryAnalysis {
+  project: string;
+  generated_at: string;
+  sections: AnalysisSection[];
+  extracted_images: SourceImage[];
+  sampling: {
+    stats: Record<string, unknown>;
+    files: Array<{ path: string; category: string; chars: number; truncated: boolean }>;
+  };
+  note: string;
+}
+
+export interface SourceInspectResult {
+  source_type: string;
+  target_kind: string;
+  normalized_url: string;
+  owner?: string;
+  repo?: string;
+  branch?: string;
+  path?: string;
+  number?: number;
+  tag?: string;
+  tweet_id?: string;
+  host?: string;
+  looks_like_article?: boolean;
+  title?: string;
+  description?: string;
+  http_status?: number;
+  preview?: {
+    full_name: string;
+    description: string;
+    stars: number;
+    forks: number;
+    language: string | null;
+    default_branch: string;
+    license: string | null;
+    updated_at: string;
+  };
+  preview_error?: string;
+  error?: string;
+  capabilities?: Record<string, boolean>;
 }

@@ -18,6 +18,9 @@ class Asset(Base, UUIDPkMixin, TimestampMixin):
     article_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("articles.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    source_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("sources.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     url: Mapped[str] = mapped_column(Text, default="")  # 下载来源 URL
     relative_path: Mapped[str] = mapped_column(String(512), index=True)
     filename: Mapped[str] = mapped_column(String(255), default="")

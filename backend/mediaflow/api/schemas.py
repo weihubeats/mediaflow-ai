@@ -55,6 +55,7 @@ class VersionDetail(VersionItem):
 class AssetItem(BaseModel):
     id: str
     article_id: str | None
+    source_id: str | None
     url: str
     relative_path: str
     filename: str

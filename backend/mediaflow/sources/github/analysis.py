@@ -1,0 +1,326 @@
+"""RepositoryAnalysis 报告（第二节）。
+
+原则：所有事实必须能追溯到具体来源（README / 文件路径 / API 数据），
+启发式推断只放入明确标注 evidence 的字段，不伪装成已验证事实。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Evidence:
+    kind: str        # readme | file | api | heuristic
+    ref: str         # 文件路径 / API 路径 / "README 摘录"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class ReportSection:
+    key: str
+    title: str
+    content: str
+    evidence: list[Evidence] = field(default_factory=list)
+
+
+class RepositoryAnalysisBuilder:
+    """从 GitHub 抓取的结构化事实构建报告（不调用 LLM，全部确定性生成）。"""
+
+    def __init__(self, repo_info: dict, readme_text: str, sampled_files: list,
+                 languages: dict, releases: list, commits: list, issues: list,
+                 doc_files: list, images: list, tree_stats: dict):  # noqa: ANN001
+        self.repo = repo_info
+        self.readme = readme_text or ""
+        self.sampled = sampled_files or []
+        self.languages = languages or {}
+        self.releases = releases or []
+        self.commits = commits or []
+        self.issues = issues or []
+        self.doc_files = doc_files or []
+        self.images = images or []
+        self.tree_stats = tree_stats or {}
+
+    # ---- 事实提取 ----
+
+    @staticmethod
+    def _readme_section(readme: str, headings: tuple[str, ...], max_chars: int = 1200) -> str:
+        """按 README 小节标题提取正文摘录（evidence=README）。"""
+        if not readme:
+            return ""
+        lines = readme.split("\n")
+        for heading in headings:
+            collecting = False
+            buffer: list[str] = []
+            for line in lines:
+                stripped = line.strip()
+                if re_heading_level(stripped) and heading.lower() in stripped.lower().lstrip("# ").lower():
+                    collecting = True
+                    continue
+                if collecting:
+                    if re_heading_level(stripped):
+                        break
+                    if stripped:
+                        buffer.append(stripped)
+                if sum(len(b) for b in buffer) > max_chars:
+                    break
+            text = "\n".join(buffer).strip()
+            if text:
+                return text[:max_chars]
+        return ""
+
+    def _features_from_readme(self) -> str:
+        section = self._readme_section(self.readme, ("features", "功能", "特性", "what it does", "功能一览"))
+        if section:
+            return section
+        # 退路：README 开头 800 字
+        intro = self.readme.strip()[:800]
+        return intro
+
+    @staticmethod
+    def _deps_summary(sampled: list) -> dict:
+        """从依赖声明文件提取技术栈证据。"""
+        stack: dict[str, str] = {}
+        for f in sampled:
+            if f.category != "dependency":
+                continue
+            name = f.path.rsplit("/", 1)[-1].lower()
+            try:
+                if name == "package.json":
+                    data = json.loads(f.content)
+                    deps = {**(data.get("dependencies") or {}), **(data.get("devDependencies") or {})}
+                    frameworks = [
+                        k for k in ("react", "vue", "next", "svelte", "express", "fastify", "electron", "vite")
+                        if k in deps
+                    ]
+                    if frameworks:
+                        stack["前端/框架"] = ", ".join(frameworks)
+                    stack["包管理"] = "npm/node"
+                elif name in ("pyproject.toml", "requirements.txt", "setup.py"):
+                    frameworks = [
+                        k for k in ("fastapi", "django", "flask", "sqlalchemy", "pydantic", "click")
+                        if k in f.content.lower()
+                    ]
+                    if frameworks:
+                        stack["Python 框架/库"] = ", ".join(frameworks)
+                    stack["包管理"] = "pip/python"
+                elif name == "cargo.toml":
+                    frameworks = [k for k in ("tokio", "axum", "actix", "serde", "clap") if k in f.content.lower()]
+                    if frameworks:
+                        stack["Rust 框架/库"] = ", ".join(frameworks)
+                    stack["包管理"] = "cargo"
+                elif name in ("go.mod",):
+                    stack["语言"] = "Go"
+                    stack["包管理"] = "go modules"
+            except Exception:  # noqa: BLE001 依赖文件解析失败不阻断报告
+                continue
+        return stack
+
+    # ---- 报告构建 ----
+
+    def build(self) -> dict:
+        repo = self.repo
+        full_name = repo.get("full_name", "")
+        sections: list[ReportSection] = []
+        api_evidence = Evidence(kind="api", ref=f"/repos/{full_name}")
+
+        # project_overview
+        overview_parts = [f"{full_name}"]
+        if repo.get("description"):
+            overview_parts.append(repo["description"])
+        stats = (
+            f"Stars {repo.get('stargazers_count', 0)} · Forks {repo.get('forks_count', 0)} · "
+            f"主语言 {repo.get('language') or '未知'} · 默认分支 {repo.get('default_branch', 'main')}"
+        )
+        overview_parts.append(stats)
+        license_name = (repo.get("license") or {}).get("name")
+        if license_name:
+            overview_parts.append(f"License: {license_name}")
+        sections.append(ReportSection(
+            key="project_overview", title="项目概览", content="\n".join(overview_parts),
+            evidence=[api_evidence],
+        ))
+
+        # core_features
+        sections.append(ReportSection(
+            key="core_features", title="核心功能（README 摘录）",
+            content=self._features_from_readme() or "（README 中未找到明确的功能描述）",
+            evidence=[Evidence(kind="readme", ref="README")],
+        ))
+
+        # technology_stack
+        lang_line = "、".join(f"{k} ({v})" for k, v in list(self.languages.items())[:6]) or (repo.get("language") or "未知")
+        deps = self._deps_summary(self.sampled)
+        stack_lines = [f"语言分布（API /languages）: {lang_line}"]
+        for key, value in deps.items():
+            stack_lines.append(f"{key}: {value}（依赖声明文件）")
+        sections.append(ReportSection(
+            key="technology_stack", title="技术栈",
+            content="\n".join(stack_lines),
+            evidence=[Evidence(kind="api", ref="/repos/{full_name}/languages"),
+                      Evidence(kind="file", ref="依赖声明文件")] if deps else [Evidence(kind="api", ref="/languages")],
+        ))
+
+        # architecture：从文档文件摘录（不臆测）
+        arch_text = ""
+        for doc in self.doc_files:
+            if any(kw in doc.path.lower() for kw in ("architecture", "design", "docs/")):
+                arch_text = self._readme_section(doc.content, ("architecture", "架构", "design", "结构"))
+                if not arch_text:
+                    arch_text = doc.content[:1000]
+                sections.append(ReportSection(
+                    key="architecture", title="架构说明（来自文档摘录）",
+                    content=arch_text or "（文档中未找到架构小节）",
+                    evidence=[Evidence(kind="file", ref=doc.path)],
+                ))
+                break
+        if not arch_text:
+            sections.append(ReportSection(
+                key="architecture", title="架构说明",
+                content="（仓库文档中未发现专门的架构说明文件；可结合核心源码文件列表自行分析）",
+                evidence=[Evidence(kind="heuristic", ref="文档文件扫描")],
+            ))
+
+        # directory_structure
+        dir_lines = self._top_dirs()
+        sections.append(ReportSection(
+            key="directory_structure", title="目录结构（采样统计）",
+            content="\n".join(dir_lines) or "（空仓库）",
+            evidence=[Evidence(kind="api", ref="/git/trees (recursive)")],
+        ))
+
+        # important_files
+        file_lines = []
+        for f in self.sampled[:20]:
+            mark = "（截断）" if getattr(f, "truncated", False) else ""
+            file_lines.append(f"{f.path} [{f.category} · {f.chars} 字符]{mark}")
+        sections.append(ReportSection(
+            key="important_files", title="重要文件（采样结果）",
+            content="\n".join(file_lines) or "（未采样到文件）",
+            evidence=[Evidence(kind="file", ref="RepositoryAnalyzer 采样")],
+        ))
+
+        # key_implementation_details：入口文件内容开头摘录（标注为摘录）
+        entry = next((f for f in self.sampled if f.category == "source"), None)
+        if entry:
+            snippet = entry.content[:800]
+            sections.append(ReportSection(
+                key="key_implementation_details", title="关键实现摘录",
+                content=f"`{entry.path}` 开头摘录：\n\n```\n{snippet}\n```",
+                evidence=[Evidence(kind="file", ref=entry.path)],
+            ))
+        else:
+            sections.append(ReportSection(
+                key="key_implementation_details", title="关键实现摘录",
+                content="（未采样到核心源码文件）",
+                evidence=[Evidence(kind="heuristic", ref="采样")],
+            ))
+
+        # project_highlights：Stars/Topics/最新 Release（全部 API 事实）
+        highlights = []
+        topics = repo.get("topics") or []
+        if topics:
+            highlights.append(f"Topics: {', '.join(topics)}")
+        if self.releases:
+            latest = self.releases[0]
+            highlights.append(f"最新 Release: {latest.get('tag_name', '')}（{latest.get('published_at', '')[:10]}）")
+        if self.commits:
+            latest_commit = self.commits[0].get("commit", {}).get("message", "").split("\n")[0]
+            highlights.append(f"最近提交: {latest_commit[:80]}")
+        if self.issues:
+            top_issue = self.issues[0]
+            highlights.append(f"讨论最热 Issue: #{top_issue.get('number')} {top_issue.get('title', '')[:60]}")
+        sections.append(ReportSection(
+            key="project_highlights", title="项目亮点（API 事实）",
+            content="\n".join(highlights) or "（无额外亮点数据）",
+            evidence=[api_evidence],
+        ))
+
+        # limitations：明确告诉读者哪些内容是启发式/缺失
+        limitations = []
+        if self.tree_stats.get("tree_truncated"):
+            limitations.append("目录树被 GitHub API 截断（超大仓库），采样覆盖不完整")
+        if not self.readme:
+            limitations.append("仓库没有 README，功能与用途信息缺失")
+        if not self.languages:
+            limitations.append("语言分布数据缺失")
+        limitations.append("核心源码采样有数量/大小限额，见 important_files 标注；结论请以实际文件为准")
+        sections.append(ReportSection(
+            key="limitations", title="本报告的局限",
+            content="\n".join(limitations),
+            evidence=[Evidence(kind="heuristic", ref="采样限额")],
+        ))
+
+        # references
+        references = [f"仓库: https://github.com/{full_name}"]
+        if repo.get("homepage"):
+            references.append(f"主页: {repo['homepage']}")
+        for f in self.sampled[:5]:
+            references.append(f"文件: https://github.com/{full_name}/blob/{repo.get('default_branch', 'main')}/{f.path}")
+        sections.append(ReportSection(
+            key="references", title="参考链接",
+            content="\n".join(references),
+            evidence=[api_evidence],
+        ))
+
+        return {
+            "project": full_name,
+            "generated_at": "",   # provider 填充
+            "sections": [
+                {"key": s.key, "title": s.title, "content": s.content,
+                 "evidence": [e.to_dict() for e in s.evidence]}
+                for s in sections
+            ],
+            "extracted_images": [
+                {"url": img.url, "source_path": img.source_path, "alt": img.alt, "kind": img.kind}
+                for img in self.images
+            ],
+            "sampling": {
+                "stats": self.tree_stats,
+                "files": [
+                    {"path": f.path, "category": f.category, "chars": f.chars,
+                     "truncated": getattr(f, "truncated", False)}
+                    for f in self.sampled
+                ],
+            },
+            "note": "本报告全部为确定性事实提取（README/API/文件摘录），未包含 AI 推断；"
+                    "标注 heuristic 的内容为启发式判断，不作为已验证事实。",
+        }
+
+    def _top_dirs(self) -> list[str]:
+        from collections import Counter
+
+        dirs: Counter = Counter()
+        files_by_dir: dict[str, int] = {}
+        for f in self.sampled:
+            if "/" in f.path:
+                top = f.path.split("/", 1)[0]
+            else:
+                top = "（根目录）"
+            dirs[top] += 1
+            files_by_dir[top] = files_by_dir.get(top, 0) + 1
+        lines = [f"{name}/ — 采样 {count} 个文件" for name, count in dirs.most_common(12)]
+        if self.tree_stats:
+            lines.append(
+                f"树统计: 共 {self.tree_stats.get('files', 0)} 个文件，"
+                f"过滤噪音 {self.tree_stats.get('excluded', 0)} 个"
+                + ("，树被截断" if self.tree_stats.get("tree_truncated") else "")
+            )
+        return lines
+
+
+def re_heading_level(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.startswith("#") and len(stripped) - len(stripped.lstrip("#")) <= 4
+
+
+def build_analysis(**kwargs) -> dict[str, Any]:
+    """便捷入口：Builder.build() 的模块级包装。"""
+    return RepositoryAnalysisBuilder(**kwargs).build()

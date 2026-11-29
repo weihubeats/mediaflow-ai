@@ -49,14 +49,57 @@ export function SettingsPage() {
   const [ai, setAi] = useState<AISettings | null>(null);
   const [trending, setTrending] = useState<TrendingSettings | null>(null);
   const [backup, setBackup] = useState<BackupSettings | null>(null);
+  const [githubToken, setGithubToken] = useState("");
+  const [reader, setReader] = useState<{ enabled: boolean; base_url: string; api_key: string } | null>(null);
+  const [twitter, setTwitter] = useState<{ bearer_token: string; extract_base_url: string } | null>(null);
 
   useEffect(() => {
     if (settings.data) {
       setAi(settings.data.ai as AISettings);
       setTrending(settings.data.trending as TrendingSettings);
       setBackup(settings.data.backup as BackupSettings);
+      const github = (settings.data.github ?? {}) as { token?: string };
+      const readerCfg = (settings.data.reader ?? {}) as { enabled?: boolean; base_url?: string; api_key?: string };
+      const twitterCfg = (settings.data.twitter ?? {}) as { bearer_token?: string; extract_base_url?: string };
+      setGithubToken(github.token ?? "");
+      setReader({
+        enabled: readerCfg.enabled ?? true,
+        base_url: readerCfg.base_url ?? "https://r.jina.ai",
+        api_key: readerCfg.api_key ?? "",
+      });
+      setTwitter({
+        bearer_token: twitterCfg.bearer_token ?? "",
+        extract_base_url: twitterCfg.extract_base_url ?? "",
+      });
     }
   }, [settings.data]);
+
+  const saveGithub = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api.updateSettings("github", patch),
+    onSuccess: () => {
+      setMessage("GitHub 设置已保存");
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
+  });
+
+  const saveReader = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api.updateSettings("reader", patch),
+    onSuccess: () => {
+      setMessage("Reader 设置已保存");
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
+  });
+
+  const saveTwitter = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api.updateSettings("twitter", patch),
+    onSuccess: () => {
+      setMessage("Twitter 设置已保存");
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
+  });
 
   const saveAi = useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.updateSettings("ai", patch),
@@ -290,6 +333,85 @@ export function SettingsPage() {
             </li>
           ))}
         </ul>
+      </Section>
+
+      <Section title="GitHub 采集">
+        <Field label="Token（可选）">
+          <Input
+            className="max-w-72"
+            type="password"
+            placeholder="不配置走匿名 API（60 次/小时）；配置后 5000 次/小时"
+            value={githubToken}
+            onChange={(e) => setGithubToken(e.target.value)}
+          />
+        </Field>
+        <div className="flex gap-2">
+          <Button onClick={() => saveGithub.mutate({ token: githubToken === "" ? null : githubToken })} disabled={saveGithub.isPending}>
+            保存 GitHub 设置
+          </Button>
+          <Button variant="outline" onClick={() => saveGithub.mutate({ token: null })} disabled={saveGithub.isPending}>
+            清除 Token
+          </Button>
+        </div>
+        <p className="mt-2 text-[11px] text-muted/70">
+          Token 保存在本地数据库，API 返回时脱敏；匿名限流用尽时抓取任务会给出重置时间提示。
+        </p>
+      </Section>
+
+      <Section title="Reader / Wayback（博客降级）">
+        <Field label="Reader API">
+          <Checkbox
+            checked={reader?.enabled ?? true}
+            onChange={(e) => setReader({ ...(reader ?? { base_url: "https://r.jina.ai", api_key: "" }), enabled: e.target.checked })}
+          />
+          <Input
+            className="max-w-56"
+            placeholder="https://r.jina.ai"
+            value={reader?.base_url ?? ""}
+            onChange={(e) => setReader({ enabled: reader?.enabled ?? true, base_url: e.target.value, api_key: reader?.api_key ?? "" })}
+          />
+        </Field>
+        <Field label="Reader Key（可选）">
+          <Input
+            className="max-w-72"
+            type="password"
+            placeholder="留空使用免费额度"
+            value={reader?.api_key ?? ""}
+            onChange={(e) => setReader({ enabled: reader?.enabled ?? true, base_url: reader?.base_url ?? "https://r.jina.ai", api_key: e.target.value })}
+          />
+        </Field>
+        <Button onClick={() => saveReader.mutate({ ...reader })} disabled={saveReader.isPending}>
+          保存 Reader 设置
+        </Button>
+        <p className="mt-2 text-[11px] text-muted/70">
+          直连抓取失败时按 Reader → Wayback 存档 → 手动粘贴 降级。
+        </p>
+      </Section>
+
+      <Section title="X / Twitter">
+        <Field label="官方 API Token">
+          <Input
+            className="max-w-72"
+            type="password"
+            placeholder="Bearer Token（可选）"
+            value={twitter?.bearer_token ?? ""}
+            onChange={(e) => setTwitter({ ...(twitter ?? { extract_base_url: "" }), bearer_token: e.target.value })}
+          />
+        </Field>
+        <Field label="提取服务">
+          <Input
+            className="max-w-72"
+            placeholder="如 https://api.fxtwitter.com（空 = 关闭）"
+            value={twitter?.extract_base_url ?? ""}
+            onChange={(e) => setTwitter({ bearer_token: twitter?.bearer_token ?? "", extract_base_url: e.target.value })}
+          />
+        </Field>
+        <Button onClick={() => saveTwitter.mutate({ ...twitter })} disabled={saveTwitter.isPending}>
+          保存 Twitter 设置
+        </Button>
+        <p className="mt-2 text-[11px] text-muted/70">
+          能力阶梯：官方 API → 提取服务 → 公开页面（通常不可行）→ 手动粘贴。
+        </p>
       </Section>
 
       <Section title="数据目录">

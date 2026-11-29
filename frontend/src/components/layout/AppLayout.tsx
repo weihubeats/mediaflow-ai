@@ -1,4 +1,12 @@
-import { FileText, Images, LayoutDashboard, ListChecks, Settings, TrendingUp } from "lucide-react";
+import {
+  FileText,
+  Globe,
+  Images,
+  LayoutDashboard,
+  ListChecks,
+  Settings,
+  TrendingUp,
+} from "lucide-react";
 import { NavLink, Outlet } from "react-router-dom";
 
 import { cn } from "@/lib/utils";
@@ -8,6 +16,7 @@ const NAV_ITEMS = [
   { to: "/", label: "仪表盘", icon: LayoutDashboard, end: true },
   { to: "/articles", label: "文章", icon: FileText },
   { to: "/assets", label: "素材", icon: Images },
+  { to: "/sources", label: "采集", icon: Globe },
   { to: "/trending", label: "热点", icon: TrendingUp },
   { to: "/tasks", label: "任务", icon: ListChecks },
   { to: "/settings", label: "设置", icon: Settings },

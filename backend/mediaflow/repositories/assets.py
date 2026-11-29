@@ -23,7 +23,8 @@ class AssetRepository(Repository[Asset]):
     async def get_by_path(self, relative_path: str) -> Asset | None: ...
 
     @abstractmethod
-    async def list(self, *, article_id: str | None = None, limit: int, offset: int) -> tuple[list[Asset], int]: ...
+    async def list(self, *, article_id: str | None = None, source_id: str | None = None,
+                   limit: int, offset: int) -> tuple[list[Asset], int]: ...
 
     @abstractmethod
     async def delete(self, asset_id: str) -> bool: ...
@@ -45,12 +46,16 @@ class SqlAlchemyAssetRepository(AssetRepository):
         stmt = select(Asset).where(Asset.relative_path == relative_path)
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
-    async def list(self, *, article_id: str | None = None, limit: int = 50, offset: int = 0) -> tuple[list[Asset], int]:
+    async def list(self, *, article_id: str | None = None, source_id: str | None = None,
+                   limit: int = 50, offset: int = 0) -> tuple[list[Asset], int]:
         stmt = select(Asset)
         count_stmt = select(func.count()).select_from(Asset)
         if article_id:
             stmt = stmt.where(Asset.article_id == article_id)
             count_stmt = count_stmt.where(Asset.article_id == article_id)
+        if source_id:
+            stmt = stmt.where(Asset.source_id == source_id)
+            count_stmt = count_stmt.where(Asset.source_id == source_id)
         total = int((await self.session.execute(count_stmt)).scalar_one())
         stmt = stmt.order_by(Asset.created_at.desc()).limit(limit).offset(offset)
         return list((await self.session.execute(stmt)).scalars().all()), total

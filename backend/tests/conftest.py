@@ -21,6 +21,21 @@ from mediaflow.config import Settings
 pytest_plugins = ("pytest_asyncio",)
 
 
+@pytest.fixture(autouse=True)
+def fake_dns(monkeypatch):
+    """离线测试：把 DNS 解析固定为公网 IP。
+
+    - 隔离真实网络（respx 只拦 HTTP，拦不了我们自己的 getaddrinfo）；
+    - SSRF 的 DNS 拦截逻辑由 test_ssrf.py 自行 patch 更具体的场景验证。
+    """
+    import mediaflow.sources.ssrf as ssrf
+
+    async def _fake_resolve(hostname: str) -> list[str]:
+        return ["93.184.216.34"]  # example.com 的公网地址
+
+    monkeypatch.setattr(ssrf, "_resolve_hosts", _fake_resolve)
+
+
 @pytest.fixture()
 def data_home(tmp_path: Path) -> Path:
     return tmp_path / "mediaflow-home"
@@ -66,7 +81,23 @@ async def wait_task(client: httpx.AsyncClient, task_id: str, timeout: float = 10
 
 
 @pytest.fixture()
-def png_bytes() -> bytes:
+def fast_worker(app):
+    """低退避、快轮询的独立 Worker（容器自带 Worker 不受影响）。"""
+    from mediaflow.tasks.worker import TaskWorker
+
+    container = app.state.container
+    return TaskWorker(
+        container.session_factory,
+        container.hub,
+        concurrency=2,
+        poll_interval=0.05,
+        run_recovery=False,
+        retry_backoff_base_seconds=0.2,
+    )
+
+
+@pytest.fixture()
+def png_bytes() -> bytes:  # noqa: F811  供 image_server 生成图片
     """用 Pillow 现场生成一张小 PNG。"""
     from io import BytesIO
 
@@ -80,7 +111,13 @@ def png_bytes() -> bytes:
 
 @pytest.fixture()
 def image_server(png_bytes: bytes):
-    """本地 HTTP 服务：/img.png 返回测试图，/text.txt 返回纯文本。"""
+    """本地 HTTP 服务：/img.png 返回测试图，/text.txt 返回纯文本。
+
+    回环地址被 SSRF 防护默认禁止（规格要求）；测试经类级白名单显式豁免。"""
+    from mediaflow.sources.ssrf import SafeHttpClient
+
+    original_allow = SafeHttpClient.allow_private_default
+    SafeHttpClient.allow_private_default = frozenset({"127.0.0.1", "localhost"})
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
@@ -106,6 +143,7 @@ def image_server(png_bytes: bytes):
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}"
     finally:
+        SafeHttpClient.allow_private_default = original_allow
         server.shutdown()
         server.server_close()
 

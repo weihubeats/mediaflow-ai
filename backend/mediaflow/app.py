@@ -25,6 +25,7 @@ from mediaflow.services.article_service import ArticleService
 from mediaflow.services.asset_service import AssetService
 from mediaflow.services.backup_service import BackupService
 from mediaflow.services.settings_service import SettingsService
+from mediaflow.services.source_service import SourceService
 from mediaflow.services.trending_service import TrendingService
 from mediaflow.storage.local import LocalStorageProvider
 from mediaflow.tasks.handlers.deps import set_services
@@ -67,6 +68,7 @@ class Container:
         self.trending_service: TrendingService | None = None
         self.backup_service: BackupService | None = None
         self.publisher: LocalMarkdownPublisher | None = None
+        self.source_service: SourceService | None = None
 
     async def startup(self) -> None:
         s = self.settings
@@ -101,6 +103,12 @@ class Container:
         )
         self.backup_service = BackupService(s.database_path, s.backups_dir)
         self.publisher = LocalMarkdownPublisher(self.storage)
+        self.source_service = SourceService(
+            self.session_factory,
+            task_service=self.task_service,
+            settings_service=self.settings_service,
+            storage=self.storage,
+        )
 
         # 注册 handler 并注入依赖定位器
         import mediaflow.services.ai_service  # noqa: F401

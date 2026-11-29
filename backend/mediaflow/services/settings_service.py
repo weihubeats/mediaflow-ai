@@ -13,7 +13,10 @@ from mediaflow.repositories.settings import SqlAlchemySettingRepository
 SETTING_AI = "ai"
 SETTING_TRENDING = "trending"
 SETTING_BACKUP = "backup"
-KNOWN_KEYS = (SETTING_AI, SETTING_TRENDING, SETTING_BACKUP)
+SETTING_GITHUB = "github"
+SETTING_READER = "reader"
+SETTING_TWITTER = "twitter"
+KNOWN_KEYS = (SETTING_AI, SETTING_TRENDING, SETTING_BACKUP, SETTING_GITHUB, SETTING_READER, SETTING_TWITTER)
 
 DEFAULT_SETTINGS: dict[str, dict] = {
     SETTING_AI: {
@@ -33,11 +36,26 @@ DEFAULT_SETTINGS: dict[str, dict] = {
         "retention": 10,           # 保留最近 N 份
         "interval_hours": 24,      # 0 表示关闭定时备份
     },
+    SETTING_GITHUB: {
+        "token": "",               # 可选；未配置时走匿名 API（60 次/小时）
+    },
+    SETTING_READER: {
+        "enabled": True,
+        "base_url": "https://r.jina.ai",  # Reader API 基地址，可换自建
+        "api_key": "",
+    },
+    SETTING_TWITTER: {
+        "bearer_token": "",        # 官方 API（可选）
+        "extract_base_url": "",    # 提取服务（可选，如 https://api.fxtwitter.com）；空 = 关闭
+    },
 }
 
 # 哪些字段是密钥（API 返回前脱敏）
 SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     SETTING_AI: ("api_key",),
+    SETTING_GITHUB: ("token",),
+    SETTING_READER: ("api_key",),
+    SETTING_TWITTER: ("bearer_token",),
 }
 
 

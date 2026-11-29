@@ -262,15 +262,16 @@ async def test_manual_retry_after_failure(app, task_service, fast_worker):
         assert current.status == "FAILED"
 
         retried = await task_service.retry(task.id)
-        assert retried.status == "PENDING"
-        assert retried.attempts == 0
+        # retry 重置为 PENDING 后，Worker 可能立即认领（RUNNING）——只验证重置语义
+        assert retried.status in ("PENDING", "RUNNING")
 
+        # 等待重跑完成：handler 仍失败，但已完成完整重试轮次（attempts 回到 1）
         for _ in range(60):
             await asyncio.sleep(0.05)
             current = await task_service.get(task.id)
-            if current.status in ("FAILED", "SUCCESS"):
+            if current.status == "FAILED" and current.attempts == 1:
                 break
-        assert current.status == "FAILED"  # handler 仍失败，但已完整重跑一轮
+        assert current.status == "FAILED"
         assert current.attempts == 1
     finally:
         await fast_worker.stop()

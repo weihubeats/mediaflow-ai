@@ -51,3 +51,23 @@ cd frontend && npm run test && npx tsc -b && npm run build
 `backend pytest` + `frontend npm run test && npm run build`，并用
 `MEDIAFLOW_DATA_HOME=/tmp/mf-e2e scripts/restart.sh` 在干净数据目录走一遍
 「建文章 → 下载图 → 存版本 → AI 生成 → 热点采集 → 重启 → 数据完整」。
+
+## 多来源采集（sources/，Prompt 01）
+
+- **Provider 分治**：一种来源一个 Provider（GitHub/Blog/Twitter/Generic/Manual），
+  统一输出 `SourceDocument`；禁止把解析逻辑塞进巨型函数；
+- **SSRF 防护是硬约束**：所有外部 HTTP 必须走 `SafeHttpClient`
+  （协议/DNS/重定向逐跳校验/大小上限/identity 编码防中间代理解压错乱）。
+  本地回环默认禁止；测试的回环服务经 `SafeHttpClient.allow_private_default`
+  类级白名单显式豁免，生产代码不传；
+- **GitHub 采样限额全部可配**（analyzer.DEFAULT_LIMITS + fetch options 覆盖）：
+  README 30k / 单文件 12k / 核心源码 20 个 / 总预算 150k——禁止整仓塞 Prompt；
+- **分析报告只放确定性事实**（README/API/文件摘录），启发式推断标 heuristic，
+  每个章节必须带 evidence（kind + ref），不许把 AI 推断伪装成已验证事实；
+- **url_hash 唯一约束下的复用语义**：FETCHED/MANUAL_REQUIRED 复用、PENDING 且任务
+  存活复用任务、FAILED/僵尸 PENDING 重置原行重入队（不能 INSERT 撞唯一约束）；
+- **抓取失败也要写 Source 行**（FAILED + error_message），任务重试语义归任务系统；
+- **X/Twitter 不假装能匿名抓**：能力阶梯（官方 API→提取服务→公开页→手动），
+  每级失败原因记录在 document.metadata.attempts；
+- 测试离线隔离：respx mock HTTP + conftest 的 fake_dns 替换 `_resolve_hosts`
+  （respx 拦不了我们自己的 getaddrinfo）。

@@ -83,9 +83,10 @@ export const api = {
     post<import("./types").ArticleDetail>(`/api/v1/articles/${id}/versions/${versionNo}/restore`),
 
   // assets
-  listAssets: (params: { article_id?: string; limit?: number } = {}) => {
+  listAssets: (params: { article_id?: string; source_id?: string; limit?: number } = {}) => {
     const search = new URLSearchParams();
     if (params.article_id) search.set("article_id", params.article_id);
+    if (params.source_id) search.set("source_id", params.source_id);
     search.set("limit", String(params.limit ?? 100));
     return get<import("./types").PagedResponse<import("./types").AssetItem>>(
       `/api/v1/assets?${search.toString()}`,
@@ -152,6 +153,34 @@ export const api = {
   getSettings: () => get<Record<string, unknown>>("/api/v1/settings"),
   updateSettings: (key: string, patch: Record<string, unknown>) =>
     put<Record<string, unknown>>(`/api/v1/settings/${key}`, patch),
+
+  // sources（多来源采集）
+  inspectSource: (url: string) =>
+    post<import("./types").SourceInspectResult>("/api/v1/sources/inspect", { url }),
+  fetchSource: (url: string, force = false) =>
+    post<{ reused: boolean; source: import("./types").SourceItem; task: import("./types").TaskItem | null }>(
+      "/api/v1/sources/fetch",
+      { url, force },
+    ),
+  submitManualSource: (body: { url?: string; title: string; content: string }) =>
+    post<import("./types").SourceItem>("/api/v1/sources", body),
+  listSources: (params: { status?: string; source_type?: string; limit?: number } = {}) => {
+    const search = new URLSearchParams();
+    if (params.status) search.set("status", params.status);
+    if (params.source_type) search.set("source_type", params.source_type);
+    search.set("limit", String(params.limit ?? 50));
+    return get<import("./types").PagedResponse<import("./types").SourceItem>>(
+      `/api/v1/sources?${search.toString()}`,
+    );
+  },
+  getSource: (id: string) => get<import("./types").SourceItem>(`/api/v1/sources/${id}`),
+  refetchSource: (id: string) =>
+    post<{ source: import("./types").SourceItem; task: import("./types").TaskItem }>(
+      `/api/v1/sources/${id}/refetch`,
+    ),
+  getSourceAnalysis: (id: string) =>
+    get<import("./types").RepositoryAnalysis>(`/api/v1/sources/${id}/analysis`),
+  deleteSource: (id: string) => del(`/api/v1/sources/${id}`),
 };
 
 const put = <T>(path: string, body: unknown) =>

@@ -12,12 +12,16 @@ from mediaflow.core.errors import MediaflowError
 from mediaflow.storage.base import StorageProvider
 
 if TYPE_CHECKING:
+    from mediaflow.services.settings_service import SettingsService
     from mediaflow.services.trending_service import TrendingService
+    from mediaflow.tasks.service import TaskService
 
 
 class HandlerContainer(Protocol):
     storage: StorageProvider
     trending_service: TrendingService
+    settings_service: SettingsService
+    task_service: TaskService
 
 
 _services: HandlerContainer | None = None
@@ -40,3 +44,5 @@ class ContainerRef:
 
     storage: StorageProvider
     trending_service: TrendingService
+    settings_service: SettingsService
+    task_service: TaskService

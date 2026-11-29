@@ -91,12 +91,12 @@ class AssetService:
         self._tasks = task_service
 
     async def enqueue_download(
-        self, url: str, *, article_id: str | None = None
+        self, url: str, *, article_id: str | None = None, source_id: str | None = None
     ) -> TaskRecord:  # noqa: F821
         url = validate_image_url(url)
         return await self._tasks.create(
             TASK_TYPE_DOWNLOAD_IMAGE,
-            {"url": url, "article_id": article_id},
+            {"url": url, "article_id": article_id, "source_id": source_id},
             timeout_seconds=120,
             dedup=True,
         )
@@ -110,11 +110,14 @@ class AssetService:
             return asset
 
     async def list(
-        self, *, article_id: str | None = None, limit: int = 100, offset: int = 0
+        self, *, article_id: str | None = None, source_id: str | None = None,
+        limit: int = 100, offset: int = 0,
     ) -> tuple[list[Asset], int]:
         async with self._factory() as session:
             repo = SqlAlchemyAssetRepository(session)
-            return await repo.list(article_id=article_id, limit=limit, offset=offset)
+            return await repo.list(
+                article_id=article_id, source_id=source_id, limit=limit, offset=offset
+            )
 
     async def delete(self, asset_id: str) -> None:
         asset = await self.get(asset_id)
@@ -143,10 +146,12 @@ async def download_image_handler(ctx: TaskContext) -> dict:
 
     from mediaflow.db.base import utcnow
     from mediaflow.repositories.articles import SqlAlchemyArticleRepository
+    from mediaflow.sources.ssrf import SafeHttpClient
     from mediaflow.tasks.handlers.deps import get_services
 
     url = validate_image_url(str(ctx.payload.get("url", "")))
     article_id = ctx.payload.get("article_id")
+    source_id = ctx.payload.get("source_id")
     if article_id:
         async with ctx.session_factory() as session:
             article = await SqlAlchemyArticleRepository(session).get(str(article_id))
@@ -157,24 +162,17 @@ async def download_image_handler(ctx: TaskContext) -> dict:
     ctx.check_cancel()
 
     max_bytes = DEFAULT_MAX_DOWNLOAD_BYTES
+    # SSRF 防护：SafeHttpClient（协议/DNS/重定向/大小逐层校验）
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60) as client:
-            async with client.stream("GET", url) as resp:
-                if resp.status_code >= 400:
-                    raise ValidationError(f"下载失败：HTTP {resp.status_code}")
-                chunks: list[bytes] = []
-                received = 0
-                async for chunk in resp.aiter_bytes(64 * 1024):
-                    received += len(chunk)
-                    if received > max_bytes:
-                        raise ValidationError(f"图片超过大小上限（{max_bytes // (1024 * 1024)}MB）")
-                    chunks.append(chunk)
+        async with SafeHttpClient(timeout_seconds=60, max_bytes=max_bytes) as client:
+            response = await client.get(url)
     except TaskCancelledError:
         raise
     except httpx.HTTPError as exc:
         raise ValidationError(f"下载失败：{exc}") from exc
-
-    data = b"".join(chunks)
+    if response.status_code >= 400:
+        raise ValidationError(f"下载失败：HTTP {response.status_code}")
+    data = response.content
     if not data:
         raise ValidationError("下载内容为空")
     ctx.check_cancel()
@@ -192,6 +190,7 @@ async def download_image_handler(ctx: TaskContext) -> dict:
         repo = SqlAlchemyAssetRepository(session)
         asset = Asset(
             article_id=str(article_id) if article_id else None,
+            source_id=str(source_id) if source_id else None,
             url=url,
             relative_path=relative_path,
             filename=key.rsplit("/", 1)[-1],
