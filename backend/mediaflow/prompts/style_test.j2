@@ -1,0 +1,16 @@
+[mediaflow-stage:style_test]
+
+围绕下面的主题写一段文章开头（150-250 字，Markdown）。
+
+主题：{{ topic }}
+{% if platform != "generic" %}
+目标平台：{{ platform }}
+{% endif %}
+{% if style_context %}
+【个人写作风格画像（必须遵循）】
+{{ style_context }}
+{% else %}
+（未应用个人风格：按通用技术写作标准写）
+{% endif %}
+
+直接输出开头正文，不要解释。

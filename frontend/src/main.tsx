@@ -12,6 +12,7 @@ import { DashboardPage } from "@/pages/DashboardPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { SourcesPage } from "@/pages/SourcesPage";
 import { StudioPage } from "@/pages/StudioPage";
+import { StylePage } from "@/pages/StylePage";
 import { TasksPage } from "@/pages/TasksPage";
 import { TrendingPage } from "@/pages/TrendingPage";
 
@@ -37,6 +38,7 @@ createRoot(document.getElementById("root")!).render(
             <Route path="/assets" element={<AssetsPage />} />
             <Route path="/sources" element={<SourcesPage />} />
             <Route path="/studio" element={<StudioPage />} />
+            <Route path="/style" element={<StylePage />} />
             <Route path="/trending" element={<TrendingPage />} />
             <Route path="/tasks" element={<TasksPage />} />
             <Route path="/settings" element={<SettingsPage />} />

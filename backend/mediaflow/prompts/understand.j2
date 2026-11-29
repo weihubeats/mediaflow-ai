@@ -12,6 +12,11 @@ GitHub 仓库分析（结构化报告，重点参考）：
 用户要求：{{ user_requirements }}
 {% endif %}
 
+{% if style_context %}
+【用户个人写作风格画像（输出的表达方式应贴合该画像）】
+{{ style_context }}
+{% endif %}
+
 素材正文（前 {{ budget }} 字）：
 {{ content }}
 

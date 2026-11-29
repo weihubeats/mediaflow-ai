@@ -207,6 +207,7 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
             ),
             "budget": budget,
             "github_analysis": github_analysis,
+            "style_context": ctx.style_context or None,
             "user_requirements": ctx.instruction or "无特殊要求",
         },
         style_rules=ctx.style_rules,
@@ -401,7 +402,10 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
             chunk = _faithful_chunk_for(section, ctx.material.get("material_text", ""))
             prompt, version = await deps.prompts.render(
                 template_key,
-                {"chunk": GenerationContext.truncate_with_note(chunk, material_budget, "原文片段")},
+                {
+                    "chunk": GenerationContext.truncate_with_note(chunk, material_budget, "原文片段"),
+                    "style_context": ctx.style_context or None,
+                },
             )
         else:
             common_vars = {
@@ -421,6 +425,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ),
                 "previous_tail": previous_tail,
                 "written_titles": written_titles,
+                "style_context": ctx.style_context or None,
                 "user_requirements": ctx.instruction or "无特殊要求",
             }
             if github_analysis:

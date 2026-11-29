@@ -392,3 +392,96 @@ export interface DeAIRuleInfo {
   suggestion: string;
   enabled: boolean;
 }
+
+
+// ---- 风格系统 ----
+
+export type StyleCategory =
+  | "LANGUAGE"
+  | "STRUCTURE"
+  | "CONTENT"
+  | "TITLE"
+  | "FORMATTING"
+  | "PLATFORM";
+
+export interface StyleRuleItem {
+  id: string;
+  category: StyleCategory;
+  rule: string;
+  fingerprint: string;
+  source: string;
+  confidence: number;
+  weight: number;
+  evidence_count: number;
+  evidence: Array<Record<string, unknown>>;
+  enabled: boolean;
+  platform: string;
+  article_type: string;
+  conflict_with: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface StyleProposalItem {
+  id: string;
+  category: StyleCategory;
+  rule: string;
+  fingerprint: string;
+  status: "PENDING" | "APPROVED" | "REJECTED";
+  confidence: number;
+  evidence: Array<Record<string, unknown>>;
+  suggested_action: string;
+  source: string;
+  platform: string;
+  article_type: string;
+  created_at: string | null;
+}
+
+export interface FinalDraftItem {
+  id: string;
+  article_id: string;
+  version_no: number;
+  ai_draft_version_no: number | null;
+  deai_version_no: number | null;
+  title: string;
+  platform: string;
+  article_type: string;
+  note: string;
+  diff_stats: Record<string, number> | null;
+  similarity_ratio: number | null;
+  content_preview: string;
+  confirmed_at: string | null;
+}
+
+export interface EvolutionItem {
+  id: string;
+  trigger: string;
+  articles_analyzed: number;
+  proposals_created: number;
+  rules_boosted: number;
+  rules_ignored: number;
+  reason: string;
+  model: string;
+  undone: boolean;
+  created_at: string | null;
+}
+
+export interface StyleProfile {
+  total_rules: number;
+  enabled_rules: number;
+  by_category: Record<
+    string,
+    { total: number; enabled: number; avg_confidence: number; rules: StyleRuleItem[] }
+  >;
+  platforms: string[];
+}
+
+export interface StyleContextPreview {
+  rules_text: string;
+  corpus_text: string;
+  rule_count: number;
+  excerpt_count: number;
+  total_chars: number;
+  sources: string[];
+  rendered: string;
+}

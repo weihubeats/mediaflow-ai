@@ -191,10 +191,19 @@ class PipelineRunner:
 
     async def _build_context(self, run: GenerationRun) -> GenerationContext:
         config = dict(run.config_snapshot or {})
-        # 短事务 1b：装载 Source 素材（不重新抓取——第八节要求）
+        # 短事务 1b：装载素材（不重新抓取——第八节要求）
         source_data: dict = {}
         if run.source_id:
             source_data = await self._load_source(run.source_id) or {}
+        elif run.article_id:
+            article_data = await self._load_article(run.article_id)
+            if article_data:
+                source_data = {
+                    "content": article_data["content"],
+                    "markdown_content": article_data["content"],
+                    "title": article_data["title"],
+                    "source_type": "article",
+                }
 
         ctx = GenerationContext(
             run_id=run.id,
@@ -204,6 +213,7 @@ class PipelineRunner:
             instruction=run.instruction,
             target_words=run.target_words,
             style_rules=str(config.get("style_rules") or ""),
+            style_context=str(config.get("style_context") or ""),
             provider_name=str(config.get("provider_name") or ""),
             model=str(config.get("model") or ""),
             extra=dict(run.extra or {}),
@@ -220,6 +230,15 @@ class PipelineRunner:
         ctx.warnings = [str(w) for w in outputs.pop(WARNINGS_KEY, [])]
         ctx.outputs = outputs
         return ctx
+
+    async def _load_article(self, article_id: str) -> dict | None:
+        from mediaflow.models.article import Article
+
+        async with self._factory() as session:
+            article = await session.get(Article, article_id)
+            if article is None:
+                return None
+            return {"content": article.content, "title": article.title}
 
     async def _load_source(self, source_id: str) -> dict | None:
         from mediaflow.repositories.sources import SqlAlchemySourceRepository

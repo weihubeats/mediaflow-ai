@@ -21,6 +21,11 @@
 素材节选（技术细节补充）：
 {{ material }}
 
+{% if style_context %}
+【个人写作风格画像（来自你的历史终稿，优先遵循）】
+{{ style_context }}
+{% endif %}
+
 {% if style_rules %}
 个人风格规则（必须遵守）：
 {{ style_rules }}

@@ -32,6 +32,12 @@ from mediaflow.services.settings_service import SettingsService
 from mediaflow.services.source_service import SourceService
 from mediaflow.services.trending_service import TrendingService
 from mediaflow.storage.local import LocalStorageProvider
+from mediaflow.style.context_builder import StyleContextBuilder
+from mediaflow.style.corpus_service import CorpusService
+from mediaflow.style.evolution_service import EvolutionService
+from mediaflow.style.feedback_service import FeedbackService
+from mediaflow.style.import_service import ImportService
+from mediaflow.style.rule_service import RuleService
 from mediaflow.tasks.handlers.deps import set_services
 from mediaflow.tasks.service import CancelHub, TaskDefaults, TaskService
 from mediaflow.tasks.worker import TaskWorker
@@ -77,6 +83,12 @@ class Container:
         self.prompt_manager: PromptManager | None = None
         self.deai_service: DeAIService | None = None
         self.deai_rules_service: DeAIRulesService | None = None
+        self.rule_service: RuleService | None = None
+        self.feedback_service: FeedbackService | None = None
+        self.evolution_service: EvolutionService | None = None
+        self.import_service: ImportService | None = None
+        self.corpus_service: CorpusService | None = None
+        self.style_context_builder: StyleContextBuilder | None = None
 
     async def startup(self) -> None:
         s = self.settings
@@ -123,6 +135,12 @@ class Container:
         self.prompt_manager = PromptManager(self.session_factory)
         self.deai_service = DeAIService(self.session_factory)
         self.deai_rules_service = DeAIRulesService(self.session_factory)
+        self.rule_service = RuleService(self.session_factory)
+        self.feedback_service = FeedbackService(self.session_factory)
+        self.evolution_service = EvolutionService(self.session_factory)
+        self.import_service = ImportService(self.session_factory)
+        self.corpus_service = CorpusService(self.session_factory)
+        self.style_context_builder = StyleContextBuilder(self.session_factory)
 
         # 注册 handler 并注入依赖定位器
         import mediaflow.services.ai_service  # noqa: F401

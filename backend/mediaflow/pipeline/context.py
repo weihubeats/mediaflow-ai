@@ -25,6 +25,7 @@ class GenerationContext:
     instruction: str = ""
     target_words: int = 3000
     style_rules: str = ""
+    style_context: str = ""   # 风格画像（第九节：规则+语料片段，来自 StyleContextBuilder）
     provider_name: str = ""
     model: str = ""
     extra: dict[str, Any] = field(default_factory=dict)

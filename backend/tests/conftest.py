@@ -81,6 +81,21 @@ async def wait_task(client: httpx.AsyncClient, task_id: str, timeout: float = 10
 
 
 @pytest.fixture()
+def scripted_provider(monkeypatch):
+    """把 runner 的 Provider 构建替换为 ScriptedProvider（记录调用）。"""
+    from tests.test_pipeline import ScriptedProvider
+
+    provider = ScriptedProvider()
+    import mediaflow.pipeline.runner as runner_mod
+
+    def _fake_build(config):
+        return provider
+
+    monkeypatch.setattr(runner_mod, "build_provider", _fake_build)
+    return provider
+
+
+@pytest.fixture()
 def fast_worker(app):
     """低退避、快轮询的独立 Worker（容器自带 Worker 不受影响）。"""
     from mediaflow.tasks.worker import TaskWorker

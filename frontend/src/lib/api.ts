@@ -247,6 +247,68 @@ export const api = {
   deaiUndo: (passId: string) =>
     post<import("./types").DeAIPass>(`/api/v1/deai/passes/${passId}/undo`),
   deaiRules: () => get<Record<string, unknown>>("/api/v1/deai/rules"),
+
+  // style（风格工场）
+  styleRules: (params: { category?: string; platform?: string; enabled?: boolean } = {}) => {
+    const search = new URLSearchParams();
+    if (params.category) search.set("category", params.category);
+    if (params.platform) search.set("platform", params.platform);
+    if (params.enabled !== undefined) search.set("enabled", String(params.enabled));
+    return get<import("./types").StyleRuleItem[]>(`/api/v1/style/rules?${search.toString()}`);
+  },
+  styleProfile: () => get<import("./types").StyleProfile>("/api/v1/style/profile"),
+  addStyleRule: (body: { category: string; rule: string; platform?: string }) =>
+    post<{ created: boolean; rule: import("./types").StyleRuleItem }>("/api/v1/style/rules", body),
+  updateStyleRule: (id: string, changes: { enabled?: boolean; weight?: number; rule?: string }) =>
+    patch<import("./types").StyleRuleItem>(`/api/v1/style/rules/${id}`, changes),
+  deleteStyleRule: (id: string) => del(`/api/v1/style/rules/${id}`),
+  styleConflicts: () => get<Array<{ rule_a: import("./types").StyleRuleItem; rule_b: import("./types").StyleRuleItem; similarity: number }>>("/api/v1/style/conflicts"),
+  mergeStyleRules: (keepId: string, dropId: string) =>
+    post<import("./types").StyleRuleItem>(`/api/v1/style/rules/${keepId}/merge/${dropId}`),
+  confirmFinalDraft: (body: { article_id: string; platform?: string; article_type?: string; note?: string }) =>
+    post<{ draft: import("./types").FinalDraftItem; proposals_created: number; evolution_id: string | null }>(
+      "/api/v1/style/final-drafts",
+      body,
+    ),
+  listFinalDrafts: () =>
+    get<import("./types").FinalDraftItem[]>("/api/v1/style/final-drafts"),
+  styleProposals: (status: string = "PENDING") =>
+    get<import("./types").StyleProposalItem[]>(`/api/v1/style/proposals?status=${status}`),
+  approveProposal: (id: string) =>
+    post<{ approved: boolean; rule: import("./types").StyleRuleItem }>(
+      `/api/v1/style/proposals/${id}/approve`,
+    ),
+  rejectProposal: (id: string) =>
+    post<import("./types").StyleProposalItem>(`/api/v1/style/proposals/${id}/reject`),
+  runEvolution: (limit = 5) =>
+    post<{ evolution_id: string; articles_analyzed: number; proposals_created: number; rules_boosted: number }>(
+      "/api/v1/style/evolution/run",
+      { limit },
+    ),
+  evolutionHistory: () => get<import("./types").EvolutionItem[]>("/api/v1/style/evolution/history"),
+  undoEvolution: (id: string) => post<{ undone: boolean }>(`/api/v1/style/evolution/${id}/undo`),
+  importArticles: (body: { urls?: string[]; markdowns?: Array<{ title: string; content: string }>; platform?: string }) =>
+    post<{ imported_count: number; proposals_created: number; fetch_errors: Array<{ url: string; error: string }>; style_rules: string[] }>(
+      "/api/v1/style/import",
+      body,
+    ),
+  listImported: () => get<Array<Record<string, unknown>>>("/api/v1/style/imported"),
+  corpusSearch: (q: string) =>
+    get<Array<{ draft_id: string; title: string; snippet: string; platform: string; score: number }>>(
+      `/api/v1/style/corpus/search?q=${encodeURIComponent(q)}`,
+    ),
+  contextPreview: (params: { platform?: string; article_type?: string; q?: string }) => {
+    const search = new URLSearchParams();
+    search.set("platform", params.platform ?? "generic");
+    if (params.article_type) search.set("article_type", params.article_type);
+    if (params.q) search.set("q", params.q);
+    return get<import("./types").StyleContextPreview>(`/api/v1/style/context-preview?${search.toString()}`);
+  },
+  styleTest: (body: { topic: string; platform?: string }) =>
+    post<{ topic: string; plain: string; styled: string; disclaimer: string; model: string }>(
+      "/api/v1/style/test",
+      body,
+    ),
 };
 
 const put = <T>(path: string, body: unknown) =>

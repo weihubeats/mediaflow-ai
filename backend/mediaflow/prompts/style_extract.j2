@@ -1,0 +1,48 @@
+[mediaflow-stage:style_extract]
+
+你是写作风格分析师。用户对 AI 初稿做了人工修改并确认终稿。请对比分析这些修改，提取用户的真实写作偏好。
+
+注意：不是用户的所有修改都代表风格偏好。只有**反复出现、方向一致**的修改模式才算偏好；孤立的措辞调整只给低置信度。
+
+文章标题：{{ title }}
+目标平台：{{ platform }}
+文章类型：{{ article_type }}
+
+【Diff 统计】
+{{ diff_stats | tojson }}
+全文相似度：{{ similarity }}
+{% if deai_diff_summary %}
+去 AI 味阶段的修改统计：{{ deai_diff_summary | tojson }}（这部分是引擎自动改的，不算用户偏好）
+{% endif %}
+
+【代表性修改片段（before → after）】
+{% for excerpt in excerpts %}
+- 类型 {{ excerpt.type }}：
+  原：{{ excerpt.before[:120] }}
+  改：{{ excerpt.after[:120] }}
+{% endfor %}
+
+【AI 初稿节选】
+{{ ai_draft_sample }}
+
+【人工终稿节选】
+{{ final_sample }}
+
+请输出严格 JSON（字段名固定）：
+{
+  "language_preferences": [
+    {"rule": "一句话描述的偏好（如：开头直接抛问题，不用'首先'）", "category": "LANGUAGE",
+     "evidence": "依据的修改片段摘要", "confidence": 0.7, "suggested_action": "后续创作如何应用"}
+  ],
+  "structure_preferences": [...],
+  "content_preferences": [...],
+  "title_preferences": [...],
+  "formatting_preferences": [...],
+  "avoid_patterns": ["用户明确去掉的表达模式（如：'首先/其次'连接词开场）"]
+}
+
+要求：
+- category 只能是 LANGUAGE/STRUCTURE/CONTENT/TITLE/FORMATTING/PLATFORM
+- confidence 如实评估：孤立修改 0.4-0.6；方向一致的多次修改 0.6-0.8；删掉整段的强动作 0.7-0.9
+- 事实修正（数字/参数改动）不是风格偏好，不要提
+- 每条 rule 必须具体可执行，禁止"提升文笔"这种空话

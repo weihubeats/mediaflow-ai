@@ -1,0 +1,123 @@
+"""个人写作风格系统数据模型（第四节/第八节/第十一节）。
+
+- StyleRule：已确认生效的风格规则（fingerprint 支持合并与冲突识别）；
+- StyleProposal：待审核规则提案（终稿分析/进化/范文导入产生）；
+- FinalDraft：用户确认的不可变终稿（语料库，FTS5 全文检索）；
+- StyleEvolution：进化历史（可撤销，不可删历史终稿）；
+- ImportedArticle：范文（明确标记来源与用途，不是用户原创语料）。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from mediaflow.db.base import Base, TimestampMixin, UUIDPkMixin, utcnow
+
+# 风格维度（第二节）
+CAT_LANGUAGE = "LANGUAGE"
+CAT_STRUCTURE = "STRUCTURE"
+CAT_CONTENT = "CONTENT"
+CAT_TITLE = "TITLE"
+CAT_FORMATTING = "FORMATTING"
+CAT_PLATFORM = "PLATFORM"
+CATEGORIES = (CAT_LANGUAGE, CAT_STRUCTURE, CAT_CONTENT, CAT_TITLE, CAT_FORMATTING, CAT_PLATFORM)
+
+# 规则来源（第四节）
+SOURCE_MANUAL = "manual"
+SOURCE_FINAL_DRAFT = "final_draft"
+SOURCE_EVOLUTION = "evolution"
+SOURCE_IMPORTED = "imported_article"
+SOURCES = (SOURCE_MANUAL, SOURCE_FINAL_DRAFT, SOURCE_EVOLUTION, SOURCE_IMPORTED)
+
+# 提案状态
+PROPOSAL_PENDING = "PENDING"
+PROPOSAL_APPROVED = "APPROVED"
+PROPOSAL_REJECTED = "REJECTED"
+
+# 平台（PLATFORM 维度）
+PLATFORMS = ("wechat", "x", "blog", "generic")
+
+
+class StyleRule(Base, UUIDPkMixin, TimestampMixin):
+    __tablename__ = "style_rules"
+    __table_args__ = (UniqueConstraint("fingerprint", name="uq_style_fingerprint"),)
+
+    category: Mapped[str] = mapped_column(String(20), index=True)
+    rule: Mapped[str] = mapped_column(Text)
+    fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    source: Mapped[str] = mapped_column(String(20), default=SOURCE_FINAL_DRAFT)
+    confidence: Mapped[float] = mapped_column(Float, default=0.5)
+    weight: Mapped[float] = mapped_column(Float, default=1.0)
+    evidence_count: Mapped[int] = mapped_column(Integer, default=1)
+    evidence: Mapped[list] = mapped_column(JSON, default=list)  # [{article_id, before, after, note}]
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    platform: Mapped[str] = mapped_column(String(20), default="")  # 空 = 全平台
+    article_type: Mapped[str] = mapped_column(String(32), default="")  # 空 = 全类型
+    conflict_with: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
+class StyleProposal(Base, UUIDPkMixin, TimestampMixin):
+    __tablename__ = "style_proposals"
+
+    category: Mapped[str] = mapped_column(String(20), index=True)
+    rule: Mapped[str] = mapped_column(Text)
+    fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(16), default=PROPOSAL_PENDING, index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=0.5)
+    evidence: Mapped[list] = mapped_column(JSON, default=list)
+    suggested_action: Mapped[str] = mapped_column(String(255), default="")
+    source: Mapped[str] = mapped_column(String(20), default=SOURCE_FINAL_DRAFT)
+    platform: Mapped[str] = mapped_column(String(20), default="")
+    article_type: Mapped[str] = mapped_column(String(32), default="")
+    evolution_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    article_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class FinalDraft(Base, UUIDPkMixin, TimestampMixin):
+    __tablename__ = "final_drafts"
+
+    article_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("articles.id", ondelete="CASCADE"), index=True
+    )
+    version_no: Mapped[int] = mapped_column(Integer)  # 不可变终稿版本号
+    ai_draft_version_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deai_version_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    content: Mapped[str] = mapped_column(Text)  # 语料快照（不可变）
+    platform: Mapped[str] = mapped_column(String(20), default="generic", index=True)
+    article_type: Mapped[str] = mapped_column(String(32), default="", index=True)
+    note: Mapped[str] = mapped_column(String(255), default="")
+    diff_analysis: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class StyleEvolution(Base, UUIDPkMixin):
+    __tablename__ = "style_evolutions"
+
+    trigger: Mapped[str] = mapped_column(String(10), default="manual")  # manual | auto
+    articles_analyzed: Mapped[int] = mapped_column(Integer, default=0)
+    proposals_created: Mapped[int] = mapped_column(Integer, default=0)
+    rules_boosted: Mapped[int] = mapped_column(Integer, default=0)
+    rules_ignored: Mapped[int] = mapped_column(Integer, default=0)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    provider_name: Mapped[str] = mapped_column(String(32), default="")
+    changes: Mapped[list] = mapped_column(JSON, default=list)  # undo 用：[{type, ...before}]
+    undone: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ImportedArticle(Base, UUIDPkMixin, TimestampMixin):
+    __tablename__ = "imported_articles"
+
+    url: Mapped[str] = mapped_column(Text, default="")
+    title: Mapped[str] = mapped_column(String(255), default="")
+    content: Mapped[str] = mapped_column(Text)  # 范文内容（标记来源与用途，非用户原创）
+    platform: Mapped[str] = mapped_column(String(20), default="generic")
+    article_type: Mapped[str] = mapped_column(String(32), default="")
+    analysis: Mapped[dict] = mapped_column(JSON, default=dict)  # 提炼出的特征
+    usage: Mapped[str] = mapped_column(String(64), default="style_reference")  # 用途标记

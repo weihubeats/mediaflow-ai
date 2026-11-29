@@ -22,6 +22,11 @@
 - 实际使用场景 / 与类似方案的区别（素材明确提到的才写）
 - 局限性（素材承认的才写）/ 是否值得关注
 
+{% if style_context %}
+【个人写作风格画像（来自你的历史终稿，优先遵循）】
+{{ style_context }}
+{% endif %}
+
 {% if style_rules %}
 个人风格规则：{{ style_rules }}
 {% endif %}

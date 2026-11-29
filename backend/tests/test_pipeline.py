@@ -10,8 +10,6 @@ import asyncio
 import json
 import re
 
-import pytest
-
 from mediaflow.ai.base import AIProvider, GenerateRequest, GenerateResult
 
 
@@ -122,22 +120,6 @@ class ScriptedProvider(AIProvider):
             tail = prompt.split("文章全文：", 1)[-1]
             return tail.strip() if tail.strip() else "### 兜底\n\n去 AI 味输出异常"
         return "OK"
-
-
-@pytest.fixture()
-def scripted_provider(monkeypatch):
-    """把 runner 的 Provider 构建替换为 ScriptedProvider（记录调用）。"""
-    provider = ScriptedProvider()
-    import mediaflow.pipeline.runner as runner_mod
-
-    original = runner_mod.build_provider
-
-    def _fake_build(config):
-        return provider
-
-    monkeypatch.setattr(runner_mod, "build_provider", _fake_build)
-    provider._original_builder = original  # type: ignore[attr-defined]
-    return provider
 
 
 async def _wait_run_status(client, run_id: str, timeout: float = 15.0) -> dict:

@@ -49,6 +49,7 @@ class PipelineService:
         self,
         *,
         mode: str,
+        body_style_context: bool | None = None,
         source_id: str | None = None,
         article_id: str | None = None,
         instruction: str = "",
@@ -57,8 +58,13 @@ class PipelineService:
         manual_title: str = "",
         style_rules: str = "",
         budgets: dict | None = None,
+        platform: str = "generic",
+        article_type: str = "",
     ) -> dict:
-        """创建生成运行并入队任务。素材三选一：source_id / article_id / manual_text。"""
+        """创建生成运行并入队任务。素材三选一：source_id / article_id / manual_text。
+
+        body_style_context=False 显式关闭风格画像注入（试写对照用）。
+        """
         if mode not in MODES:
             raise ValidationError(f"未知生成模式: {mode}（可选 {'/'.join(MODES)}）")
         if not source_id and not article_id and not (manual_text or "").strip():
@@ -69,12 +75,11 @@ class PipelineService:
         # 校验素材可用（短事务）
         source_row_id: str | None = source_id
         if article_id:
-            async with self._factory() as session:
-                from mediaflow.services.article_service import ArticleService
+            from mediaflow.services.article_service import ArticleService
 
-                article = await ArticleService(session).get(article_id)
-                if not (article.content or "").strip():
-                    raise ValidationError("关联文章正文为空，不能作为素材")
+            article = await ArticleService(self._factory).get(article_id)
+            if not (article.content or "").strip():
+                raise ValidationError("关联文章正文为空，不能作为素材")
             source_row_id = None
         elif source_id:
             async with self._factory() as session:
@@ -93,6 +98,20 @@ class PipelineService:
         if not style_rules:
             style_rules = await self._prompts.style_rules()
 
+        # 风格画像（Prompt 04 第九节）：规则 + 相关历史终稿片段，注入 AI Prompt
+        style_context = ""
+        if body_style_context is not False:
+            try:
+                from mediaflow.style.context_builder import StyleContextBuilder
+
+                builder = StyleContextBuilder(self._factory)
+                context = await builder.build(
+                    platform=platform, article_type=article_type, keywords=instruction
+                )
+                style_context = context.render()
+            except Exception as exc:  # noqa: BLE001 风格画像构建失败不阻断生成
+                logger.warning("风格画像构建失败（继续无风格上下文生成）：%s", exc)
+
         # 生成配置快照（第八节：记录本次生成的完整配置）
         ai_settings = await self._ai_config()
         config_snapshot = {
@@ -100,6 +119,7 @@ class PipelineService:
             "instruction": instruction,
             "target_words": target_words,
             "style_rules": style_rules,
+            "style_context": style_context,
             "budgets": budgets or {},
             "provider_name": ai_settings.get("provider_name", ""),
             "model": ai_settings.get("model", ""),

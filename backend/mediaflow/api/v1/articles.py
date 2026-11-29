@@ -123,9 +123,21 @@ def version_to_item(version) -> VersionItem:  # noqa: ANN001
 
 
 @router.post("/{article_id}/versions")
-async def save_version(article_id: str, request: Request, note: str | None = None) -> VersionItem:
+async def save_version(
+    article_id: str,
+    request: Request,
+    note: str | None = None,
+    source: str = Query(default="manual", description="版本来源：manual/ai/deai/final_draft"),
+) -> VersionItem:
     container = get_container(request)
-    version = await container.article_service.save_version(article_id, note=note)
+    from mediaflow.models.article import VERSION_SOURCE_AI, VERSION_SOURCE_DEAI, VERSION_SOURCE_MANUAL
+
+    allowed = {VERSION_SOURCE_MANUAL, VERSION_SOURCE_AI, VERSION_SOURCE_DEAI, "final_draft"}
+    if source not in allowed:
+        from mediaflow.core.errors import ValidationError
+
+        raise ValidationError(f"非法版本来源: {source}（允许 {'/'.join(sorted(allowed))}）")
+    version = await container.article_service.save_version(article_id, note=note, source=source)
     return version_to_item(version)
 
 

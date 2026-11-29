@@ -25,6 +25,9 @@ async def create_run(request: Request, body: dict) -> dict:
         manual_text=body.get("manual_text"),
         manual_title=str(body.get("manual_title") or ""),
         style_rules=str(body.get("style_rules") or ""),
+        platform=str(body.get("platform") or "generic"),
+        article_type=str(body.get("article_type") or ""),
+        body_style_context=body.get("style_context"),
     )
     return {
         "run": result["run"],

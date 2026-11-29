@@ -110,3 +110,25 @@ cd frontend && npm run test && npx tsc -b && npm run build
   （source=deai）；undo 再存一个撤销版本——三步都可追溯；
 - **Diff 是行级全量 opcodes**（equal 段不压缩），否则单段 apply 会有歧义；
 - 评分明确带免责声明：模型辅助判断+确定性指标，不代表 AI 检测工具结果。
+
+## 风格系统（style/，Prompt 04）
+
+- **指纹聚合**：style_rules.fingerprint（归一化文本哈希）是合并的唯一 key；
+  同指纹 add_rule 自动聚合证据/evidence_count/置信度，绝不能 INSERT 撞唯一约束；
+- **单篇修改不固化**（第三节铁律）：终稿确认只产提案（PENDING），用户采纳才生效；
+  置信度封顶 0.92（单篇）/ 0.95（确认后），MIN_CONFIDENCE=0.4 过滤低置信度；
+- **六类风格类别**：LANGUAGE/STRUCTURE/CONTENT/TITLE/FORMATTING/PLATFORM，
+  normalize_category 严格校验；extractor 输出越权类别直接丢弃；
+- **平台/文章类型隔离**：StyleContextBuilder 只取 platform IN ('', target) 的规则，
+  规则 platform 为空表示全平台；不同平台可以有不同规则；
+- **上下文预算**：规则最多 12 条 / 1200 字，语料片段最多 3 条 / 1500 字
+  ——绝不把历史文章整篇塞进 Prompt；
+- **进化可撤销不可删历史**：StyleEvolution.changes 记录每步 before；
+  undo 恢复 confidence/evidence_count，删除本次创建的提案，历史终稿永远保留；
+- **范文导入不进原创语料**：ImportedArticle 标记 usage=style_reference，
+  产出的提案 source=imported_article，与终稿学习分开；
+- **MockProvider 风格阶段**：style_extract 基于确定性正则检测（机械词删除+
+  标题改问句+内容精简兜底），数值从原文回填；style_test 输出 AI 味文本 vs
+  风格化文本对照；
+- 管线集成：create_run 时自动构建风格画像 → config_snapshot["style_context"]
+  → runner 传给 ctx → writing/understand 模板通过 `{% if style_context %}` 注入。

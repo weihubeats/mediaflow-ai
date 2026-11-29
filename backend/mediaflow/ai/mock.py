@@ -97,6 +97,9 @@ class MockProvider(AIProvider):
             "deai_analyze": self._deai_analyze,
             "deai_rewrite": self._deai_rewrite,
             "deai_validate": self._deai_validate,
+            "style_extract": self._style_extract,
+            "style_import": self._style_import,
+            "style_test": self._style_test,
         }.get(stage)
         if handler is None:
             return "OK"
@@ -250,6 +253,95 @@ class MockProvider(AIProvider):
                            ("让我们一起来看看。", ""), ("不言而喻，", "")):
             text = text.replace(word, repl)
         return text
+
+    def _style_extract(self, prompt: str) -> str:
+        """终稿偏好提取（Mock）：对 Prompt 里的修改片段做确定性分析。
+
+        Mock 不引模型——它把 before/after 里真实出现的修改模式转成偏好提案。
+        检测两类：机械词删除（词语偏好）+ 标题改为问句（结构偏好）。
+        """
+        pairs = re.findall(
+            r"原：(.{1,120}?)\n\s*改：(.{1,120}?)(?:\n|$)", prompt, re.DOTALL
+        )
+        preferences = []
+        seen_rules = set()
+
+        for before, after in pairs:
+            # 检测机械词删除（词语偏好）
+            for word, label in (
+                ("首先", "机械开场词"), ("其次", "机械连接词"), ("综上所述", "机械总结"),
+                ("值得注意的是", "填充提示语"), ("不仅如此", "机械递进"), ("总而言之", "套话总结"),
+            ):
+                if word in before and word not in after:
+                    rule = f"避免{label}「{word}」开场或过渡，直接进入正题"
+                    if rule not in seen_rules:
+                        seen_rules.add(rule)
+                        preferences.append({
+                            "rule": rule, "category": "LANGUAGE",
+                            "evidence": f"原：{before.strip()[:40]} → 改：{after.strip()[:40]}",
+                            "confidence": 0.72 if "值得注意的是" in before else 0.58,
+                            "suggested_action": "后续写作直接删除该类开场词",
+                        })
+
+            # 检测标题改为问句（结构偏好）
+            if before.strip().startswith("#") and "？" in after and "？" not in before:
+                rule = "小标题用问题形式，直接抛出读者关心的问题"
+                if rule not in seen_rules:
+                    seen_rules.add(rule)
+                    preferences.append({
+                        "rule": rule, "category": "STRUCTURE",
+                        "evidence": f"原：{before.strip()[:40]} → 改：{after.strip()[:40]}",
+                        "confidence": 0.65,
+                        "suggested_action": "章节标题优先用问句引导",
+                    })
+
+        # 兜底：如果 above 没产任何偏好但确实有修改片段 → 产出通用精简偏好
+        if not preferences and pairs:
+            preferences.append({
+                "rule": "正文精简：删掉冗余过渡，保留核心信息",
+                "category": "CONTENT",
+                "evidence": f"共 {len(pairs)} 处修改片段",
+                "confidence": 0.55,
+                "suggested_action": "后续写作控制段落长度，避免冗余",
+            })
+            seen_rules.add("condense")
+
+        return json.dumps({
+            "language_preferences": preferences[:10],
+            "avoid_patterns": list(seen_rules),
+        }, ensure_ascii=False)
+
+    def _style_import(self, prompt: str) -> str:
+        titles = re.findall(r"范文 \d+：《(.+?)》", prompt)
+        return json.dumps({
+            "articles": [
+                {"title": t, "style_summary": "Mock 提炼：短句为主、直接给结论"}
+                for t in titles
+            ],
+            "category": "LANGUAGE",
+            "style_rules": [
+                "多用短句，一句话一个信息点",
+                "开头直接抛出核心问题",
+                "小标题口语化，不用对仗句式",
+            ],
+        }, ensure_ascii=False)
+
+    def _style_test(self, prompt: str) -> str:
+        topic = ""
+        m = re.search(r"主题：(.+)", prompt)
+        if m:
+            topic = m.group(1).strip()
+        has_style = "个人写作风格画像" in prompt
+        style_echo = ""
+        if has_style:
+            m2 = re.search(r"【个人写作风格画像（必须遵循）】\n([\s\S]*?)(?:\n\n直接输出|$)", prompt)
+            style_echo = (m2.group(1) if m2 else "")[:80]
+        if has_style:
+            body = f"先说结论：关于{topic}，最值得关注的是它的第一手体验。"
+            if style_echo:
+                body += f"（遵循风格画像：{style_echo[:40]}…）"
+            return body
+        return f"在当今技术快速发展的时代，{topic}成为备受关注的话题。首先，让我们一起来了解一下它的背景与意义。"
 
     def _deai_validate(self, prompt: str) -> str:
         return json.dumps({

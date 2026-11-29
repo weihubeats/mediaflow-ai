@@ -1,0 +1,282 @@
+"""风格工场 API（第十节）。"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Query, Request
+
+from mediaflow.api.deps import get_container
+from mediaflow.core.errors import ValidationError
+
+router = APIRouter(prefix="/style", tags=["style"])
+
+
+@router.get("/rules")
+async def list_rules(
+    request: Request,
+    category: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    article_type: str | None = Query(default=None),
+    enabled: bool | None = Query(default=None),
+) -> list[dict]:
+    container = get_container(request)
+    rules = await container.rule_service.list_rules(
+        category=category, platform=platform, article_type=article_type, enabled=enabled
+    )
+    return [container.rule_service._serialize(r) for r in rules]  # noqa: SLF001
+
+
+@router.get("/profile")
+async def profile(request: Request) -> dict:
+    """个人写作画像（第十节）。"""
+    container = get_container(request)
+    return await container.rule_service.profile()
+
+
+@router.post("/rules")
+async def add_rule(request: Request, body: dict) -> dict:
+    """手动添加规则（合并语义：同指纹自动聚合证据）。"""
+    container = get_container(request)
+    body = body or {}
+    rule, created = await container.rule_service.add_rule(
+        category=str(body.get("category") or "LANGUAGE"),
+        rule=str(body.get("rule") or ""),
+        source="manual",
+        confidence=float(body.get("confidence") or 0.9),
+        platform=str(body.get("platform") or ""),
+        article_type=str(body.get("article_type") or ""),
+    )
+    return {"created": created, "rule": container.rule_service._serialize(rule)}  # noqa: SLF001
+
+
+@router.patch("/rules/{rule_id}")
+async def update_rule(rule_id: str, request: Request, body: dict) -> dict:
+    """规则启用/禁用/权重调整（第十节）。"""
+    container = get_container(request)
+    body = body or {}
+    rule = await container.rule_service.update_rule(
+        rule_id,
+        rule=body.get("rule"),
+        enabled=body.get("enabled"),
+        weight=body.get("weight"),
+    )
+    return container.rule_service._serialize(rule)  # noqa: SLF001
+
+
+@router.delete("/rules/{rule_id}")
+async def delete_rule(rule_id: str, request: Request) -> dict:
+    container = get_container(request)
+    await container.rule_service.delete_rule(rule_id)
+    return {"deleted": rule_id}
+
+
+@router.get("/conflicts")
+async def conflicts(request: Request) -> list[dict]:
+    """规则冲突报告（第六节：出现冲突时生成冲突报告）。"""
+    container = get_container(request)
+    return await container.rule_service.detect_conflicts()
+
+
+@router.post("/rules/{keep_id}/merge/{drop_id}")
+async def merge_rules(keep_id: str, drop_id: str, request: Request) -> dict:
+    container = get_container(request)
+    rule = await container.rule_service.merge_rules(keep_id, drop_id)
+    return container.rule_service._serialize(rule)  # noqa: SLF001
+
+
+# ---- 终稿确认（第三节） ----
+
+
+@router.post("/final-drafts")
+async def confirm_final_draft(request: Request, body: dict) -> dict:
+    container = get_container(request)
+    body = body or {}
+    result = await container.feedback_service.confirm_final_draft(
+        article_id=str(body.get("article_id") or ""),
+        platform=str(body.get("platform") or "generic"),
+        article_type=str(body.get("article_type") or ""),
+        note=str(body.get("note") or ""),
+        auto_evolve=bool(body.get("auto_evolve", True)),
+    )
+    return result
+
+
+@router.get("/final-drafts")
+async def list_final_drafts(request: Request, limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:
+    container = get_container(request)
+    return await container.feedback_service.list_final_drafts(limit=limit)
+
+
+@router.get("/final-drafts/{draft_id}")
+async def get_final_draft(draft_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.feedback_service.get_final_draft(draft_id)
+
+
+# ---- 提案审核（第六节） ----
+
+
+@router.get("/proposals")
+async def list_proposals(
+    request: Request,
+    status: str | None = Query(default="PENDING"),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict]:
+    container = get_container(request)
+    return await container.feedback_service.list_proposals(status=status, limit=limit)
+
+
+@router.post("/proposals/{proposal_id}/approve")
+async def approve_proposal(proposal_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.feedback_service.approve_proposal(proposal_id)
+
+
+@router.post("/proposals/{proposal_id}/reject")
+async def reject_proposal(proposal_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.feedback_service.reject_proposal(proposal_id)
+
+
+# ---- 进化（第六节/第十一节） ----
+
+
+@router.post("/evolution/run")
+async def run_evolution(request: Request, body: dict | None = None) -> dict:
+    """手动进化：分析最近 N 篇终稿，生成规则提案。"""
+    container = get_container(request)
+    body = body or {}
+    return await container.evolution_service.run_manual_evolution(
+        limit=int(body.get("limit") or 5),
+        platform=body.get("platform"),
+        article_type=body.get("article_type"),
+    )
+
+
+@router.get("/evolution/history")
+async def evolution_history(request: Request, limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
+    container = get_container(request)
+    return await container.evolution_service.history(limit=limit)
+
+
+@router.post("/evolution/{evolution_id}/undo")
+async def undo_evolution(evolution_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.evolution_service.undo(evolution_id)
+
+
+# ---- 范文导入（第七节） ----
+
+
+@router.post("/import")
+async def import_articles(request: Request, body: dict) -> dict:
+    container = get_container(request)
+    body = body or {}
+    return await container.import_service.import_articles(
+        urls=[str(u) for u in (body.get("urls") or [])],
+        markdowns=body.get("markdowns") or [],
+        platform=str(body.get("platform") or "generic"),
+        article_type=str(body.get("article_type") or ""),
+    )
+
+
+@router.get("/imported")
+async def list_imported(request: Request, limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:
+    container = get_container(request)
+    return await container.import_service.list_imported(limit=limit)
+
+
+# ---- 语料检索（第八节） ----
+
+
+@router.get("/corpus/search")
+async def corpus_search(
+    request: Request,
+    q: str = Query(default="", max_length=100),
+    platform: str | None = Query(default=None),
+    article_type: str | None = Query(default=None),
+    limit: int = Query(default=10, ge=1, le=50),
+) -> list[dict]:
+    container = get_container(request)
+    hits = await container.corpus_service.search(
+        q, platform=platform, article_type=article_type, limit=limit
+    )
+    return [
+        {
+            "draft_id": hit.draft_id,
+            "title": hit.title,
+            "platform": hit.platform,
+            "article_type": hit.article_type,
+            "snippet": hit.snippet,
+            "score": hit.score,
+        }
+        for hit in hits
+    ]
+
+
+# ---- 风格上下文（第九节） ----
+
+
+@router.get("/context-preview")
+async def context_preview(
+    request: Request,
+    platform: str = Query(default="generic"),
+    article_type: str = Query(default=""),
+    q: str = Query(default=""),
+) -> dict:
+    container = get_container(request)
+    context = await container.style_context_builder.build(
+        platform=platform, article_type=article_type, keywords=q
+    )
+    result = context.to_dict()
+    result["rendered"] = context.render()
+    return result
+
+
+# ---- 风格试写（第十节） ----
+
+
+@router.post("/test")
+async def style_test(request: Request, body: dict) -> dict:
+    """普通生成 vs 应用个人风格生成，并排展示。"""
+    import asyncio
+
+    from mediaflow.ai.base import GenerateRequest
+
+    container = get_container(request)
+    body = body or {}
+    topic = str(body.get("topic") or "").strip()
+    if not topic:
+        raise ValidationError("试写主题不能为空")
+    platform = str(body.get("platform") or "generic")
+    article_type = str(body.get("article_type") or "")
+
+    provider, provider_name, model = await container.deai_service._provider()  # noqa: SLF001
+    context = await container.style_context_builder.build(
+        platform=platform, article_type=article_type, keywords=topic
+    )
+
+    plain_prompt, _ = await container.prompt_manager.render(
+        "style_test", {"topic": topic, "platform": platform, "style_context": None}
+    )
+    styled_prompt, version = await container.prompt_manager.render(
+        "style_test",
+        {"topic": topic, "platform": platform, "style_context": context.render()},
+        style_rules="",
+    )
+
+    async def _generate(prompt: str) -> str:
+        result = await provider.generate(GenerateRequest(prompt=prompt, max_tokens=800, temperature=0.7))
+        return result.text.strip()
+
+    plain, styled = await asyncio.gather(_generate(plain_prompt), _generate(styled_prompt))
+
+    return {
+        "topic": topic,
+        "plain": plain,
+        "styled": styled,
+        "style_context": context.to_dict(),
+        "prompt_version": version,
+        "model": model,
+        "provider": provider_name,
+        "disclaimer": "试写为模型即时输出，正式创作请在创作工作台走完整管线",
+    }
