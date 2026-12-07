@@ -47,7 +47,112 @@ class FeedbackService:
 
         self._prompts = PromptManager(session_factory)
 
-    # ---- 终稿确认（第三节） ----
+    # ---- 终稿预览与确认（第三节） ----
+
+    async def preview_final_draft(self, article_id: str) -> dict:
+        """终稿确认前检查单：当前版本、AI 初稿、用户最终修改 Diff、是否去 AI 味、是否已选标题。"""
+        from mediaflow.deai.snapshot import line_diff
+        from mediaflow.models.deai import PASS_APPLIED, DeAIPass
+        from mediaflow.models.pipeline import GenerationRun
+        from mediaflow.services.article_service import ArticleService
+        from mediaflow.style.diff_service import analyze_paragraph_diff, chapter_reorg_detected
+
+        article_service = ArticleService(self._factory)
+        article = await article_service.get(article_id)
+
+        async with self._factory() as session:
+            versions = (
+                await session.execute(
+                    select(ArticleVersion)
+                    .where(ArticleVersion.article_id == article_id)
+                    .order_by(ArticleVersion.version_no.desc())
+                )
+            ).scalars().all()
+
+            passes = (
+                await session.execute(
+                    select(DeAIPass)
+                    .where(DeAIPass.article_id == article_id)
+                    .order_by(DeAIPass.created_at.desc())
+                    .limit(10)
+                )
+            ).scalars().all()
+
+            latest_run = (
+                await session.execute(
+                    select(GenerationRun)
+                    .where(GenerationRun.article_id == article_id)
+                    .order_by(GenerationRun.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+            latest_final = (
+                await session.execute(
+                    select(FinalDraft)
+                    .where(FinalDraft.article_id == article_id)
+                    .order_by(FinalDraft.confirmed_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+        ai_version = next((v for v in versions if v.source == VERSION_SOURCE_AI), None)
+        deai_version = next((v for v in versions if v.source == "deai"), None)
+        applied_pass = next((p for p in passes if p.status == PASS_APPLIED), None)
+        run_deai_done = bool(
+            latest_run
+            and "deai" in (latest_run.stage_outputs or {})
+            and not ((latest_run.stage_outputs or {}).get("deai") or {}).get("skipped", False)
+        )
+        deai_applied = deai_version is not None or applied_pass is not None or run_deai_done
+
+        selected_title = latest_run.selected_title if latest_run else None
+        title_selected = bool(
+            selected_title
+            or (
+                article.title.strip()
+                and not article.title.startswith("未命名")
+            )
+        )
+        snap = dict(latest_run.config_snapshot or {}) if latest_run else {}
+        ai_content = ai_version.content if ai_version else ""
+        current_content = article.content or ""
+
+        diff_analysis = analyze_paragraph_diff(ai_content, current_content)
+        diff_segments = line_diff(ai_content, current_content) if ai_content else []
+        word_count = len(current_content.replace(" ", "").replace("\n", ""))
+
+        return {
+            "article_id": article.id,
+            "title": article.title,
+            "status": article.status,
+            "current_version_no": article.current_version_no,
+            "word_count": word_count,
+            "content": current_content,
+            "ai_draft_version_no": ai_version.version_no if ai_version else None,
+            "ai_draft_title": ai_version.title if ai_version else "",
+            "ai_draft_content": ai_content,
+            "deai_applied": deai_applied,
+            "deai_version_no": deai_version.version_no if deai_version else None,
+            "latest_deai_status": passes[0].status if passes else None,
+            "title_selected": title_selected,
+            "selected_title": selected_title,
+            "run_id": latest_run.id if latest_run else None,
+            "platform": str(snap.get("platform") or "generic"),
+            "article_type": str(snap.get("article_type") or ""),
+            "diff_stats": diff_analysis.get("stats") or {},
+            "similarity_ratio": diff_analysis.get("similarity_ratio"),
+            "chapter_reorg": chapter_reorg_detected(ai_content, current_content) if ai_content else False,
+            "diff_segments": diff_segments[:120],
+            "already_confirmed": bool(
+                latest_final and latest_final.content == current_content and latest_final.title == article.title
+            ),
+            "last_confirmed_at": (
+                latest_final.confirmed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if latest_final and latest_final.confirmed_at
+                else None
+            ),
+        }
 
     async def confirm_final_draft(
         self,

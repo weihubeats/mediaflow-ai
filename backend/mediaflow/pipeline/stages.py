@@ -427,10 +427,9 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "written_titles": written_titles,
                 "style_context": ctx.style_context or None,
                 "user_requirements": ctx.instruction or "无特殊要求",
+                "github_analysis": github_analysis or {},
+                "summary": understanding.get("summary", ""),
             }
-            if github_analysis:
-                common_vars["github_analysis"] = github_analysis
-                common_vars["summary"] = understanding.get("summary", "")
             prompt, version = await deps.prompts.render(template_key, common_vars, style_rules=ctx.style_rules)
 
         section_stage_id = await deps.begin_ai(
@@ -534,6 +533,31 @@ async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dic
 # ---------------------------------------------------------------------------
 
 async def stage_title_generation(ctx: GenerationContext, deps: StageDeps) -> dict:
+    if ctx.extra.get("auto_title") is False:
+        await deps.progress("title_generation", "按创作配置跳过自动生成标题")
+        base_title = (ctx.material.get("title") or "未命名文章").strip()
+        angle_name = str(ctx.outputs.get("angle_selection", {}).get("angle") or "")
+        fallback_titles = [
+            {
+                "title": base_title[:60],
+                "type": "tech_value",
+                "formula": "素材原题",
+                "explanation": "已关闭自动生成标题，默认保留素材标题（可随时手动重新生成）",
+                "score": 7.5,
+            }
+        ]
+        if angle_name and angle_name != base_title:
+            fallback_titles.append(
+                {
+                    "title": f"{base_title[:36]}：{angle_name[:24]}",
+                    "type": "experience",
+                    "formula": "角度直述型",
+                    "explanation": "基于当前创作角度生成备选",
+                    "score": 7.2,
+                }
+            )
+        return {"titles": fallback_titles, "skipped": True}
+
     await deps.progress("title_generation", "生成标题候选")
     understanding = ctx.output("understand")
     angle = ctx.output("angle_selection")
@@ -608,6 +632,10 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         await deps.progress("deai", "忠实模式跳过去 AI 味（保持忠实性）")
         assembled = ctx.output("article_assembly")
         return {"content": assembled["content"], "skipped": True}
+    if ctx.extra.get("auto_deai") is False:
+        await deps.progress("deai", "按创作配置跳过自动去 AI 味（可在编辑器手动执行）")
+        assembled = ctx.output("article_assembly")
+        return {"content": assembled["content"], "skipped": True, "reason": "disabled_by_user"}
 
     await deps.progress("deai", "对照清单去 AI 味")
     assembled = ctx.output("article_assembly")

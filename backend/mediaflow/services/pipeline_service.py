@@ -51,6 +51,7 @@ class PipelineService:
         mode: str,
         body_style_context: bool | None = None,
         source_id: str | None = None,
+        source_ids: list[str] | None = None,
         article_id: str | None = None,
         instruction: str = "",
         target_words: int = DEFAULT_TARGET_WORDS,
@@ -60,20 +61,33 @@ class PipelineService:
         budgets: dict | None = None,
         platform: str = "generic",
         article_type: str = "",
+        use_style: bool | None = None,
+        auto_deai: bool = True,
+        auto_title: bool = True,
     ) -> dict:
-        """创建生成运行并入队任务。素材三选一：source_id / article_id / manual_text。
+        """创建生成运行并入队任务。素材支持单/多 source_ids、article_id、manual_text 组合。
 
-        body_style_context=False 显式关闭风格画像注入（试写对照用）。
+        body_style_context=False 或 use_style=False 显式关闭风格画像注入。
         """
         if mode not in MODES:
             raise ValidationError(f"未知生成模式: {mode}（可选 {'/'.join(MODES)}）")
-        if not source_id and not article_id and not (manual_text or "").strip():
-            raise ValidationError("必须提供 source_id、article_id 或手动粘贴素材之一")
+
+        normalized_source_ids: list[str] = []
+        if source_ids:
+            for sid in source_ids:
+                s = str(sid or "").strip()
+                if s and s not in normalized_source_ids:
+                    normalized_source_ids.append(s)
+        if source_id and source_id not in normalized_source_ids:
+            normalized_source_ids.insert(0, source_id)
+
+        if not normalized_source_ids and not article_id and not (manual_text or "").strip():
+            raise ValidationError("必须提供 source_id(s)、article_id 或手动粘贴素材之一")
         if target_words < 300 or target_words > 20000:
             raise ValidationError("目标字数必须在 300-20000 之间")
 
         # 校验素材可用（短事务）
-        source_row_id: str | None = source_id
+        source_row_id: str | None = normalized_source_ids[0] if normalized_source_ids else None
         if article_id:
             from mediaflow.services.article_service import ArticleService
 
@@ -81,26 +95,33 @@ class PipelineService:
             if not (article.content or "").strip():
                 raise ValidationError("关联文章正文为空，不能作为素材")
             source_row_id = None
-        elif source_id:
+        elif normalized_source_ids:
             async with self._factory() as session:
                 from mediaflow.models.source import SOURCE_FETCHED
                 from mediaflow.repositories.sources import SqlAlchemySourceRepository
 
-                source = await SqlAlchemySourceRepository(session).get(source_id)
-                if source is None:
-                    raise NotFoundError(f"来源不存在: {source_id}")
-                if source.fetch_status != SOURCE_FETCHED or not (source.content or "").strip():
-                    raise ValidationError(
-                        "来源素材未抓取成功（先在采集页完成抓取或粘贴正文）"
-                    )
+                repo = SqlAlchemySourceRepository(session)
+                for sid in normalized_source_ids:
+                    source = await repo.get(sid)
+                    if source is None:
+                        raise NotFoundError(f"来源不存在: {sid}")
+                    has_body = bool((source.content or "").strip()) or source.analysis is not None
+                    if source.fetch_status != SOURCE_FETCHED or not has_body:
+                        raise ValidationError(
+                            f"来源素材未抓取成功（{source.title or source.url or sid}），请先完成抓取或粘贴正文"
+                        )
 
-        # 个人风格规则：请求未传时读设置表（第七节：注入个人风格规则）
-        if not style_rules:
+        enable_style = (body_style_context is not False) and (use_style is not False)
+
+        # 个人风格规则：请求未传且启用个人风格时读设置表（第七节：注入个人风格规则）
+        if enable_style and not style_rules:
             style_rules = await self._prompts.style_rules()
+        elif not enable_style:
+            style_rules = ""
 
         # 风格画像（Prompt 04 第九节）：规则 + 相关历史终稿片段，注入 AI Prompt
         style_context = ""
-        if body_style_context is not False:
+        if enable_style:
             try:
                 from mediaflow.style.context_builder import StyleContextBuilder
 
@@ -118,6 +139,12 @@ class PipelineService:
             "mode": mode,
             "instruction": instruction,
             "target_words": target_words,
+            "platform": platform,
+            "article_type": article_type,
+            "use_style": enable_style,
+            "auto_deai": bool(auto_deai),
+            "auto_title": bool(auto_title),
+            "source_ids": normalized_source_ids,
             "style_rules": style_rules,
             "style_context": style_context,
             "budgets": budgets or {},
@@ -125,7 +152,12 @@ class PipelineService:
             "model": ai_settings.get("model", ""),
         }
 
-        extra: dict = {}
+        extra: dict = {
+            "auto_deai": bool(auto_deai),
+            "auto_title": bool(auto_title),
+        }
+        if len(normalized_source_ids) > 0:
+            extra["source_ids"] = normalized_source_ids
         if manual_text:
             extra["manual_text"] = manual_text
             extra["manual_title"] = manual_title
@@ -158,12 +190,49 @@ class PipelineService:
     # ---- 查询 ----
 
     async def get_run(self, run_id: str) -> dict:
+        from mediaflow.models.source import Source
+        from mediaflow.services.source_service import parse_warnings
+
         async with self._factory() as session:
             run = await session.get(GenerationRun, run_id)
             if run is None:
                 raise NotFoundError(f"生成运行不存在: {run_id}")
             item = self._serialize(run)
             item["stage_runs"] = await self._stage_rows(session, run_id)
+
+            extra_sids = list((run.extra or {}).get("source_ids") or [])
+            if run.source_id and run.source_id not in extra_sids:
+                extra_sids.insert(0, run.source_id)
+            sources_info: list[dict] = []
+            for sid in extra_sids:
+                src = await session.get(Source, str(sid))
+                if src is not None:
+                    sources_info.append(
+                        {
+                            "id": src.id,
+                            "url": src.url,
+                            "source_type": src.source_type,
+                            "target_kind": src.target_kind,
+                            "fetch_status": src.fetch_status,
+                            "title": src.title,
+                            "author": src.author,
+                            "description": src.description,
+                            "content": src.content,
+                            "markdown_content": src.markdown_content,
+                            "metadata": src.metadata_json or {},
+                            "warnings": parse_warnings(src.warnings),
+                            "has_analysis": src.analysis is not None,
+                        }
+                    )
+            item["sources"] = sources_info
+            item["manual_source"] = (
+                {
+                    "title": str((run.extra or {}).get("manual_title") or "手动粘贴素材"),
+                    "content": str((run.extra or {}).get("manual_text") or ""),
+                }
+                if (run.extra or {}).get("manual_text")
+                else None
+            )
             return item
 
     async def list_runs(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> dict:
@@ -347,6 +416,89 @@ class PipelineService:
             from mediaflow.services.article_service import ArticleService
 
             await ArticleService(self._factory).update(article_id, title=title)
+        return await self.get_run(run_id)
+
+    async def regenerate_titles(self, run_id: str, *, instruction: str = "") -> dict:
+        """仅重新生成标题候选，不重跑写作/去 AI 味，绝不覆盖用户已编辑的正文。"""
+        from mediaflow.ai.base import GenerateRequest
+        from mediaflow.ai.factory import build_provider
+        from mediaflow.pipeline.validators import load_json_from_llm
+
+        run = await self._load(run_id)
+        if run.status == RUN_RUNNING:
+            raise InvalidStateError("运行正在进行中，请等待当前阶段完成")
+
+        outputs = dict(run.stage_outputs or {})
+        understanding = dict(outputs.get("understand") or {})
+        angle = dict(outputs.get("angle_selection") or {})
+        snap = dict(run.config_snapshot or {})
+        style_rules = str(snap.get("style_rules") or "")
+
+        summary = str(understanding.get("summary") or "")
+        if not summary and run.article_id:
+            from mediaflow.services.article_service import ArticleService
+
+            article = await ArticleService(self._factory).get(run.article_id)
+            summary = (article.content or article.title or "")[:1000]
+
+        user_req = (instruction or run.instruction or "").strip() or "无特殊要求"
+        prompt, version = await self._prompts.render(
+            "titles",
+            {
+                "title_count": 6,
+                "summary": summary or "技术与内容创作",
+                "angle": str(angle.get("angle") or "深度解读"),
+                "key_data": understanding.get("key_data") or [],
+                "user_requirements": user_req,
+            },
+            style_rules=style_rules,
+        )
+
+        # AI 调用期间不持有数据库会话
+        ai_cfg = await SettingsService(self._factory).get(SETTING_AI)
+        provider = build_provider(ai_cfg)
+        result = await provider.generate(
+            GenerateRequest(prompt=prompt, max_tokens=2048, temperature=0.7)
+        )
+        data = load_json_from_llm(result.text)
+        titles = []
+        for item in (data.get("titles") or [])[:8]:
+            if not isinstance(item, dict) or not str(item.get("title") or "").strip():
+                continue
+            titles.append(
+                {
+                    "title": str(item["title"]).strip(),
+                    "type": str(item.get("type") or "tech_value"),
+                    "formula": str(item.get("formula") or ""),
+                    "explanation": str(item.get("explanation") or ""),
+                    "score": float(item.get("score") or 7.0),
+                }
+            )
+        if not titles:
+            raise ValidationError("模型未返回有效标题候选")
+
+        async with self._factory() as session:
+            row = await session.get(GenerationRun, run_id)
+            if row is None:
+                raise NotFoundError(f"生成运行不存在: {run_id}")
+            next_outputs = dict(row.stage_outputs or {})
+            next_outputs["title_generation"] = {"titles": titles, "skipped": False}
+            if "final_validation" in next_outputs and isinstance(
+                next_outputs["final_validation"], dict
+            ):
+                next_outputs["final_validation"] = {
+                    **next_outputs["final_validation"],
+                    "title_candidates": titles,
+                }
+            row.stage_outputs = next_outputs
+            pv = dict(row.prompt_versions or {})
+            pv["title_generation"] = {"template": "titles", "version": version}
+            row.prompt_versions = pv
+            row.total_input_tokens = (row.total_input_tokens or 0) + int(result.input_tokens or 0)
+            row.total_output_tokens = (row.total_output_tokens or 0) + int(result.output_tokens or 0)
+            row.updated_at = utcnow()
+            await session.commit()
+
         return await self.get_run(run_id)
 
     # ---- 内部 ----

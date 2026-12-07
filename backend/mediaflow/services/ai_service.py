@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.ai.base import AIProvider, GenerateRequest
 from mediaflow.ai.factory import build_provider
-from mediaflow.core.errors import ExternalServiceError
+from mediaflow.core.errors import ExternalServiceError, ValidationError
 from mediaflow.models.article import VERSION_SOURCE_AI
 from mediaflow.models.task import TaskRecord
 from mediaflow.services.article_service import ArticleService
@@ -17,6 +17,17 @@ from mediaflow.tasks.registry import task_handler
 from mediaflow.tasks.service import TaskService
 
 TASK_TYPE_AI_GENERATE = "ai_generate"
+
+PARAGRAPH_ACTIONS: dict[str, str] = {
+    "polish": "润色",
+    "deai": "去 AI 味",
+    "expand": "扩写",
+    "condense": "精简",
+    "rewrite": "改写",
+    "explain": "技术解释",
+    "add_case": "补充案例",
+    "tone": "调整语气",
+}
 
 # 生成模式
 AI_MODE_CREATE = "create"    # 按指令从头创作，替换正文
@@ -90,6 +101,214 @@ class AIService:
         config = ai_config if ai_config is not None else await self._settings.get(SETTING_AI)
         provider = self.build_provider(config)
         return await provider.health_check()
+
+    async def assist_paragraph(
+        self,
+        *,
+        selection: str,
+        action: str,
+        article_id: str | None = None,
+        source_id: str | None = None,
+        context_before: str = "",
+        context_after: str = "",
+        tone: str = "",
+        instruction: str = "",
+    ) -> dict:
+        """段落级 AI 辅助：保留原文不直接落库，返回 {original, revised, explanation, ...}。
+
+        严格遵守：AI Provider 调用期间不持有任何数据库会话/事务。
+        """
+        from sqlalchemy import select
+
+        from mediaflow.models.pipeline import GenerationRun
+        from mediaflow.models.source import SOURCE_FETCHED, Source
+        from mediaflow.pipeline.prompts import PromptManager
+        from mediaflow.pipeline.validators import load_json_from_llm
+        from mediaflow.style.context_builder import StyleContextBuilder
+
+        cleaned_sel = (selection or "").strip()
+        if not cleaned_sel:
+            raise ValidationError("请先选中需要处理的段落文本")
+        if action not in PARAGRAPH_ACTIONS:
+            raise ValidationError(
+                f"不支持的段落操作: {action}（可选 {'/'.join(PARAGRAPH_ACTIONS)}）"
+            )
+
+        # 短事务读取可靠素材、关联运行、AI 配置（读完立即关闭会话）
+        source_refs: list[str] = []
+        material_chunks: list[str] = []
+        platform = "generic"
+
+        async with self._factory() as session:
+            resolved_source_ids: list[str] = []
+            if source_id:
+                resolved_source_ids.append(source_id)
+
+            if article_id:
+                run_row = (
+                    await session.execute(
+                        select(GenerationRun)
+                        .where(GenerationRun.article_id == article_id)
+                        .order_by(GenerationRun.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if run_row is not None:
+                    snap = dict(run_row.config_snapshot or {})
+                    platform = str(snap.get("platform") or "generic")
+                    extra_ids = (run_row.extra or {}).get("source_ids") or []
+                    for sid in extra_ids:
+                        if sid and sid not in resolved_source_ids:
+                            resolved_source_ids.append(str(sid))
+                    if run_row.source_id and run_row.source_id not in resolved_source_ids:
+                        resolved_source_ids.append(run_row.source_id)
+                    facts_out = (run_row.stage_outputs or {}).get("fact_extraction") or {}
+                    fact_items = facts_out.get("facts") or []
+                    if fact_items:
+                        lines = [
+                            f"- {f.get('fact', '')}（来源：{f.get('source_ref', '素材')}）"
+                            for f in fact_items[:15]
+                            if isinstance(f, dict) and f.get("fact")
+                        ]
+                        if lines:
+                            material_chunks.append("提取事实清单：\n" + "\n".join(lines))
+                            source_refs.append(f"运行事实清单 ({len(lines)} 条)")
+                    manual_txt = str((run_row.extra or {}).get("manual_text") or "").strip()
+                    if manual_txt:
+                        material_chunks.append("手动素材摘录：\n" + manual_txt[:3000])
+                        source_refs.append(
+                            str((run_row.extra or {}).get("manual_title") or "手动粘贴素材")
+                        )
+
+            for sid in resolved_source_ids[:4]:
+                src = await session.get(Source, sid)
+                if src is not None and src.fetch_status == SOURCE_FETCHED and (src.content or "").strip():
+                    label = src.title or src.url or sid[:8]
+                    source_refs.append(label)
+                    material_chunks.append(f"来源《{label}》摘录：\n{(src.content or '')[:3000]}")
+
+        reliable_material = "\n\n".join(material_chunks).strip()
+        has_reliable_source = bool(reliable_material)
+
+        if action == "add_case" and not has_reliable_source:
+            raise ValidationError(
+                "补充案例必须基于可靠素材：当前文章尚未关联已抓取的素材来源或事实清单，请先关联素材来源后再试"
+            )
+
+        ai_config = await self._settings.get(SETTING_AI)
+        provider = self.build_provider(ai_config)
+        prompts = PromptManager(self._factory)
+        style_ctx = ""
+        try:
+            built = await StyleContextBuilder(self._factory).build(
+                platform=platform, keywords=cleaned_sel[:120]
+            )
+            style_ctx = built.render()
+        except Exception:  # noqa: BLE001
+            style_ctx = ""
+
+        rendered_prompt, template_version = await prompts.render(
+            "paragraph_assist",
+            {
+                "action": action,
+                "action_label": PARAGRAPH_ACTIONS[action],
+                "selection": cleaned_sel,
+                "context_before": (context_before or "")[-600:],
+                "context_after": (context_after or "")[:600],
+                "tone": (tone or "").strip(),
+                "user_instruction": (instruction or "").strip(),
+                "reliable_material": reliable_material[:6000],
+                "style_context": style_ctx or None,
+            },
+        )
+
+        # AI 长请求期间零数据库会话
+        gen_result = await provider.generate(
+            GenerateRequest(prompt=rendered_prompt, max_tokens=2048, temperature=0.5)
+        )
+        raw_text = (gen_result.text or "").strip()
+        revised = raw_text
+        explanation = f"已完成{PARAGRAPH_ACTIONS[action]}"
+        try:
+            parsed = load_json_from_llm(raw_text)
+            if isinstance(parsed, dict) and str(parsed.get("revised") or "").strip():
+                revised = str(parsed["revised"]).strip()
+                explanation = str(parsed.get("explanation") or explanation).strip()
+        except Exception:  # noqa: BLE001 模型直出纯文本时优雅兜底
+            revised = raw_text
+
+        return {
+            "action": action,
+            "action_label": PARAGRAPH_ACTIONS[action],
+            "original": selection,
+            "revised": revised,
+            "explanation": explanation,
+            "has_reliable_source": has_reliable_source,
+            "source_refs": source_refs,
+            "template_version": template_version,
+            "model": gen_result.model,
+            "provider": gen_result.provider,
+        }
+
+    async def generate_titles_for_article(
+        self, article_id: str, *, instruction: str = ""
+    ) -> dict:
+        """为文章独立生成 5-8 个标题候选（不改写文章标题/正文，AI 期间零事务）。"""
+        import re as _re
+
+        from mediaflow.pipeline.prompts import PromptManager
+        from mediaflow.pipeline.validators import load_json_from_llm
+
+        article = await ArticleService(self._factory).get(article_id)
+        body_text = (article.content or "").strip()
+        if not body_text and not (article.title or "").strip():
+            raise ValidationError("文章标题与正文均为空，无法生成标题候选")
+
+        summary_seed = (body_text[:1200] or article.title).strip()
+        nums = list(dict.fromkeys(_re.findall(r"\d+(?:\.\d+)?(?:%|万|亿|GB|MB|ms|k|x)?", body_text)))[:6]
+        key_data = [{"value": n, "context": "文章正文提及"} for n in nums]
+
+        prompts = PromptManager(self._factory)
+        style_rules = await prompts.style_rules()
+        prompt, version = await prompts.render(
+            "titles",
+            {
+                "title_count": 6,
+                "summary": summary_seed,
+                "angle": article.title or "技术与内容深度解读",
+                "key_data": key_data,
+                "user_requirements": instruction.strip() or "无特殊要求",
+            },
+            style_rules=style_rules,
+        )
+
+        ai_config = await self._settings.get(SETTING_AI)
+        provider = self.build_provider(ai_config)
+        result = await provider.generate(
+            GenerateRequest(prompt=prompt, max_tokens=2048, temperature=0.65)
+        )
+        data = load_json_from_llm(result.text)
+        titles = []
+        for item in (data.get("titles") or [])[:8]:
+            if not isinstance(item, dict) or not str(item.get("title") or "").strip():
+                continue
+            titles.append(
+                {
+                    "title": str(item["title"]).strip(),
+                    "type": str(item.get("type") or "tech_value"),
+                    "formula": str(item.get("formula") or ""),
+                    "explanation": str(item.get("explanation") or ""),
+                    "score": float(item.get("score") or 7.0),
+                }
+            )
+        if not titles:
+            raise ExternalServiceError("模型未返回有效标题候选")
+        return {
+            "titles": titles,
+            "template_version": version,
+            "model": result.model,
+            "provider": result.provider,
+        }
 
 
 # ---- handler：AI 生成任务 ----

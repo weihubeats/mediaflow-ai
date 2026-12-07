@@ -11,7 +11,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
 import {
@@ -403,9 +403,22 @@ function SourceDetail({ sourceId }: { sourceId: string }) {
                 </Button>
               )}
               {data.fetch_status === "FETCHED" && (
-                <Button size="sm" onClick={() => createArticle.mutate()} disabled={createArticle.isPending}>
-                  <Sparkles size={12} /> 一键进入 AI 创作
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    onClick={() => navigate(`/studio?source_id=${data.id}`)}
+                  >
+                    <Sparkles size={12} /> 送入创作中心生成
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => createArticle.mutate()}
+                    disabled={createArticle.isPending}
+                  >
+                    转为草稿文章
+                  </Button>
+                </>
               )}
             </div>
           </div>
@@ -533,10 +546,18 @@ function SourceList({ onSelect, selectedId }: { onSelect: (id: string) => void; 
 }
 
 export function SourcesPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [url, setUrl] = useState("");
   const [inspect, setInspect] = useState<SourceInspectResult | null>(null);
   const [taskId, setTaskId] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedIdState] = useState<string | null>(
+    searchParams.get("source_id"),
+  );
+  const setSelectedId = (id: string | null) => {
+    setSelectedIdState(id);
+    if (id) setSearchParams({ source_id: id }, { replace: true });
+    else setSearchParams({}, { replace: true });
+  };
   const queryClient = useQueryClient();
 
   const inspectMutation = useMutation({
@@ -562,9 +583,9 @@ export function SourcesPage() {
   return (
     <div className="mx-auto max-w-5xl p-6">
       <div className="mb-4">
-        <h1 className="text-lg font-bold">素材采集</h1>
+        <h1 className="text-xl font-bold">素材中心</h1>
         <p className="mt-0.5 text-xs text-muted">
-          粘贴 GitHub 仓库 / 博客 / X 链接，自动识别来源并抓取；GitHub 支持仓库分析、源码采样与图片提取
+          粘贴 GitHub 仓库 / 博客 / X 链接，自动识别来源并抓取；支持仓库分析、源码采样与图片提取，一键送入创作中心
         </p>
       </div>
 

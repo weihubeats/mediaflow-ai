@@ -44,10 +44,12 @@ export function AssetsPage() {
   return (
     <div className="mx-auto max-w-5xl p-6">
       <div className="mb-4 flex items-center justify-between">
-        <h1 className="text-lg font-bold">素材库</h1>
-        <span className="text-xs text-muted">
-          {assets.data?.total ?? 0} 张 · 存储相对路径，不含机器绝对路径
-        </span>
+        <div>
+          <h1 className="text-xl font-bold">图片资产</h1>
+          <p className="mt-0.5 text-xs text-muted">
+            {assets.data?.total ?? 0} 张 · 本地存储相对路径，不含机器绝对路径，编辑器可随时插入
+          </p>
+        </div>
       </div>
 
       <div className="mb-4 flex gap-1.5">

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Ban, RotateCcw } from "lucide-react";
+import { Ban, ExternalLink, RotateCcw } from "lucide-react";
 import { useState } from "react";
+import { Link } from "react-router-dom";
 
 import { Badge, Card, CardContent, EmptyState, ProgressBar, Spinner } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
@@ -62,6 +63,13 @@ function TaskRow({ task }: { task: TaskItem }) {
           )}
         </div>
         <div className="flex shrink-0 gap-1.5">
+          {task.type === "pipeline_generate" && Boolean(task.payload?.run_id) && (
+            <Link to={`/studio/runs/${String(task.payload.run_id)}`}>
+              <Button variant="outline" size="sm">
+                <ExternalLink size={12} /> 任务详情页
+              </Button>
+            </Link>
+          )}
           {active && (
             <Button variant="outline" size="sm" onClick={() => cancelMutation.mutate()}>
               <Ban size={12} /> 取消

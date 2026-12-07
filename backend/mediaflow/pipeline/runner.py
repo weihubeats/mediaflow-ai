@@ -191,10 +191,37 @@ class PipelineRunner:
 
     async def _build_context(self, run: GenerationRun) -> GenerationContext:
         config = dict(run.config_snapshot or {})
-        # 短事务 1b：装载素材（不重新抓取——第八节要求）
+        extra_dict = dict(run.extra or {})
+        # 短事务 1b：装载素材（不重新抓取——第八节要求；支持多来源合并）
         source_data: dict = {}
-        if run.source_id:
-            source_data = await self._load_source(run.source_id) or {}
+        extra_sids = list(extra_dict.get("source_ids") or [])
+        if run.source_id and run.source_id not in extra_sids:
+            extra_sids.insert(0, run.source_id)
+
+        if extra_sids:
+            loaded_sources = []
+            for sid in extra_sids:
+                s = await self._load_source(str(sid))
+                if s:
+                    loaded_sources.append(s)
+            if len(loaded_sources) == 1 and not extra_dict.get("manual_text"):
+                source_data = loaded_sources[0]
+            elif loaded_sources:
+                primary = loaded_sources[0]
+                parts: list[str] = []
+                for idx, s in enumerate(loaded_sources, start=1):
+                    hdr = f"## 素材来源 {idx}：{s.get('title') or '未命名来源'}"
+                    body = str(s.get("content") or s.get("markdown_content") or "").strip()
+                    parts.append(f"{hdr}\n\n{body}")
+                if extra_dict.get("manual_text"):
+                    m_title = str(extra_dict.get("manual_title") or "补充手动素材")
+                    parts.append(f"## 补充手动素材：{m_title}\n\n{extra_dict['manual_text']}")
+                merged_content = "\n\n---\n\n".join(parts)
+                source_data = {
+                    **primary,
+                    "content": merged_content,
+                    "markdown_content": merged_content,
+                }
         elif run.article_id:
             article_data = await self._load_article(run.article_id)
             if article_data:
@@ -216,16 +243,16 @@ class PipelineRunner:
             style_context=str(config.get("style_context") or ""),
             provider_name=str(config.get("provider_name") or ""),
             model=str(config.get("model") or ""),
-            extra=dict(run.extra or {}),
+            extra=extra_dict,
         )
         budgets = config.get("budgets")
         if isinstance(budgets, dict):
             ctx.budgets.update(budgets)
         ctx.material["source_row"] = source_data
         # 手动粘贴素材：source_analysis 阶段直接从 material 读取
-        if run.extra.get("manual_text"):
-            ctx.material["manual_text"] = run.extra["manual_text"]
-            ctx.material["title"] = run.extra.get("manual_title") or ""
+        if extra_dict.get("manual_text") and not extra_sids:
+            ctx.material["manual_text"] = extra_dict["manual_text"]
+            ctx.material["title"] = extra_dict.get("manual_title") or ""
         outputs = dict(run.stage_outputs or {})
         ctx.warnings = [str(w) for w in outputs.pop(WARNINGS_KEY, [])]
         ctx.outputs = outputs
@@ -276,10 +303,28 @@ class PipelineRunner:
         return provider
 
     async def _persist_article(self, ctx: GenerationContext) -> str:
-        """生成完成：创建或更新关联文章并存版本（短事务 3）。"""
+        """生成完成：创建或更新关联文章并存版本（短事务 3）。
+
+        若关联文章在管线运行期间被人工修改过（与最新快照不一致），先自动存为 manual 备份版本，
+        确保人工修改历史绝不丢失。
+        """
+        from mediaflow.models.article import VERSION_SOURCE_MANUAL
+
         final = ctx.output("final_validation")
         service = ArticleService(self._factory)
         if ctx.article_id:
+            current = await service.get(ctx.article_id)
+            versions = await service.list_versions(ctx.article_id)
+            latest_ver_content = None
+            if versions:
+                latest_detail = await service.get_version(ctx.article_id, versions[0].version_no)
+                latest_ver_content = latest_detail.content
+            if (current.content or "").strip() and latest_ver_content != current.content:
+                await service.save_version(
+                    ctx.article_id,
+                    note="AI 更新前自动备份编辑内容",
+                    source=VERSION_SOURCE_MANUAL,
+                )
             article = await service.update(
                 ctx.article_id,
                 title=final.get("title") or None,

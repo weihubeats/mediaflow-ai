@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Search, Trash2 } from "lucide-react";
+import { Plus, Search, Send, Trash2, WandSparkles } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -49,10 +49,22 @@ export function ArticlesPage() {
   return (
     <div className="mx-auto max-w-5xl p-6">
       <div className="mb-4 flex items-center justify-between">
-        <h1 className="text-lg font-bold">文章</h1>
-        <Button disabled={creating} onClick={() => { setCreating(true); createMutation.mutate(); }}>
-          <Plus size={14} /> 新建文章
-        </Button>
+        <div>
+          <h1 className="text-xl font-bold">文章管理</h1>
+          <p className="mt-0.5 text-xs text-muted">
+            管理本地全量文章草稿、已发布内容与版本记录，支持 FTS5 中文全文检索
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Link to="/studio">
+            <Button variant="outline">
+              <WandSparkles size={14} /> AI 创作中心
+            </Button>
+          </Link>
+          <Button disabled={creating} onClick={() => { setCreating(true); createMutation.mutate(); }}>
+            <Plus size={14} /> 新建空白文章
+          </Button>
+        </div>
       </div>
 
       <div className="mb-4 flex gap-2">
@@ -116,14 +128,21 @@ export function ArticlesPage() {
                     <td className="px-4 py-2.5 text-muted">v{article.current_version_no}</td>
                     <td className="px-4 py-2.5 text-muted">{formatTime(article.updated_at)}</td>
                     <td className="px-4 py-2.5">
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        aria-label="删除文章"
-                        onClick={() => setDeleteId(article.id)}
-                      >
-                        <Trash2 size={14} className="text-danger" />
-                      </Button>
+                      <div className="flex items-center justify-end gap-1">
+                        <Link to={`/publish?article_id=${article.id}`}>
+                          <Button variant="ghost" size="icon" aria-label="前往发布中心" title="前往发布中心">
+                            <Send size={13} className="text-muted" />
+                          </Button>
+                        </Link>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label="删除文章"
+                          onClick={() => setDeleteId(article.id)}
+                        >
+                          <Trash2 size={14} className="text-danger" />
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}

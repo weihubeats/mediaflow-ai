@@ -100,6 +100,7 @@ class MockProvider(AIProvider):
             "style_extract": self._style_extract,
             "style_import": self._style_import,
             "style_test": self._style_test,
+            "paragraph_assist": self._paragraph_assist,
         }.get(stage)
         if handler is None:
             return "OK"
@@ -349,3 +350,69 @@ class MockProvider(AIProvider):
             "structure": 7.8, "style_match": 7.0,
             "comment": "Mock 评分：结构与信息密度中等，可配置真实模型获得有意义的评估",
         }, ensure_ascii=False)
+
+    def _paragraph_assist(self, prompt: str) -> str:
+        action_match = re.search(r"action=(\w+)", prompt)
+        action = action_match.group(1) if action_match else "polish"
+        sel_match = re.search(
+            r"【选中段落（待处理原文）】\n([\s\S]*?)(?:\n\n【后文语境|\n\n【可靠素材|\n\n请输出|$)",
+            prompt,
+        )
+        selection = (sel_match.group(1).strip() if sel_match else prompt[:200]).strip()
+        mat_match = re.search(
+            r"【可靠素材与事实依据[^\n]*】\n([\s\S]*?)(?:\n\n请输出|$)",
+            prompt,
+        )
+        material = mat_match.group(1).strip() if mat_match else ""
+        cleaned = selection
+        for w, repl in (
+            ("首先，", ""),
+            ("其次，", ""),
+            ("值得注意的是，", ""),
+            ("综上所述，", "归根结底，"),
+            ("在当今快速发展的时代，", ""),
+        ):
+            cleaned = cleaned.replace(w, repl)
+
+        if action == "polish":
+            revised = f"{cleaned.rstrip('。')}，表达更紧凑清晰。"
+            explanation = "理顺句式衔接并去除冗余修饰，保留全部事实与数值"
+        elif action == "deai":
+            revised = cleaned if cleaned != selection else f"直接看结论：{selection.lstrip()}"
+            explanation = "清理机械过渡词与套话表达，改为平实自然口吻"
+        elif action == "expand":
+            nums = _extract_numbers(material or selection, limit=2)
+            revised = (
+                f"{selection}\n\n进一步拆解其背后的机制：结合上下文中的关键指标（如 {nums[0]}），"
+                "这种设计在实际工程落地时能够显著降低维护负担。"
+            )
+            explanation = "围绕原段核心论点补充推理链条与落地语境"
+        elif action == "condense":
+            first_part = re.split(r"[。；\n]", cleaned)[0].strip()
+            revised = f"{first_part}。" if first_part else cleaned[: max(20, len(cleaned) // 2)]
+            explanation = "提炼核心结论，删减次要铺垫与重复表述"
+        elif action == "rewrite":
+            revised = f"换个角度来看：{cleaned}"
+            explanation = "重组段落切入角度，保持原有技术事实完全一致"
+        elif action == "explain":
+            revised = f"{selection}\n\n> 技术拆解：通俗来说，该机制通过职责隔离减少阻塞开销，从而稳定吞吐表现。"
+            explanation = "补充面向读者的通俗工程原理说明"
+        elif action == "add_case":
+            fact_line = ""
+            for line in material.splitlines():
+                s = line.strip(" -•\t")
+                if len(s) >= 6:
+                    fact_line = s[:80]
+                    break
+            revised = f"{selection}\n\n以可靠素材中的实证为例：{fact_line or cleaned[:60]}。"
+            explanation = "严格引用已采集素材与提取事实补充例证，未编造外部案例"
+        elif action == "tone":
+            tone_match = re.search(r"调整为「([^」]+)」", prompt)
+            tone_label = tone_match.group(1) if tone_match else "务实克制"
+            revised = f"（{tone_label}）{cleaned}"
+            explanation = f"已按「{tone_label}」语气调整行文节奏"
+        else:
+            revised = cleaned
+            explanation = "已完成段落优化"
+
+        return json.dumps({"revised": revised, "explanation": explanation}, ensure_ascii=False)

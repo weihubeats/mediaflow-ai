@@ -38,6 +38,8 @@ class ArticleUpdate(BaseModel):
     content: str | None = None
     tags: list[str] | None = None
     status: str | None = None
+    expected_updated_at: str | None = None
+    expected_version_no: int | None = None
 
 
 class VersionItem(BaseModel):
@@ -106,6 +108,7 @@ class TopicItem(BaseModel):
     url: str
     metric: int | None
     summary: str | None
+    bookmarked: bool = False
     collected_at: str | None
 
 
@@ -116,12 +119,25 @@ class AIGenerateRequest(BaseModel):
     timeout_seconds: int = 300
 
 
+class AIParagraphRequest(BaseModel):
+    selection: str = Field(min_length=1, max_length=12000)
+    action: str = "polish"
+    article_id: str | None = None
+    source_id: str | None = None
+    context_before: str = ""
+    context_after: str = ""
+    tone: str = ""
+    instruction: str = ""
+
+
 class TrendingCollectRequest(BaseModel):
     source: str | None = None
 
 
 class PublishRequest(BaseModel):
     article_id: str
+    platform: str = "markdown"
+    mark_published: bool = False
 
 
 class ErrorResponse(BaseModel):

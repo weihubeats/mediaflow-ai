@@ -15,6 +15,15 @@ export interface ArticleDetail extends ArticleListItem {
   content: string;
 }
 
+export interface ArticleUpdatePayload {
+  title?: string;
+  content?: string;
+  status?: string;
+  tags?: string[];
+  expected_updated_at?: string;
+  expected_version_no?: number;
+}
+
 export interface VersionItem {
   version_no: number;
   title: string;
@@ -78,6 +87,7 @@ export interface TopicItem {
   url: string;
   metric: number | null;
   summary: string | null;
+  bookmarked: boolean;
   collected_at: string | null;
 }
 
@@ -138,6 +148,20 @@ export interface BackupInfo {
   filename: string;
   size_bytes: number;
   created_at: string;
+}
+
+export interface ExportRecordItem {
+  id: string;
+  article_id: string | null;
+  version_no: number;
+  title: string;
+  provider: string;
+  platform: string;
+  location: string;
+  url: string;
+  images_copied: number;
+  word_count: number;
+  created_at: string | null;
 }
 
 export interface PagedResponse<T> {
@@ -240,11 +264,19 @@ export interface SourceInspectResult {
   capabilities?: Record<string, boolean>;
 }
 
-
 // ---- 多阶段生成管线 ----
 
 export type GenerationMode = "creative" | "faithful" | "technical" | "summary";
 export type RunStatus = "PENDING" | "RUNNING" | "SUCCESS" | "FAILED" | "CANCELLED";
+
+export type PlatformKey = "wechat" | "blog" | "zhihu" | "juejin" | "x" | "generic";
+export type ArticleTypeKey =
+  | "tech_analysis"
+  | "tutorial"
+  | "deep_review"
+  | "news_brief"
+  | "opinion"
+  | "";
 
 export interface StageRunInfo {
   stage_key: string;
@@ -279,6 +311,31 @@ export interface OutlineSection {
   estimated_length: number;
 }
 
+export interface WrittenSection {
+  section_id: string;
+  title: string;
+  content: string;
+  template_version?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+}
+
+export interface RunSourceSummary {
+  id: string;
+  url: string;
+  source_type: SourceType;
+  target_kind: string;
+  fetch_status: SourceStatus;
+  title: string;
+  author: string;
+  description: string;
+  content: string;
+  markdown_content: string;
+  metadata: Record<string, unknown>;
+  warnings: string[];
+  has_analysis: boolean;
+}
+
 export interface GenerationRunItem {
   id: string;
   article_id: string | null;
@@ -303,6 +360,25 @@ export interface GenerationRunItem {
   created_at: string | null;
   updated_at: string | null;
   stage_runs?: StageRunInfo[];
+  sources?: RunSourceSummary[];
+  manual_source?: { title: string; content: string } | null;
+}
+
+export interface CreateRunRequest {
+  mode: string;
+  source_id?: string;
+  source_ids?: string[];
+  article_id?: string;
+  instruction?: string;
+  target_words?: number;
+  manual_text?: string;
+  manual_title?: string;
+  style_rules?: string;
+  platform?: string;
+  article_type?: string;
+  use_style?: boolean;
+  auto_deai?: boolean;
+  auto_title?: boolean;
 }
 
 export interface PipelineStage {
@@ -319,6 +395,30 @@ export interface PromptTemplateInfo {
   file_chars: number;
 }
 
+// ---- 段落级 AI 辅助 ----
+
+export type ParagraphAction =
+  | "polish"
+  | "deai"
+  | "expand"
+  | "condense"
+  | "rewrite"
+  | "explain"
+  | "add_case"
+  | "tone";
+
+export interface ParagraphAssistResult {
+  action: ParagraphAction;
+  action_label: string;
+  original: string;
+  revised: string;
+  explanation: string;
+  has_reliable_source: boolean;
+  source_refs: string[];
+  template_version: string;
+  model: string;
+  provider: string;
+}
 
 // ---- 去 AI 味引擎 ----
 
@@ -393,8 +493,7 @@ export interface DeAIRuleInfo {
   enabled: boolean;
 }
 
-
-// ---- 风格系统 ----
+// ---- 风格系统与终稿确认 ----
 
 export type StyleCategory =
   | "LANGUAGE"
@@ -451,6 +550,32 @@ export interface FinalDraftItem {
   similarity_ratio: number | null;
   content_preview: string;
   confirmed_at: string | null;
+}
+
+export interface FinalDraftPreview {
+  article_id: string;
+  title: string;
+  status: string;
+  current_version_no: number;
+  word_count: number;
+  content: string;
+  ai_draft_version_no: number | null;
+  ai_draft_title: string;
+  ai_draft_content: string;
+  deai_applied: boolean;
+  deai_version_no: number | null;
+  latest_deai_status: string | null;
+  title_selected: boolean;
+  selected_title: string | null;
+  run_id: string | null;
+  platform: string;
+  article_type: string;
+  diff_stats: Record<string, number>;
+  similarity_ratio: number | null;
+  chapter_reorg: boolean;
+  diff_segments: DiffSegment[];
+  already_confirmed: boolean;
+  last_confirmed_at: string | null;
 }
 
 export interface EvolutionItem {

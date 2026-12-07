@@ -8,6 +8,7 @@ from mediaflow.models.article import (
     VERSION_SOURCE_RESTORE,
     Article,
     ArticleVersion,
+    ExportRecord,
 )
 from mediaflow.models.asset import Asset
 from mediaflow.models.setting import Setting
@@ -47,6 +48,7 @@ __all__ = [
     "VERSION_SOURCE_RESTORE",
     "Article",
     "ArticleVersion",
+    "ExportRecord",
     "Asset",
     "Setting",
     "SOURCE_BLOG",

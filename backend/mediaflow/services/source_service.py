@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -186,8 +187,8 @@ class SourceService:
                     await session.commit()
                     return existing
             source = Source(
-                url=url or f"manual://{title[:40]}",
-                url_hash=url_hash(url) if url else f"manual-{document.fetched_at}",
+                url=url or f"manual://{title[:40] or 'untitled'}",
+                url_hash=url_hash(url) if url else f"manual-{uuid4().hex}",
                 source_type=source_type if url else SOURCE_MANUAL,
                 target_kind=str((document.metadata or {}).get("target_kind", "manual_text")),
                 fetch_status=SOURCE_FETCHED,

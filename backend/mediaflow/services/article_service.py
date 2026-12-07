@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from mediaflow.core.errors import NotFoundError, ValidationError
+from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
 from mediaflow.db.base import utcnow
 from mediaflow.db.fts import remove_article_fts, sync_article_fts
 from mediaflow.models.article import (
@@ -25,6 +26,14 @@ from mediaflow.repositories.articles import (
 )
 
 MAX_TITLE_LEN = 255
+
+
+def _monotonic_now(prev: datetime | None) -> datetime:
+    """保证文章 updated_at 在秒级 ISO 乐观锁比较下单调递增（防同秒并发覆盖）。"""
+    now = utcnow()
+    if prev is not None and now.replace(microsecond=0) <= prev.replace(microsecond=0):
+        return prev.replace(microsecond=0) + timedelta(seconds=1)
+    return now
 
 
 def parse_tags(tags: str | list[str] | None) -> list[str]:
@@ -141,12 +150,26 @@ class ArticleService:
         content: str | None = None,
         tags: list[str] | None = None,
         status: str | None = None,
+        expected_updated_at: str | None = None,
+        expected_version_no: int | None = None,
     ) -> Article:
         async with self._factory() as session:
             repo, _ = self._repos(session)
             article = await repo.get(article_id)
             if article is None:
                 raise NotFoundError(f"文章不存在: {article_id}")
+            if expected_updated_at is not None and article.updated_at is not None:
+                current_iso = article.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if current_iso != expected_updated_at:
+                    raise InvalidStateError(
+                        "文章已被外部任务或其他窗口更新，请先处理并发冲突后再保存",
+                        code="conflict",
+                    )
+            if expected_version_no is not None and article.current_version_no != expected_version_no:
+                raise InvalidStateError(
+                    f"文章版本号已变更（服务端 v{article.current_version_no} != 预期 v{expected_version_no}），请先同步最新内容",
+                    code="conflict",
+                )
             if title is not None:
                 title = title.strip()
                 if not title:
@@ -158,7 +181,7 @@ class ArticleService:
                 article.tags = dump_tags(parse_tags(tags))
             if status is not None:
                 article.status = status
-            article.updated_at = utcnow()
+            article.updated_at = _monotonic_now(article.updated_at)
             await self._sync_fts(session, article)
             await session.commit()
             return article
@@ -193,9 +216,10 @@ class ArticleService:
                 note=(note or None),
             )
             await version_repo.add(version)
+            next_ts = _monotonic_now(article.updated_at)
             article.current_version_no = version.version_no
-            article.last_version_at = utcnow()
-            article.updated_at = utcnow()
+            article.last_version_at = next_ts
+            article.updated_at = next_ts
             await session.commit()
             return version
 

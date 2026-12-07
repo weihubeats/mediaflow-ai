@@ -106,6 +106,13 @@ async def list_final_drafts(request: Request, limit: int = Query(default=50, ge=
     return await container.feedback_service.list_final_drafts(limit=limit)
 
 
+@router.get("/final-drafts/preview/{article_id}")
+async def preview_final_draft(article_id: str, request: Request) -> dict:
+    """终稿确认前检查单预览（AI 初稿 vs 当前修改 Diff、去 AI 味状态、标题选择状态）。"""
+    container = get_container(request)
+    return await container.feedback_service.preview_final_draft(article_id)
+
+
 @router.get("/final-drafts/{draft_id}")
 async def get_final_draft(draft_id: str, request: Request) -> dict:
     container = get_container(request)

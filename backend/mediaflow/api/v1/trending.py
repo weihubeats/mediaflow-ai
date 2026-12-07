@@ -11,34 +11,47 @@ from mediaflow.api.v1.tasks import task_to_item
 router = APIRouter(prefix="/trending", tags=["trending"])
 
 
+def _topic_to_item(t) -> TopicItem:  # noqa: ANN001
+    return TopicItem(
+        id=t.id,
+        source=t.source,
+        title=t.title,
+        url=t.url,
+        metric=t.metric,
+        summary=t.summary,
+        bookmarked=bool(getattr(t, "bookmarked", False)),
+        collected_at=iso_z(t.collected_at),
+    )
+
+
 @router.get("")
 async def list_topics(
     request: Request,
     source: str | None = Query(default=None),
+    bookmarked: bool | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
     container = get_container(request)
     items, total = await container.trending_service.list_topics(
-        source=source, limit=limit, offset=offset
+        source=source, bookmarked=bookmarked, limit=limit, offset=offset
     )
     return {
-        "items": [
-            TopicItem(
-                id=t.id,
-                source=t.source,
-                title=t.title,
-                url=t.url,
-                metric=t.metric,
-                summary=t.summary,
-                collected_at=iso_z(t.collected_at),
-            )
-            for t in items
-        ],
+        "items": [_topic_to_item(t) for t in items],
         "total": total,
         "limit": limit,
         "offset": offset,
     }
+
+
+@router.patch("/{topic_id}/bookmark")
+async def toggle_bookmark(topic_id: str, request: Request, body: dict | None = None) -> TopicItem:
+    container = get_container(request)
+    desired = (body or {}).get("bookmarked") if isinstance(body, dict) else None
+    if desired is not None:
+        desired = bool(desired)
+    topic = await container.trending_service.set_bookmark(topic_id, bookmarked=desired)
+    return _topic_to_item(topic)
 
 
 @router.get("/sources")

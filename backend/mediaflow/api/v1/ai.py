@@ -6,9 +6,9 @@ from fastapi import APIRouter, Request
 
 from mediaflow.ai.factory import provider_registry_info
 from mediaflow.api.deps import get_container
-from mediaflow.api.schemas import AIGenerateRequest, TaskItem
+from mediaflow.api.schemas import AIGenerateRequest, AIParagraphRequest, TaskItem
 from mediaflow.api.v1.tasks import task_to_item
-from mediaflow.services.ai_service import AI_MODES
+from mediaflow.services.ai_service import AI_MODES, PARAGRAPH_ACTIONS
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
@@ -26,12 +26,31 @@ async def generate(body: AIGenerateRequest, request: Request) -> TaskItem:
     return task_to_item(task)
 
 
+@router.post("/paragraph")
+async def assist_paragraph(body: AIParagraphRequest, request: Request) -> dict:
+    """段落级 AI 辅助（润色/去 AI 味/扩写/精简/改写/技术解释/补充案例/调整语气）。"""
+    container = get_container(request)
+    return await container.ai_service.assist_paragraph(
+        selection=body.selection,
+        action=body.action,
+        article_id=body.article_id,
+        source_id=body.source_id,
+        context_before=body.context_before,
+        context_after=body.context_after,
+        tone=body.tone,
+        instruction=body.instruction,
+    )
+
+
 @router.get("/providers")
 async def providers() -> dict:
     """可用 Provider 目录与生成模式。"""
     return {
         "providers": provider_registry_info(),
         "modes": list(AI_MODES),
+        "paragraph_actions": [
+            {"key": k, "label": v} for k, v in PARAGRAPH_ACTIONS.items()
+        ],
     }
 
 

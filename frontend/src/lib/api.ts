@@ -39,24 +39,47 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 const get = <T>(path: string) => request<T>(path);
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
-const patch = <T>(path: string, body: unknown) =>
-  request<T>(path, { method: "PATCH", body: JSON.stringify(body) });
+const patch = <T>(path: string, body?: unknown) =>
+  request<T>(path, { method: "PATCH", body: body === undefined ? undefined : JSON.stringify(body) });
+const put = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: "PUT", body: JSON.stringify(body) });
 const del = <T>(path: string) => request<T>(path, { method: "DELETE" });
 
 export const api = {
-  // health / system
+  // health / system / publish
   health: () => get<{ status: string; version: string }>("/api/v1/health"),
   systemInfo: () => get<import("./types").SystemInfo>("/api/v1/system/info"),
   createBackup: () => post<{ filename: string; integrity: string }>("/api/v1/system/backup"),
   listBackups: () => get<import("./types").BackupInfo[]>("/api/v1/system/backups"),
   deleteBackup: (filename: string) => del(`/api/v1/system/backups/${filename}`),
-  publish: (articleId: string) =>
-    post<{ provider: string; location: string; url: string; images_copied: number }>(
-      "/api/v1/system/publish",
-      { article_id: articleId },
-    ),
+  publish: (
+    articleId: string,
+    opts?: { platform?: string; mark_published?: boolean },
+  ) =>
+    post<{
+      id?: string;
+      provider: string;
+      platform?: string;
+      location: string;
+      url: string;
+      images_copied: number;
+      word_count?: number;
+    }>("/api/v1/system/publish", {
+      article_id: articleId,
+      platform: opts?.platform ?? "markdown",
+      mark_published: opts?.mark_published ?? false,
+    }),
+  listExports: (params: { article_id?: string; limit?: number } = {}) => {
+    const search = new URLSearchParams();
+    if (params.article_id) search.set("article_id", params.article_id);
+    if (params.limit) search.set("limit", String(params.limit));
+    const q = search.toString();
+    return get<import("./types").ExportRecordItem[]>(
+      `/api/v1/system/exports${q ? `?${q}` : ""}`,
+    );
+  },
 
-  // articles
+  // articles & versions
   listArticles: (params: { q?: string; status?: string; limit?: number; offset?: number }) => {
     const search = new URLSearchParams();
     if (params.q) search.set("q", params.q);
@@ -68,19 +91,31 @@ export const api = {
     );
   },
   getArticle: (id: string) => get<import("./types").ArticleDetail>(`/api/v1/articles/${id}`),
-  createArticle: (body: { title: string; content?: string; tags?: string[] }) =>
+  createArticle: (body: { title: string; content?: string; tags?: string[]; status?: string }) =>
     post<import("./types").ArticleDetail>("/api/v1/articles", body),
-  updateArticle: (id: string, body: { title?: string; content?: string; status?: string; tags?: string[] }) =>
+  updateArticle: (id: string, body: import("./types").ArticleUpdatePayload) =>
     patch<import("./types").ArticleDetail>(`/api/v1/articles/${id}`, body),
   deleteArticle: (id: string) => del<{ deleted: string }>(`/api/v1/articles/${id}`),
-  saveVersion: (id: string, note?: string) => {
-    const suffix = note ? `?note=${encodeURIComponent(note)}` : "";
+  saveVersion: (id: string, note?: string, source?: string) => {
+    const search = new URLSearchParams();
+    if (note) search.set("note", note);
+    if (source) search.set("source", source);
+    const suffix = search.toString() ? `?${search.toString()}` : "";
     return post<import("./types").VersionItem>(`/api/v1/articles/${id}/versions${suffix}`);
   },
   listVersions: (id: string) =>
     get<import("./types").VersionItem[]>(`/api/v1/articles/${id}/versions`),
+  getVersion: (id: string, versionNo: number) =>
+    get<import("./types").VersionDetail>(`/api/v1/articles/${id}/versions/${versionNo}`),
   restoreVersion: (id: string, versionNo: number) =>
     post<import("./types").ArticleDetail>(`/api/v1/articles/${id}/versions/${versionNo}/restore`),
+  generateArticleTitles: (id: string, instruction?: string) =>
+    post<{
+      titles: import("./types").TitleCandidate[];
+      template_version: string;
+      model: string;
+      provider: string;
+    }>(`/api/v1/articles/${id}/titles`, instruction ? { instruction } : {}),
 
   // assets
   listAssets: (params: { article_id?: string; source_id?: string; limit?: number } = {}) => {
@@ -115,7 +150,11 @@ export const api = {
   retryTask: (id: string) => post<import("./types").TaskItem>(`/api/v1/tasks/${id}/retry`),
   waitTask: async (
     id: string,
-    opts: { timeoutMs?: number; intervalMs?: number; onTick?: (task: import("./types").TaskItem) => void } = {},
+    opts: {
+      timeoutMs?: number;
+      intervalMs?: number;
+      onTick?: (task: import("./types").TaskItem) => void;
+    } = {},
   ): Promise<import("./types").TaskItem> => {
     const timeoutMs = opts.timeoutMs ?? 300_000;
     const intervalMs = opts.intervalMs ?? 1000;
@@ -129,17 +168,35 @@ export const api = {
     }
   },
 
-  // ai
+  // ai & paragraph assist
   aiGenerate: (body: { article_id: string; instruction: string; mode: string }) =>
     post<import("./types").TaskItem>("/api/v1/ai/generate", body),
+  aiParagraph: (body: {
+    selection: string;
+    action: import("./types").ParagraphAction;
+    article_id?: string | null;
+    source_id?: string | null;
+    context_before?: string;
+    context_after?: string;
+    tone?: string;
+    instruction?: string;
+  }) => post<import("./types").ParagraphAssistResult>("/api/v1/ai/paragraph", body),
   aiProviders: () =>
-    get<{ providers: import("./types").ProviderInfo[]; modes: string[] }>("/api/v1/ai/providers"),
-  aiTest: (config?: unknown) => post<{ ok: boolean; message: string }>("/api/v1/ai/test", config ?? null),
+    get<{
+      providers: import("./types").ProviderInfo[];
+      modes: string[];
+      paragraph_actions?: Array<{ key: string; label: string }>;
+    }>("/api/v1/ai/providers"),
+  aiTest: (config?: unknown) =>
+    post<{ ok: boolean; message: string }>("/api/v1/ai/test", config ?? null),
 
   // trending
-  listTrending: (params: { source?: string; limit?: number } = {}) => {
+  listTrending: (
+    params: { source?: string; bookmarked?: boolean; limit?: number } = {},
+  ) => {
     const search = new URLSearchParams();
     if (params.source) search.set("source", params.source);
+    if (params.bookmarked !== undefined) search.set("bookmarked", String(params.bookmarked));
     search.set("limit", String(params.limit ?? 50));
     return get<import("./types").PagedResponse<import("./types").TopicItem>>(
       `/api/v1/trending?${search.toString()}`,
@@ -148,20 +205,26 @@ export const api = {
   trendingSources: () => get<import("./types").SourceInfo[]>("/api/v1/trending/sources"),
   trendingCollect: (source?: string) =>
     post<import("./types").TaskItem>("/api/v1/trending/collect", source ? { source } : {}),
+  toggleTrendingBookmark: (topicId: string, bookmarked?: boolean) =>
+    patch<import("./types").TopicItem>(
+      `/api/v1/trending/${topicId}/bookmark`,
+      bookmarked === undefined ? {} : { bookmarked },
+    ),
 
   // settings
   getSettings: () => get<Record<string, unknown>>("/api/v1/settings"),
-  updateSettings: (key: string, patch: Record<string, unknown>) =>
-    put<Record<string, unknown>>(`/api/v1/settings/${key}`, patch),
+  updateSettings: (key: string, patchBody: Record<string, unknown>) =>
+    put<Record<string, unknown>>(`/api/v1/settings/${key}`, patchBody),
 
   // sources（多来源采集）
   inspectSource: (url: string) =>
     post<import("./types").SourceInspectResult>("/api/v1/sources/inspect", { url }),
   fetchSource: (url: string, force = false) =>
-    post<{ reused: boolean; source: import("./types").SourceItem; task: import("./types").TaskItem | null }>(
-      "/api/v1/sources/fetch",
-      { url, force },
-    ),
+    post<{
+      reused: boolean;
+      source: import("./types").SourceItem;
+      task: import("./types").TaskItem | null;
+    }>("/api/v1/sources/fetch", { url, force }),
   submitManualSource: (body: { url?: string; title: string; content: string }) =>
     post<import("./types").SourceItem>("/api/v1/sources", body),
   listSources: (params: { status?: string; source_type?: string; limit?: number } = {}) => {
@@ -183,16 +246,7 @@ export const api = {
   deleteSource: (id: string) => del(`/api/v1/sources/${id}`),
 
   // pipeline（多阶段生成）
-  createRun: (body: {
-    mode: string;
-    source_id?: string;
-    article_id?: string;
-    instruction?: string;
-    target_words?: number;
-    manual_text?: string;
-    manual_title?: string;
-    style_rules?: string;
-  }) =>
+  createRun: (body: import("./types").CreateRunRequest) =>
     post<{ run: import("./types").GenerationRunItem; task: import("./types").TaskItem }>(
       "/api/v1/pipeline/runs",
       body,
@@ -206,7 +260,8 @@ export const api = {
     );
   },
   getRun: (id: string) => get<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}`),
-  cancelRun: (id: string) => post<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/cancel`),
+  cancelRun: (id: string) =>
+    post<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/cancel`),
   resumeRun: (id: string, fromStage?: string) =>
     post<{ run: import("./types").GenerationRunItem; task: import("./types").TaskItem }>(
       `/api/v1/pipeline/runs/${id}/resume`,
@@ -220,12 +275,21 @@ export const api = {
     ),
   selectTitle: (id: string, title: string) =>
     post<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/title`, { title }),
+  regenerateRunTitles: (id: string, instruction?: string) =>
+    post<import("./types").GenerationRunItem>(
+      `/api/v1/pipeline/runs/${id}/titles/regenerate`,
+      instruction ? { instruction } : {},
+    ),
   stageCatalog: () =>
     get<{ stages: import("./types").PipelineStage[] }>("/api/v1/pipeline/stages"),
   listPrompts: () =>
     get<{ templates: import("./types").PromptTemplateInfo[]; style_rules: string }>(
       "/api/v1/prompts",
     ),
+  updatePrompt: (key: string, content: string) =>
+    put<{ key: string; version: number; content_hash: string }>(`/api/v1/prompts/${key}`, {
+      content,
+    }),
   saveStyleRules: (rules: string) =>
     put<{ rules: string }>("/api/v1/prompts/style-rules", { rules }),
 
@@ -246,9 +310,18 @@ export const api = {
     post<import("./types").DeAIPass>(`/api/v1/deai/passes/${passId}/reject`),
   deaiUndo: (passId: string) =>
     post<import("./types").DeAIPass>(`/api/v1/deai/passes/${passId}/undo`),
-  deaiRules: () => get<Record<string, unknown>>("/api/v1/deai/rules"),
+  deaiRules: () =>
+    get<{
+      categories: string[];
+      rules: import("./types").DeAIRuleInfo[];
+      custom_rules: Array<Record<string, unknown>>;
+    }>("/api/v1/deai/rules"),
+  updateDeaiRules: (body: {
+    disabled_keys?: string[];
+    custom_rules?: Array<Record<string, unknown>>;
+  }) => put<Record<string, unknown>>("/api/v1/deai/rules", body),
 
-  // style（风格工场）
+  // style（风格工场 & 终稿确认）
   styleRules: (params: { category?: string; platform?: string; enabled?: boolean } = {}) => {
     const search = new URLSearchParams();
     if (params.category) search.set("category", params.category);
@@ -262,14 +335,29 @@ export const api = {
   updateStyleRule: (id: string, changes: { enabled?: boolean; weight?: number; rule?: string }) =>
     patch<import("./types").StyleRuleItem>(`/api/v1/style/rules/${id}`, changes),
   deleteStyleRule: (id: string) => del(`/api/v1/style/rules/${id}`),
-  styleConflicts: () => get<Array<{ rule_a: import("./types").StyleRuleItem; rule_b: import("./types").StyleRuleItem; similarity: number }>>("/api/v1/style/conflicts"),
+  styleConflicts: () =>
+    get<
+      Array<{
+        rule_a: import("./types").StyleRuleItem;
+        rule_b: import("./types").StyleRuleItem;
+        similarity: number;
+      }>
+    >("/api/v1/style/conflicts"),
   mergeStyleRules: (keepId: string, dropId: string) =>
     post<import("./types").StyleRuleItem>(`/api/v1/style/rules/${keepId}/merge/${dropId}`),
-  confirmFinalDraft: (body: { article_id: string; platform?: string; article_type?: string; note?: string }) =>
-    post<{ draft: import("./types").FinalDraftItem; proposals_created: number; evolution_id: string | null }>(
-      "/api/v1/style/final-drafts",
-      body,
-    ),
+  previewFinalDraft: (articleId: string) =>
+    get<import("./types").FinalDraftPreview>(`/api/v1/style/final-drafts/preview/${articleId}`),
+  confirmFinalDraft: (body: {
+    article_id: string;
+    platform?: string;
+    article_type?: string;
+    note?: string;
+  }) =>
+    post<{
+      draft: import("./types").FinalDraftItem;
+      proposals_created: number;
+      evolution_id: string | null;
+    }>("/api/v1/style/final-drafts", body),
   listFinalDrafts: () =>
     get<import("./types").FinalDraftItem[]>("/api/v1/style/final-drafts"),
   styleProposals: (status: string = "PENDING") =>
@@ -281,28 +369,44 @@ export const api = {
   rejectProposal: (id: string) =>
     post<import("./types").StyleProposalItem>(`/api/v1/style/proposals/${id}/reject`),
   runEvolution: (limit = 5) =>
-    post<{ evolution_id: string; articles_analyzed: number; proposals_created: number; rules_boosted: number }>(
-      "/api/v1/style/evolution/run",
-      { limit },
-    ),
+    post<{
+      evolution_id: string;
+      articles_analyzed: number;
+      proposals_created: number;
+      rules_boosted: number;
+    }>("/api/v1/style/evolution/run", { limit }),
   evolutionHistory: () => get<import("./types").EvolutionItem[]>("/api/v1/style/evolution/history"),
   undoEvolution: (id: string) => post<{ undone: boolean }>(`/api/v1/style/evolution/${id}/undo`),
-  importArticles: (body: { urls?: string[]; markdowns?: Array<{ title: string; content: string }>; platform?: string }) =>
-    post<{ imported_count: number; proposals_created: number; fetch_errors: Array<{ url: string; error: string }>; style_rules: string[] }>(
-      "/api/v1/style/import",
-      body,
-    ),
+  importArticles: (body: {
+    urls?: string[];
+    markdowns?: Array<{ title: string; content: string }>;
+    platform?: string;
+  }) =>
+    post<{
+      imported_count: number;
+      proposals_created: number;
+      fetch_errors: Array<{ url: string; error: string }>;
+      style_rules: string[];
+    }>("/api/v1/style/import", body),
   listImported: () => get<Array<Record<string, unknown>>>("/api/v1/style/imported"),
   corpusSearch: (q: string) =>
-    get<Array<{ draft_id: string; title: string; snippet: string; platform: string; score: number }>>(
-      `/api/v1/style/corpus/search?q=${encodeURIComponent(q)}`,
-    ),
+    get<
+      Array<{
+        draft_id: string;
+        title: string;
+        snippet: string;
+        platform: string;
+        score: number;
+      }>
+    >(`/api/v1/style/corpus/search?q=${encodeURIComponent(q)}`),
   contextPreview: (params: { platform?: string; article_type?: string; q?: string }) => {
     const search = new URLSearchParams();
     search.set("platform", params.platform ?? "generic");
     if (params.article_type) search.set("article_type", params.article_type);
     if (params.q) search.set("q", params.q);
-    return get<import("./types").StyleContextPreview>(`/api/v1/style/context-preview?${search.toString()}`);
+    return get<import("./types").StyleContextPreview>(
+      `/api/v1/style/context-preview?${search.toString()}`,
+    );
   },
   styleTest: (body: { topic: string; platform?: string }) =>
     post<{ topic: string; plain: string; styled: string; disclaimer: string; model: string }>(
@@ -310,6 +414,3 @@ export const api = {
       body,
     ),
 };
-
-const put = <T>(path: string, body: unknown) =>
-  request<T>(path, { method: "PUT", body: JSON.stringify(body) });

@@ -48,3 +48,22 @@ class ArticleVersion(Base, UUIDPkMixin):
     source: Mapped[str] = mapped_column(String(16), default=VERSION_SOURCE_MANUAL)
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ExportRecord(Base, UUIDPkMixin):
+    """发布/导出历史记录。"""
+
+    __tablename__ = "export_records"
+
+    article_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("articles.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    version_no: Mapped[int] = mapped_column(Integer, default=0)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    provider: Mapped[str] = mapped_column(String(32), default="local_markdown")
+    platform: Mapped[str] = mapped_column(String(32), default="markdown")
+    location: Mapped[str] = mapped_column(Text, default="")
+    url: Mapped[str] = mapped_column(Text, default="")
+    images_copied: Mapped[int] = mapped_column(Integer, default=0)
+    word_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

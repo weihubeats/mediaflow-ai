@@ -98,8 +98,22 @@ async def update_article(article_id: str, body: ArticleUpdate, request: Request)
         content=body.content,
         tags=body.tags,
         status=body.status,
+        expected_updated_at=body.expected_updated_at,
+        expected_version_no=body.expected_version_no,
     )
     return article_to_detail(article)
+
+
+@router.post("/{article_id}/titles")
+async def generate_article_titles(
+    article_id: str, request: Request, body: dict | None = None
+) -> dict:
+    """为独立文章生成标题候选（不覆盖当前文章标题/正文，AI 调用期间不持有事务）。"""
+    container = get_container(request)
+    instruction = str((body or {}).get("instruction") or "")
+    return await container.ai_service.generate_titles_for_article(
+        article_id, instruction=instruction
+    )
 
 
 @router.delete("/{article_id}")

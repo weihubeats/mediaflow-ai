@@ -156,11 +156,29 @@ class TrendingService:
         self._settings = settings_service
 
     async def list_topics(
-        self, *, source: str | None = None, limit: int = 50, offset: int = 0
+        self,
+        *,
+        source: str | None = None,
+        bookmarked: bool | None = None,
+        limit: int = 50,
+        offset: int = 0,
     ) -> tuple[list[TrendingTopic], int]:
         async with self._factory() as session:
             repo = SqlAlchemyTopicRepository(session)
-            return await repo.list(source=source, limit=limit, offset=offset)
+            return await repo.list(
+                source=source, bookmarked=bookmarked, limit=limit, offset=offset
+            )
+
+    async def set_bookmark(self, topic_id: str, *, bookmarked: bool | None = None) -> TrendingTopic:
+        async with self._factory() as session:
+            topic = await session.get(TrendingTopic, topic_id)
+            if topic is None:
+                raise NotFoundError(f"热点话题不存在: {topic_id}")
+            topic.bookmarked = (not topic.bookmarked) if bookmarked is None else bool(bookmarked)
+            topic.updated_at = utcnow()
+            await session.commit()
+            await session.refresh(topic)
+            return topic
 
     async def enqueue_collect(self, source: str | None = None) -> object:
         """创建采集任务；source 为空表示按设置采集全部启用来源。"""

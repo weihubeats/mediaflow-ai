@@ -13,12 +13,15 @@ router = APIRouter(tags=["pipeline"])
 
 @router.post("/pipeline/runs")
 async def create_run(request: Request, body: dict) -> dict:
-    """创建生成运行并入队（素材三选一：source_id / article_id / manual_text）。"""
+    """创建生成运行并入队（支持单/多 source_ids、article_id、manual_text 组合及生成开关）。"""
     container = get_container(request)
     body = body or {}
+    raw_source_ids = body.get("source_ids")
+    source_ids = [str(s) for s in raw_source_ids if s] if isinstance(raw_source_ids, list) else None
     result = await container.pipeline_service.create_run(
         mode=str(body.get("mode") or "creative"),
         source_id=body.get("source_id"),
+        source_ids=source_ids,
         article_id=body.get("article_id"),
         instruction=str(body.get("instruction") or ""),
         target_words=int(body.get("target_words") or 3000),
@@ -28,6 +31,9 @@ async def create_run(request: Request, body: dict) -> dict:
         platform=str(body.get("platform") or "generic"),
         article_type=str(body.get("article_type") or ""),
         body_style_context=body.get("style_context"),
+        use_style=body.get("use_style"),
+        auto_deai=bool(body.get("auto_deai", True)),
+        auto_title=bool(body.get("auto_title", True)),
     )
     return {
         "run": result["run"],
@@ -103,6 +109,14 @@ async def select_title(run_id: str, request: Request, body: dict) -> dict:
     """用户选择标题（第六节）。"""
     container = get_container(request)
     return await container.pipeline_service.select_title(run_id, str((body or {}).get("title") or ""))
+
+
+@router.post("/pipeline/runs/{run_id}/titles/regenerate")
+async def regenerate_titles(run_id: str, request: Request, body: dict | None = None) -> dict:
+    """重新生成候选标题（不覆盖文章正文）。"""
+    container = get_container(request)
+    instruction = str((body or {}).get("instruction") or "")
+    return await container.pipeline_service.regenerate_titles(run_id, instruction=instruction)
 
 
 # ---- Prompt 管理（第七节：在线编辑/版本/记录） ----

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from mediaflow.db.base import Base, TimestampMixin, UUIDPkMixin, utcnow
@@ -20,4 +20,5 @@ class TrendingTopic(Base, UUIDPkMixin, TimestampMixin):
     url_hash: Mapped[str] = mapped_column(String(64), index=True)
     metric: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 热度/分数
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    bookmarked: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     collected_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

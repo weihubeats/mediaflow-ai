@@ -1,0 +1,56 @@
+[mediaflow-stage:paragraph_assist]
+
+你是资深中文技术内容编辑。请对用户选中的段落执行「{{ action_label }}」操作（action={{ action }}）。
+
+【操作定义】
+{% if action == "polish" %}
+- 润色：理顺逻辑与衔接，让句子自然紧凑、可读性更强，严格保持原有事实、数字、代码与观点不变。
+{% elif action == "deai" %}
+- 去 AI 味：删除“首先/其次/值得注意的是/综上所述/在当今快速发展的时代/赋能”等机械套话与排比腔，改为平实自然的口吻，不改事实和数字。
+{% elif action == "expand" %}
+- 扩写：围绕该段已有论点补充具体推理链条与背景说明，但不允许捏造素材中不存在的数字或案例。
+{% elif action == "condense" %}
+- 精简：删去冗余修饰与重复过渡，保留核心结论、关键数据与代码，字数压缩 25%–45%。
+{% elif action == "rewrite" %}
+- 改写：换一种表达结构与切入方式重写本段，保持原意、数据与技术准确性完全一致。
+{% elif action == "explain" %}
+- 技术解释：用通俗准确的工程语言拆解本段涉及的技术概念或机制，便于目标读者理解，不编造参数与基准数据。
+{% elif action == "add_case" %}
+- 补充案例：严格且仅从下方【可靠素材与事实依据】中选取匹配的真实细节、命令或数据，补充进当前段落作为例证；绝对禁止编造素材外的公司、人物、项目或数字！
+{% elif action == "tone" %}
+- 调整语气：将本段语气调整为「{{ tone or "务实克制" }}」，保持事实、数字与代码块不变。
+{% endif %}
+
+{% if user_instruction %}
+【额外要求】
+{{ user_instruction }}
+{% endif %}
+
+{% if style_context %}
+【个人写作风格画像】
+{{ style_context }}
+{% endif %}
+
+{% if context_before %}
+【前文语境（仅供衔接参考，不要输出前文）】
+{{ context_before }}
+{% endif %}
+
+【选中段落（待处理原文）】
+{{ selection }}
+
+{% if context_after %}
+【后文语境（仅供衔接参考，不要输出后文）】
+{{ context_after }}
+{% endif %}
+
+{% if reliable_material %}
+【可靠素材与事实依据（数字与案例只能取自此处或待处理原文）】
+{{ reliable_material }}
+{% endif %}
+
+请输出严格 JSON（不要包裹额外说明）：
+{
+  "revised": "处理后的替换段落 Markdown（只输出替换选中段落本身的内容）",
+  "explanation": "简述本次修改重点与依据（40 字内）"
+}
