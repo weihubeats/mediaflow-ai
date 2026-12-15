@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardCheck,
   Columns2,
   Eye,
   FileCheck2,
@@ -25,6 +26,7 @@ import {
 } from "react";
 
 import { DeAIPanel } from "@/components/deai/DeAIPanel";
+import { QualityPanel } from "@/components/quality/QualityPanel";
 import { EditorToolbar } from "@/components/editor/EditorToolbar";
 import { FinalDraftPanel } from "@/components/editor/FinalDraftPanel";
 import {
@@ -59,6 +61,7 @@ export type AssistDrawerTab =
   | "titles"
   | "paragraph"
   | "deai"
+  | "quality"
   | "versions"
   | "final"
   | "full_ai"
@@ -549,6 +552,18 @@ export const ArticleEditorWorkspace = forwardRef<
             <Button
               size="sm"
               variant="ghost"
+              title="深度文章质量评估（十维度评分 / 选择性修订 / 一键修复）"
+              className={cn(
+                "h-7 px-2 text-[11.5px]",
+                drawerTab === "quality" && "bg-white text-primary shadow-xs",
+              )}
+              onClick={() => setDrawerTab((t) => (t === "quality" ? null : "quality"))}
+            >
+              <ClipboardCheck size={13} /> 质量评估
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
               title="历史版本与版本 Diff"
               className={cn(
                 "h-7 px-2 text-[11.5px]",
@@ -694,7 +709,7 @@ export const ArticleEditorWorkspace = forwardRef<
       <Drawer
         open={drawerTab !== null}
         onClose={() => setDrawerTab(null)}
-        width="38rem"
+        width={drawerTab === "quality" ? "44rem" : "38rem"}
         title={
           drawerTab === "titles"
             ? "标题候选与评分"
@@ -702,18 +717,22 @@ export const ArticleEditorWorkspace = forwardRef<
               ? "AI 辅助写作（段落精修 & 全文指令）"
               : drawerTab === "deai"
                 ? "去 AI 味引擎（双栏 / 行内逐段 Diff）"
-                : drawerTab === "versions"
-                  ? "历史版本与版本 Diff"
-                  : drawerTab === "final"
-                    ? "确认终稿与风格进化"
-                    : "AI 辅助"
+                : drawerTab === "quality"
+                  ? "文章质量评估（十维度 · 确定性 + AI 审阅）"
+                  : drawerTab === "versions"
+                    ? "历史版本与版本 Diff"
+                    : drawerTab === "final"
+                      ? "确认终稿与风格进化"
+                      : "AI 辅助"
         }
         subtitle={
           drawerTab === "paragraph"
             ? "选中编辑器任意段落即可局部改写；原文保留，支持一键接受或拒绝"
             : drawerTab === "deai"
               ? "FactSnapshot 事实守卫保护，支持逐段接受与一键回滚"
-              : undefined
+              : drawerTab === "quality"
+                ? "问题可点击定位；支持选择性修订、一键修复、修订前后 Diff 与事实保护校验"
+                : undefined
         }
       >
         {drawerTab === "titles" && (
@@ -804,6 +823,25 @@ export const ArticleEditorWorkspace = forwardRef<
             onApplied={async () => {
               const fresh = await api.getArticle(articleId);
               applySyncedArticle(fresh, `去 AI 味已应用 v${fresh.current_version_no}`);
+            }}
+          />
+        )}
+
+        {drawerTab === "quality" && (
+          <QualityPanel
+            articleId={articleId}
+            hasUnsavedEdits={dirty}
+            onEnsureSaved={async () => {
+              await performSave({ silent: true });
+            }}
+            onApplied={async () => {
+              const fresh = await api.getArticle(articleId);
+              applySyncedArticle(fresh, `质量修订已应用 v${fresh.current_version_no}`);
+            }}
+            onLocate={(issue) => {
+              if (!issue.excerpt) return;
+              setViewMode((mode) => (mode === "preview" ? "split" : mode));
+              commandsRef.current?.scrollToText(issue.excerpt);
             }}
           />
         )}

@@ -204,6 +204,7 @@ export interface ExportRecordItem {
   error_message: string | null;
   images_copied: number;
   word_count: number;
+  publish_request_id?: string | null;
   created_at: string | null;
 }
 
@@ -219,6 +220,17 @@ export type PublishCapabilityMode =
   | "requires_authorization"
   | "real_publish"
   | "unsupported";
+
+export interface PublishContentMode {
+  key: "single" | "thread" | "long_form" | string;
+  label: string;
+  supported: boolean;
+  available: boolean;
+  max_length?: number;
+  max_tweets?: number;
+  description?: string;
+  reason?: string;
+}
 
 export interface PublishProviderCapability {
   platform: string;
@@ -238,6 +250,8 @@ export interface PublishProviderCapability {
   manual_export_formats: string[];
   formats: string[];
   limits: Record<string, number | string>;
+  content_modes?: PublishContentMode[];
+  supports_thread?: boolean;
   warnings: string[];
 }
 
@@ -267,6 +281,8 @@ export interface PublishPreviewResponse {
   capability: PublishProviderCapability;
   publishable: boolean;
   export_format_label?: string;
+  suggested_mode?: "single" | "thread";
+  long_form_supported?: boolean;
 }
 
 export interface PublishActionResult extends ExportRecordItem {
@@ -274,6 +290,120 @@ export interface PublishActionResult extends ExportRecordItem {
   format_label?: string;
   message?: string;
   meta?: Record<string, unknown>;
+  request_id?: string;
+  publish_request_id?: string | null;
+  tweets?: PublishTweetItem[];
+}
+
+export interface ThreadTweetSource {
+  article_id?: string;
+  article_version_no?: number;
+  paragraph_indices: number[];
+  origins: string[];
+  block_kinds?: string[];
+  split_levels?: string[];
+}
+
+export interface ThreadTweet {
+  index?: number;
+  position?: number;
+  text: string;
+  weighted_length: number;
+  max_length?: number;
+  exceeds?: boolean;
+  source: ThreadTweetSource;
+}
+
+export interface ThreadPreviewResponse {
+  article_id: string;
+  article_title: string;
+  article_version_no: number;
+  platform: string;
+  provider?: string;
+  capability?: PublishProviderCapability;
+  mode: "single" | "thread";
+  max_length: number;
+  length_unit: string;
+  tweets: ThreadTweet[];
+  tweet_count: number;
+  total_weighted_length: number;
+  paragraph_count: number;
+  split_stats?: Record<string, number>;
+  truncated: boolean;
+  long_form_supported?: boolean;
+  warnings: string[];
+  errors: string[];
+  options: {
+    first_tweet?: string;
+    ending?: string;
+    numbering?: boolean;
+    include_title?: boolean;
+  };
+  publishable?: boolean;
+}
+
+export type PublishRequestStatus =
+  | "PENDING"
+  | "PUBLISHING"
+  | "SUCCESS"
+  | "PARTIAL_SUCCESS"
+  | "FAILED"
+  | "UNKNOWN";
+
+export interface PublishTweetItem {
+  id: string;
+  position: number;
+  text: string;
+  weighted_length: number;
+  max_length: number;
+  status: PublishRequestStatus;
+  status_label?: string;
+  source: ThreadTweetSource;
+  platform_tweet_id: string;
+  platform_url: string;
+  in_reply_to_tweet_id: string;
+  error_message: string | null;
+  attempt_count: number;
+  published_at: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface PublishRequestItem {
+  id: string;
+  publish_request_id?: string;
+  request_id: string;
+  article_id: string | null;
+  article_title: string;
+  article_version_no: number;
+  title?: string;
+  version_no?: number;
+  platform: string;
+  mode: "single" | "thread" | string;
+  status: PublishRequestStatus;
+  status_label?: string;
+  total_tweets: number;
+  tweet_count?: number;
+  published_count: number;
+  failed_count: number;
+  unknown_count: number;
+  pending_count: number;
+  error_message: string | null;
+  root_tweet_id: string;
+  root_url: string;
+  article_snapshot?: {
+    article_id?: string;
+    title?: string;
+    content?: string;
+    version_no?: number;
+    snapshot_at?: string;
+  };
+  options?: Record<string, unknown>;
+  tweets: PublishTweetItem[];
+  created_at: string | null;
+  updated_at: string | null;
+  completed_at: string | null;
+  duplicate?: boolean;
 }
 
 export interface PagedResponse<T> {
@@ -393,17 +523,105 @@ export type ArticleTypeKey =
 export interface StageRunInfo {
   stage_key: string;
   attempt: number;
+  call_index?: number;
+  item_key?: string;
   status: string;
   template_key: string;
   template_version: string;
   model: string;
+  provider_name?: string;
   input_tokens: number | null;
   output_tokens: number | null;
+  duration_ms?: number | null;
+  estimated_cost?: number | null;
+  currency?: string;
+  error_code?: string;
   output: Record<string, unknown> | null;
   error_message: string | null;
   input_preview: string;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface StageSummary {
+  stage_key: string;
+  status: string;
+  attempts: number;
+  retry_count: number;
+  calls: number;
+  has_ai?: boolean;
+  provider_name: string;
+  model: string;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost: number | null;
+  currency: string;
+  mixed_currency?: boolean;
+  failed_calls: number;
+  error_message: string | null;
+  error_code: string;
+}
+
+export interface RunFailureInfo {
+  stage_key: string;
+  attempt?: number | null;
+  status: string;
+  error_code: string;
+  error_message: string | null;
+}
+
+export interface RunObservability {
+  current_stage: string;
+  completed_stages: string[];
+  remaining_stages: string[];
+  completed_count: number;
+  total_stages: number;
+  current_retry_count: number;
+  retry_count: number;
+  total_duration_ms: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  estimated_cost: number | null;
+  currency: string;
+  failure: RunFailureInfo | null;
+}
+
+export interface ArticleCostSummary {
+  article_id: string;
+  runs_count: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  estimated_cost: number | null;
+  currency: string;
+  priced: boolean;
+  mixed_currency?: boolean;
+  unpriced_runs: number;
+}
+
+export interface RunCostSummary {
+  run: {
+    input_tokens: number;
+    output_tokens: number;
+    estimated_cost: number | null;
+    currency: string;
+    priced: boolean;
+    mixed_currency?: boolean;
+    provider_name: string;
+    model: string;
+  };
+  article: ArticleCostSummary | null;
+}
+
+export interface ModelPrice {
+  input_per_million: number;
+  output_per_million: number;
+  currency?: string;
+}
+
+export interface PricingSettings {
+  default_currency: string;
+  models: Record<string, Record<string, ModelPrice>>;
 }
 
 export interface TitleCandidate {
@@ -419,6 +637,7 @@ export interface OutlineSection {
   title: string;
   purpose: string;
   key_points: string[];
+  fact_ids?: string[];
   source_references: string[];
   estimated_length: number;
 }
@@ -428,8 +647,88 @@ export interface WrittenSection {
   title: string;
   content: string;
   template_version?: string;
+  fact_ids?: string[];
   input_tokens?: number;
   output_tokens?: number;
+}
+
+export type FactVerificationStatus =
+  | "VERIFIED"
+  | "PARTIALLY_VERIFIED"
+  | "UNVERIFIED"
+  | "CONFLICTED"
+  | string;
+
+export interface FactSupportingSource {
+  source_id?: string;
+  source_url?: string;
+  source_title?: string;
+  source_location?: string;
+  source_excerpt?: string;
+  source_file_path?: string;
+  source_line_start?: number | null;
+  source_line_end?: number | null;
+  evidence_type?: string;
+  commit_sha?: string;
+}
+
+export interface FactConflict {
+  source_id?: string;
+  source_url?: string;
+  source_title?: string;
+  source_location?: string;
+  source_excerpt?: string;
+  source_file_path?: string;
+  evidence_type?: string;
+  value?: string;
+  conflicts_with?: string;
+}
+
+export interface FactEvidenceItem {
+  fact_id: string;
+  fact_text: string;
+  fact?: string;
+  fact_type: string;
+  source_id: string;
+  source_url: string;
+  source_title: string;
+  source_location: string;
+  source_excerpt: string;
+  source_file_path: string;
+  source_line_start: number | null;
+  source_line_end: number | null;
+  evidence_type: string;
+  confidence: number;
+  verification_status: FactVerificationStatus;
+  commit_sha?: string;
+  supporting_sources?: FactSupportingSource[];
+  conflicts?: FactConflict[];
+  verification_note?: string;
+  manual_override?: string;
+}
+
+export interface FactVerificationSummary {
+  total: number;
+  verified: number;
+  partially_verified: number;
+  unverified: number;
+  conflicted: number;
+}
+
+export interface UnsupportedClaim {
+  sentence: string;
+  line: number;
+  numbers: string[];
+}
+
+export interface FactCoverage {
+  facts_total: number;
+  facts_referenced: number;
+  coverage_ratio: number;
+  unsupported_claims: UnsupportedClaim[];
+  uncertain_claims: UnsupportedClaim[];
+  unverified_facts: Array<{ fact_id: string; fact_text: string; verification_status: string }>;
+  unreferenced_facts: Array<{ fact_id: string; fact_text: string; verification_status: string }>;
 }
 
 export interface RunSourceSummary {
@@ -464,6 +763,10 @@ export interface GenerationRunItem {
   provider_name: string;
   total_input_tokens: number;
   total_output_tokens: number;
+  estimated_cost?: number | null;
+  currency?: string;
+  total_duration_ms?: number;
+  retry_count?: number;
   instruction: string;
   target_words: number;
   selected_title: string | null;
@@ -472,6 +775,9 @@ export interface GenerationRunItem {
   created_at: string | null;
   updated_at: string | null;
   stage_runs?: StageRunInfo[];
+  stage_summaries?: StageSummary[];
+  observability?: RunObservability;
+  cost?: RunCostSummary;
   sources?: RunSourceSummary[];
   manual_source?: { title: string; content: string } | null;
 }
@@ -615,6 +921,21 @@ export type StyleCategory =
   | "FORMATTING"
   | "PLATFORM";
 
+export interface StyleRuleExample {
+  article_id?: string;
+  article_title?: string;
+  title?: string;
+  platform?: string;
+  article_type?: string;
+  excerpt?: string;
+  note?: string;
+  before?: string;
+  after?: string;
+  source?: string;
+  topic?: string;
+  test_id?: string;
+}
+
 export interface StyleRuleItem {
   id: string;
   category: StyleCategory;
@@ -625,6 +946,10 @@ export interface StyleRuleItem {
   weight: number;
   evidence_count: number;
   evidence: Array<Record<string, unknown>>;
+  supporting_examples?: StyleRuleExample[];
+  contradicting_examples?: StyleRuleExample[];
+  last_confirmed_at?: string | null;
+  injectable?: boolean;
   enabled: boolean;
   platform: string;
   article_type: string;
@@ -641,10 +966,12 @@ export interface StyleProposalItem {
   status: "PENDING" | "APPROVED" | "REJECTED";
   confidence: number;
   evidence: Array<Record<string, unknown>>;
+  occurrences?: number;
   suggested_action: string;
   source: string;
   platform: string;
   article_type: string;
+  article_id?: string | null;
   created_at: string | null;
 }
 
@@ -700,17 +1027,136 @@ export interface EvolutionItem {
   reason: string;
   model: string;
   undone: boolean;
+  changes?: Array<Record<string, unknown>>;
   created_at: string | null;
+}
+
+export interface StyleProfileItem {
+  text: string;
+  evidence: string;
+  source: string;
+  rule_id?: string | null;
+  confidence?: number;
+  injectable?: boolean;
+}
+
+export interface StyleProfileDimension {
+  key: string;
+  label: string;
+  rule_count: number;
+  items: StyleProfileItem[];
+}
+
+export interface StylePlatformDifference {
+  platform: string;
+  platform_label: string;
+  drafts: number;
+  avg_sentence_len: number;
+  short_sentence_ratio: number;
+  avg_paragraph_len: number;
+  question_heading_ratio: number;
+  code_blocks_per_1000: number;
+  opening_types: Record<string, number>;
+  hollow_ending_ratio: number;
 }
 
 export interface StyleProfile {
   total_rules: number;
   enabled_rules: number;
+  injectable_rules?: number;
+  low_confidence_rules?: number;
   by_category: Record<
     string,
     { total: number; enabled: number; avg_confidence: number; rules: StyleRuleItem[] }
   >;
   platforms: string[];
+  summary?: string;
+  dimensions?: Record<string, StyleProfileDimension>;
+  platform_differences?: StylePlatformDifference[];
+  evidence?: {
+    final_drafts: number;
+    enabled_rules: number;
+    injectable_rules: number;
+    low_confidence_rules: number;
+    platforms: string[];
+    generated_at?: string;
+  };
+}
+
+export interface StyleConflict {
+  rule_a: StyleRuleItem;
+  rule_b: StyleRuleItem;
+  similarity: number;
+  topic_similarity?: number;
+  kind?: "similar" | "contradiction";
+  reason?: string;
+}
+
+export interface StyleRuleHit {
+  rule_id: string | null;
+  rule: string;
+  category: string;
+  hit: boolean;
+  evidence: string;
+}
+
+export interface StyleABComparisonDimension {
+  label: string;
+  plain: Record<string, number | string | boolean>;
+  styled: Record<string, number | string | boolean>;
+  delta: Record<string, number>;
+}
+
+export interface StyleABComparison {
+  structure: StyleABComparisonDimension;
+  sentence: StyleABComparisonDimension;
+  language: StyleABComparisonDimension;
+  information_density: StyleABComparisonDimension;
+  title: StyleABComparisonDimension;
+  rule_hits: StyleRuleHit[];
+  rule_hit_summary: { total: number; hit: number };
+  highlights: string[];
+  metrics: {
+    plain: Record<string, number | string | boolean>;
+    styled: Record<string, number | string | boolean>;
+  };
+}
+
+export interface StyleABTestItem {
+  id: string;
+  test_id?: string;
+  topic: string;
+  platform: string;
+  article_type: string;
+  plain: string;
+  styled: string;
+  comparison: StyleABComparison;
+  rule_hits: StyleRuleHit[];
+  style_context: Record<string, unknown>;
+  rules_injected: StyleRuleItem[];
+  model: string;
+  provider: string;
+  chosen: "" | "A" | "B";
+  chosen_at: string | null;
+  created_at: string | null;
+  disclaimer?: string;
+  prompt_version?: string;
+  warning?: string;
+}
+
+export interface StyleArticleRuleUsage {
+  article_id: string;
+  title: string;
+  run_id: string | null;
+  platform: string;
+  article_type: string;
+  used_style: boolean;
+  rules: StyleRuleItem[];
+  rule_count: number;
+  context_sources: string[];
+  style_context: string;
+  created_at: string | null;
+  message: string;
 }
 
 export interface StyleContextPreview {
@@ -721,4 +1167,147 @@ export interface StyleContextPreview {
   total_chars: number;
   sources: string[];
   rendered: string;
+}
+
+// ---- 文章质量评估（Prompt 02） ----
+
+export type QualityDimensionKey =
+  | "factual_accuracy"
+  | "source_coverage"
+  | "technical_depth"
+  | "information_density"
+  | "readability"
+  | "logical_coherence"
+  | "originality"
+  | "style_consistency"
+  | "structure_quality"
+  | "completeness";
+
+export type QualitySeverity = "critical" | "major" | "minor" | "info";
+
+export type QualityReportStatus =
+  | "EVALUATED"
+  | "REVISED"
+  | "REVISE_FAILED"
+  | "ACCEPTED"
+  | "REJECTED";
+
+export interface QualityIssue {
+  issue_id: string;
+  dimension: QualityDimensionKey;
+  dimension_label: string;
+  severity: QualitySeverity;
+  issue_type: string;
+  excerpt: string;
+  line: number | null;
+  message: string;
+  why: string;
+  suggestion: string;
+  need_regenerate: boolean;
+  source: "deterministic" | "ai" | string;
+  fixable: boolean;
+  evidence: Record<string, unknown>;
+}
+
+export interface QualityDimension {
+  dimension: QualityDimensionKey;
+  label: string;
+  weight: number;
+  score: number;
+  issues: QualityIssue[];
+  issue_count: number;
+  evidence: string[];
+  suggestions: string[];
+}
+
+export interface QualityDimensionFeedback {
+  score: number | null;
+  evidence: string[];
+  suggestions: string[];
+}
+
+export interface QualityAiReview {
+  available: boolean;
+  skipped?: boolean;
+  model?: string;
+  provider?: string;
+  summary?: string;
+  dropped_invalid_excerpts?: number;
+  raw_issue_count?: number;
+  accepted_issue_count?: number;
+  dimension_feedback?: Record<string, QualityDimensionFeedback>;
+  error?: string;
+}
+
+export interface QualityReportData {
+  overall_score: number;
+  grade: string;
+  dimensions: Record<QualityDimensionKey, QualityDimension>;
+  issues: QualityIssue[];
+  severity_counts: Record<QualitySeverity, number>;
+  metrics: Record<string, number | boolean>;
+  deterministic: {
+    checks_run: string[];
+    issue_count: number;
+    metrics: Record<string, number | boolean>;
+  };
+  ai_review: QualityAiReview;
+  disclaimer: string;
+}
+
+export interface QualityFactCheck {
+  passed: boolean;
+  failures: string[];
+  warnings: string[];
+  has_context?: boolean;
+  fact_guard?: { passed: boolean; failures: string[]; warnings: string[] };
+  before: {
+    coverage_ratio: number;
+    facts_total: number;
+    facts_referenced: number;
+    unsupported_claims: number;
+    uncertain_claims: number;
+    unverified_facts: number;
+  };
+  after: {
+    coverage_ratio: number;
+    facts_total: number;
+    facts_referenced: number;
+    unsupported_claims: number;
+    uncertain_claims: number;
+    unverified_facts: number;
+  };
+  new_unsupported_claims?: Array<{ sentence: string; line: number; numbers: string[] }>;
+}
+
+export interface QualityReport {
+  id: string;
+  article_id: string;
+  run_id: string | null;
+  parent_report_id: string | null;
+  round: number;
+  revision_depth: number;
+  status: QualityReportStatus;
+  report: QualityReportData;
+  overall_score: number;
+  grade: string;
+  content_hash: string;
+  base_content_hash: string;
+  version_no: number;
+  selected_issue_ids: string[];
+  revised_content: string | null;
+  diff: DiffSegment[] | null;
+  fact_check: QualityFactCheck | null;
+  score_delta: number | null;
+  original_version_no: number | null;
+  result_version_no: number | null;
+  model: string;
+  provider_name: string;
+  error_message: string | null;
+  accepted_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  can_revise: boolean;
+  can_accept: boolean;
+  max_revision_rounds: number;
 }

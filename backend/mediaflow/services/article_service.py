@@ -14,6 +14,7 @@ from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationEr
 from mediaflow.db.base import utcnow
 from mediaflow.db.fts import remove_article_fts, sync_article_fts
 from mediaflow.models.article import (
+    VERSION_SOURCE_AI,
     VERSION_SOURCE_MANUAL,
     Article,
     ArticleVersion,
@@ -207,21 +208,112 @@ class ArticleService:
             article = await article_repo.get(article_id)
             if article is None:
                 raise NotFoundError(f"文章不存在: {article_id}")
-            version = ArticleVersion(
-                article_id=article.id,
-                version_no=await version_repo.next_version_no(article.id),
-                title=article.title,
-                content=article.content,
-                source=source,
-                note=(note or None),
+            version = await self._add_version(
+                session, version_repo, article, note=note, source=source
             )
-            await version_repo.add(version)
-            next_ts = _monotonic_now(article.updated_at)
-            article.current_version_no = version.version_no
-            article.last_version_at = next_ts
-            article.updated_at = next_ts
             await session.commit()
             return version
+
+    async def _add_version(
+        self,
+        session: AsyncSession,
+        version_repo: ArticleVersionRepository,
+        article: Article,
+        *,
+        note: str | None,
+        source: str,
+    ) -> ArticleVersion:
+        version = ArticleVersion(
+            article_id=article.id,
+            version_no=await version_repo.next_version_no(article.id),
+            title=article.title,
+            content=article.content,
+            source=source,
+            note=(note or None),
+        )
+        await version_repo.add(version)
+        next_ts = _monotonic_now(article.updated_at)
+        article.current_version_no = version.version_no
+        article.last_version_at = next_ts
+        article.updated_at = next_ts
+        return version
+
+    async def persist_ai_result(
+        self,
+        *,
+        article_id: str | None,
+        title: str,
+        content: str,
+        note: str,
+        bind_run_id: str | None = None,
+    ) -> dict:
+        """原子落库 AI 生成结果：创建/更新文章 + 备份人工修改 + AI 版本 + 绑定 run.article_id。
+
+        全部在同一个短事务内完成：崩溃前未提交则整体回滚；崩溃后重试时若最新 AI 版本
+        已与当前内容一致则跳过重复存版本，绝不重复创建文章或版本。
+        """
+        from mediaflow.models.pipeline import GenerationRun
+
+        clean_title = (title or "").strip()[:MAX_TITLE_LEN]
+        body = content or ""
+        async with self._factory() as session:
+            repo, version_repo = self._repos(session)
+            backup_created = False
+            if article_id:
+                article = await repo.get(article_id)
+                if article is None:
+                    raise NotFoundError(f"文章不存在: {article_id}")
+                versions = await version_repo.list_for_article(article_id)
+                latest_content = versions[0].content if versions else None
+                if (article.content or "").strip() and latest_content != article.content:
+                    await self._add_version(
+                        session,
+                        version_repo,
+                        article,
+                        note="AI 更新前自动备份编辑内容",
+                        source=VERSION_SOURCE_MANUAL,
+                    )
+                    backup_created = True
+                if clean_title:
+                    article.title = clean_title
+                article.content = body
+                article.updated_at = _monotonic_now(article.updated_at)
+                await self._sync_fts(session, article)
+            else:
+                article = Article(
+                    title=clean_title or "未命名生成",
+                    content=body,
+                    tags=dump_tags(["AI 生成"]),
+                    status="draft",
+                )
+                await repo.create(article)
+                await self._sync_fts(session, article)
+
+            versions = await version_repo.list_for_article(article.id)
+            latest = versions[0] if versions else None
+            version_created = False
+            if not (
+                latest is not None
+                and latest.source == VERSION_SOURCE_AI
+                and latest.title == article.title
+                and latest.content == article.content
+            ):
+                await self._add_version(
+                    session, version_repo, article, note=note, source=VERSION_SOURCE_AI
+                )
+                version_created = True
+
+            if bind_run_id:
+                run_row = await session.get(GenerationRun, bind_run_id)
+                if run_row is not None:
+                    run_row.article_id = article.id
+            await session.commit()
+            return {
+                "article_id": article.id,
+                "title": article.title,
+                "version_created": version_created,
+                "backup_created": backup_created,
+            }
 
     async def list_versions(self, article_id: str) -> list[ArticleVersion]:
         await self.get(article_id)  # 校验存在

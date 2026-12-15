@@ -20,12 +20,19 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from mediaflow.core.errors import ExternalServiceError, ValidationError
+import httpx
+
+from mediaflow.core.errors import (
+    ExternalServiceError,
+    PublishOutcomeUnknownError,
+    ValidationError,
+)
 from mediaflow.publishers.base import PublisherProvider, PublishPayload, PublishResult
 from mediaflow.publishers.exporters import EXPORT_FORMATS
 from mediaflow.publishers.formatting import (
     format_for_platform,
     replace_local_images,
+    twitter_weighted_length,
 )
 from mediaflow.sources.ssrf import SafeHttpClient
 from mediaflow.storage.base import StorageProvider
@@ -35,9 +42,39 @@ TWITTER_API_URL = "https://api.twitter.com/2/tweets"
 
 PLATFORM_LIMITS: dict[str, dict[str, Any]] = {
     "wechat": {"title_max": 64, "content_max": 20000, "image_max_bytes": 1_048_576},
-    "twitter": {"max_length": 280, "length_unit": "weighted"},
+    "twitter": {"max_length": 280, "length_unit": "weighted", "thread_max_tweets": 100},
     "wordpress": {"title_max": 200, "content_max": 100000},
 }
+
+TWITTER_CONTENT_MODES: list[dict[str, Any]] = [
+    {
+        "key": "single",
+        "label": "单条推文",
+        "supported": True,
+        "available": True,
+        "max_length": 280,
+        "description": "符合 X 单条 280 加权长度限制的纯文本推文",
+    },
+    {
+        "key": "thread",
+        "label": "推文串",
+        "supported": True,
+        "available": True,
+        "max_length": 280,
+        "max_tweets": 100,
+        "description": "将长文按语义段落拆分为多条相互回复的推文，逐条受 280 加权长度限制",
+    },
+    {
+        "key": "long_form",
+        "label": "X 长文",
+        "supported": False,
+        "available": False,
+        "reason": (
+            "当前 X API v2 /2/tweets 不支持长文（Article）发布，普通账户权限也无对应接口；"
+            "请使用单条推文或推文串，推文串不会被伪装成长文"
+        ),
+    },
+]
 
 PLATFORM_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "wechat": ("app_id", "app_secret"),
@@ -83,7 +120,10 @@ class PlatformSpec:
                 name="twitter",
                 label="X / Twitter",
                 implementation="real_publish",
-                description="经 X API v2 以 OAuth 1.0a 用户上下文发布推文（仅文本，280 加权长度限制）",
+                description=(
+                    "经 X API v2 以 OAuth 1.0a 用户上下文发布单条推文或推文串"
+                    "（仅文本，单条 280 加权长度限制；当前 API 不支持 X 长文发布）"
+                ),
                 formats=("plain_text",),
                 requires_auth=True,
             ),
@@ -168,7 +208,10 @@ def capability(platform: str, config: dict | None) -> dict:
         if not section.get("app_id"):
             warnings.pop()  # 未授权时无需提示封面
     if platform == "twitter":
-        warnings.append("仅发送文本内容，图片与线程需在客户端补充")
+        warnings.append(
+            "X 发布当前仅发送文本，图片请在客户端补充或使用媒体上传；"
+            "支持单条推文与推文串，X API 当前不支持长文（Article）发布"
+        )
     return {
         "platform": platform,
         "name": platform,
@@ -187,6 +230,8 @@ def capability(platform: str, config: dict | None) -> dict:
         "manual_export_formats": list(EXPORT_FORMATS),
         "formats": list(spec.formats),
         "limits": PLATFORM_LIMITS.get(platform, {}),
+        "content_modes": list(TWITTER_CONTENT_MODES) if platform == "twitter" else [],
+        "supports_thread": platform == "twitter",
         "warnings": warnings,
     }
 
@@ -444,6 +489,7 @@ class WeChatPublisher(PublisherProvider):
 class TwitterPublisher(PublisherProvider):
     name = "twitter"
     label = "X / Twitter"
+    supports_thread = True
 
     def __init__(self, config: dict, *, storage: StorageProvider | None = None, http_timeout: float = 30.0):
         self._config = dict(config or {})
@@ -456,14 +502,31 @@ class TwitterPublisher(PublisherProvider):
             for k in ("consumer_key", "consumer_secret", "access_token", "access_token_secret")
         ]
 
-    async def publish(self, payload: PublishPayload) -> PublishResult:
-        missing = [k for k in PLATFORM_REQUIRED_FIELDS["twitter"] if not str(self._config.get(k) or "").strip()]
+    async def publish_tweet(
+        self,
+        text: str,
+        *,
+        in_reply_to_tweet_id: str | None = None,
+    ) -> PublishResult:
+        """发布单条推文；推文串由上层逐条调用并传入 in_reply_to_tweet_id 串成回复链。
+
+        注意：X API v2 /2/tweets 不提供幂等键，重复请求可能产生重复推文；
+        一致性由本地上层 request_id + 逐条状态机保证，超时/5xx 标记为状态未知。
+        """
+        missing = [
+            k for k in PLATFORM_REQUIRED_FIELDS["twitter"] if not str(self._config.get(k) or "").strip()
+        ]
         if missing:
             raise ValidationError("X/Twitter 发布需要配置：" + "、".join(missing))
-        preview = format_for_platform("twitter", payload.title, payload.content_markdown)
-        if preview["errors"]:
-            raise ValidationError("；".join(preview["errors"]))
-        text = preview["content"]
+        content = (text or "").strip()
+        if not content:
+            raise ValidationError("推文内容不能为空")
+        weighted = twitter_weighted_length(content)
+        if weighted > 280:
+            raise ValidationError(f"推文超过 X 长度限制（加权 {weighted}/280）")
+        payload: dict[str, Any] = {"text": content}
+        if in_reply_to_tweet_id:
+            payload["reply"] = {"in_reply_to_tweet_id": str(in_reply_to_tweet_id)}
         authorization = _oauth1_authorization(
             "POST",
             TWITTER_API_URL,
@@ -476,28 +539,60 @@ class TwitterPublisher(PublisherProvider):
             async with SafeHttpClient(timeout_seconds=self._timeout, max_bytes=1 * 1024 * 1024) as client:
                 response = await client.post_raw(
                     TWITTER_API_URL,
-                    json.dumps({"text": text}).encode("utf-8"),
+                    json.dumps(payload).encode("utf-8"),
                     headers={"Authorization": authorization, "Content-Type": "application/json"},
                 )
+        except ValidationError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise PublishOutcomeUnknownError(
+                "X/Twitter 发布请求超时，平台可能已接收，状态未知："
+                + redact(str(exc), self._secrets())
+            ) from None
         except Exception as exc:  # noqa: BLE001
             raise ExternalServiceError(
                 "X/Twitter 发布失败：" + redact(str(exc), self._secrets())
             ) from None
+        if response.status_code >= 500:
+            detail = redact(response.text[:400], self._secrets())
+            raise PublishOutcomeUnknownError(
+                f"X/Twitter 服务异常（HTTP {response.status_code}），平台可能已接收，状态未知：{detail}"
+            )
         if response.status_code >= 400:
             detail = redact(response.text[:400], self._secrets())
             raise ExternalServiceError(f"X/Twitter 发布失败（HTTP {response.status_code}）：{detail}")
-        body = _json_body(response)
+        try:
+            body = _json_body(response)
+        except ExternalServiceError as exc:
+            raise PublishOutcomeUnknownError(
+                "X/Twitter 返回了无法解析的响应，平台可能已接收，状态未知：" + exc.message
+            ) from None
         tweet_id = str((body.get("data") or {}).get("id") or "")
         if not tweet_id:
-            raise ExternalServiceError("X/Twitter 返回缺少推文 id")
+            raise PublishOutcomeUnknownError(
+                "X/Twitter 返回缺少推文 id，平台可能已接收，状态未知"
+            )
         return PublishResult(
             provider=self.name,
             location="",
             url=f"https://x.com/i/web/status/{tweet_id}",
             format="plain_text",
             message="推文已发布",
-            meta={"tweet_id": tweet_id, "weighted_length": preview["char_count"]},
+            meta={
+                "tweet_id": tweet_id,
+                "weighted_length": weighted,
+                "in_reply_to_tweet_id": str(in_reply_to_tweet_id or ""),
+            },
         )
+
+    async def publish(self, payload: PublishPayload) -> PublishResult:
+        missing = [k for k in PLATFORM_REQUIRED_FIELDS["twitter"] if not str(self._config.get(k) or "").strip()]
+        if missing:
+            raise ValidationError("X/Twitter 发布需要配置：" + "、".join(missing))
+        preview = format_for_platform("twitter", payload.title, payload.content_markdown)
+        if preview["errors"]:
+            raise ValidationError("；".join(preview["errors"]))
+        return await self.publish_tweet(preview["content"])
 
 
 # ---------------------------------------------------------------------------

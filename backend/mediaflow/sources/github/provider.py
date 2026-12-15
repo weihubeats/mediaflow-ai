@@ -202,12 +202,18 @@ class GitHubProvider(SourceProvider):
         except Exception:  # noqa: BLE001
             warnings.append("Issues 获取失败")
 
-        # 报告（确定性事实，可追溯）
+        # 报告（确定性事实，可追溯）：保留 commit SHA 以便证据链定位到具体版本
+        commit_sha = ""
+        if commits:
+            commit_sha = str((commits[0] or {}).get("sha") or "") if isinstance(commits[0], dict) else ""
         builder = RepositoryAnalysisBuilder(
             repo_info=repo, readme_text=readme_text, sampled_files=sampled,
             languages=languages, releases=releases, commits=commits,
             issues=issues, doc_files=[f for f in sampled if f.category == "doc"],
             images=images, tree_stats=analyzer.tree_stats,
+            commit_sha=commit_sha,
+            repo_url=f"https://github.com/{repo.get('full_name') or target.slug}",
+            branch=branch,
         )
         analysis = builder.build()
         analysis["generated_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -229,6 +235,7 @@ class GitHubProvider(SourceProvider):
             metadata={
                 "target_kind": TARGET_REPO,
                 "branch": branch,
+                "commit_sha": commit_sha,
                 "repo": {k: repo.get(k) for k in (
                     "full_name", "description", "stargazers_count", "forks_count",
                     "language", "default_branch", "license", "topics", "homepage",

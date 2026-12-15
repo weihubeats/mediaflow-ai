@@ -121,3 +121,104 @@ def test_migration_adds_trending_intel_columns(tmp_path):
         "relevance_score",
     ):
         assert name in columns, f"缺列: {name}"
+
+
+def test_migration_0011_pipeline_reliability_roundtrip(tmp_path):
+    """Prompt 03 迁移：upgrade 新增列，downgrade 可逆，再 upgrade 回到 head。"""
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    from mediaflow.db.engine import MIGRATIONS_DIR
+
+    db = tmp_path / "reliability.db"
+    run_migrations(db)
+
+    def _columns(table: str) -> set[str]:
+        con = sqlite3.connect(db)
+        cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+        con.close()
+        return cols
+
+    stage_cols = _columns("pipeline_stage_runs")
+    for name in (
+        "provider_name",
+        "call_index",
+        "item_key",
+        "duration_ms",
+        "estimated_cost",
+        "currency",
+        "error_code",
+    ):
+        assert name in stage_cols, f"缺列: {name}"
+    run_cols = _columns("generation_runs")
+    for name in ("estimated_cost", "currency", "total_duration_ms", "retry_count"):
+        assert name in run_cols, f"缺列: {name}"
+
+    def _config() -> Config:
+        cfg = Config()
+        cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
+        cfg.attributes["engine"] = create_engine(f"sqlite:///{db}")
+        return cfg
+
+    command.downgrade(_config(), "0010_quality_evaluation")
+    assert "error_code" not in _columns("pipeline_stage_runs")
+    assert "estimated_cost" not in _columns("generation_runs")
+    assert "retry_count" not in _columns("generation_runs")
+
+    command.upgrade(_config(), "head")
+    assert "error_code" in _columns("pipeline_stage_runs")
+    assert "estimated_cost" in _columns("generation_runs")
+    assert "retry_count" in _columns("generation_runs")
+
+
+def test_migration_0012_style_quality_roundtrip(tmp_path):
+    """Prompt 04 迁移：规则证据字段 + A/B 试写表，downgrade 可逆。"""
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    from mediaflow.db.engine import MIGRATIONS_DIR
+
+    db = tmp_path / "style_quality.db"
+    run_migrations(db)
+
+    def _columns(table: str) -> set[str]:
+        con = sqlite3.connect(db)
+        cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+        con.close()
+        return cols
+
+    def _tables() -> set[str]:
+        con = sqlite3.connect(db)
+        names = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        con.close()
+        return names
+
+    rule_cols = _columns("style_rules")
+    for name in ("last_confirmed_at", "supporting_examples", "contradicting_examples"):
+        assert name in rule_cols, f"缺列: {name}"
+    assert "style_ab_tests" in _tables()
+    ab_cols = _columns("style_ab_tests")
+    for name in ("topic", "plain_text", "styled_text", "comparison", "chosen"):
+        assert name in ab_cols, f"缺列: {name}"
+
+    def _config() -> Config:
+        cfg = Config()
+        cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
+        cfg.attributes["engine"] = create_engine(f"sqlite:///{db}")
+        return cfg
+
+    command.downgrade(_config(), "0011_pipeline_reliability")
+    assert "supporting_examples" not in _columns("style_rules")
+    assert "style_ab_tests" not in _tables()
+
+    command.upgrade(_config(), "head")
+    assert "supporting_examples" in _columns("style_rules")
+    assert "style_ab_tests" in _tables()

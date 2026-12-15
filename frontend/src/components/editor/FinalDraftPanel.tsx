@@ -22,7 +22,7 @@ const PLATFORM_OPTIONS = [
   { value: "blog", label: "技术博客" },
   { value: "zhihu", label: "知乎专栏" },
   { value: "juejin", label: "掘金社区" },
-  { value: "x", label: "X 长文" },
+  { value: "x", label: "X / Twitter 推文串" },
   { value: "generic", label: "通用平台" },
 ];
 

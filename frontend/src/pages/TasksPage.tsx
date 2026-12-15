@@ -86,9 +86,10 @@ function TaskRow({ task }: { task: TaskItem }) {
         </div>
       </div>
 
-      {(task.status === "RUNNING" || (task.status === "PENDING" && task.progress > 0)) && (
-        <ProgressBar value={task.progress} className="mt-2" />
-      )}
+      {/* Pipeline 任务不展示估算百分比（阶段进度见任务详情页）；其它任务按真实进度展示 */}
+      {task.status === "RUNNING" &&
+        task.type !== "pipeline_generate" &&
+        task.progress > 1 && <ProgressBar value={task.progress} className="mt-2" />}
 
       {showLogs && (
         <pre className="mt-2 max-h-48 overflow-y-auto rounded-md bg-muted-bg p-2 text-[11px] leading-relaxed">

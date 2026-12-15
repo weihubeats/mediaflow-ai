@@ -1,22 +1,55 @@
-"""PublishService：本地导出、平台预览、真实平台发布与导出记录。
+"""PublishService：本地导出、平台预览、真实平台发布、发布一致性与导出记录。
 
 遵循全局约束：
 - AI/外部请求期间不持有数据库事务（读文章短事务 → 关会话 → 调用 Provider → 新会话写记录）；
 - 平台凭证只在内存使用，错误消息经 redact 脱敏，不写日志；
-- 未授权/不支持的平台明确拒绝，绝不伪造发布成功。
+- 未授权/不支持的平台明确拒绝，绝不伪造发布成功；
+- X/Twitter 发布使用 request_id 幂等、文章版本快照、逐条推文状态机：
+  已成功推文不重复发布；超时/5xx 标记 UNKNOWN 并需人工确认；失败部分可显式重试；
+  不宣称 X 平台提供其不存在的幂等能力。
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import uuid
+from datetime import datetime
+from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from mediaflow.core.errors import NotFoundError, ValidationError
+from mediaflow.core.errors import (
+    ExternalServiceError,
+    InvalidStateError,
+    MediaflowError,
+    NotFoundError,
+    PublishOutcomeUnknownError,
+    ValidationError,
+)
+from mediaflow.db.base import utcnow
 from mediaflow.models.article import ExportRecord
+from mediaflow.models.publish import (
+    PUBLISH_FAILED,
+    PUBLISH_PARTIAL_SUCCESS,
+    PUBLISH_PENDING,
+    PUBLISH_PUBLISHING,
+    PUBLISH_STATUS_LABELS,
+    PUBLISH_SUCCESS,
+    PUBLISH_UNKNOWN,
+    TWEET_STATUS_LABELS,
+    PublishRequest,
+    PublishTweet,
+)
 from mediaflow.publishers.base import PublishPayload
 from mediaflow.publishers.exporters import EXPORT_FORMATS
-from mediaflow.publishers.formatting import format_for_platform, render_plain_text, render_standalone_html
+from mediaflow.publishers.formatting import (
+    format_for_platform,
+    render_plain_text,
+    render_standalone_html,
+)
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
 from mediaflow.publishers.platforms import (
     PLATFORM_SECRET_KEYS,
@@ -26,6 +59,7 @@ from mediaflow.publishers.platforms import (
     list_capabilities,
     redact,
 )
+from mediaflow.publishers.thread import ThreadComposer, validate_thread_tweets
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.settings_service import SETTING_PUBLISH, SettingsService
 from mediaflow.storage.base import StorageProvider
@@ -42,6 +76,50 @@ def _secret_values(platform: str, publish_config: dict) -> list[str]:
     if not isinstance(section, dict):
         return []
     return [str(section.get(key) or "") for key in PLATFORM_SECRET_KEYS.get(platform, ())]
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ") if value else None
+
+
+def _json_obj(text: str | None) -> dict:
+    try:
+        value = json.loads(text or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _normalize_request_id(request_id: str | None) -> str:
+    value = str(request_id or "").strip()
+    if not value:
+        return uuid.uuid4().hex
+    if len(value) > 64:
+        raise ValidationError("request_id 过长（最多 64 字符）")
+    return value
+
+
+def _aggregate_status(statuses: list[str]) -> str:
+    """聚合请求状态：成功 / 部分成功 / 失败 / 状态未知。"""
+    if not statuses:
+        return PUBLISH_FAILED
+    if all(status == PUBLISH_SUCCESS for status in statuses):
+        return PUBLISH_SUCCESS
+    if any(status == PUBLISH_UNKNOWN for status in statuses):
+        return PUBLISH_UNKNOWN
+    has_success = any(status == PUBLISH_SUCCESS for status in statuses)
+    has_unfinished = any(
+        status in (PUBLISH_FAILED, PUBLISH_PENDING, PUBLISH_PUBLISHING) for status in statuses
+    )
+    if has_success and has_unfinished:
+        return PUBLISH_PARTIAL_SUCCESS
+    if has_success:
+        return PUBLISH_SUCCESS
+    return PUBLISH_FAILED
 
 
 class PublishService:
@@ -69,6 +147,17 @@ class PublishService:
         if not is_platform(platform):
             raise ValidationError(f"未知发布平台: {platform}")
         return capability(platform, await self._settings.get(SETTING_PUBLISH))
+
+    @staticmethod
+    def _ensure_capability(platform: str, config: dict) -> dict:
+        cap = capability(platform, config)
+        if cap["mode"] == "unsupported":
+            raise ValidationError(cap["reason"])
+        if cap["mode"] == "requires_authorization":
+            raise ValidationError(
+                f"{cap['label']}需要用户授权配置：缺少 {'、'.join(cap['missing'])}（在设置页填写并保存后重试）"
+            )
+        return cap
 
     # ---- 预览 ----
 
@@ -106,6 +195,31 @@ class PublishService:
             "title": preview.get("title") if preview.get("title") is not None else article.title,
         })
         return preview
+
+    async def thread_preview(self, article_id: str, *, options: dict | None = None) -> dict:
+        """推文串发布前预览：按语义拆分并返回逐条加权长度与来源段落关联。"""
+        article = await self._articles.get(article_id)
+        cap = await self.provider_capability("twitter")
+        options = dict(options or {})
+        composer = ThreadComposer()
+        result = composer.compose(
+            article_id=article.id,
+            title=article.title,
+            markdown=article.content,
+            article_version_no=article.current_version_no,
+            first_tweet=str(options.get("first_tweet") or ""),
+            ending=str(options.get("ending") or options.get("ending_guide") or ""),
+            numbering=bool(options.get("numbering", False)),
+            include_title=options.get("include_title") if "include_title" in options else None,
+        )
+        result.update({
+            "provider": cap["label"],
+            "capability": cap,
+            "publishable": bool(cap["can_publish"]) and not result["errors"],
+            "article_id": article.id,
+            "article_title": article.title,
+        })
+        return result
 
     # ---- 本地导出 ----
 
@@ -180,6 +294,7 @@ class PublishService:
         mark_published: bool = False,
         options: dict | None = None,
         provider_name: str | None = None,
+        request_id: str | None = None,
     ) -> dict:
         """统一发布入口（旧 /system/publish 也走这里以保证记录一致）。"""
         if provider_name == "local_markdown" and platform not in ("wechat", "twitter", "wordpress", "zhihu", "xiaohongshu"):
@@ -199,15 +314,17 @@ class PublishService:
             raise ValidationError(f"未知发布平台: {platform}")
 
         config = await self._settings.get(SETTING_PUBLISH)
-        cap = capability(platform, config)
-        if cap["mode"] == "unsupported":
-            raise ValidationError(cap["reason"])
-        if cap["mode"] == "requires_authorization":
-            raise ValidationError(
-                f"{cap['label']}需要用户授权配置：缺少 {'、'.join(cap['missing'])}（在设置页填写并保存后重试）"
+        self._ensure_capability(platform, config)
+        article = await self._articles.get(article_id)
+
+        if platform == "twitter":
+            return await self._publish_twitter_single(
+                article,
+                config=config,
+                request_id=request_id,
+                mark_published=mark_published,
             )
 
-        article = await self._articles.get(article_id)
         secrets = _secret_values(platform, config)
         section = config.get(platform) if isinstance(config.get(platform), dict) else {}
         publisher = build_publisher(platform, config=config, storage=self._storage)
@@ -222,8 +339,6 @@ class PublishService:
                 )
             )
         except Exception as exc:
-            from mediaflow.core.errors import MediaflowError
-
             message = redact(getattr(exc, "message", str(exc)), secrets)
             await self._record(
                 article_id=article.id,
@@ -243,8 +358,6 @@ class PublishService:
             if isinstance(exc, MediaflowError):
                 exc.message = message
                 raise
-            from mediaflow.core.errors import ExternalServiceError
-
             raise ExternalServiceError(message) from None
 
         record = await self._record(
@@ -270,6 +383,642 @@ class PublishService:
             "status": "SUCCESS",
         }
 
+    # ---- X / Twitter 单条推文（一致性流程） ----
+
+    async def _publish_twitter_single(
+        self,
+        article,
+        *,
+        config: dict,
+        request_id: str | None,
+        mark_published: bool,
+    ) -> dict:
+        rid = _normalize_request_id(request_id)
+        existing = await self._find_request_by_request_id(rid)
+        if existing is not None:
+            self._ensure_not_in_progress(existing)
+            return await self._single_response(existing.id)
+
+        preview = format_for_platform("twitter", article.title, article.content)
+        if preview["errors"]:
+            raise ValidationError("；".join(preview["errors"]))
+        text = preview["content"]
+        source = {
+            "article_id": article.id,
+            "article_version_no": article.current_version_no,
+            "paragraph_indices": [],
+            "origins": ["article"],
+            "block_kinds": ["article"],
+            "split_levels": ["single"],
+        }
+        tweets = [
+            {
+                "position": 0,
+                "text": text,
+                "weighted_length": preview["char_count"],
+                "max_length": 280,
+                "source": source,
+            }
+        ]
+        req, created = await self._create_request(
+            request_id=rid,
+            article=article,
+            platform="twitter",
+            mode="single",
+            tweets=tweets,
+            options={},
+        )
+        if not created:
+            self._ensure_not_in_progress(req)
+            return await self._single_response(req.id)
+
+        await self._execute_request(req.id, config=config)
+        await self._record_twitter_export(req.id, mark_published=mark_published)
+        detail = await self.get_request(req.id)
+        if detail["status"] == PUBLISH_SUCCESS:
+            return await self._single_response(req.id)
+        message = detail.get("error_message") or "X/Twitter 发布失败"
+        if detail["status"] == PUBLISH_UNKNOWN:
+            raise PublishOutcomeUnknownError(message)
+        raise ExternalServiceError(message)
+
+    # ---- X / Twitter 推文串发布 ----
+
+    async def publish_thread(
+        self,
+        article_id: str,
+        *,
+        platform: str = "twitter",
+        request_id: str | None = None,
+        tweets: list[Any] | None = None,
+        options: dict | None = None,
+        mark_published: bool = False,
+    ) -> dict:
+        """发布推文串：逐条发送并串成回复链；返回发布请求（含逐条状态）。"""
+        if platform != "twitter":
+            raise ValidationError("仅 X / Twitter 支持推文串发布（其他平台未提供线程接口）")
+        config = await self._settings.get(SETTING_PUBLISH)
+        self._ensure_capability("twitter", config)
+        article = await self._articles.get(article_id)
+        rid = _normalize_request_id(request_id)
+        existing = await self._find_request_by_request_id(rid)
+        if existing is not None:
+            self._ensure_not_in_progress(existing)
+            detail = await self.get_request(existing.id)
+            detail["duplicate"] = True
+            return detail
+
+        options = dict(options or {})
+        if tweets is not None:
+            normalized = validate_thread_tweets(
+                tweets,
+                article_id=article.id,
+                article_version_no=article.current_version_no,
+            )
+            mode = "thread" if len(normalized) > 1 else "single"
+            stored_options = {**options, "custom_tweets": True}
+        else:
+            composer = ThreadComposer()
+            composed = composer.compose(
+                article_id=article.id,
+                title=article.title,
+                markdown=article.content,
+                article_version_no=article.current_version_no,
+                first_tweet=str(options.get("first_tweet") or ""),
+                ending=str(options.get("ending") or options.get("ending_guide") or ""),
+                numbering=bool(options.get("numbering", False)),
+                include_title=options.get("include_title") if "include_title" in options else None,
+            )
+            if composed["errors"]:
+                raise ValidationError("；".join(composed["errors"]))
+            normalized = validate_thread_tweets(
+                composed["tweets"],
+                article_id=article.id,
+                article_version_no=article.current_version_no,
+            )
+            mode = composed["mode"]
+            stored_options = {**options, **composed["options"]}
+
+        req, created = await self._create_request(
+            request_id=rid,
+            article=article,
+            platform="twitter",
+            mode=mode,
+            tweets=normalized,
+            options=stored_options,
+        )
+        if not created:
+            self._ensure_not_in_progress(req)
+            detail = await self.get_request(req.id)
+            detail["duplicate"] = True
+            return detail
+
+        await self._execute_request(req.id, config=config)
+        await self._record_twitter_export(req.id, mark_published=mark_published)
+        return await self.get_request(req.id)
+
+    # ---- 发布请求状态机 ----
+
+    async def _find_request_by_request_id(self, request_id: str) -> PublishRequest | None:
+        async with self._factory() as session:
+            row = (
+                await session.execute(
+                    select(PublishRequest).where(PublishRequest.request_id == request_id)
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                session.expunge(row)
+            return row
+
+    @staticmethod
+    def _ensure_not_in_progress(req: PublishRequest) -> None:
+        if req.status in (PUBLISH_PENDING, PUBLISH_PUBLISHING):
+            raise InvalidStateError("发布请求正在处理中，请勿重复提交（同一 request_id 不会重复发布）")
+
+    async def _create_request(
+        self,
+        *,
+        request_id: str,
+        article,
+        platform: str,
+        mode: str,
+        tweets: list[dict],
+        options: dict,
+    ) -> tuple[PublishRequest, bool]:
+        snapshot = {
+            "article_id": article.id,
+            "title": article.title,
+            "content": article.content,
+            "version_no": article.current_version_no,
+            "snapshot_at": utcnow().isoformat() + "Z",
+        }
+        async with self._factory() as session:
+            existing = (
+                await session.execute(
+                    select(PublishRequest).where(PublishRequest.request_id == request_id)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                session.expunge(existing)
+                return existing, False
+            request = PublishRequest(
+                request_id=request_id,
+                article_id=article.id,
+                article_title=article.title,
+                article_version_no=article.current_version_no,
+                article_snapshot=_dumps(snapshot),
+                platform=platform,
+                mode=mode,
+                status=PUBLISH_PENDING,
+                total_tweets=len(tweets),
+                options=_dumps(options),
+            )
+            session.add(request)
+            await session.flush()
+            for item in tweets:
+                session.add(
+                    PublishTweet(
+                        request_pk=request.id,
+                        position=int(item.get("position", 0)),
+                        text=str(item.get("text") or ""),
+                        weighted_length=int(item.get("weighted_length") or 0),
+                        max_length=int(item.get("max_length") or 280),
+                        source=_dumps(item.get("source") or {}),
+                        status=PUBLISH_PENDING,
+                    )
+                )
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                existing = (
+                    await session.execute(
+                        select(PublishRequest).where(PublishRequest.request_id == request_id)
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    session.expunge(existing)
+                    return existing, False
+                raise
+            await session.refresh(request)
+            session.expunge(request)
+            return request, True
+
+    async def _load_tweets(self, request_pk: str) -> list[PublishTweet]:
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(PublishTweet)
+                    .where(PublishTweet.request_pk == request_pk)
+                    .order_by(PublishTweet.position)
+                )
+            ).scalars().all()
+            session.expunge_all()
+            return list(rows)
+
+    async def _execute_request(self, request_pk: str, *, config: dict) -> None:
+        """逐条发送推文：已成功跳过；失败/未知立即停止并保留后续 PENDING。"""
+        publisher = build_publisher("twitter", config=config, storage=self._storage)
+        secrets = _secret_values("twitter", config)
+        async with self._factory() as session:
+            request = await session.get(PublishRequest, request_pk)
+            if request is None:
+                raise NotFoundError(f"发布请求不存在: {request_pk}")
+            request.status = PUBLISH_PUBLISHING
+            request.error_message = None
+            await session.commit()
+
+        tweets = await self._load_tweets(request_pk)
+        last_success_id = ""
+        for tweet in tweets:
+            if tweet.status == PUBLISH_SUCCESS:
+                if tweet.platform_tweet_id:
+                    last_success_id = tweet.platform_tweet_id
+                continue
+            if tweet.status == PUBLISH_UNKNOWN:
+                break
+            if tweet.status not in (PUBLISH_PENDING, PUBLISH_FAILED):
+                continue
+            reply_to = last_success_id or None
+            async with self._factory() as session:
+                row = await session.get(PublishTweet, tweet.id)
+                if row is None:
+                    continue
+                row.status = PUBLISH_PUBLISHING
+                row.attempt_count = int(row.attempt_count or 0) + 1
+                row.error_message = None
+                row.in_reply_to_tweet_id = reply_to or ""
+                await session.commit()
+            try:
+                result = await publisher.publish_tweet(tweet.text, in_reply_to_tweet_id=reply_to)
+            except PublishOutcomeUnknownError as exc:
+                message = redact(exc.message, secrets)[:2000]
+                async with self._factory() as session:
+                    row = await session.get(PublishTweet, tweet.id)
+                    if row is not None:
+                        row.status = PUBLISH_UNKNOWN
+                        row.error_message = message
+                        await session.commit()
+                break
+            except Exception as exc:  # noqa: BLE001
+                message = redact(getattr(exc, "message", str(exc)), secrets)[:2000]
+                async with self._factory() as session:
+                    row = await session.get(PublishTweet, tweet.id)
+                    if row is not None:
+                        row.status = PUBLISH_FAILED
+                        row.error_message = message
+                        await session.commit()
+                break
+            tweet_id = str(result.meta.get("tweet_id") or "")
+            async with self._factory() as session:
+                row = await session.get(PublishTweet, tweet.id)
+                if row is not None:
+                    row.status = PUBLISH_SUCCESS
+                    row.platform_tweet_id = tweet_id
+                    row.platform_url = result.url
+                    row.error_message = None
+                    row.published_at = utcnow()
+                    await session.commit()
+            if tweet_id:
+                last_success_id = tweet_id
+
+        await self._finalize_request(request_pk)
+
+    async def _finalize_request(self, request_pk: str) -> None:
+        async with self._factory() as session:
+            request = await session.get(PublishRequest, request_pk)
+            if request is None:
+                return
+            tweets = (
+                await session.execute(
+                    select(PublishTweet)
+                    .where(PublishTweet.request_pk == request_pk)
+                    .order_by(PublishTweet.position)
+                )
+            ).scalars().all()
+            status = _aggregate_status([tweet.status for tweet in tweets])
+            request.status = status
+            request.error_message = next(
+                (tweet.error_message for tweet in tweets if tweet.error_message), None
+            )
+            if not request.root_tweet_id:
+                for tweet in tweets:
+                    if tweet.status == PUBLISH_SUCCESS and tweet.platform_tweet_id:
+                        request.root_tweet_id = tweet.platform_tweet_id
+                        request.root_url = tweet.platform_url
+                        break
+            request.completed_at = utcnow()
+            await session.commit()
+
+    async def _record_twitter_export(self, request_pk: str, *, mark_published: bool) -> dict:
+        async with self._factory() as session:
+            request = await session.get(PublishRequest, request_pk)
+            if request is None:
+                raise NotFoundError(f"发布请求不存在: {request_pk}")
+            snapshot = _json_obj(request.article_snapshot)
+            status = request.status
+            article_id = request.article_id
+            existing = (
+                await session.execute(
+                    select(ExportRecord)
+                    .where(ExportRecord.publish_request_id == request_pk)
+                    .order_by(ExportRecord.created_at.desc())
+                )
+            ).scalars().first()
+            if existing is not None:
+                existing.status = status
+                existing.url = request.root_url
+                existing.target_url = request.root_url
+                existing.error_message = request.error_message
+                record = existing
+            else:
+                record = ExportRecord(
+                    article_id=request.article_id,
+                    version_no=request.article_version_no,
+                    title=request.article_title,
+                    provider="twitter",
+                    platform="twitter",
+                    format="thread" if request.mode == "thread" else "plain_text",
+                    status=status,
+                    location="",
+                    url=request.root_url,
+                    target_url=request.root_url,
+                    error_message=request.error_message,
+                    images_copied=0,
+                    word_count=word_count_of(snapshot.get("content", "")),
+                    publish_request_id=request.id,
+                )
+                session.add(record)
+            await session.commit()
+            await session.refresh(record)
+            data = serialize_record(record)
+            session.expunge(record)
+        if mark_published and status == PUBLISH_SUCCESS and article_id:
+            article = await self._articles.get(article_id)
+            if article is not None and article.status != "published":
+                await self._articles.update(article.id, status="published")
+        return data
+
+    async def _single_response(self, request_pk: str) -> dict:
+        async with self._factory() as session:
+            request = await session.get(PublishRequest, request_pk)
+            if request is None:
+                raise NotFoundError(f"发布请求不存在: {request_pk}")
+            tweets = (
+                await session.execute(
+                    select(PublishTweet)
+                    .where(PublishTweet.request_pk == request_pk)
+                    .order_by(PublishTweet.position)
+                )
+            ).scalars().all()
+            record = (
+                await session.execute(
+                    select(ExportRecord)
+                    .where(ExportRecord.publish_request_id == request_pk)
+                    .order_by(ExportRecord.created_at.desc())
+                )
+            ).scalars().first()
+            record_data = serialize_record(record) if record is not None else None
+            snapshot = _json_obj(request.article_snapshot)
+            payload = {
+                "request_id": request.request_id,
+                "publish_request_id": request.id,
+                "status": request.status,
+                "article_id": request.article_id,
+                "version_no": request.article_version_no,
+                "title": request.article_title,
+                "error_message": request.error_message,
+                "root_url": request.root_url,
+                "snapshot": snapshot,
+                "tweets": [serialize_publish_tweet(tweet) for tweet in tweets],
+            }
+        root = next(
+            (tweet for tweet in payload["tweets"] if tweet["platform_tweet_id"]),
+            payload["tweets"][0] if payload["tweets"] else None,
+        )
+        url = payload["root_url"] or (root["platform_url"] if root else "")
+        meta = {
+            "tweet_id": root["platform_tweet_id"] if root else "",
+            "weighted_length": root["weighted_length"] if root else 0,
+        }
+        if root and root.get("in_reply_to_tweet_id"):
+            meta["in_reply_to_tweet_id"] = root["in_reply_to_tweet_id"]
+        return {
+            **(record_data or {}),
+            "id": (record_data or {}).get("id") or payload["publish_request_id"],
+            "article_id": payload["article_id"],
+            "version_no": payload["version_no"],
+            "title": payload["title"],
+            "provider": "twitter",
+            "platform": "twitter",
+            "format": "plain_text",
+            "status": payload["status"],
+            "location": "",
+            "url": url,
+            "target_url": url,
+            "error_message": payload["error_message"],
+            "images_copied": 0,
+            "word_count": (record_data or {}).get(
+                "word_count", word_count_of(payload["snapshot"].get("content", ""))
+            ),
+            "created_at": (record_data or {}).get("created_at") or _iso(utcnow()),
+            "message": "推文已发布" if payload["status"] == PUBLISH_SUCCESS else (payload["error_message"] or ""),
+            "meta": meta,
+            "request_id": payload["request_id"],
+            "publish_request_id": payload["publish_request_id"],
+            "tweets": payload["tweets"],
+        }
+
+    # ---- 发布记录 / 重试 / 人工确认 / 重启恢复 ----
+
+    async def list_requests(
+        self,
+        *,
+        article_id: str | None = None,
+        platform: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        async with self._factory() as session:
+            stmt = select(PublishRequest).order_by(PublishRequest.created_at.desc()).limit(limit)
+            if article_id:
+                stmt = stmt.where(PublishRequest.article_id == article_id)
+            if platform:
+                stmt = stmt.where(PublishRequest.platform == platform)
+            requests = (await session.execute(stmt)).scalars().all()
+            if not requests:
+                return []
+            ids = [request.id for request in requests]
+            tweets = (
+                await session.execute(
+                    select(PublishTweet)
+                    .where(PublishTweet.request_pk.in_(ids))
+                    .order_by(PublishTweet.position)
+                )
+            ).scalars().all()
+            grouped: dict[str, list[PublishTweet]] = {}
+            for tweet in tweets:
+                grouped.setdefault(tweet.request_pk, []).append(tweet)
+            result = [
+                serialize_publish_request(request, grouped.get(request.id, []))
+                for request in requests
+            ]
+        return result
+
+    async def get_request(self, request_pk: str) -> dict:
+        async with self._factory() as session:
+            request = await session.get(PublishRequest, request_pk)
+            if request is None:
+                request = (
+                    await session.execute(
+                        select(PublishRequest).where(PublishRequest.request_id == request_pk)
+                    )
+                ).scalar_one_or_none()
+            if request is None:
+                raise NotFoundError(f"发布请求不存在: {request_pk}")
+            tweets = (
+                await session.execute(
+                    select(PublishTweet)
+                    .where(PublishTweet.request_pk == request.id)
+                    .order_by(PublishTweet.position)
+                )
+            ).scalars().all()
+            return serialize_publish_request(request, tweets)
+
+    async def retry_request(self, request_pk: str) -> dict:
+        """用户主动重试失败部分：只重发 FAILED/PENDING，已成功推文绝不重复发布。"""
+        config = await self._settings.get(SETTING_PUBLISH)
+        self._ensure_capability("twitter", config)
+        async with self._factory() as session:
+            request = await session.get(PublishRequest, request_pk)
+            if request is None:
+                raise NotFoundError(f"发布请求不存在: {request_pk}")
+            if request.platform != "twitter":
+                raise ValidationError("仅 X / Twitter 支持推文串重试")
+            if request.status in (PUBLISH_PENDING, PUBLISH_PUBLISHING):
+                raise InvalidStateError("发布请求正在处理中，请稍后再试")
+            tweets = (
+                await session.execute(
+                    select(PublishTweet)
+                    .where(PublishTweet.request_pk == request_pk)
+                    .order_by(PublishTweet.position)
+                )
+            ).scalars().all()
+            if any(tweet.status == PUBLISH_UNKNOWN for tweet in tweets):
+                raise InvalidStateError("存在状态未知的推文，请先查询或人工确认后再重试")
+            retryable = [
+                tweet for tweet in tweets if tweet.status in (PUBLISH_FAILED, PUBLISH_PENDING)
+            ]
+            if not retryable:
+                raise InvalidStateError("没有需要重试的失败推文")
+            for tweet in retryable:
+                tweet.status = PUBLISH_PENDING
+                tweet.error_message = None
+            request.status = PUBLISH_PUBLISHING
+            request.error_message = None
+            request.completed_at = None
+            await session.commit()
+        await self._execute_request(request_pk, config=config)
+        await self._record_twitter_export(request_pk, mark_published=False)
+        return await self.get_request(request_pk)
+
+    async def confirm_tweet(
+        self,
+        request_pk: str,
+        position: int,
+        *,
+        action: str,
+        tweet_id: str | None = None,
+        url: str | None = None,
+    ) -> dict:
+        """人工确认状态未知的推文：已发布（可附平台 ID/URL）或未发布（可重试）。"""
+        normalized_action = str(action or "").strip().lower()
+        if normalized_action not in ("published", "not_published"):
+            raise ValidationError("action 仅支持 published 或 not_published")
+        async with self._factory() as session:
+            request = await session.get(PublishRequest, request_pk)
+            if request is None:
+                raise NotFoundError(f"发布请求不存在: {request_pk}")
+            tweet = (
+                await session.execute(
+                    select(PublishTweet).where(
+                        PublishTweet.request_pk == request_pk,
+                        PublishTweet.position == position,
+                    )
+                )
+            ).scalar_one_or_none()
+            if tweet is None:
+                raise NotFoundError(f"推文不存在: 第 {position + 1} 条")
+            if tweet.status != PUBLISH_UNKNOWN:
+                raise InvalidStateError("仅状态未知的推文需要人工确认")
+            if normalized_action == "published":
+                tid = str(tweet_id or "").strip()
+                link = str(url or "").strip()
+                if not tid and link:
+                    marker = "/status/"
+                    if marker in link:
+                        tid = link.split(marker, 1)[1].split("?")[0].strip("/")
+                if tid and not link:
+                    link = f"https://x.com/i/web/status/{tid}"
+                tweet.status = PUBLISH_SUCCESS
+                tweet.platform_tweet_id = tid[:64]
+                tweet.platform_url = link
+                tweet.error_message = None
+                tweet.published_at = utcnow()
+                if not request.root_tweet_id and tid:
+                    request.root_tweet_id = tid[:64]
+                    request.root_url = link
+            else:
+                tweet.status = PUBLISH_FAILED
+                tweet.error_message = "用户确认平台未接收该推文"
+            await session.commit()
+        await self._finalize_request(request_pk)
+        await self._record_twitter_export(request_pk, mark_published=False)
+        return await self.get_request(request_pk)
+
+    async def recover_interrupted_requests(self) -> int:
+        """服务重启恢复：把中断在 PUBLISHING 的推文标记为 UNKNOWN，等待人工确认。"""
+        recovered = 0
+        async with self._factory() as session:
+            requests = (
+                await session.execute(
+                    select(PublishRequest).where(
+                        PublishRequest.status.in_((PUBLISH_PENDING, PUBLISH_PUBLISHING))
+                    )
+                )
+            ).scalars().all()
+            for request in requests:
+                tweets = (
+                    await session.execute(
+                        select(PublishTweet)
+                        .where(PublishTweet.request_pk == request.id)
+                        .order_by(PublishTweet.position)
+                    )
+                ).scalars().all()
+                for tweet in tweets:
+                    if tweet.status == PUBLISH_PUBLISHING:
+                        tweet.status = PUBLISH_UNKNOWN
+                        tweet.error_message = (
+                            "服务重启时发布中断，平台可能已接收，状态未知；请查询或人工确认"
+                        )
+                status = _aggregate_status([tweet.status for tweet in tweets])
+                request.status = status
+                if status == PUBLISH_UNKNOWN:
+                    request.error_message = next(
+                        (tweet.error_message for tweet in tweets if tweet.status == PUBLISH_UNKNOWN),
+                        "存在状态未知的推文，请查询或人工确认",
+                    )
+                elif all(tweet.status == PUBLISH_PENDING for tweet in tweets):
+                    request.error_message = "服务重启前发布尚未开始，可主动重试"
+                elif status == PUBLISH_PARTIAL_SUCCESS:
+                    request.error_message = "服务重启时发布中断，部分推文已成功，可重试剩余部分"
+                else:
+                    request.error_message = request.error_message or "服务重启时发布中断"
+                request.completed_at = utcnow()
+                recovered += 1
+            if recovered:
+                await session.commit()
+        return recovered
+
     # ---- 记录 ----
 
     async def _record(
@@ -288,6 +1037,7 @@ class PublishService:
         images_copied: int,
         word_count: int,
         error_message: str | None = None,
+        publish_request_id: str | None = None,
     ) -> dict:
         async with self._factory() as session:
             record = ExportRecord(
@@ -304,6 +1054,7 @@ class PublishService:
                 error_message=error_message,
                 images_copied=images_copied,
                 word_count=word_count,
+                publish_request_id=publish_request_id,
             )
             session.add(record)
             await session.commit()
@@ -314,6 +1065,66 @@ class PublishService:
         if article is None:
             raise NotFoundError(f"文章不存在: {article_id}")
         return article
+
+
+def serialize_publish_tweet(tweet: PublishTweet) -> dict:
+    return {
+        "id": tweet.id,
+        "position": tweet.position,
+        "text": tweet.text,
+        "weighted_length": tweet.weighted_length,
+        "max_length": tweet.max_length,
+        "status": tweet.status,
+        "status_label": TWEET_STATUS_LABELS.get(tweet.status, tweet.status),
+        "source": _json_obj(tweet.source),
+        "platform_tweet_id": tweet.platform_tweet_id,
+        "platform_url": tweet.platform_url,
+        "in_reply_to_tweet_id": tweet.in_reply_to_tweet_id,
+        "error_message": tweet.error_message,
+        "attempt_count": tweet.attempt_count,
+        "published_at": _iso(tweet.published_at),
+        "created_at": _iso(tweet.created_at),
+        "updated_at": _iso(tweet.updated_at),
+    }
+
+
+def serialize_publish_request(request: PublishRequest, tweets: list[PublishTweet]) -> dict:
+    serialized_tweets = [serialize_publish_tweet(tweet) for tweet in tweets]
+    counts = {
+        PUBLISH_SUCCESS: sum(1 for tweet in tweets if tweet.status == PUBLISH_SUCCESS),
+        PUBLISH_FAILED: sum(1 for tweet in tweets if tweet.status == PUBLISH_FAILED),
+        PUBLISH_UNKNOWN: sum(1 for tweet in tweets if tweet.status == PUBLISH_UNKNOWN),
+        PUBLISH_PENDING: sum(1 for tweet in tweets if tweet.status == PUBLISH_PENDING),
+    }
+    return {
+        "id": request.id,
+        "publish_request_id": request.id,
+        "request_id": request.request_id,
+        "article_id": request.article_id,
+        "article_title": request.article_title,
+        "article_version_no": request.article_version_no,
+        "title": request.article_title,
+        "version_no": request.article_version_no,
+        "platform": request.platform,
+        "mode": request.mode,
+        "status": request.status,
+        "status_label": PUBLISH_STATUS_LABELS.get(request.status, request.status),
+        "total_tweets": request.total_tweets,
+        "tweet_count": request.total_tweets,
+        "published_count": counts[PUBLISH_SUCCESS],
+        "failed_count": counts[PUBLISH_FAILED],
+        "unknown_count": counts[PUBLISH_UNKNOWN],
+        "pending_count": counts[PUBLISH_PENDING],
+        "error_message": request.error_message,
+        "root_tweet_id": request.root_tweet_id,
+        "root_url": request.root_url,
+        "article_snapshot": _json_obj(request.article_snapshot),
+        "options": _json_obj(request.options),
+        "tweets": serialized_tweets,
+        "created_at": _iso(request.created_at),
+        "updated_at": _iso(request.updated_at),
+        "completed_at": _iso(request.completed_at),
+    }
 
 
 def serialize_record(r: ExportRecord) -> dict:
@@ -332,5 +1143,6 @@ def serialize_record(r: ExportRecord) -> dict:
         "error_message": r.error_message,
         "images_copied": r.images_copied,
         "word_count": r.word_count,
+        "publish_request_id": r.publish_request_id,
         "created_at": r.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if r.created_at else None,
     }

@@ -23,6 +23,7 @@ export interface EditorCommands {
   insertCodeBlock: (lang?: string) => void;
   insertQuote: () => void;
   scrollToHeading: (headingTitle: string) => void;
+  scrollToText: (text: string) => void;
   focus: () => void;
 }
 
@@ -201,6 +202,24 @@ export function createMarkdownEditor(
         view.dispatch({
           selection: { anchor: idx },
           effects: EditorView.scrollIntoView(idx, { y: "start" }),
+        });
+        view.focus();
+      }
+    },
+    scrollToText: (text: string) => {
+      const needle = (text || "").trim();
+      if (!needle) return;
+      const full = view.state.doc.toString();
+      let idx = full.indexOf(needle);
+      if (idx < 0) {
+        // 允许跨行/空白差异：按前 24 字定位
+        idx = full.indexOf(needle.slice(0, 24));
+      }
+      if (idx >= 0) {
+        const end = Math.min(full.length, idx + needle.length);
+        view.dispatch({
+          selection: { anchor: idx, head: end },
+          effects: EditorView.scrollIntoView(idx, { y: "center" }),
         });
         view.focus();
       }

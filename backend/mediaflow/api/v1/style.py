@@ -83,6 +83,25 @@ async def merge_rules(keep_id: str, drop_id: str, request: Request) -> dict:
     return container.rule_service._serialize(rule)  # noqa: SLF001
 
 
+@router.post("/rules/{rule_id}/contradiction")
+async def record_contradiction(rule_id: str, request: Request, body: dict | None = None) -> dict:
+    """记录一条与规则相悖的反例（Prompt 04 第三节）：保存并降低置信度。"""
+    container = get_container(request)
+    body = body or {}
+    example = {
+        "note": str(body.get("note") or body.get("example") or "用户标记反例")[:300],
+        "article_id": str(body.get("article_id") or ""),
+        "article_title": str(body.get("article_title") or ""),
+        "source": str(body.get("source") or "manual"),
+    }
+    example = {key: value for key, value in example.items() if value}
+    penalty = float(body.get("penalty") or 0.08)
+    rule = await container.rule_service.record_contradiction(
+        rule_id, example=example, penalty=max(0.01, min(0.3, penalty))
+    )
+    return container.rule_service._serialize(rule)  # noqa: SLF001
+
+
 # ---- 终稿确认（第三节） ----
 
 
@@ -239,51 +258,61 @@ async def context_preview(
     return result
 
 
-# ---- 风格试写（第十节） ----
+@router.get("/articles/{article_id}/rules")
+async def article_style_rules(article_id: str, request: Request) -> dict:
+    """查看某篇文章生成时使用了哪些风格规则（Prompt 04 第六节）。"""
+    container = get_container(request)
+    return await container.rule_service.article_usage(article_id)
+
+
+# ---- 风格试写（第十节 / Prompt 04 第五节：A/B 测试） ----
+
+
+@router.post("/ab/run")
+async def ab_run(request: Request, body: dict) -> dict:
+    """A/B 试写：A 不注入个人风格，B 注入个人风格，并对比差异。"""
+    container = get_container(request)
+    body = body or {}
+    return await container.ab_test_service.run(
+        topic=str(body.get("topic") or ""),
+        platform=str(body.get("platform") or "generic"),
+        article_type=str(body.get("article_type") or ""),
+    )
+
+
+@router.get("/ab/history")
+async def ab_history(request: Request, limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
+    container = get_container(request)
+    return await container.ab_test_service.history(limit=limit)
+
+
+@router.get("/ab/{test_id}")
+async def ab_get(test_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.ab_test_service.get(test_id)
+
+
+@router.post("/ab/{test_id}/choose")
+async def ab_choose(test_id: str, request: Request, body: dict) -> dict:
+    """选择更接近自己的版本（A/B）；选择结果会写入规则支持/反例证据。"""
+    container = get_container(request)
+    body = body or {}
+    return await container.ab_test_service.pick(
+        test_id, str(body.get("choice") or body.get("chosen") or "")
+    )
 
 
 @router.post("/test")
 async def style_test(request: Request, body: dict) -> dict:
-    """普通生成 vs 应用个人风格生成，并排展示。"""
-    import asyncio
-
-    from mediaflow.ai.base import GenerateRequest
-
+    """兼容旧接口：普通生成 vs 应用个人风格生成，并排展示（含 A/B 对比）。"""
     container = get_container(request)
     body = body or {}
     topic = str(body.get("topic") or "").strip()
     if not topic:
         raise ValidationError("试写主题不能为空")
-    platform = str(body.get("platform") or "generic")
-    article_type = str(body.get("article_type") or "")
-
-    provider, provider_name, model = await container.deai_service._provider()  # noqa: SLF001
-    context = await container.style_context_builder.build(
-        platform=platform, article_type=article_type, keywords=topic
+    result = await container.ab_test_service.run(
+        topic=topic,
+        platform=str(body.get("platform") or "generic"),
+        article_type=str(body.get("article_type") or ""),
     )
-
-    plain_prompt, _ = await container.prompt_manager.render(
-        "style_test", {"topic": topic, "platform": platform, "style_context": None}
-    )
-    styled_prompt, version = await container.prompt_manager.render(
-        "style_test",
-        {"topic": topic, "platform": platform, "style_context": context.render()},
-        style_rules="",
-    )
-
-    async def _generate(prompt: str) -> str:
-        result = await provider.generate(GenerateRequest(prompt=prompt, max_tokens=800, temperature=0.7))
-        return result.text.strip()
-
-    plain, styled = await asyncio.gather(_generate(plain_prompt), _generate(styled_prompt))
-
-    return {
-        "topic": topic,
-        "plain": plain,
-        "styled": styled,
-        "style_context": context.to_dict(),
-        "prompt_version": version,
-        "model": model,
-        "provider": provider_name,
-        "disclaimer": "试写为模型即时输出，正式创作请在创作工作台走完整管线",
-    }
+    return result

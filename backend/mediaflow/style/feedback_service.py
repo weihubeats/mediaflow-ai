@@ -18,7 +18,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
-from mediaflow.db.base import utcnow
 from mediaflow.models.article import VERSION_SOURCE_AI, ArticleVersion
 from mediaflow.style.common import normalize_platform, rule_fingerprint
 from mediaflow.style.corpus_service import CorpusService
@@ -254,6 +253,7 @@ class FeedbackService:
                 title=article.title,
                 platform=platform,
                 article_type=article_type,
+                article_id=article_id,
             )
             evolution_id, proposals_created = await self._create_proposals(
                 extraction["preferences"],
@@ -315,20 +315,17 @@ class FeedbackService:
                 ignored += 1
                 continue
             if existing_rule is not None:
-                # 多篇终稿持续出现相同修改行为 → 提升置信度（第六节）
-                async with self._factory() as session:
-                    row = await session.get(type(existing_rule), existing_rule.id)
-                    if row is not None:
-                        old_confidence = row.confidence
-                        row.confidence = min(0.95, row.confidence + 0.08)
-                        row.evidence_count += 1
-                        row.weight = min(3.0, row.weight + 0.2)
-                        row.updated_at = utcnow()
-                        await session.commit()
+                # 多篇终稿持续出现相同修改行为 → 提升置信度并累积支持示例（第六节）
+                example = {
+                    **dict(pref.get("evidence") or {}),
+                    "article_id": article_id,
+                    "platform": platform,
+                    "article_type": article_type,
+                    "source": source,
+                }
+                before = await self._rules.boost_rule(existing_rule.id, example=example)
                 changes.append({
-                    "type": "rule_boosted", "rule_id": existing_rule.id,
-                    "before": {"confidence": old_confidence,
-                               "evidence_count": existing_rule.evidence_count},
+                    "type": "rule_boosted", "rule_id": existing_rule.id, "before": before,
                 })
                 boosted += 1
                 continue
@@ -402,7 +399,7 @@ class FeedbackService:
                 if proposal.source in ("final_draft", "evolution", "imported_article", "manual")
                 else "final_draft"
             ),
-            confidence=min(0.9, proposal.confidence + 0.05),  # 用户确认是额外正证据
+            confidence=max(0.65, min(0.9, proposal.confidence + 0.05)),  # 用户确认是额外正证据
             evidence=list(proposal.evidence or []),
             platform=proposal.platform,
             article_type=proposal.article_type,
@@ -473,11 +470,13 @@ class FeedbackService:
             "status": row.status,
             "confidence": round(row.confidence, 2),
             "evidence": row.evidence,
+            "occurrences": len(row.evidence or []),
             "suggested_action": row.suggested_action,
             "source": row.source,
             "platform": row.platform or "generic",
             "article_type": row.article_type,
             "evolution_id": row.evolution_id,
+            "article_id": row.article_id,
             "created_at": row.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.created_at else None,
         }
 

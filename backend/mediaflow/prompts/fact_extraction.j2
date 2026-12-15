@@ -1,6 +1,14 @@
 [mediaflow-stage:fact_extraction]
 
-你是严谨的事实核查编辑。从素材中提取「可引用事实清单」，供后续写作时核对，防止编造。
+你是严谨的事实核查编辑。从素材中提取「可引用事实清单 + 证据链」，供后续写作与事实核查使用，防止编造。
+
+可用来源列表（source_id / 标题 / 链接 / 类型）：
+{{ sources | tojson }}
+
+{% if source_files %}
+可引用的源码/文档文件路径（来自 GitHub 仓库采样，只能引用这些路径）：
+{{ source_files | tojson }}
+{% endif %}
 
 素材正文（前 {{ budget }} 字）：
 {{ content }}
@@ -10,7 +18,22 @@
 请输出严格的 JSON：
 {
   "facts": [
-    {"fact": "一句可独立引用的事实", "source_ref": "出处（章节名/文件路径/段落大意）"}
+    {
+      "fact_id": "fact-1",
+      "fact_text": "一句可独立引用的事实（保留原文数值与单位，如「支持 100 个节点」）",
+      "fact_type": "numeric | performance | version | feature | architecture | claim | command | quote | other",
+      "evidence": {
+        "evidence_type": "README | SOURCE_CODE | DOCUMENTATION | BLOG | RELEASE | ISSUE | MANUAL_INPUT",
+        "source_id": "来源列表中的 source_id（手动粘贴素材留空字符串）",
+        "source_title": "来源标题",
+        "source_url": "来源链接（没有则空字符串）",
+        "source_location": "证据定位（如「第 3-5 行（段落 2）」或「README 功能小节」）",
+        "source_file_path": "GitHub 源码/文档证据必须填采样文件路径，否则空字符串",
+        "source_line_start": 1,
+        "source_line_end": 5,
+        "source_excerpt": "证据原文摘录：必须逐字来自素材原文，不得改写或拼接"
+      }
+    }
   ],
   "commands": ["素材中出现的完整命令行"],
   "code_snippets": ["素材中出现的核心代码片段（短）"],
@@ -19,4 +42,8 @@
 
 要求：
 - 只提取素材原文明确出现的事实，禁止推断补充
-- facts 按「写文章时最可能引用」排序，最多 30 条
+- 每条事实必须给出 evidence：source_excerpt 必须逐字摘录素材原文（不要概括改写），source_location 指出定位
+- GitHub 来源的源码/README 事实必须填 source_file_path（只能使用上面列出的采样文件路径或 README.md）与行号；无法确定行号可省略
+- 数值/性能/版本类事实必须保留原文单位与限定语（例如「100 个节点」不能写成「100 个用户」）
+- fact_id 唯一（fact-1、fact-2…），facts 按「写文章时最可能引用」排序，最多 30 条
+- 若素材中找不到某条事实的证据，不要输出该条，禁止编造 source_excerpt

@@ -102,6 +102,8 @@ class MockProvider(AIProvider):
             "style_test": self._style_test,
             "paragraph_assist": self._paragraph_assist,
             "trending_analyze": self._trending_analyze,
+            "quality_evaluate": self._quality_evaluate,
+            "quality_revise": self._quality_revise,
         }.get(stage)
         if handler is None:
             return "OK"
@@ -135,11 +137,24 @@ class MockProvider(AIProvider):
         material = _extract_material(prompt)
         numbers = _extract_numbers(material)
         sentences = [s.strip() for s in re.split(r"[。！？\n]", material) if len(s.strip()) >= 8][:6]
+        facts = []
+        for index, sentence in enumerate(sentences, start=1):
+            fact_text = sentence[:60]
+            facts.append({
+                "fact_id": f"fact-{index}",
+                "fact_text": fact_text,
+                "fact": fact_text,
+                "fact_type": "numeric" if re.search(r"\d", fact_text) else "claim",
+                "source_ref": "素材正文",
+                "evidence": {
+                    "evidence_type": "MANUAL_INPUT",
+                    "source_title": "素材正文",
+                    "source_location": "素材正文",
+                    "source_excerpt": sentence[:120],
+                },
+            })
         return json.dumps({
-            "facts": [
-                {"fact": sentence[:60], "source_ref": "素材正文"}
-                for sentence in sentences
-            ],
+            "facts": facts,
             "commands": re.findall(r"(?:^|\n)\s*\$\s*(.+)$", material)[:3],
             "code_snippets": [],
             "numbers": numbers,
@@ -157,20 +172,33 @@ class MockProvider(AIProvider):
         target_match = re.search(r"目标字数：(\d+) 字", prompt)
         target = int(target_match.group(1)) if target_match else 3000
         section_lengths = [int(target * w) for w in (0.2, 0.3, 0.3, 0.2)]
+        fact_ids = re.findall(r'"fact_id":\s*"(fact-\d+)"', prompt)
+        per_section = max(1, len(fact_ids) // 4) if fact_ids else 0
+        def _slice(index: int) -> list[str]:
+            if not fact_ids:
+                return []
+            start = index * per_section
+            end = start + per_section if index < 3 else len(fact_ids)
+            chunk = fact_ids[start:end]
+            return chunk or [fact_ids[min(index, len(fact_ids) - 1)]]
         return json.dumps({
             "sections": [
                 {"section_id": "section-1", "title": f"{title}：它解决什么问题",
                  "purpose": "建立认知", "key_points": ["背景与定位"],
-                 "source_references": ["素材正文"], "estimated_length": section_lengths[0]},
+                 "fact_ids": _slice(0), "source_references": ["素材正文"],
+                 "estimated_length": section_lengths[0]},
                 {"section_id": "section-2", "title": "核心机制拆解",
                  "purpose": "讲清原理", "key_points": ["关键数据", "实现要点"],
-                 "source_references": ["素材正文"], "estimated_length": section_lengths[1]},
+                 "fact_ids": _slice(1), "source_references": ["素材正文"],
+                 "estimated_length": section_lengths[1]},
                 {"section_id": "section-3", "title": "实际使用体验",
                  "purpose": "落地演示", "key_points": ["上手路径"],
-                 "source_references": ["素材正文"], "estimated_length": section_lengths[2]},
+                 "fact_ids": _slice(2), "source_references": ["素材正文"],
+                 "estimated_length": section_lengths[2]},
                 {"section_id": "section-4", "title": "总结与建议",
                  "purpose": "收束", "key_points": ["适合谁用"],
-                 "source_references": ["素材正文"], "estimated_length": section_lengths[3]},
+                 "fact_ids": _slice(3), "source_references": ["素材正文"],
+                 "estimated_length": section_lengths[3]},
             ]
         }, ensure_ascii=False)
 
@@ -297,6 +325,19 @@ class MockProvider(AIProvider):
                         "suggested_action": "章节标题优先用问句引导",
                     })
 
+            # 检测空洞总结被替换为具体结论（结尾偏好）
+            hollow_words = ("综上所述", "总而言之", "由此可见", "总的来说")
+            if any(w in before for w in hollow_words) and not any(w in after for w in hollow_words):
+                rule = "结尾用具体结论或行动建议收束，不写空洞总结"
+                if rule not in seen_rules:
+                    seen_rules.add(rule)
+                    preferences.append({
+                        "rule": rule, "category": "STRUCTURE",
+                        "evidence": f"原：{before.strip()[:40]} → 改：{after.strip()[:40]}",
+                        "confidence": 0.66,
+                        "suggested_action": "结尾给出具体判断或下一步行动",
+                    })
+
         # 兜底：如果 above 没产任何偏好但确实有修改片段 → 产出通用精简偏好
         if not preferences and pairs:
             preferences.append({
@@ -350,6 +391,192 @@ class MockProvider(AIProvider):
             "naturalness": 7.2, "info_density": 7.0, "repetition_control": 7.5,
             "structure": 7.8, "style_match": 7.0,
             "comment": "Mock 评分：结构与信息密度中等，可配置真实模型获得有意义的评估",
+        }, ensure_ascii=False)
+
+    # ---- 质量评估与选择性修订（Prompt 02） ----
+
+    _QUALITY_FILLERS = (
+        "值得注意的是", "综上所述", "总而言之", "众所周知", "由此可见",
+        "不难发现", "总的来说", "在当今", "随着", "换句话说",
+    )
+
+    @staticmethod
+    def _quality_article(prompt: str) -> str:
+        match = re.search(r"<<<ARTICLE>>>\n([\s\S]*?)\n<<<END_ARTICLE>>>", prompt)
+        return (match.group(1) if match else "").strip()
+
+    def _quality_evaluate(self, prompt: str) -> str:
+        content = self._quality_article(prompt)
+        paragraphs = [
+            p.strip()
+            for p in re.split(r"\n\s*\n", content)
+            if p.strip() and not p.strip().startswith("#")
+        ]
+        body_lines = [
+            line.strip()
+            for line in content.split("\n")
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        sentences = [
+            sentence.strip()
+            for line in body_lines
+            for sentence in re.split(r"(?<=[。！？])", line)
+            if 8 <= len(sentence.strip()) <= 120
+        ]
+        issues: list[dict] = []
+        for filler in self._QUALITY_FILLERS:
+            hit = next((s for s in sentences if filler in s), None)
+            if hit:
+                issues.append({
+                    "dimension": "readability",
+                    "severity": "minor",
+                    "excerpt": hit,
+                    "message": f"出现套话/机械过渡词「{filler}」",
+                    "why": "模板化过渡词会让行文显得空洞，降低可读性",
+                    "suggestion": "删去该过渡词，直接陈述结论或事实",
+                    "need_regenerate": False,
+                })
+                break
+        long_para = next((p for p in paragraphs if len(re.sub(r"\s+", "", p)) > 300), None)
+        if long_para:
+            issues.append({
+                "dimension": "readability",
+                "severity": "minor",
+                "excerpt": long_para[:60],
+                "message": "段落过长，信息密度高但阅读负担重",
+                "why": "长段缺少停顿，读者难以快速抓住重点",
+                "suggestion": "按语义拆分为 2-3 个短段，每段聚焦一个观点",
+                "need_regenerate": False,
+            })
+        char_count = len(re.sub(r"\s+", "", content))
+        heading_count = len(re.findall(r"^#{1,6}\s+", content, re.MULTILINE))
+        scores = {
+            "factual_accuracy": 82,
+            "source_coverage": 80,
+            "technical_depth": 80 if char_count > 600 else 70,
+            "information_density": 80,
+            "readability": 78 if issues else 84,
+            "logical_coherence": 80,
+            "originality": 76,
+            "style_consistency": 80,
+            "structure_quality": 82 if heading_count >= 2 else 68,
+            "completeness": 80 if char_count > 800 else 68,
+        }
+        feedback = {
+            key: {
+                "score": score,
+                "evidence": [f"Mock 审阅：正文 {char_count} 字、{heading_count} 个标题"],
+                "suggestions": [],
+            }
+            for key, score in scores.items()
+        }
+        if issues:
+            feedback["readability"]["suggestions"] = ["删除套话过渡词，拆分过长段落"]
+        return json.dumps({
+            "summary": f"Mock 审阅：正文 {char_count} 字，结构基本完整，仍有可优化的表达问题。",
+            "dimension_feedback": feedback,
+            "issues": issues[:12],
+        }, ensure_ascii=False)
+
+    def _quality_revise(self, prompt: str) -> str:
+        content = self._quality_article(prompt)
+        issues_match = re.search(
+            r"<<<ISSUES_JSON>>>\n([\s\S]*?)\n<<<END_ISSUES_JSON>>>", prompt
+        )
+        issues: list[dict] = []
+        if issues_match:
+            try:
+                parsed = json.loads(issues_match.group(1))
+                issues = [i for i in parsed if isinstance(i, dict)]
+            except json.JSONDecodeError:
+                issues = []
+        revised = content
+        applied: list[str] = []
+        changes: list[dict] = []
+
+        def strip_fillers(text: str) -> str:
+            cleaned = text
+            for filler in self._QUALITY_FILLERS:
+                for variant in (f"{filler}，", f"{filler}、", f"{filler}：", filler):
+                    cleaned = cleaned.replace(variant, "")
+            return cleaned
+
+        def para_key(para: str) -> str:
+            return re.sub(r"\s+", "", strip_fillers(para))
+
+        for issue in issues:
+            issue_id = str(issue.get("issue_id") or "")
+            issue_type = str(issue.get("issue_type") or "")
+            message = str(issue.get("message") or "")
+            excerpt = str(issue.get("excerpt") or "")
+            before = revised
+
+            if issue_type == "duplicate_paragraph" or ("重复" in message and "段" in message):
+                paragraphs = revised.split("\n\n")
+                seen: set[str] = set()
+                kept: list[str] = []
+                for para in paragraphs:
+                    key = para_key(para)
+                    if key and key in seen:
+                        continue
+                    if key:
+                        seen.add(key)
+                    kept.append(para)
+                revised = "\n\n".join(kept)
+            elif issue_type == "duplicate_sentence" or ("重复" in message and "句" in message):
+                seen_sentences: set[str] = set()
+                rebuilt_lines: list[str] = []
+                for line in revised.split("\n"):
+                    parts = re.split(r"(?<=[。！？])", line)
+                    out_parts: list[str] = []
+                    for part in parts:
+                        key = re.sub(r"\s+", "", strip_fillers(part))
+                        if len(key) >= 12 and key in seen_sentences:
+                            continue
+                        if len(key) >= 12:
+                            seen_sentences.add(key)
+                        out_parts.append(part)
+                    rebuilt_lines.append("".join(out_parts))
+                revised = "\n".join(rebuilt_lines)
+            elif issue_type == "malformed_heading":
+                revised = re.sub(
+                    r"^(#{1,6})([^\s#].*)$", r"\1 \2", revised, flags=re.MULTILINE
+                )
+            elif issue_type == "unclosed_code_fence":
+                if revised.count("```") % 2 == 1:
+                    revised = revised.rstrip() + "\n```"
+            elif issue_type == "empty_link":
+                revised = re.sub(r"\[([^\]\n]*)\]\(\s*\)", r"\1", revised)
+            elif issue_type == "empty_image_link":
+                revised = re.sub(r"!\[[^\]\n]*\]\(\s*\)", "", revised)
+            elif issue_type == "placeholder_leftover":
+                revised = re.sub(
+                    r"\bTODO\b|\bTBD\b|\bFIXME\b|待补充|待完善|此处省略|占位符|Lorem ipsum|PLACEHOLDER"
+                    r"|\{\{[^{}\n]+\}\}",
+                    "相关内容",
+                    revised,
+                    flags=re.IGNORECASE,
+                )
+            elif (
+                issue_type == "hollow_phrasing"
+                or "套话" in message
+                or any(filler in excerpt for filler in self._QUALITY_FILLERS)
+            ):
+                revised = strip_fillers(revised)
+
+            if revised != before:
+                applied.append(issue_id)
+                changes.append({
+                    "issue_id": issue_id,
+                    "change": f"按问题「{message[:40]}」完成修订",
+                })
+
+        revised = revised.strip()
+        return json.dumps({
+            "summary": f"Mock 修订：共处理 {len(applied)} 项问题。",
+            "revised_content": revised,
+            "applied_issue_ids": applied,
+            "changes": changes,
         }, ensure_ascii=False)
 
     def _paragraph_assist(self, prompt: str) -> str:

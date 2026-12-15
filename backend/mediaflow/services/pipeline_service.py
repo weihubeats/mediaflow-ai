@@ -20,7 +20,7 @@ from mediaflow.models.pipeline import (
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.runner import PipelineRunner
 from mediaflow.pipeline.stages import STAGE_SEQUENCE
-from mediaflow.services.settings_service import SETTING_AI, SettingsService
+from mediaflow.services.settings_service import SETTING_AI, SETTING_PRICING, SettingsService
 from mediaflow.tasks.context import TaskContext
 from mediaflow.tasks.registry import task_handler
 from mediaflow.tasks.service import TaskService
@@ -30,6 +30,20 @@ TASK_TYPE_PIPELINE = "pipeline_generate"
 logger = logging.getLogger(__name__)
 
 DEFAULT_TARGET_WORDS = 3000
+
+
+def _summarize_facts(facts: list[dict]) -> dict:
+    counts = {"VERIFIED": 0, "PARTIALLY_VERIFIED": 0, "UNVERIFIED": 0, "CONFLICTED": 0}
+    for fact in facts or []:
+        status = str(fact.get("verification_status") or "UNVERIFIED")
+        counts[status] = counts.get(status, 0) + 1
+    return {
+        "total": len(facts or []),
+        "verified": counts.get("VERIFIED", 0),
+        "partially_verified": counts.get("PARTIALLY_VERIFIED", 0),
+        "unverified": counts.get("UNVERIFIED", 0),
+        "conflicted": counts.get("CONFLICTED", 0),
+    }
 
 
 class PipelineService:
@@ -121,6 +135,9 @@ class PipelineService:
 
         # 风格画像（Prompt 04 第九节）：规则 + 相关历史终稿片段，注入 AI Prompt
         style_context = ""
+        style_rule_ids: list[str] = []
+        style_rule_snapshots: list[dict] = []
+        style_context_sources: list[str] = []
         if enable_style:
             try:
                 from mediaflow.style.context_builder import StyleContextBuilder
@@ -130,6 +147,9 @@ class PipelineService:
                     platform=platform, article_type=article_type, keywords=instruction
                 )
                 style_context = context.render()
+                style_rule_ids = list(context.rule_ids)
+                style_rule_snapshots = list(context.rule_snapshots)
+                style_context_sources = list(context.sources)
             except Exception as exc:  # noqa: BLE001 风格画像构建失败不阻断生成
                 logger.warning("风格画像构建失败（继续无风格上下文生成）：%s", exc)
 
@@ -147,6 +167,9 @@ class PipelineService:
             "source_ids": normalized_source_ids,
             "style_rules": style_rules,
             "style_context": style_context,
+            "style_rule_ids": style_rule_ids,
+            "style_rule_snapshots": style_rule_snapshots,
+            "style_context_sources": style_context_sources,
             "budgets": budgets or {},
             "provider_name": ai_settings.get("provider_name", ""),
             "model": ai_settings.get("model", ""),
@@ -198,7 +221,11 @@ class PipelineService:
             if run is None:
                 raise NotFoundError(f"生成运行不存在: {run_id}")
             item = self._serialize(run)
-            item["stage_runs"] = await self._stage_rows(session, run_id)
+            stage_rows = await self._stage_rows(session, run_id)
+            item["stage_runs"] = stage_rows
+            item["stage_summaries"] = self._stage_summaries(stage_rows)
+            item["observability"] = self._observability(run, stage_rows)
+            item["cost"] = await self._cost_summary(session, run)
 
             extra_sids = list((run.extra or {}).get("source_ids") or [])
             if run.source_id and run.source_id not in extra_sids:
@@ -268,12 +295,19 @@ class PipelineService:
             result.append({
                 "stage_key": row.stage_key,
                 "attempt": row.attempt,
+                "call_index": row.call_index or 1,
+                "item_key": row.item_key or "",
                 "status": row.status,
                 "template_key": row.template_key,
                 "template_version": row.template_version,
                 "model": row.model,
+                "provider_name": row.provider_name or "",
                 "input_tokens": row.input_tokens,
                 "output_tokens": row.output_tokens,
+                "duration_ms": row.duration_ms,
+                "estimated_cost": row.estimated_cost,
+                "currency": row.currency or "",
+                "error_code": row.error_code or "",
                 "output": row.output,
                 "error_message": row.error_message,
                 "input_preview": (row.input_snapshot or {}).get("prompt", "")[:400],
@@ -281,6 +315,246 @@ class PipelineService:
                 "finished_at": row.finished_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.finished_at else None,
             })
         return result
+
+    @staticmethod
+    def _stage_summaries(stage_rows: list[dict]) -> list[dict]:
+        """按阶段聚合：尝试次数/重试次数/耗时/Token/费用/失败原因。"""
+        grouped: dict[str, list[dict]] = {}
+        for row in stage_rows:
+            grouped.setdefault(str(row["stage_key"]), []).append(row)
+        summaries: list[dict] = []
+        for stage_key, rows in grouped.items():
+            latest = rows[-1]
+            max_attempt = max(int(r.get("attempt") or 1) for r in rows)
+            token_rows = [
+                r for r in rows if r.get("input_tokens") is not None or r.get("output_tokens") is not None
+            ]
+            priced_rows = [r for r in rows if r.get("estimated_cost") is not None]
+            priced_currencies = {
+                str(r.get("currency") or "") for r in priced_rows if r.get("currency")
+            }
+            all_priced = bool(token_rows) and all(
+                r.get("estimated_cost") is not None for r in token_rows
+            )
+            mixed_currency = bool(all_priced and len(priced_currencies) > 1)
+            cost_complete = all_priced and not mixed_currency
+            estimated_cost = (
+                round(sum(float(r.get("estimated_cost") or 0) for r in priced_rows), 8)
+                if cost_complete
+                else None
+            )
+            if len(priced_currencies) == 1:
+                summary_currency = next(iter(priced_currencies))
+            elif not priced_currencies:
+                summary_currency = latest.get("currency") or ""
+            else:
+                summary_currency = ""
+            failed_rows = [r for r in rows if r.get("status") in ("FAILED", "CANCELLED")]
+            summaries.append({
+                "stage_key": stage_key,
+                "status": latest.get("status"),
+                "attempts": max_attempt,
+                "retry_count": max(0, max_attempt - 1),
+                "calls": len(rows),
+                "has_ai": bool(token_rows) or bool(latest.get("provider_name")),
+                "provider_name": latest.get("provider_name") or "",
+                "model": latest.get("model") or "",
+                "duration_ms": sum(int(r.get("duration_ms") or 0) for r in rows),
+                "input_tokens": sum(int(r.get("input_tokens") or 0) for r in rows),
+                "output_tokens": sum(int(r.get("output_tokens") or 0) for r in rows),
+                "estimated_cost": estimated_cost,
+                "currency": summary_currency,
+                "mixed_currency": mixed_currency,
+                "failed_calls": len(failed_rows),
+                "error_message": (failed_rows[-1].get("error_message") if failed_rows else None),
+                "error_code": (failed_rows[-1].get("error_code") if failed_rows else ""),
+            })
+        return summaries
+
+    @staticmethod
+    def _observability(run: GenerationRun, stage_rows: list[dict]) -> dict:
+        """运行可观测性汇总：阶段/剩余阶段/重试次数/耗时/失败原因（不提供虚假 ETA/百分比）。"""
+        import json as _json
+
+        try:
+            completed = _json.loads(run.completed_stages or "[]")
+        except _json.JSONDecodeError:
+            completed = []
+        if not isinstance(completed, list):
+            completed = []
+        remaining = [key for key in STAGE_SEQUENCE if key not in completed]
+        current_stage = run.current_stage or ""
+        current_rows = [r for r in stage_rows if r.get("stage_key") == current_stage]
+        current_attempt = max((int(r.get("attempt") or 1) for r in current_rows), default=0)
+        failure = None
+        failed_rows = [
+            r for r in stage_rows if r.get("status") in ("FAILED", "CANCELLED")
+        ]
+        if failed_rows:
+            last_failed = failed_rows[-1]
+            failure = {
+                "stage_key": last_failed.get("stage_key"),
+                "attempt": last_failed.get("attempt"),
+                "status": last_failed.get("status"),
+                "error_code": last_failed.get("error_code") or "",
+                "error_message": last_failed.get("error_message") or run.error_message,
+            }
+        elif run.status in ("FAILED", "CANCELLED") and run.error_message:
+            failure = {
+                "stage_key": current_stage,
+                "attempt": current_attempt or None,
+                "status": run.status,
+                "error_code": "",
+                "error_message": run.error_message,
+            }
+        return {
+            "current_stage": current_stage,
+            "completed_stages": completed,
+            "remaining_stages": remaining,
+            "completed_count": len(completed),
+            "total_stages": len(STAGE_SEQUENCE),
+            "current_retry_count": max(0, current_attempt - 1) if current_rows else 0,
+            "retry_count": int(run.retry_count or 0),
+            "total_duration_ms": int(run.total_duration_ms or 0),
+            "total_input_tokens": int(run.total_input_tokens or 0),
+            "total_output_tokens": int(run.total_output_tokens or 0),
+            "estimated_cost": run.estimated_cost,
+            "currency": run.currency or "",
+            "failure": failure,
+        }
+
+    async def _cost_summary(self, session: AsyncSession, run: GenerationRun) -> dict:
+        article_cost = None
+        if run.article_id:
+            article_cost = await self._article_cost(session, run.article_id)
+        run_mixed = False
+        if run.estimated_cost is None:
+            from mediaflow.models.pipeline import StageRun
+
+            stage_rows = (
+                await session.execute(
+                    select(
+                        StageRun.input_tokens,
+                        StageRun.output_tokens,
+                        StageRun.estimated_cost,
+                        StageRun.currency,
+                    ).where(StageRun.run_id == run.id)
+                )
+            ).all()
+            token_rows = [
+                r for r in stage_rows if r.input_tokens is not None or r.output_tokens is not None
+            ]
+            all_priced = bool(token_rows) and all(
+                r.estimated_cost is not None for r in token_rows
+            )
+            currencies = {
+                str(r.currency or "")
+                for r in stage_rows
+                if r.estimated_cost is not None and r.currency
+            }
+            run_mixed = bool(all_priced and len(currencies) > 1)
+        return {
+            "run": {
+                "input_tokens": int(run.total_input_tokens or 0),
+                "output_tokens": int(run.total_output_tokens or 0),
+                "estimated_cost": run.estimated_cost,
+                "currency": run.currency or "",
+                "priced": run.estimated_cost is not None,
+                "mixed_currency": run_mixed,
+                "provider_name": run.provider_name or "",
+                "model": run.model or "",
+            },
+            "article": article_cost,
+        }
+
+    @staticmethod
+    async def _article_cost(session: AsyncSession, article_id: str) -> dict:
+        """单篇文章累计 Token 与费用（跨所有关联 run；按 StageRun 判断未定价/混合币种）。"""
+        from mediaflow.models.pipeline import StageRun
+
+        runs = (
+            await session.execute(
+                select(GenerationRun).where(GenerationRun.article_id == article_id)
+            )
+        ).scalars().all()
+        total_in = sum(int(r.total_input_tokens or 0) for r in runs)
+        total_out = sum(int(r.total_output_tokens or 0) for r in runs)
+
+        stage_rows: list = []
+        if runs:
+            stage_rows = (
+                await session.execute(
+                    select(
+                        StageRun.run_id,
+                        StageRun.input_tokens,
+                        StageRun.output_tokens,
+                        StageRun.estimated_cost,
+                        StageRun.currency,
+                    ).where(StageRun.run_id.in_([r.id for r in runs]))
+                )
+            ).all()
+        by_run: dict[str, list] = {}
+        for row in stage_rows:
+            by_run.setdefault(str(row.run_id), []).append(row)
+
+        unpriced_runs = 0
+        mixed_currency = False
+        priced_total = 0.0
+        has_priced = False
+        currencies: set[str] = set()
+        for run in runs:
+            srows = by_run.get(run.id, [])
+            token_rows = [
+                r for r in srows if r.input_tokens is not None or r.output_tokens is not None
+            ]
+            if token_rows:
+                if any(r.estimated_cost is None for r in token_rows):
+                    unpriced_runs += 1
+                    continue
+                run_currencies = {
+                    str(r.currency or "") for r in token_rows if r.currency
+                }
+                if len(run_currencies) > 1:
+                    mixed_currency = True
+                    continue
+                priced_total += sum(float(r.estimated_cost or 0) for r in token_rows)
+                has_priced = True
+                currencies.update(run_currencies)
+            elif run.estimated_cost is not None:
+                priced_total += float(run.estimated_cost)
+                has_priced = True
+                if run.currency:
+                    currencies.add(str(run.currency))
+            elif (run.total_input_tokens or 0) + (run.total_output_tokens or 0) > 0:
+                # 历史数据（无 StageRun 行）且未定价
+                unpriced_runs += 1
+
+        estimated_cost = (
+            round(priced_total, 8)
+            if has_priced and not unpriced_runs and not mixed_currency
+            else None
+        )
+        currency = (
+            next(iter(currencies))
+            if estimated_cost is not None and len(currencies) == 1
+            else ""
+        )
+        return {
+            "article_id": article_id,
+            "runs_count": len(runs),
+            "total_input_tokens": total_in,
+            "total_output_tokens": total_out,
+            "estimated_cost": estimated_cost,
+            "currency": currency,
+            "priced": estimated_cost is not None,
+            "mixed_currency": mixed_currency,
+            "unpriced_runs": unpriced_runs,
+        }
+
+    async def article_cost(self, article_id: str) -> dict:
+        """单篇文章累计 Token 与估算费用（跨该文章所有生成 run）。"""
+        async with self._factory() as session:
+            return await self._article_cost(session, article_id)
 
     @staticmethod
     def _serialize(run: GenerationRun) -> dict:
@@ -306,11 +580,16 @@ class PipelineService:
             "provider_name": run.provider_name,
             "total_input_tokens": run.total_input_tokens,
             "total_output_tokens": run.total_output_tokens,
+            "estimated_cost": run.estimated_cost,
+            "currency": run.currency or "",
+            "total_duration_ms": int(run.total_duration_ms or 0),
+            "retry_count": int(run.retry_count or 0),
             "instruction": run.instruction,
             "target_words": run.target_words,
             "selected_title": run.selected_title,
             "error_message": run.error_message,
             "task_id": run.task_id,
+            "extra": run.extra or {},
             "created_at": run.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if run.created_at else None,
             "updated_at": run.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ") if run.updated_at else None,
         }
@@ -362,12 +641,18 @@ class PipelineService:
                 raise NotFoundError(f"生成运行不存在: {run_id}")
             outputs = dict(row.stage_outputs or {})
             outputs["outline"] = validated
-            # 丢弃 outline 之后的阶段产物
+            # 丢弃 outline 之后的阶段产物（含未完成的章节草稿）
             index = STAGE_SEQUENCE.index("outline")
             keep = set(STAGE_SEQUENCE[: index + 1])
-            outputs = {key: value for key, value in outputs.items() if key in keep or key.startswith("_")}
+            outputs = {
+                key: value
+                for key, value in outputs.items()
+                if key in keep or key == "_warnings"
+            }
             row.stage_outputs = outputs
-            row.extra = {**dict(row.extra or {}), "start_stage": "writing"}
+            next_extra = {k: v for k, v in dict(row.extra or {}).items() if k != "regen_section"}
+            next_extra["start_stage"] = "writing"
+            row.extra = next_extra
             row.status = RUN_PENDING
             row.error_message = None
             row.updated_at = utcnow()
@@ -455,12 +740,126 @@ class PipelineService:
         )
 
         # AI 调用期间不持有数据库会话
-        ai_cfg = await SettingsService(self._factory).get(SETTING_AI)
+        from mediaflow.pipeline.cost import compute_cost
+        from mediaflow.pipeline.recorder import StageRecorder
+
+        settings_service = SettingsService(self._factory)
+        ai_cfg = await settings_service.get(SETTING_AI)
+        pricing = await settings_service.get(SETTING_PRICING)
         provider = build_provider(ai_cfg)
-        result = await provider.generate(
-            GenerateRequest(prompt=prompt, max_tokens=2048, temperature=0.7)
+        recorder = StageRecorder(self._factory)
+        attempt = await recorder.next_stage_attempt(run_id, "title_generation")
+        stage_run_id = await recorder.start_stage(
+            run_id,
+            "title_generation",
+            attempt=attempt,
+            call_index=1,
+            item_key="titles",
+            template_key="titles",
+            template_version=version,
+            model=getattr(provider, "model", "") or "",
+            provider_name=getattr(provider, "name", "") or "",
+            rendered_prompt=prompt,
         )
-        data = load_json_from_llm(result.text)
+        timeout = 0.0
+        try:
+            timeout = float(ai_cfg.get("timeout_seconds", 120) or 0)
+        except (TypeError, ValueError):
+            timeout = 0.0
+        model_name = getattr(provider, "model", "") or ""
+        provider_name = getattr(provider, "name", "") or ""
+        import asyncio
+
+        async def _refresh_run_usage() -> None:
+            usage = await recorder.aggregate_usage(run_id)
+            async with self._factory() as session:
+                row = await session.get(GenerationRun, run_id)
+                if row is None:
+                    return
+                row.total_input_tokens = usage["input_tokens"]
+                row.total_output_tokens = usage["output_tokens"]
+                row.estimated_cost = usage["estimated_cost"]
+                row.currency = usage["currency"]
+                row.total_duration_ms = usage["total_duration_ms"]
+                row.retry_count = usage["retry_count"]
+                row.updated_at = utcnow()
+                await session.commit()
+
+        try:
+            request = GenerateRequest(prompt=prompt, max_tokens=2048, temperature=0.7)
+            if timeout > 0:
+                result = await asyncio.wait_for(provider.generate(request), timeout=timeout)
+            else:
+                result = await provider.generate(request)
+        except asyncio.CancelledError:
+            await recorder.finish_stage(
+                stage_run_id,
+                status="CANCELLED",
+                error="任务被取消（AI 调用中断）",
+                error_code="cancelled",
+            )
+            raise
+        except TimeoutError as exc:
+            message = f"AI 调用超时（超过 {timeout:g}s）" if timeout > 0 else "AI 调用超时"
+            await recorder.finish_stage(
+                stage_run_id,
+                status="FAILED",
+                error=f"重新生成标题失败：{message}",
+                error_code="timeout",
+            )
+            await _refresh_run_usage()
+            raise ValidationError(message) from exc
+        except Exception as exc:  # noqa: BLE001
+            await recorder.finish_stage(
+                stage_run_id,
+                status="FAILED",
+                error=f"重新生成标题失败：{exc}",
+                error_code="provider_error",
+            )
+            await _refresh_run_usage()
+            raise
+        inp = int(result.input_tokens or 0)
+        outp = int(result.output_tokens or 0)
+        cost, currency = compute_cost(pricing, provider_name, model_name, inp, outp)
+        raw_text = result.text or ""
+        if not raw_text.strip():
+            error = ValidationError("AI 返回空内容（重新生成标题）")
+            await recorder.finish_stage(
+                stage_run_id,
+                status="FAILED",
+                error=str(error),
+                error_code="empty_response",
+                input_tokens=inp,
+                output_tokens=outp,
+                estimated_cost=cost,
+                currency=currency,
+            )
+            await _refresh_run_usage()
+            raise error
+        try:
+            data = load_json_from_llm(raw_text)
+        except ValueError as exc:
+            error = ValidationError(f"AI 返回非法 JSON：{exc}")
+            await recorder.finish_stage(
+                stage_run_id,
+                status="FAILED",
+                error=str(error),
+                error_code="invalid_json",
+                input_tokens=inp,
+                output_tokens=outp,
+                estimated_cost=cost,
+                currency=currency,
+            )
+            await _refresh_run_usage()
+            raise error from exc
+        await recorder.finish_stage(
+            stage_run_id,
+            status="SUCCESS",
+            input_tokens=inp,
+            output_tokens=outp,
+            estimated_cost=cost,
+            currency=currency,
+        )
         titles = []
         for item in (data.get("titles") or [])[:8]:
             if not isinstance(item, dict) or not str(item.get("title") or "").strip():
@@ -477,12 +876,17 @@ class PipelineService:
         if not titles:
             raise ValidationError("模型未返回有效标题候选")
 
+        usage = await recorder.aggregate_usage(run_id)
         async with self._factory() as session:
             row = await session.get(GenerationRun, run_id)
             if row is None:
                 raise NotFoundError(f"生成运行不存在: {run_id}")
             next_outputs = dict(row.stage_outputs or {})
-            next_outputs["title_generation"] = {"titles": titles, "skipped": False}
+            next_outputs["title_generation"] = {
+                "titles": titles,
+                "skipped": False,
+                "tokens": {"input": inp, "output": outp},
+            }
             if "final_validation" in next_outputs and isinstance(
                 next_outputs["final_validation"], dict
             ):
@@ -494,12 +898,214 @@ class PipelineService:
             pv = dict(row.prompt_versions or {})
             pv["title_generation"] = {"template": "titles", "version": version}
             row.prompt_versions = pv
-            row.total_input_tokens = (row.total_input_tokens or 0) + int(result.input_tokens or 0)
-            row.total_output_tokens = (row.total_output_tokens or 0) + int(result.output_tokens or 0)
+            row.total_input_tokens = usage["input_tokens"]
+            row.total_output_tokens = usage["output_tokens"]
+            # 汇总口径与 aggregate_usage 保持一致：未配置价格/混合币种时清空估算费用
+            row.estimated_cost = usage["estimated_cost"]
+            row.currency = usage["currency"]
+            row.total_duration_ms = usage["total_duration_ms"]
+            row.retry_count = usage["retry_count"]
             row.updated_at = utcnow()
             await session.commit()
 
         return await self.get_run(run_id)
+
+    # ---- 事实核查（Prompt 01：事实列表 / 重新核查 / 人工确认或标记推测） ----
+
+    async def list_facts(self, run_id: str) -> dict:
+        """返回运行的事实证据链（stage_outputs 为准，表中人工标记优先）。"""
+        from sqlalchemy import select as _select
+
+        from mediaflow.models.pipeline import FactEvidence
+
+        run = await self._load(run_id)
+        outputs = dict(run.stage_outputs or {})
+        extraction = outputs.get("fact_extraction") or {}
+        facts = [dict(f) for f in (extraction.get("facts") or []) if isinstance(f, dict)]
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    _select(FactEvidence).where(FactEvidence.run_id == run_id)
+                )
+            ).scalars().all()
+        overrides = {row.fact_id: row.manual_override for row in rows if row.manual_override}
+        for fact in facts:
+            fid = str(fact.get("fact_id") or "")
+            if fid in overrides and not fact.get("manual_override"):
+                fact["manual_override"] = overrides[fid]
+        final = outputs.get("final_validation") or {}
+        coverage = final.get("fact_coverage") or {}
+        return {
+            "run_id": run_id,
+            "facts": facts,
+            "summary": extraction.get("verification_summary") or _summarize_facts(facts),
+            "coverage": coverage,
+            "unsupported_claims": coverage.get("unsupported_claims") or [],
+            "uncertain_claims": coverage.get("uncertain_claims") or [],
+            "unverified_facts": coverage.get("unverified_facts") or [],
+        }
+
+    async def recheck_facts(self, run_id: str) -> dict:
+        """重新执行确定性证据核查（保留 fact_id 与人工确认/推测标记）。"""
+        from mediaflow.pipeline.fact_evidence import reverify_facts
+
+        run = await self._load(run_id)
+        outputs = dict(run.stage_outputs or {})
+        extraction = dict(outputs.get("fact_extraction") or {})
+        facts = [f for f in (extraction.get("facts") or []) if isinstance(f, dict)]
+        if not facts:
+            raise ValidationError("该运行尚未提取事实，无法重新核查")
+        sources, manual_text, manual_title = await self._run_sources(run)
+        verified = reverify_facts(
+            facts, sources, material_text=manual_text, manual_title=manual_title
+        )
+        extraction["facts"] = verified
+        extraction["verification_summary"] = _summarize_facts(verified)
+        outputs["fact_extraction"] = extraction
+        async with self._factory() as session:
+            row = await session.get(GenerationRun, run_id)
+            if row is None:
+                raise NotFoundError(f"生成运行不存在: {run_id}")
+            row.stage_outputs = outputs
+            row.updated_at = utcnow()
+            await self._sync_fact_rows(session, run_id, verified)
+            await session.commit()
+        return await self.get_run(run_id)
+
+    async def update_fact(
+        self, run_id: str, fact_id: str, *, manual_override: str
+    ) -> dict:
+        """人工确认事实（confirmed）或标记为推测（speculation）；传空字符串撤销标记。"""
+        from mediaflow.pipeline.fact_evidence import reverify_facts
+
+        override = (manual_override or "").strip().lower()
+        if override not in ("", "confirmed", "speculation"):
+            raise ValidationError("manual_override 只能是 confirmed / speculation / 空字符串")
+        run = await self._load(run_id)
+        outputs = dict(run.stage_outputs or {})
+        extraction = dict(outputs.get("fact_extraction") or {})
+        facts = [dict(f) for f in (extraction.get("facts") or []) if isinstance(f, dict)]
+        target = next((f for f in facts if str(f.get("fact_id") or "") == fact_id), None)
+        if target is None:
+            raise NotFoundError(f"事实不存在: {fact_id}")
+
+        sources, manual_text, manual_title = await self._run_sources(run)
+        # 先按确定性规则重新核验该条（清除旧的人工覆盖），再应用本次标记
+        probe = dict(target)
+        probe["manual_override"] = ""
+        refreshed = reverify_facts(
+            [probe], sources, material_text=manual_text, manual_title=manual_title
+        )[0]
+        refreshed["manual_override"] = override
+        if override == "confirmed":
+            refreshed["verification_status"] = "VERIFIED"
+            refreshed["confidence"] = max(float(refreshed.get("confidence") or 0), 0.8)
+            refreshed["verification_note"] = "人工确认属实"
+        elif override == "speculation":
+            refreshed["verification_status"] = "UNVERIFIED"
+            refreshed["confidence"] = min(float(refreshed.get("confidence") or 0), 0.3)
+            refreshed["verification_note"] = "人工标记为推测内容"
+
+        facts = [refreshed if str(f.get("fact_id") or "") == fact_id else f for f in facts]
+        extraction["facts"] = facts
+        extraction["verification_summary"] = _summarize_facts(facts)
+        outputs["fact_extraction"] = extraction
+        async with self._factory() as session:
+            row = await session.get(GenerationRun, run_id)
+            if row is None:
+                raise NotFoundError(f"生成运行不存在: {run_id}")
+            row.stage_outputs = outputs
+            row.updated_at = utcnow()
+            await self._sync_fact_rows(session, run_id, facts)
+            await session.commit()
+        return await self.get_run(run_id)
+
+    async def _run_sources(self, run: GenerationRun) -> tuple[list[dict], str, str]:
+        """装载运行关联的来源（含 analysis 报告）与手动素材，用于证据链核验。"""
+        from mediaflow.models.article import Article
+        from mediaflow.models.source import Source
+
+        extra = dict(run.extra or {})
+        sids = list(extra.get("source_ids") or [])
+        if run.source_id and run.source_id not in sids:
+            sids.insert(0, run.source_id)
+        sources: list[dict] = []
+        article_data: dict | None = None
+        async with self._factory() as session:
+            for sid in sids:
+                src = await session.get(Source, str(sid))
+                if src is None:
+                    continue
+                sources.append({
+                    "id": src.id,
+                    "url": src.url,
+                    "content": src.content,
+                    "markdown_content": src.markdown_content,
+                    "title": src.title,
+                    "author": src.author,
+                    "source_type": src.source_type,
+                    "metadata": src.metadata_json or {},
+                    "analysis": src.analysis,
+                })
+            if not sources and run.article_id and not extra.get("manual_text"):
+                article = await session.get(Article, run.article_id)
+                if article is not None:
+                    article_data = {"title": article.title, "content": article.content}
+        if not sources and article_data:
+            sources.append({
+                "id": "",
+                "url": "",
+                "title": article_data["title"],
+                "source_type": "article",
+                "content": article_data["content"],
+                "markdown_content": article_data["content"],
+                "metadata": {},
+                "analysis": None,
+            })
+        return (
+            sources,
+            str(extra.get("manual_text") or ""),
+            str(extra.get("manual_title") or ""),
+        )
+
+    @staticmethod
+    async def _sync_fact_rows(session: AsyncSession, run_id: str, facts: list[dict]) -> None:
+        """在当前事务内同步 fact_evidences 表（按 run 全量替换）。"""
+        from sqlalchemy import delete
+
+        from mediaflow.models.pipeline import FactEvidence
+
+        await session.execute(delete(FactEvidence).where(FactEvidence.run_id == run_id))
+        for fact in facts:
+            if not isinstance(fact, dict):
+                continue
+            fact_id = str(fact.get("fact_id") or "")
+            if not fact_id:
+                continue
+            session.add(
+                FactEvidence(
+                    run_id=run_id,
+                    fact_id=fact_id,
+                    fact_text=str(fact.get("fact_text") or fact.get("fact") or ""),
+                    fact_type=str(fact.get("fact_type") or "claim"),
+                    source_id=str(fact.get("source_id") or ""),
+                    source_url=str(fact.get("source_url") or ""),
+                    source_title=str(fact.get("source_title") or ""),
+                    source_location=str(fact.get("source_location") or ""),
+                    source_excerpt=str(fact.get("source_excerpt") or ""),
+                    source_file_path=str(fact.get("source_file_path") or ""),
+                    source_line_start=fact.get("source_line_start"),
+                    source_line_end=fact.get("source_line_end"),
+                    evidence_type=str(fact.get("evidence_type") or "MANUAL_INPUT"),
+                    commit_sha=str(fact.get("commit_sha") or ""),
+                    confidence=float(fact.get("confidence") or 0.0),
+                    verification_status=str(fact.get("verification_status") or "UNVERIFIED"),
+                    verification_note=str(fact.get("verification_note") or ""),
+                    supporting_sources=list(fact.get("supporting_sources") or []),
+                    conflicts=list(fact.get("conflicts") or []),
+                    manual_override=str(fact.get("manual_override") or ""),
+                )
+            )
 
     # ---- 内部 ----
 
@@ -555,9 +1161,8 @@ async def pipeline_generate_handler(ctx: TaskContext) -> dict:
 
     async def progress(stage_key: str, message: str) -> None:
         await ctx.log(f"[{stage_key}] {message}")
-        await ctx.set_progress(
-            _stage_progress_pct(stage_key, message), message
-        )
+        # 管线阶段耗时不可准确预估：只写当前步骤文字，不写虚假百分比 / ETA
+        await ctx.set_progress_message(f"[{stage_key}] {message}")
 
     def check_cancel() -> None:
         ctx.check_cancel()
@@ -570,17 +1175,12 @@ async def pipeline_generate_handler(ctx: TaskContext) -> dict:
             "article_id": run.get("article_id"),
             "word_count": (run.get("stage_outputs", {}).get("final_validation") or {}).get("word_count"),
             "total_tokens": run.get("total_input_tokens", 0) + run.get("total_output_tokens", 0),
+            "estimated_cost": run.get("estimated_cost"),
+            "currency": run.get("currency", ""),
         }
-    return {"run_id": run_id, "status": status, "error": run.get("error_message")}
-
-
-def _stage_progress_pct(stage_key: str, message: str) -> float:
-    """阶段 → 总进度映射（writing 内部按章节细分）。"""
-    from mediaflow.pipeline.stages import STAGE_SEQUENCE
-
-    total = len(STAGE_SEQUENCE)
-    if stage_key not in STAGE_SEQUENCE:
-        return 5.0
-    index = STAGE_SEQUENCE.index(stage_key)
-    base = index / total * 95
-    return min(95.0, base + 95 / total * 0.8)
+    return {
+        "run_id": run_id,
+        "status": status,
+        "error": run.get("error_message"),
+        "retry_count": run.get("retry_count", 0),
+    }

@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.core.errors import ValidationError
-from mediaflow.style.common import normalize_platform, rule_fingerprint
+from mediaflow.style.common import normalize_category, normalize_platform, rule_fingerprint
 from mediaflow.style.diff_service import analyze_paragraph_diff  # noqa: F401
 from mediaflow.style.models import SOURCE_IMPORTED, ImportedArticle, StyleProposal
 
@@ -115,13 +115,19 @@ class ImportService:
                 imported_ids.append(row.id)
 
             proposals = []
+            category = normalize_category(str(data.get("category") or "")) or "LANGUAGE"
             for rule_text in rules:
                 proposal = StyleProposal(
-                    category=str(data.get("category") or "LANGUAGE").upper(),
+                    category=category,
                     rule=rule_text[:200],
                     fingerprint=rule_fingerprint(rule_text),
                     confidence=0.6,  # 他人范文：中等置信度，用户确认后成为个人规则
-                    evidence=[{"source": "imported_article", "titles": [c["title"] for c in collected]}],
+                    evidence=[{
+                        "source": "imported_article",
+                        "usage": "style_reference",
+                        "titles": [c["title"] for c in collected],
+                        "excerpt": "来自他人范文（仅提炼写法，不作为用户原创）",
+                    }],
                     suggested_action="确认后作为个人风格规则使用",
                     source=SOURCE_IMPORTED,
                     platform=platform,

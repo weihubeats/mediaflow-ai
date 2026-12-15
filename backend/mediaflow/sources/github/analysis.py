@@ -18,9 +18,35 @@ logger = logging.getLogger(__name__)
 class Evidence:
     kind: str        # readme | file | api | heuristic
     ref: str         # 文件路径 / API 路径 / "README 摘录"
+    path: str = ""   # 可定位的文件路径（供证据链核验）
+    excerpt: str = ""
+    line_start: int | None = None
+    line_end: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _excerpt(text: str, *, max_lines: int = 8, max_chars: int = 220) -> tuple[str, int]:
+    """截取文件开头若干行作为可定位摘录；返回 (摘录, 结束行号)。"""
+    lines = (text or "").split("\n")
+    picked: list[str] = []
+    total = 0
+    for line in lines[:max_lines]:
+        if total + len(line) + 1 > max_chars and picked:
+            break
+        picked.append(line)
+        total += len(line) + 1
+    excerpt = "\n".join(picked).strip()[:max_chars]
+    return excerpt, max(1, len(picked))
+
+
+def _file_evidence_type(category: str, path: str) -> str:
+    if category == "readme" or path.lower().rsplit("/", 1)[-1] in ("readme.md", "readme.rst", "readme"):
+        return "README"
+    if category == "doc" or path.lower().endswith((".md", ".rst", ".txt")):
+        return "DOCUMENTATION"
+    return "SOURCE_CODE"
 
 
 @dataclass
@@ -36,7 +62,8 @@ class RepositoryAnalysisBuilder:
 
     def __init__(self, repo_info: dict, readme_text: str, sampled_files: list,
                  languages: dict, releases: list, commits: list, issues: list,
-                 doc_files: list, images: list, tree_stats: dict):  # noqa: ANN001
+                 doc_files: list, images: list, tree_stats: dict,
+                 commit_sha: str = "", repo_url: str = "", branch: str = ""):  # noqa: ANN001
         self.repo = repo_info
         self.readme = readme_text or ""
         self.sampled = sampled_files or []
@@ -47,6 +74,10 @@ class RepositoryAnalysisBuilder:
         self.doc_files = doc_files or []
         self.images = images or []
         self.tree_stats = tree_stats or {}
+        full_name = repo_info.get("full_name", "")
+        self.repo_url = repo_url or (f"https://github.com/{full_name}" if full_name else "")
+        self.branch = branch or repo_info.get("default_branch") or "main"
+        self.commit_sha = commit_sha or ""
 
     # ---- 事实提取 ----
 
@@ -149,10 +180,15 @@ class RepositoryAnalysisBuilder:
         ))
 
         # core_features
+        readme_excerpt, readme_line_end = _excerpt(self.readme)
         sections.append(ReportSection(
             key="core_features", title="核心功能（README 摘录）",
             content=self._features_from_readme() or "（README 中未找到明确的功能描述）",
-            evidence=[Evidence(kind="readme", ref="README")],
+            evidence=[Evidence(
+                kind="readme", ref="README", path="README.md" if self.readme else "",
+                excerpt=readme_excerpt, line_start=1 if readme_excerpt else None,
+                line_end=readme_line_end if readme_excerpt else None,
+            )],
         ))
 
         # technology_stack
@@ -175,10 +211,15 @@ class RepositoryAnalysisBuilder:
                 arch_text = self._readme_section(doc.content, ("architecture", "架构", "design", "结构"))
                 if not arch_text:
                     arch_text = doc.content[:1000]
+                doc_excerpt, doc_line_end = _excerpt(doc.content)
                 sections.append(ReportSection(
                     key="architecture", title="架构说明（来自文档摘录）",
                     content=arch_text or "（文档中未找到架构小节）",
-                    evidence=[Evidence(kind="file", ref=doc.path)],
+                    evidence=[Evidence(
+                        kind="file", ref=doc.path, path=doc.path, excerpt=doc_excerpt,
+                        line_start=1 if doc_excerpt else None,
+                        line_end=doc_line_end if doc_excerpt else None,
+                    )],
                 ))
                 break
         if not arch_text:
@@ -201,20 +242,35 @@ class RepositoryAnalysisBuilder:
         for f in self.sampled[:20]:
             mark = "（截断）" if getattr(f, "truncated", False) else ""
             file_lines.append(f"{f.path} [{f.category} · {f.chars} 字符]{mark}")
+        first_sampled = next((f for f in self.sampled if f.path != "README.md"), None)
+        if first_sampled is not None:
+            fs_excerpt, fs_line_end = _excerpt(first_sampled.content)
+            important_evidence = Evidence(
+                kind="file", ref=first_sampled.path, path=first_sampled.path,
+                excerpt=fs_excerpt, line_start=1 if fs_excerpt else None,
+                line_end=fs_line_end if fs_excerpt else None,
+            )
+        else:
+            important_evidence = Evidence(kind="file", ref="RepositoryAnalyzer 采样")
         sections.append(ReportSection(
             key="important_files", title="重要文件（采样结果）",
             content="\n".join(file_lines) or "（未采样到文件）",
-            evidence=[Evidence(kind="file", ref="RepositoryAnalyzer 采样")],
+            evidence=[important_evidence],
         ))
 
         # key_implementation_details：入口文件内容开头摘录（标注为摘录）
         entry = next((f for f in self.sampled if f.category == "source"), None)
         if entry:
             snippet = entry.content[:800]
+            entry_excerpt, entry_line_end = _excerpt(entry.content)
             sections.append(ReportSection(
                 key="key_implementation_details", title="关键实现摘录",
                 content=f"`{entry.path}` 开头摘录：\n\n```\n{snippet}\n```",
-                evidence=[Evidence(kind="file", ref=entry.path)],
+                evidence=[Evidence(
+                    kind="file", ref=entry.path, path=entry.path, excerpt=entry_excerpt,
+                    line_start=1 if entry_excerpt else None,
+                    line_end=entry_line_end if entry_excerpt else None,
+                )],
             ))
         else:
             sections.append(ReportSection(
@@ -262,17 +318,46 @@ class RepositoryAnalysisBuilder:
         references = [f"仓库: https://github.com/{full_name}"]
         if repo.get("homepage"):
             references.append(f"主页: {repo['homepage']}")
+        ref_sha = self.commit_sha or self.branch
         for f in self.sampled[:5]:
-            references.append(f"文件: https://github.com/{full_name}/blob/{repo.get('default_branch', 'main')}/{f.path}")
+            references.append(f"文件: https://github.com/{full_name}/blob/{ref_sha}/{f.path}")
         sections.append(ReportSection(
             key="references", title="参考链接",
             content="\n".join(references),
             evidence=[api_evidence],
         ))
 
+        sampling_files: list[dict] = []
+        evidence_index: list[dict] = []
+        for f in self.sampled:
+            excerpt, line_end = _excerpt(f.content)
+            evidence_type = _file_evidence_type(f.category, f.path)
+            sampling_files.append({
+                "path": f.path, "category": f.category, "chars": f.chars,
+                "truncated": getattr(f, "truncated", False),
+                "evidence_type": evidence_type,
+                "excerpt": excerpt,
+                "line_start": 1 if excerpt else None,
+                "line_end": line_end if excerpt else None,
+            })
+            if excerpt:
+                evidence_index.append({
+                    "path": f.path,
+                    "kind": "readme" if evidence_type == "README" else "file",
+                    "evidence_type": evidence_type,
+                    "excerpt": excerpt,
+                    "location": f"{f.path}:1-{line_end}",
+                    "line_start": 1,
+                    "line_end": line_end,
+                    "commit_sha": self.commit_sha,
+                })
+
         return {
             "project": full_name,
             "generated_at": "",   # provider 填充
+            "repo_url": self.repo_url,
+            "branch": self.branch,
+            "commit_sha": self.commit_sha,
             "sections": [
                 {"key": s.key, "title": s.title, "content": s.content,
                  "evidence": [e.to_dict() for e in s.evidence]}
@@ -284,12 +369,9 @@ class RepositoryAnalysisBuilder:
             ],
             "sampling": {
                 "stats": self.tree_stats,
-                "files": [
-                    {"path": f.path, "category": f.category, "chars": f.chars,
-                     "truncated": getattr(f, "truncated", False)}
-                    for f in self.sampled
-                ],
+                "files": sampling_files,
             },
+            "evidence_index": evidence_index,
             "note": "本报告全部为确定性事实提取（README/API/文件摘录），未包含 AI 推断；"
                     "标注 heuristic 的内容为启发式判断，不作为已验证事实。",
         }

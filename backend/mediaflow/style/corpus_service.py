@@ -90,8 +90,13 @@ class CorpusService:
         conditions = ["final_drafts_fts MATCH :expr"]
         params: dict = {"expr": expr, "limit": limit}
         if platform:
-            conditions.append("platform IN ('', :platform)")
-            params["platform"] = normalize_platform(platform)
+            normalized = normalize_platform(platform)
+            if normalized == "generic":
+                conditions.append("platform IN ('', 'generic')")
+            else:
+                # 通用终稿对所有平台可用；具体平台终稿只在对应平台检索到（避免跨平台污染）
+                conditions.append("platform IN ('', 'generic', :platform)")
+                params["platform"] = normalized
         if article_type:
             conditions.append("article_type IN ('', :atype)")
             params["atype"] = article_type
@@ -152,9 +157,12 @@ class CorpusService:
         async with self._factory() as session:
             rows = (await session.execute(stmt)).scalars().all()
         hits: list[CorpusHit] = []
+        target_platform = normalize_platform(platform) if platform else ""
         for row in rows:
-            if platform and row.platform not in ("", normalize_platform(platform)):
-                continue
+            if target_platform:
+                allowed = ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
+                if row.platform not in allowed:
+                    continue
             if article_type and row.article_type not in ("", article_type):
                 continue
             opening = re.split(r"\n\s*\n", row.content.strip())[0][:300]

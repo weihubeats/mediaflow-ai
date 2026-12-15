@@ -43,6 +43,15 @@ class TaskContext:
                 row.progress_message = message[:255]
             await session.commit()
 
+    async def set_progress_message(self, message: str) -> None:
+        """只更新当前步骤文字，不写虚假百分比/ETA（用于无法准确估算耗时的长任务）。"""
+        async with self.session_factory() as session:
+            row = await session.get(TaskRecord, self.task_id)
+            if row is None:
+                raise NotFoundError(f"任务不存在: {self.task_id}")
+            row.progress_message = message[:255]
+            await session.commit()
+
     # ---- 日志 ----
 
     async def log(self, message: str, level: str = "INFO") -> None:

@@ -112,28 +112,34 @@ class EvolutionService:
                 title=draft.title,
                 platform=draft.platform,
                 article_type=draft.article_type,
+                article_id=draft.article_id,
             )
             analyzed += 1
 
             from mediaflow.style.common import rule_fingerprint
+            from mediaflow.style.rule_service import RuleService
 
             for pref in extraction["preferences"]:
                 fingerprint = pref.get("fingerprint") or rule_fingerprint(pref.get("rule", ""))
 
-                # 已有生效规则 → 提升置信度（多篇持续出现相同行为）
+                # 已有生效规则 → 提升置信度并累积支持示例（多篇持续出现相同行为）
                 existing = await self._find_rule(fingerprint)
                 if existing is not None:
-                    async with self._factory() as session:
-                        row = await session.get(type(existing), existing.id)
-                        if row is not None:
-                            old = {"confidence": row.confidence, "evidence_count": row.evidence_count}
-                            row.confidence = min(0.95, row.confidence + 0.08)
-                            row.evidence_count += 1
-                            row.weight = min(3.0, row.weight + 0.2)
-                            row.updated_at = utcnow()
-                            await session.commit()
-                            changes.append({"type": "rule_boosted", "rule_id": row.id, "before": old})
-                            boosted += 1
+                    example = {
+                        **dict(pref.get("evidence") or {}),
+                        "article_id": draft.article_id,
+                        "article_title": draft.title,
+                        "platform": draft.platform,
+                        "article_type": draft.article_type,
+                        "source": "evolution",
+                    }
+                    before = await RuleService(self._factory).boost_rule(
+                        existing.id, example=example
+                    )
+                    changes.append({
+                        "type": "rule_boosted", "rule_id": existing.id, "before": before,
+                    })
+                    boosted += 1
                     continue
 
                 # 已有同指纹提案 → 合并证据（多篇证据聚合，置信度提升）
@@ -142,11 +148,12 @@ class EvolutionService:
                     async with self._factory() as session:
                         row = await session.get(StyleProposal, pending.id)
                         if row is not None:
-                            row.confidence = min(0.92, row.confidence + 0.12)
-                            row.evidence = (row.evidence or []) + [
+                            new_evidence = list(row.evidence or []) + [
                                 dict(e) if isinstance(e, dict) else {"note": str(e)}
                                 for e in [pref.get("evidence", {})]
-                            ][:5]
+                            ]
+                            row.confidence = min(0.92, row.confidence + 0.12)
+                            row.evidence = new_evidence[-20:]
                             row.updated_at = utcnow()
                             await session.commit()
                             changes.append({
@@ -221,10 +228,24 @@ class EvolutionService:
                         proposal.updated_at = utcnow()
                 elif change_type == "rule_boosted":
                     rule = await session.get(StyleRule, change.get("rule_id"))
-                    if rule is not None:
-                        rule.confidence = change["before"]["confidence"]
-                        rule.evidence_count = change["before"]["evidence_count"]
-                        rule.weight = min(3.0, 1.0 + 0.2 * max(0, rule.evidence_count - 1))
+                    before = change.get("before") or {}
+                    if rule is not None and "confidence" in before:
+                        rule.confidence = before["confidence"]
+                        rule.evidence_count = before.get("evidence_count", rule.evidence_count)
+                        rule.weight = before.get(
+                            "weight", min(3.0, 1.0 + 0.2 * max(0, rule.evidence_count - 1))
+                        )
+                        if "supporting_count" in before:
+                            examples = list(rule.supporting_examples or [])
+                            rule.supporting_examples = examples[: int(before["supporting_count"])]
+                        last_confirmed = before.get("last_confirmed_at")
+                        if last_confirmed:
+                            try:
+                                rule.last_confirmed_at = datetime.fromisoformat(last_confirmed)
+                            except ValueError:
+                                rule.last_confirmed_at = None
+                        else:
+                            rule.last_confirmed_at = None
                         rule.updated_at = utcnow()
 
             row.undone = True
@@ -291,6 +312,7 @@ class EvolutionService:
             "model": row.model,
             "provider_name": row.provider_name,
             "undone": row.undone,
+            "changes": list(row.changes or []),
             "created_at": row.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.created_at else None,
         }
 

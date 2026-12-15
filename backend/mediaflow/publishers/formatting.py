@@ -631,27 +631,119 @@ def render_plain_text(title: str, markdown: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+_TWITTER_URL_RE = re.compile(r"https?://[^\s\u3000-\u303F\uFF00-\uFFEF]+")
+_ZWJ = "\u200d"
+_VS16 = "\ufe0f"
+_VS15 = "\ufe0e"
+
+
+def _is_emoji_codepoint(cp: int) -> bool:
+    """常见 Emoji 码点（按 X 口径整簇计 2，不按码点逐个累加）。"""
+    return (
+        0x1F000 <= cp <= 0x1FAFF
+        or 0x2600 <= cp <= 0x27BF
+        or 0x2B00 <= cp <= 0x2BFF
+        or 0x2190 <= cp <= 0x21FF
+        or 0x2300 <= cp <= 0x23FF
+        or 0x25A0 <= cp <= 0x25FF
+        or 0x2934 <= cp <= 0x2935
+        or cp
+        in (
+            0x00A9,
+            0x00AE,
+            0x203C,
+            0x2049,
+            0x2122,
+            0x2139,
+            0x3030,
+            0x303D,
+            0x3297,
+            0x3299,
+        )
+    )
+
+
+def _is_regional_indicator(cp: int) -> bool:
+    return 0x1F1E6 <= cp <= 0x1F1FF
+
+
+def _is_skin_tone(cp: int) -> bool:
+    return 0x1F3FB <= cp <= 0x1F3FF
+
+
+def _is_tag_char(cp: int) -> bool:
+    return 0xE0020 <= cp <= 0xE007F
+
+
+def _is_cjk_wide(cp: int) -> bool:
+    return (
+        0x1100 <= cp <= 0x115F
+        or 0x2E80 <= cp <= 0xA4CF
+        or 0xAC00 <= cp <= 0xD7A3
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFE30 <= cp <= 0xFE4F
+        or 0xFF00 <= cp <= 0xFF60
+        or 0xFFE0 <= cp <= 0xFFE6
+    )
+
+
 def twitter_weighted_length(text: str) -> int:
-    """X 的长度口径近似：CJK/全角字符计 2，其余计 1，URL 统一按 23 计。"""
+    """X 的长度口径近似：URL 统一按 23 计；CJK/全角计 2；Emoji 簇（含肤色/ZWJ/国旗）计 2；其余计 1。"""
     value = text or ""
-    urls = re.findall(r"https?://\S+", value)
+    urls = _TWITTER_URL_RE.findall(value)
     for url in urls:
-        value = value.replace(url, "")
+        value = value.replace(url, "", 1)
     weight = 23 * len(urls)
-    for char in value:
+    index = 0
+    length = len(value)
+    while index < length:
+        char = value[index]
         code = ord(char)
-        if (
-            0x1100 <= code <= 0x115F
-            or 0x2E80 <= code <= 0xA4CF
-            or 0xAC00 <= code <= 0xD7A3
-            or 0xF900 <= code <= 0xFAFF
-            or 0xFE30 <= code <= 0xFE4F
-            or 0xFF00 <= code <= 0xFF60
-            or 0xFFE0 <= code <= 0xFFE6
-        ):
+        # 数字/星号/# 的 keycap 组合（1️⃣ 等）
+        if char in "#*0123456789":
+            cursor = index + 1
+            if cursor < length and value[cursor] == _VS16:
+                cursor += 1
+            if cursor < length and value[cursor] == "\u20e3":
+                weight += 2
+                index = cursor + 1
+                continue
+        # 国旗：两个区域指示符组合为一个 Emoji
+        if _is_regional_indicator(code):
+            cursor = index + 1
+            if cursor < length and _is_regional_indicator(ord(value[cursor])):
+                cursor += 1
+            weight += 2
+            index = cursor
+            continue
+        # Emoji 簇：基础 Emoji + 变体选择符/肤色/标签/ZWJ 连续组合
+        if _is_emoji_codepoint(code):
+            cursor = index + 1
+            while cursor < length:
+                nxt = value[cursor]
+                nxt_code = ord(nxt)
+                if nxt in (_VS16, _VS15) or _is_skin_tone(nxt_code) or _is_tag_char(nxt_code):
+                    cursor += 1
+                elif (
+                    nxt == _ZWJ
+                    and cursor + 1 < length
+                    and (
+                        _is_emoji_codepoint(ord(value[cursor + 1]))
+                        or _is_regional_indicator(ord(value[cursor + 1]))
+                        or value[cursor + 1] in "#*0123456789"
+                    )
+                ):
+                    cursor += 2
+                else:
+                    break
+            weight += 2
+            index = cursor
+            continue
+        if _is_cjk_wide(code):
             weight += 2
         else:
             weight += 1
+        index += 1
     return weight
 
 
@@ -801,7 +893,11 @@ def format_for_platform(
         weighted = twitter_weighted_length(text)
         max_len = 280
         if weighted > max_len:
-            errors.append(f"推文超过 X 长度限制（加权 {weighted}/{max_len}，中文按 2 计）")
+            errors.append(
+                f"单条推文超过 X 长度限制（加权 {weighted}/{max_len}，中文按 2 计）；"
+                "请使用推文串拆分发布（X 长文发布当前 API 不支持）"
+            )
+            warnings.append("已超过单条推文限制：请切换到推文串拆分发布，不要把推文串伪装成 X 长文")
         if parsed.images:
             warnings.append("X 发布当前仅发送文本，图片请在客户端补充或使用媒体上传")
         if parsed.links:
@@ -814,6 +910,8 @@ def format_for_platform(
             "char_count": weighted,
             "max_length": max_len,
             "length_unit": "weighted",
+            "suggested_mode": "thread" if weighted > max_len else "single",
+            "long_form_supported": False,
             "warnings": warnings,
             "errors": errors,
             "images": [i["url"] for i in parsed.images],

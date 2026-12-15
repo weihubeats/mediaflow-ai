@@ -19,6 +19,7 @@ SETTING_GITHUB = "github"
 SETTING_READER = "reader"
 SETTING_TWITTER = "twitter"
 SETTING_PUBLISH = "publish"
+SETTING_PRICING = "pricing"
 KNOWN_KEYS = (
     SETTING_AI,
     SETTING_TRENDING,
@@ -27,6 +28,7 @@ KNOWN_KEYS = (
     SETTING_READER,
     SETTING_TWITTER,
     SETTING_PUBLISH,
+    SETTING_PRICING,
 )
 
 DEFAULT_SETTINGS: dict[str, dict] = {
@@ -87,6 +89,11 @@ DEFAULT_SETTINGS: dict[str, dict] = {
             "application_password": "",
             "default_status": "publish",
         },
+    },
+    # 模型价格表：仅用于估算费用；未配置 provider/model 时不估算（只显示 Token）
+    SETTING_PRICING: {
+        "default_currency": "USD",
+        "models": {},
     },
 }
 
@@ -231,6 +238,12 @@ class SettingsService:
 
         async with _update_lock(key):
             current = await self.get(key)
+            if key == SETTING_PRICING:
+                merged = self._merge_pricing(current, patch)
+                async with self._factory() as session:
+                    await self._repo(session).put_value(key, merged)
+                    await session.commit()
+                return merged
             secret_fields = SECRET_FIELDS.get(key, ())
             patch = _clear_secret_nones(patch, secret_fields)
             patch = _drop_masked_secrets(patch, current, secret_fields)
@@ -239,6 +252,21 @@ class SettingsService:
                 await self._repo(session).put_value(key, merged)
                 await session.commit()
             return merged
+
+    @staticmethod
+    def _merge_pricing(current: dict, patch: dict) -> dict:
+        """价格表更新：models 整体替换（便于删除模型条目），并严格校验非法价格。"""
+        from mediaflow.pipeline.cost import validate_pricing
+
+        candidate = {
+            "default_currency": patch.get("default_currency", current.get("default_currency", "USD")),
+            "models": patch.get("models", current.get("models", {})),
+        }
+        try:
+            validated = validate_pricing(candidate)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        return validated
 
     async def all_masked(self) -> dict[str, dict]:
         return {key: self.mask(await self.get(key), key) for key in KNOWN_KEYS}

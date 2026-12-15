@@ -4,7 +4,9 @@
 - 阶段实现见 stages.py；本模块只负责顺序、状态持久化、取消检查点、恢复语义；
 - 长时间 AI 调用期间不持有数据库事务（全部短事务，见 recorder）；
 - 失败时保留已成功阶段的输出，支持从失败阶段（或任意阶段）继续；
-- 不重新抓取来源：素材一律从 Source 表读取（source_analysis 阶段）。
+- 不重新抓取来源：素材一律从 Source 表读取（source_analysis 阶段）；
+- Prompt 03：每次阶段尝试独立 StageRun（attempt/call_index）、失败分类、Token/费用/耗时
+  从 StageRun 汇总；一次性的 start_stage/regen_section 载荷执行时消费，避免污染自然恢复。
 """
 
 from __future__ import annotations
@@ -17,11 +19,12 @@ from datetime import UTC
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.ai.factory import build_provider
-from mediaflow.models.article import VERSION_SOURCE_AI
 from mediaflow.models.pipeline import (
     RUN_CANCELLED,
     RUN_FAILED,
     RUN_SUCCESS,
+    STAGE_CANCELLED,
+    STAGE_FAILED,
     STAGE_SUCCESS,
     GenerationRun,
 )
@@ -29,22 +32,34 @@ from mediaflow.pipeline.context import GenerationContext
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.recorder import StageRecorder
 from mediaflow.pipeline.stages import (
+    LOCAL_STAGE_KEYS,
     STAGE_FUNCTIONS,
     STAGE_SEQUENCE,
     PipelineCancelled,
     StageDeps,
 )
-from mediaflow.services.article_service import ArticleService
-from mediaflow.services.settings_service import SETTING_AI, SettingsService
+from mediaflow.services.settings_service import SETTING_AI, SETTING_PRICING, SettingsService
 from mediaflow.tasks.context import TaskCancelledError
 
 logger = logging.getLogger(__name__)
 
 WARNINGS_KEY = "_warnings"
+WRITING_PARTIAL_KEY = "_writing_partial"
 
 
 def _now_json(outputs: dict, warnings: list[str]) -> dict:
     return {**outputs, WARNINGS_KEY: warnings}
+
+
+def _usage_kwargs(usage: dict) -> dict:
+    return {
+        "input_tokens": usage["input_tokens"],
+        "output_tokens": usage["output_tokens"],
+        "estimated_cost": usage["estimated_cost"],
+        "currency": usage["currency"],
+        "total_duration_ms": usage["total_duration_ms"],
+        "retry_count": usage["retry_count"],
+    }
 
 
 class PipelineRunner:
@@ -73,11 +88,32 @@ class PipelineRunner:
             logger.info("生成运行已完成，跳过重复执行 run=%s", run_id)
             return RUN_SUCCESS
 
+        # 消费一次性恢复载荷：start_stage 只在本次执行生效（失败后自然恢复从缺失阶段继续）
+        raw_extra = dict(run.extra or {})
+        raw_start = str(raw_extra.pop("start_stage", "") or "")
+        if "start_stage" in (run.extra or {}):
+            await self._recorder.clear_extra(run_id, ["start_stage"])
+        run.extra = raw_extra
+
         ctx = await self._build_context(run)
         provider = await self._build_provider(ctx)
+        # 以实际 Provider/模型为准（配置快照仅用于按同一模型重建）
+        ctx.provider_name = getattr(provider, "name", "") or ctx.provider_name
+        ctx.model = getattr(provider, "model", "") or ctx.model
 
-        start_stage = str(ctx.extra.get("start_stage") or "")
-        first_stage = start_stage if start_stage in STAGE_SEQUENCE else STAGE_SEQUENCE[0]
+        ai_cfg = await self._settings.get(SETTING_AI)
+        pricing = await self._settings.get(SETTING_PRICING)
+        call_timeout = ai_cfg.get("timeout_seconds", 120)
+
+        # 上次进程崩溃/硬中断遗留的 RUNNING 阶段行：先收尾为 FAILED（本次重试会记录新 attempt）
+        await self._recorder.fail_running_stages(
+            run_id,
+            error="上次执行中断（服务重启或进程异常退出），本阶段将重试",
+            error_code="interrupted",
+        )
+
+        start_stage = raw_start if raw_start in STAGE_SEQUENCE else ""
+        first_stage = start_stage or STAGE_SEQUENCE[0]
         # 显式指定起始阶段（用户重生成/单章重写）：从该阶段起强制重跑；
         # 自然恢复（中断恢复）：跳过已有输出的阶段
         resume_explicit = bool(start_stage)
@@ -96,11 +132,14 @@ class PipelineRunner:
             progress=_combined_progress,
             check_cancel=check_cancel,
             model=ctx.model,
+            provider_name=ctx.provider_name,
+            pricing=pricing,
+            call_timeout_seconds=call_timeout,
         )
 
         from_index = STAGE_SEQUENCE.index(first_stage)
-        tokens_in = 0
-        tokens_out = 0
+        # 单章重生成标记在 writing 成功后会被消费，提前捕获供标题阶段判断
+        regen_section = str(ctx.extra.get("regen_section") or "")
 
         try:
             for index, stage_key in enumerate(STAGE_SEQUENCE):
@@ -111,36 +150,78 @@ class PipelineRunner:
                 # 断点续跑：自然恢复时跳过已成功的阶段（输出已在 ctx.outputs）
                 if not resume_explicit and stage_key in ctx.outputs:
                     continue
+                # 单章重生成只改正文：标题候选不依赖正文，复用已有候选，避免无谓模型调用
+                if (
+                    stage_key == "title_generation"
+                    and regen_section
+                    and "title_generation" in ctx.outputs
+                ):
+                    continue
 
                 stage_fn = STAGE_FUNCTIONS.get(stage_key)
                 if stage_fn is None:
                     raise ValueError(f"未知阶段: {stage_key}")
 
+                await deps.prepare_stage(stage_key)
+                # 本地确定性阶段同样记录 StageRun（耗时/重试/失败可观测，不计 Token/费用）
+                local_stage_run_id: str | None = None
+                if stage_key in LOCAL_STAGE_KEYS:
+                    local_stage_run_id = await deps.begin_local_stage(stage_key)
                 try:
                     output = await stage_fn(ctx, deps)
                 except PipelineCancelled:
                     raise
+                except TaskCancelledError:
+                    raise
                 except Exception as exc:
                     # 阶段失败：保留已成功阶段，run 标 FAILED（可从失败阶段继续）
+                    error_text = f"阶段 {stage_key} 失败：{exc}"
+                    if local_stage_run_id:
+                        await deps.end_ai(
+                            local_stage_run_id,
+                            status=STAGE_FAILED,
+                            error=error_text,
+                            error_code="stage_error",
+                        )
+                    await self._recorder.fail_attempt_without_output(
+                        run_id,
+                        stage_key,
+                        deps.current_attempt,
+                        error=error_text,
+                        error_code="stage_error",
+                    )
+                    usage = await self._recorder.aggregate_usage(run_id)
                     await self._recorder.finish_run(
                         run_id,
                         status=RUN_FAILED,
-                        error=f"阶段 {stage_key} 失败：{exc}",
+                        error=error_text,
                         outputs=_now_json(ctx.outputs, ctx.warnings),
                         completed=self._completed(ctx),
                         model=ctx.model,
                         provider_name=ctx.provider_name,
-                        input_tokens=tokens_in,
-                        output_tokens=tokens_out,
+                        **_usage_kwargs(usage),
                     )
                     logger.warning("阶段 %s 失败（run=%s）：%s", stage_key, run_id, exc)
                     return RUN_FAILED
 
-                # 短事务 2：保存阶段输出 + 累计 Token + 聚合 Prompt 版本
+                if local_stage_run_id:
+                    await deps.end_ai(
+                        local_stage_run_id,
+                        status=STAGE_SUCCESS,
+                        output={"local": True},
+                    )
+
+                # 短事务 2：保存阶段输出 + 汇总 Token/费用/耗时/重试 + 聚合 Prompt 版本
                 ctx.set_output(stage_key, output)
-                tokens_in += self._stage_tokens_in(output)
-                tokens_out += self._stage_tokens_out(output)
+                if stage_key == "writing":
+                    ctx.outputs.pop(WRITING_PARTIAL_KEY, None)
+                    if regen_section:
+                        ctx.extra.pop("regen_section", None)
+                        await self._recorder.clear_extra(run_id, ["regen_section"])
+                if stage_key == "fact_extraction":
+                    await self._sync_fact_evidences(run_id, output.get("facts") or [])
                 prompt_versions = await self._collect_versions(run_id)
+                usage = await self._recorder.aggregate_usage(run_id)
                 await self._recorder.finish_run(
                     run_id,
                     status="RUNNING",
@@ -148,14 +229,31 @@ class PipelineRunner:
                     completed=self._completed(ctx),
                     model=ctx.model,
                     provider_name=ctx.provider_name,
-                    input_tokens=tokens_in,
-                    output_tokens=tokens_out,
                     prompt_versions=prompt_versions,
+                    **_usage_kwargs(usage),
                 )
 
-            # ---- 全部阶段完成：落地文章（短事务 3） ----
-            article_id = await self._persist_article(ctx)
+            # ---- 全部阶段完成：原子落地文章（短事务 3） ----
+            try:
+                article_id = await self._persist_article(ctx)
+            except Exception as exc:  # noqa: BLE001 落库失败可重试，不重复创建文章/版本
+                error_text = f"文章落库失败：{exc}"
+                usage = await self._recorder.aggregate_usage(run_id)
+                await self._recorder.finish_run(
+                    run_id,
+                    status=RUN_FAILED,
+                    error=error_text,
+                    outputs=_now_json(ctx.outputs, ctx.warnings),
+                    completed=self._completed(ctx),
+                    model=ctx.model,
+                    provider_name=ctx.provider_name,
+                    **_usage_kwargs(usage),
+                )
+                logger.warning("文章落库失败（run=%s）：%s", run_id, exc)
+                return RUN_FAILED
+
             final = ctx.output("final_validation")
+            usage = await self._recorder.aggregate_usage(run_id)
             await self._recorder.finish_run(
                 run_id,
                 status=RUN_SUCCESS,
@@ -163,26 +261,29 @@ class PipelineRunner:
                 completed=self._completed(ctx),
                 model=ctx.model,
                 provider_name=ctx.provider_name,
-                input_tokens=tokens_in,
-                output_tokens=tokens_out,
                 article_id=article_id,
+                **_usage_kwargs(usage),
             )
             logger.info(
                 "生成完成 run=%s article=%s（%d 字，tokens %d/%d）",
-                run_id, article_id, final.get("word_count", 0), tokens_in, tokens_out,
+                run_id,
+                article_id,
+                final.get("word_count", 0),
+                usage["input_tokens"],
+                usage["output_tokens"],
             )
             return RUN_SUCCESS
 
         except PipelineCancelled:
-            await self._cancel_run(run_id, ctx, tokens_in, tokens_out, reason="阶段间取消")
+            await self._cancel_run(run_id, ctx, reason="阶段间取消")
             return RUN_CANCELLED
         except TaskCancelledError:
             # 协作式取消（TaskContext.check_cancel）——同样保留进度
-            await self._cancel_run(run_id, ctx, tokens_in, tokens_out, reason="任务取消")
+            await self._cancel_run(run_id, ctx, reason="任务取消")
             return RUN_CANCELLED
         except asyncio.CancelledError:
             # Worker 硬中断：标记 CANCELLED 后继续传播，让 TaskWorker 正常收尾
-            await self._cancel_run(run_id, ctx, tokens_in, tokens_out, reason="任务硬中断")
+            await self._cancel_run(run_id, ctx, reason="任务硬中断")
             raise
 
     # ---- 内部 ----
@@ -199,12 +300,12 @@ class PipelineRunner:
         extra_dict = dict(run.extra or {})
         # 短事务 1b：装载素材（不重新抓取——第八节要求；支持多来源合并）
         source_data: dict = {}
+        loaded_sources: list[dict] = []
         extra_sids = list(extra_dict.get("source_ids") or [])
         if run.source_id and run.source_id not in extra_sids:
             extra_sids.insert(0, run.source_id)
 
         if extra_sids:
-            loaded_sources = []
             for sid in extra_sids:
                 s = await self._load_source(str(sid))
                 if s:
@@ -236,6 +337,16 @@ class PipelineRunner:
                     "title": article_data["title"],
                     "source_type": "article",
                 }
+                loaded_sources.append({
+                    "id": "",
+                    "url": "",
+                    "title": article_data["title"],
+                    "source_type": "article",
+                    "content": article_data["content"],
+                    "markdown_content": article_data["content"],
+                    "metadata": {},
+                    "analysis": None,
+                })
 
         ctx = GenerationContext(
             run_id=run.id,
@@ -254,6 +365,9 @@ class PipelineRunner:
         if isinstance(budgets, dict):
             ctx.budgets.update(budgets)
         ctx.material["source_row"] = source_data
+        # 证据链核验所需的完整来源列表（多来源时保留每个来源的独立元数据/分析报告）
+        ctx.material["sources"] = loaded_sources
+        ctx.material["manual_title"] = str(extra_dict.get("manual_title") or "")
         # 手动粘贴素材：source_analysis 阶段直接从 material 读取
         if extra_dict.get("manual_text") and not extra_sids:
             ctx.material["manual_text"] = extra_dict["manual_text"]
@@ -269,7 +383,8 @@ class PipelineRunner:
             analysis = source_data.get("analysis")
             github_analysis = analysis if isinstance(analysis, dict) else None
             if not material_text and github_analysis:
-                material_text = json.dumps(github_analysis, ensure_ascii=False)[:20000]
+                # 不在这里硬截断：各阶段按自身预算安全截断并明确告警
+                material_text = json.dumps(github_analysis, ensure_ascii=False)
                 title = title or str(github_analysis.get("project") or "GitHub 项目")
             ctx.material["material_text"] = material_text
             ctx.material["title"] = title
@@ -279,6 +394,53 @@ class PipelineRunner:
         ctx.warnings = [str(w) for w in outputs.pop(WARNINGS_KEY, [])]
         ctx.outputs = outputs
         return ctx
+
+    async def _sync_fact_evidences(self, run_id: str, facts: list[dict]) -> None:
+        """把事实证据链同步到 fact_evidences 表（短事务，按 run 全量替换并保留人工标记）。"""
+        from sqlalchemy import delete, select
+
+        from mediaflow.models.pipeline import FactEvidence
+
+        async with self._factory() as session:
+            existing = (
+                await session.execute(
+                    select(FactEvidence).where(FactEvidence.run_id == run_id)
+                )
+            ).scalars().all()
+            overrides = {row.fact_id: row.manual_override for row in existing if row.manual_override}
+            await session.execute(delete(FactEvidence).where(FactEvidence.run_id == run_id))
+            for fact in facts:
+                if not isinstance(fact, dict):
+                    continue
+                fact_id = str(fact.get("fact_id") or "")
+                if not fact_id:
+                    continue
+                override = str(fact.get("manual_override") or overrides.get(fact_id) or "")
+                session.add(
+                    FactEvidence(
+                        run_id=run_id,
+                        fact_id=fact_id,
+                        fact_text=str(fact.get("fact_text") or fact.get("fact") or ""),
+                        fact_type=str(fact.get("fact_type") or "claim"),
+                        source_id=str(fact.get("source_id") or ""),
+                        source_url=str(fact.get("source_url") or ""),
+                        source_title=str(fact.get("source_title") or ""),
+                        source_location=str(fact.get("source_location") or ""),
+                        source_excerpt=str(fact.get("source_excerpt") or ""),
+                        source_file_path=str(fact.get("source_file_path") or ""),
+                        source_line_start=fact.get("source_line_start"),
+                        source_line_end=fact.get("source_line_end"),
+                        evidence_type=str(fact.get("evidence_type") or "MANUAL_INPUT"),
+                        commit_sha=str(fact.get("commit_sha") or ""),
+                        confidence=float(fact.get("confidence") or 0.0),
+                        verification_status=str(fact.get("verification_status") or "UNVERIFIED"),
+                        verification_note=str(fact.get("verification_note") or ""),
+                        supporting_sources=list(fact.get("supporting_sources") or []),
+                        conflicts=list(fact.get("conflicts") or []),
+                        manual_override=override,
+                    )
+                )
+            await session.commit()
 
     async def _load_article(self, article_id: str) -> dict | None:
         from mediaflow.models.article import Article
@@ -327,87 +489,45 @@ class PipelineRunner:
         return provider
 
     async def _persist_article(self, ctx: GenerationContext) -> str:
-        """生成完成：创建或更新关联文章并存版本（短事务 3）。
-
-        若关联文章在管线运行期间被人工修改过（与最新快照不一致），先自动存为 manual 备份版本，
-        确保人工修改历史绝不丢失。
-        """
-        from mediaflow.models.article import VERSION_SOURCE_MANUAL
+        """生成完成：原子创建/更新关联文章并存版本（短事务 3，幂等不重复落库）。"""
+        from mediaflow.services.article_service import ArticleService
 
         final = ctx.output("final_validation")
         service = ArticleService(self._factory)
-        if ctx.article_id:
-            current = await service.get(ctx.article_id)
-            versions = await service.list_versions(ctx.article_id)
-            latest_ver_content = None
-            if versions:
-                latest_detail = await service.get_version(ctx.article_id, versions[0].version_no)
-                latest_ver_content = latest_detail.content
-            if (current.content or "").strip() and latest_ver_content != current.content:
-                await service.save_version(
-                    ctx.article_id,
-                    note="AI 更新前自动备份编辑内容",
-                    source=VERSION_SOURCE_MANUAL,
-                )
-            article = await service.update(
-                ctx.article_id,
-                title=final.get("title") or None,
-                content=final.get("content") or None,
-            )
-            article_id = article.id
-        else:
-            article = await service.create(
-                title=final.get("title") or "未命名生成",
-                content=final.get("content") or "",
-                tags=["AI 生成"],
-            )
-            article_id = article.id
-        # 先把 article_id 绑定回 run（崩溃恢复时据此更新同一篇文章，不创建重复文章）
-        async with self._factory() as session:
-            from mediaflow.models.pipeline import GenerationRun
+        result = await service.persist_ai_result(
+            article_id=ctx.article_id,
+            title=str(final.get("title") or ""),
+            content=str(final.get("content") or ""),
+            note=f"管线生成（{ctx.mode}）",
+            bind_run_id=ctx.run_id,
+        )
+        return str(result["article_id"])
 
-            run_row = await session.get(GenerationRun, ctx.run_id)
-            if run_row is not None:
-                run_row.article_id = article_id
-                await session.commit()
-        latest_versions = await service.list_versions(article_id)
-        if latest_versions:
-            latest = await service.get_version(article_id, latest_versions[0].version_no)
-            if (
-                latest.source == VERSION_SOURCE_AI
-                and latest.title == article.title
-                and latest.content == article.content
-            ):
-                return article_id  # 崩溃恢复：版本已落库，不重复保存
-        await service.save_version(article_id, note=f"管线生成（{ctx.mode}）", source=VERSION_SOURCE_AI)
-        return article_id
-
-    async def _cancel_run(self, run_id: str, ctx: GenerationContext,
-                          tokens_in: int, tokens_out: int, *, reason: str) -> None:
+    async def _cancel_run(
+        self, run_id: str, ctx: GenerationContext, *, reason: str
+    ) -> None:
+        await self._recorder.fail_running_stages(
+            run_id,
+            error=f"{reason}（AI 调用中断）",
+            error_code="cancelled",
+            status=STAGE_CANCELLED,
+        )
+        usage = await self._recorder.aggregate_usage(run_id)
         await self._recorder.finish_run(
             run_id,
             status=RUN_CANCELLED,
             error=f"{reason}（已完成阶段保留，可恢复）",
             outputs=_now_json(ctx.outputs, ctx.warnings),
             completed=self._completed(ctx),
-            input_tokens=tokens_in,
-            output_tokens=tokens_out,
+            model=ctx.model,
+            provider_name=ctx.provider_name,
+            **_usage_kwargs(usage),
         )
         logger.info("生成取消 run=%s：%s", run_id, reason)
 
     @staticmethod
     def _completed(ctx: GenerationContext) -> list[str]:
         return [key for key in STAGE_SEQUENCE if key in ctx.outputs]
-
-    @staticmethod
-    def _stage_tokens_in(output: dict) -> int:
-        tokens = output.get("tokens") if isinstance(output, dict) else None
-        return int(tokens.get("input") or 0) if isinstance(tokens, dict) else 0
-
-    @staticmethod
-    def _stage_tokens_out(output: dict) -> int:
-        tokens = output.get("tokens") if isinstance(output, dict) else None
-        return int(tokens.get("output") or 0) if isinstance(tokens, dict) else 0
 
     async def _collect_versions(self, run_id: str) -> dict[str, dict]:
         """聚合 run 内各成功阶段实际使用的模板版本（第八节）。"""
@@ -441,13 +561,23 @@ class PipelineRunner:
                     raise ValidationError(f"未知阶段: {from_stage}")
                 index = STAGE_SEQUENCE.index(from_stage)
                 keep = STAGE_SEQUENCE[:index]
-                outputs = {key: value for key, value in outputs.items() if key in keep}
+                outputs = {
+                    key: value
+                    for key, value in outputs.items()
+                    if key in keep or key == WARNINGS_KEY
+                }
                 extra["start_stage"] = from_stage
+                extra.pop("regen_section", None)
             else:
-                extra["start_stage"] = next(
-                    (key for key in STAGE_SEQUENCE if key not in outputs),
-                    STAGE_SEQUENCE[0],
-                )
+                missing = next((key for key in STAGE_SEQUENCE if key not in outputs), None)
+                if missing:
+                    extra["start_stage"] = missing
+                elif extra.get("regen_section"):
+                    # 单章重生成在 writing 阶段失败后恢复：旧 writing 输出仍在，
+                    # 不能按「全部阶段已完成」跳过，必须从 writing 重跑目标章节
+                    extra["start_stage"] = "writing"
+                else:
+                    extra.pop("start_stage", None)
 
             run.status = "PENDING"
             run.error_message = None

@@ -6,14 +6,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from mediaflow.ai.base import GenerateRequest
+from mediaflow.ai.base import GenerateRequest, GenerateResult
 from mediaflow.core.errors import ValidationError
-from mediaflow.pipeline.context import GenerationContext
+from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCESS
+from mediaflow.pipeline.context import GenerationContext, safe_truncate, split_markdown_blocks
+from mediaflow.pipeline.cost import compute_cost
+from mediaflow.pipeline.fact_evidence import (
+    build_fact_references,
+    check_fact_coverage,
+    compact_facts_for_prompt,
+    format_reference_line,
+    normalize_sources,
+    verify_facts,
+)
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.validators import (
     filter_fabricated_data,
@@ -60,13 +73,22 @@ STAGE_LABELS: dict[str, str] = {
     "final_validation": "最终校验",
 }
 
+# 本地确定性阶段（无模型调用）：同样记录 StageRun（耗时/重试/失败观测），但不计入 Token/费用
+LOCAL_STAGE_KEYS: frozenset[str] = frozenset(
+    {"source_analysis", "article_assembly", "final_validation"}
+)
+
 
 class PipelineCancelled(Exception):
     """任务在阶段之间/章节之间被取消（runner 捕获后标记 CANCELLED）。"""
 
 
+class StageTimeoutError(TimeoutError):
+    """单次 AI 调用超过阶段级超时时间（可配置 ai.timeout_seconds）。"""
+
+
 class StageDeps:
-    """阶段共享依赖：Provider / PromptManager / Recorder / 进度与取消。"""
+    """阶段共享依赖：Provider / PromptManager / Recorder / 进度与取消 / 费用与超时。"""
 
     def __init__(
         self,
@@ -78,6 +100,9 @@ class StageDeps:
         *,
         check_cancel: Callable[[], None] | None = None,
         model: str = "",
+        provider_name: str = "",
+        pricing: dict | None = None,
+        call_timeout_seconds: float | None = 120.0,
         template_version_overrides: dict[str, str] | None = None,
     ):
         self.provider = provider
@@ -86,28 +111,136 @@ class StageDeps:
         self.run_id = run_id
         self.progress = progress or (lambda stage, message: _noop())
         self.check_cancel = check_cancel or (lambda: None)
-        self.model = model
+        self.model = model or getattr(provider, "model", "") or ""
+        self.provider_name = provider_name or getattr(provider, "name", "") or ""
+        self.pricing = pricing or {}
+        try:
+            timeout = float(call_timeout_seconds) if call_timeout_seconds is not None else 0.0
+        except (TypeError, ValueError):
+            timeout = 0.0
+        self.call_timeout_seconds = timeout if timeout > 0 else None
         self._overrides = template_version_overrides or {}
+        self._stage_attempt = 1
+        self._call_counts: dict[str, int] = {}
 
-    async def begin_ai(self, stage_key: str, template_key: str, template_version: str,
-                       rendered_prompt: str) -> str:
-        """记录 StageRun RUNNING（含渲染后的 prompt 快照）。"""
+    @property
+    def current_attempt(self) -> int:
+        return self._stage_attempt
+
+    async def prepare_stage(self, stage_key: str) -> int:
+        """进入阶段：确定本次尝试序号（该阶段历史最大 attempt + 1），重置调用计数。"""
+        self._stage_attempt = await self.recorder.next_stage_attempt(self.run_id, stage_key)
+        self._call_counts[stage_key] = 0
+        return self._stage_attempt
+
+    async def begin_ai(
+        self,
+        stage_key: str,
+        template_key: str,
+        template_version: str,
+        rendered_prompt: str,
+        *,
+        item_key: str = "",
+    ) -> str:
+        """记录 StageRun RUNNING（含渲染后的 prompt 快照、尝试序号与调用序号）。"""
+        call_index = self._call_counts.get(stage_key, 0) + 1
+        self._call_counts[stage_key] = call_index
         return await self.recorder.start_stage(
             self.run_id,
             stage_key,
-            attempt=1,
+            attempt=self._stage_attempt,
+            call_index=call_index,
+            item_key=item_key,
             template_key=template_key,
             template_version=template_version,
             model=self.model,
+            provider_name=self.provider_name,
             rendered_prompt=rendered_prompt,
         )
 
-    async def end_ai(self, stage_run_id: str, *, status: str, output: dict | None = None,
-                     error: str | None = None, input_tokens: int | None = None,
-                     output_tokens: int | None = None) -> None:
+    async def begin_local_stage(self, stage_key: str) -> str:
+        """记录本地确定性阶段（无模型调用）的 StageRun，用于耗时/重试/失败观测。"""
+        return await self.recorder.start_stage(
+            self.run_id,
+            stage_key,
+            attempt=self._stage_attempt,
+            call_index=1,
+            item_key="",
+            template_key="",
+            template_version="local",
+            model="",
+            provider_name="",
+            rendered_prompt=None,
+        )
+
+    async def call_provider(self, stage_run_id: str, request: GenerateRequest) -> GenerateResult:
+        """带超时的 Provider 调用；失败/取消时把 StageRun 标为对应终态并抛出分类异常。"""
+        try:
+            if self.call_timeout_seconds:
+                return await asyncio.wait_for(
+                    self.provider.generate(request), timeout=self.call_timeout_seconds
+                )
+            return await self.provider.generate(request)
+        except asyncio.CancelledError:
+            await self.end_ai(
+                stage_run_id,
+                status=STAGE_CANCELLED,
+                error="任务被取消（AI 调用中断）",
+                error_code="cancelled",
+            )
+            raise
+        except TimeoutError as exc:
+            error = StageTimeoutError(
+                f"AI 调用超时（超过 {self.call_timeout_seconds:g}s）"
+                if self.call_timeout_seconds
+                else "AI 调用超时"
+            )
+            await self.end_ai(
+                stage_run_id, status=STAGE_FAILED, error=str(error), error_code="timeout"
+            )
+            raise error from exc
+        except Exception as exc:
+            message = str(exc) or exc.__class__.__name__
+            error_code = "timeout" if ("timed out" in message.lower() or "timeout" in message.lower()) else "provider_error"
+            await self.end_ai(
+                stage_run_id,
+                status=STAGE_FAILED,
+                error=f"Provider 调用失败：{message}",
+                error_code=error_code,
+            )
+            raise
+
+    async def end_ai(
+        self,
+        stage_run_id: str,
+        *,
+        status: str,
+        output: dict | None = None,
+        error: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        error_code: str = "",
+    ) -> None:
+        cost: float | None = None
+        currency = ""
+        if input_tokens is not None or output_tokens is not None:
+            cost, currency = compute_cost(
+                self.pricing,
+                self.provider_name,
+                self.model,
+                input_tokens or 0,
+                output_tokens or 0,
+            )
         await self.recorder.finish_stage(
-            stage_run_id, status=status, output=output, error=error,
-            input_tokens=input_tokens, output_tokens=output_tokens,
+            stage_run_id,
+            status=status,
+            output=output,
+            error=error,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost=cost,
+            currency=currency,
+            error_code=error_code,
         )
 
 
@@ -119,26 +252,488 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
                          template_key: str, template_version: str, *,
                          max_tokens: int = 4096,
                          temperature: float = 0.6) -> tuple[dict, int, int]:
-    """调 Provider 解析 JSON，同时记录 StageRun；返回 (data, input_tokens, output_tokens)。"""
+    """调 Provider 解析 JSON，同时记录 StageRun；返回 (data, input_tokens, output_tokens)。
+
+    失败分类：超时（timeout）、Provider 错误（provider_error）、空内容（empty_response）、
+    非法 JSON（invalid_json）；已返回的 Token 在失败时也照常记账（真实消耗）。
+    """
     stage_run_id = await deps.begin_ai(stage_key, template_key, template_version, prompt)
-    try:
-        result = await deps.provider.generate(
-            GenerateRequest(
-                prompt=prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                json_mode=True,
-            )
-        )
-        data = load_json_from_llm(result.text)
-    except Exception as exc:
-        await deps.end_ai(stage_run_id, status="FAILED", error=str(exc))
-        raise
-    await deps.end_ai(
-        stage_run_id, status="SUCCESS",
-        input_tokens=result.input_tokens or 0, output_tokens=result.output_tokens or 0,
+    result = await deps.call_provider(
+        stage_run_id,
+        GenerateRequest(
+            prompt=prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_mode=True,
+        ),
     )
-    return data, result.input_tokens or 0, result.output_tokens or 0
+    input_tokens = int(result.input_tokens or 0)
+    output_tokens = int(result.output_tokens or 0)
+    raw_text = result.text or ""
+    if not raw_text.strip():
+        error = ValidationError(f"AI 返回空内容（阶段 {stage_key}）")
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_FAILED,
+            error=str(error),
+            error_code="empty_response",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+        raise error
+    try:
+        data = load_json_from_llm(raw_text)
+    except ValueError as exc:
+        error = ValidationError(f"AI 返回非法 JSON：{exc}")
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_FAILED,
+            error=str(error),
+            error_code="invalid_json",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+        raise error from exc
+    await deps.end_ai(
+        stage_run_id,
+        status=STAGE_SUCCESS,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
+    return data, input_tokens, output_tokens
+
+
+# ---------------------------------------------------------------------------
+# 事实证据链辅助
+# ---------------------------------------------------------------------------
+
+
+def _ctx_sources(ctx: GenerationContext) -> list[dict]:
+    """当前运行可用的来源列表（多来源/单来源/手动素材兜底）。"""
+    sources = ctx.material.get("sources")
+    if isinstance(sources, list) and sources:
+        return [item for item in sources if isinstance(item, dict)]
+    source_row = ctx.material.get("source_row")
+    if isinstance(source_row, dict) and source_row:
+        return [source_row]
+    return []
+
+
+def _material_kwargs(ctx: GenerationContext) -> dict:
+    return {
+        "material_text": str(ctx.material.get("material_text") or ""),
+        "manual_title": str(ctx.material.get("manual_title") or ctx.material.get("title") or ""),
+    }
+
+
+def _sources_summary(ctx: GenerationContext) -> list[dict]:
+    normalized = normalize_sources(_ctx_sources(ctx), **_material_kwargs(ctx))
+    return [
+        {
+            "source_id": str(item.get("id") or ""),
+            "source_title": str(item.get("title") or item.get("url") or "未命名来源"),
+            "source_url": str(item.get("url") or ""),
+            "source_type": str(item.get("source_type") or ""),
+        }
+        for item in normalized
+    ]
+
+
+def _github_source_files(ctx: GenerationContext) -> list[str]:
+    analysis = ctx.material.get("github_analysis")
+    if not isinstance(analysis, dict):
+        return []
+    paths: list[str] = []
+    for item in ((analysis.get("sampling") or {}).get("files") or []):
+        if isinstance(item, dict) and item.get("path"):
+            paths.append(str(item["path"]))
+    return paths[:30]
+
+
+# ---------------------------------------------------------------------------
+# 上下文管理辅助（Prompt 03：按阶段/章节选素材、选事实、截断告警）
+# ---------------------------------------------------------------------------
+
+
+def _record_context(
+    ctx: GenerationContext,
+    stage_key: str,
+    label: str,
+    info: dict[str, Any],
+    *,
+    kind: str = "truncation",
+    warning: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    entry: dict[str, Any] = {"stage": stage_key, "label": label, "kind": kind}
+    for key, value in (info or {}).items():
+        if key in ("truncated", "original_chars", "kept_chars", "omitted_chars",
+                   "skipped_code_blocks", "skipped_quotes", "protected_truncated"):
+            entry[key] = value
+    if extra:
+        entry.update(extra)
+    ctx.context_report.append(entry)
+    if warning and warning not in ctx.warnings:
+        ctx.warnings.append(warning)
+
+
+def _ctx_truncate(
+    ctx: GenerationContext, stage_key: str, text: str, budget: int, label: str
+) -> str:
+    """安全截断 + 明确告警（记录到 ctx.context_report 与 ctx.warnings）。"""
+    clipped, info = safe_truncate(text, budget, label)
+    if info.get("truncated"):
+        warning = (
+            f"上下文截断（{stage_key}·{label}）：保留前 {info['kept_chars']}/"
+            f"{info['original_chars']} 字符，省略 {info['omitted_chars']} 字符"
+        )
+        skipped_code = int(info.get("skipped_code_blocks") or 0)
+        skipped_quote = int(info.get("skipped_quotes") or 0)
+        if skipped_code or skipped_quote:
+            warning += f"，跳过 {skipped_code} 个代码块、{skipped_quote} 个引用块（避免块内截断）"
+        if info.get("protected_truncated"):
+            warning += "；含超出预算的代码块/引用被截断（内容不完整）"
+        _record_context(ctx, stage_key, label, info, warning=warning)
+    return clipped
+
+
+def _select_compact_facts(
+    ctx: GenerationContext,
+    stage_key: str,
+    facts: list[dict],
+    budget: int,
+    label: str,
+) -> tuple[list[dict], int]:
+    """按预算选择完整事实条目（绝不切半条事实/证据），超出时明确告警。"""
+    compact = compact_facts_for_prompt(facts or [])
+    if not compact:
+        return [], 0
+    selected: list[dict] = []
+    used = 2
+    for item in compact:
+        size = len(json.dumps(item, ensure_ascii=False)) + 2
+        if selected and used + size > budget:
+            break
+        selected.append(item)
+        used += size
+    omitted = len(compact) - len(selected)
+    if omitted:
+        warning = (
+            f"上下文截断（{stage_key}·{label}）：保留 {len(selected)}/{len(compact)} "
+            f"条完整事实，省略 {omitted} 条（不拆分事实条目与证据）"
+        )
+        _record_context(
+            ctx,
+            stage_key,
+            label,
+            {
+                "truncated": True,
+                "original_chars": len(json.dumps(compact, ensure_ascii=False)),
+                "kept_chars": len(json.dumps(selected, ensure_ascii=False)),
+                "omitted_chars": 0,
+                "skipped_code_blocks": 0,
+                "skipped_quotes": 0,
+                "protected_truncated": False,
+            },
+            warning=warning,
+            extra={
+                "facts_total": len(compact),
+                "facts_kept": len(selected),
+                "facts_omitted": omitted,
+                "budget": budget,
+            },
+        )
+    return selected, len(compact)
+
+
+def _keywords(texts: list[Any]) -> set[str]:
+    tokens: set[str] = set()
+    for text in texts:
+        value = str(text or "")
+        for match in re.findall(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{1,}", value):
+            tokens.add(match.lower())
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", value):
+            if len(run) <= 4:
+                tokens.add(run)
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return {token for token in tokens if len(token) >= 2}
+
+
+def _compact_github_analysis(
+    ctx: GenerationContext,
+    stage_key: str,
+    analysis: Any,
+    budget: int,
+    label: str = "GitHub 仓库分析",
+) -> dict | None:
+    """仓库分析报告按预算压缩（保留章节内容与采样文件定位，避免每章重复塞入完整报告）。"""
+    if not isinstance(analysis, dict) or not analysis:
+        return None
+    sections_raw = analysis.get("sections") or []
+    sections: list[dict] = []
+    if isinstance(sections_raw, list):
+        for sec in sections_raw:
+            if not isinstance(sec, dict):
+                continue
+            item: dict[str, Any] = {}
+            for key in ("key", "title", "content"):
+                if sec.get(key) not in (None, ""):
+                    item[key] = sec.get(key)
+            evidence = sec.get("evidence")
+            if isinstance(evidence, list) and evidence:
+                item["evidence"] = evidence[:6]
+            if item:
+                sections.append(item)
+    files_raw = ((analysis.get("sampling") or {}).get("files") or [])
+    files: list[dict] = []
+    if isinstance(files_raw, list):
+        for f in files_raw:
+            if not isinstance(f, dict):
+                continue
+            item = {}
+            for key in ("path", "category", "chars", "line_start", "line_end", "evidence_type"):
+                if f.get(key) not in (None, ""):
+                    item[key] = f.get(key)
+            if item:
+                files.append(item)
+    compact: dict[str, Any] = {}
+    for key in ("project", "repo_url", "branch", "commit_sha", "note"):
+        if analysis.get(key) not in (None, ""):
+            compact[key] = analysis.get(key)
+    compact["sections"] = sections
+    if files:
+        compact["sampling"] = {"files": files}
+    original_sections = len(sections)
+    original_files = len(files)
+
+    def _size() -> int:
+        return len(json.dumps(compact, ensure_ascii=False))
+
+    if _size() > budget:
+        while files and _size() > budget:
+            files.pop()
+        compact["sampling"] = {"files": files}
+        if not files:
+            compact.pop("sampling", None)
+    dropped_sections = 0
+    while len(compact.get("sections") or []) > 1 and _size() > budget:
+        compact["sections"] = compact["sections"][:-1]
+        dropped_sections += 1
+    protected_note = False
+    for _ in range(5):
+        if _size() <= budget:
+            break
+        sections_now = compact.get("sections") or []
+        if not sections_now:
+            break
+        target = max(sections_now, key=lambda s: len(str(s.get("content") or "")))
+        content = str(target.get("content") or "")
+        if not content:
+            break
+        overflow = _size() - budget
+        clipped, info = safe_truncate(content, max(80, len(content) - overflow - 32), "仓库分析章节")
+        if not info.get("truncated"):
+            break
+        target["content"] = clipped
+        protected_note = protected_note or bool(info.get("protected_truncated"))
+
+    kept_sections = len(compact.get("sections") or [])
+    kept_files = len(files)
+    if dropped_sections or kept_files < original_files or protected_note:
+        warning = (
+            f"上下文截断（{stage_key}·{label}）：保留 {kept_sections}/{original_sections} 个章节、"
+            f"{kept_files}/{original_files} 个采样文件"
+        )
+        if protected_note:
+            warning += "；含超出预算的代码块/引用被截断（内容不完整）"
+        _record_context(
+            ctx,
+            stage_key,
+            label,
+            {
+                "truncated": True,
+                "original_chars": 0,
+                "kept_chars": _size(),
+                "omitted_chars": 0,
+                "skipped_code_blocks": 0,
+                "skipped_quotes": 0,
+                "protected_truncated": protected_note,
+            },
+            warning=warning,
+            extra={
+                "sections_total": original_sections,
+                "sections_kept": kept_sections,
+                "files_total": original_files,
+                "files_kept": kept_files,
+                "budget": budget,
+            },
+        )
+    return compact
+
+
+def _select_material_for_section(
+    ctx: GenerationContext,
+    stage_key: str,
+    section: dict,
+    material: str,
+    budget: int,
+    *,
+    index: int,
+    total: int,
+) -> str:
+    """按章节主题从长素材中选取相关段落（代码块/引用块整块保留），避免每章重复塞入全文。"""
+    text = material or ""
+    if not text:
+        return ""
+    if len(text) <= budget:
+        return text
+    blocks = split_markdown_blocks(text)
+    if not blocks:
+        return _ctx_truncate(ctx, stage_key, text, budget, f"第{index}章素材")
+    keywords = _keywords(
+        [
+            section.get("title"),
+            section.get("purpose"),
+            *(section.get("key_points") or []),
+            *(section.get("source_references") or []),
+        ]
+    )
+    scored: list[tuple[int, int, str]] = []
+    for idx, block in enumerate(blocks):
+        lowered = block.lower()
+        score = sum(1 for kw in keywords if kw in lowered)
+        if score > 0:
+            scored.append((idx, score, block))
+
+    chosen: list[tuple[int, str]] = []
+    used = 0
+    omitted_relevant = 0
+    protected_clipped = False
+    if scored:
+        ranked = sorted(scored, key=lambda item: (-item[1], item[0]))
+        for idx, _score, block in ranked:
+            size = len(block) + 2
+            if used + size <= budget:
+                chosen.append((idx, block))
+                used += size
+            elif not chosen:
+                clipped, info = safe_truncate(block, budget, f"第{index}章素材")
+                chosen.append((idx, clipped))
+                used = budget
+                protected_clipped = bool(info.get("protected_truncated"))
+                break
+            else:
+                omitted_relevant += 1
+        chosen.sort(key=lambda item: item[0])
+    else:
+        for idx, block in enumerate(blocks):
+            size = len(block) + 2
+            if used + size <= budget:
+                chosen.append((idx, block))
+                used += size
+            elif not chosen:
+                clipped, info = safe_truncate(block, budget, f"第{index}章素材")
+                chosen.append((idx, clipped))
+                used = budget
+                protected_clipped = bool(info.get("protected_truncated"))
+                break
+            else:
+                break
+
+    omitted_blocks = len(blocks) - len(chosen)
+    selection_note = (
+        f"\n\n[系统提示：以上素材为按本章主题从全部 {len(blocks)} 个段落中选取的 "
+        f"{len(chosen)} 个相关段落节选（非全文），请勿假设未提供段落的内容]"
+    )
+    warning = None
+    if omitted_relevant or protected_clipped:
+        warning = (
+            f"上下文截断（{stage_key}·第{index}章素材节选）：{len(blocks)} 个段落中选取 "
+            f"{len(chosen)} 个，{omitted_relevant} 个相关段落因预算未纳入"
+        )
+        if protected_clipped:
+            warning += "；含超出预算的代码块/引用被截断（内容不完整）"
+    _record_context(
+        ctx,
+        stage_key,
+        f"第{index}章素材节选",
+        {
+            "truncated": True,
+            "original_chars": len(text),
+            "kept_chars": sum(len(block) for _, block in chosen),
+            "omitted_chars": len(text) - sum(len(block) for _, block in chosen),
+            "skipped_code_blocks": 0,
+            "skipped_quotes": 0,
+            "protected_truncated": protected_clipped,
+        },
+        kind="selection",
+        warning=warning,
+        extra={
+            "section_id": section.get("section_id"),
+            "section_index": index,
+            "section_total": total,
+            "blocks_total": len(blocks),
+            "blocks_selected": len(chosen),
+            "blocks_omitted": omitted_blocks,
+            "omitted_relevant_blocks": omitted_relevant,
+            "budget": budget,
+        },
+    )
+    return "\n\n".join(block for _, block in chosen) + selection_note
+
+
+def _compact_outline(sections: list[dict]) -> list[dict]:
+    """精简大纲视图：只保留章节标题/目的/预估字数（当前章节要点另行传递，避免每章重复）。"""
+    compact: list[dict] = []
+    for sec in sections or []:
+        compact.append(
+            {
+                "section_id": sec.get("section_id"),
+                "title": sec.get("title"),
+                "purpose": sec.get("purpose"),
+                "estimated_length": sec.get("estimated_length"),
+            }
+        )
+    return compact
+
+
+def _select_section_facts(all_facts: list[dict], section: dict) -> tuple[list[dict], list[str]]:
+    """按大纲 fact_ids 或章节关键词为本节挑选事实与证据（优先已验证条目）。"""
+    requested = [str(fid) for fid in (section.get("fact_ids") or []) if str(fid)]
+    if requested:
+        wanted = set(requested)
+        selected = [f for f in all_facts if str(f.get("fact_id") or "") in wanted]
+        if selected:
+            return selected, requested
+    verified = [
+        f for f in all_facts if f.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED")
+    ]
+    pool = verified or all_facts
+    keywords = _keywords(
+        [
+            section.get("title"),
+            section.get("purpose"),
+            *(section.get("key_points") or []),
+            *(section.get("source_references") or []),
+        ]
+    )
+    if keywords:
+        scored: list[tuple[int, int, dict]] = []
+        for idx, fact in enumerate(pool):
+            text = " ".join(
+                str(fact.get(key) or "")
+                for key in ("fact_text", "fact", "source_excerpt", "source_title", "source_location")
+            ).lower()
+            score = sum(1 for kw in keywords if kw in text)
+            if score > 0:
+                scored.append((score, idx, fact))
+        if scored:
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            chosen = scored[:12]
+            chosen.sort(key=lambda item: item[1])
+            return [fact for _, _, fact in chosen], requested
+    return pool[:12], requested
 
 
 # ---------------------------------------------------------------------------
@@ -167,8 +762,8 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
         analysis = source.get("analysis")
         github_analysis = analysis if isinstance(analysis, dict) else None
         if not material_text and github_analysis:
-            # 纯仓库来源：用分析报告作为素材
-            material_text = json.dumps(github_analysis, ensure_ascii=False)[:20000]
+            # 纯仓库来源：用分析报告作为素材（各阶段按自身预算安全截断并告警）
+            material_text = json.dumps(github_analysis, ensure_ascii=False)
             title = title or str(github_analysis.get("project") or "GitHub 项目")
 
     if not material_text.strip():
@@ -185,12 +780,16 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
         "material_truncated": len(material_text) > budget,
         "has_github_analysis": github_analysis is not None,
         "source_meta_preview": {k: source_meta.get(k) for k in ("branch", "target_kind") if k in source_meta},
+        "sources": _sources_summary(ctx),
+        "sources_count": len(_sources_summary(ctx)),
     }
     # 素材本体放入 ctx（不落 stage_outputs 全文，run.stage_outputs 只存结构化摘要）
     ctx.material["material_text"] = material_text
     ctx.material["title"] = title
     ctx.material["source_type"] = source_type
     ctx.material["github_analysis"] = github_analysis
+    if not ctx.material.get("manual_title"):
+        ctx.material["manual_title"] = title
     return output
 
 
@@ -202,16 +801,26 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
     await deps.progress("understand", "AI 理解素材中")
     budget = ctx.budget("material_for_understand")
     github_analysis = ctx.material.get("github_analysis")
+    compact_analysis = _compact_github_analysis(
+        ctx,
+        "understand",
+        github_analysis,
+        ctx.budget("github_analysis_for_understand"),
+    )
     prompt, version = await deps.prompts.render(
         "understand",
         {
             "title": ctx.material.get("title", ""),
             "source_type": ctx.material.get("source_type", ""),
-            "content": GenerationContext.truncate_with_note(
-                ctx.material.get("material_text", ""), budget
+            "content": _ctx_truncate(
+                ctx,
+                "understand",
+                str(ctx.material.get("material_text", "")),
+                budget,
+                "素材",
             ),
             "budget": budget,
-            "github_analysis": github_analysis,
+            "github_analysis": compact_analysis,
             "style_context": ctx.style_context or None,
             "user_requirements": ctx.instruction or "无特殊要求",
         },
@@ -238,27 +847,46 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
 # ---------------------------------------------------------------------------
 
 async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict:
-    await deps.progress("fact_extraction", "提取可引用事实")
+    await deps.progress("fact_extraction", "提取可引用事实并核验证据链")
     understanding = ctx.output("understand")
-    budget = ctx.budget("material_for_outline")
+    budget = ctx.budget("material_for_fact_extraction")
     prompt, version = await deps.prompts.render(
         "fact_extraction",
         {
-            "content": GenerationContext.truncate_with_note(
-                ctx.material.get("material_text", ""), budget
+            "content": _ctx_truncate(
+                ctx,
+                "fact_extraction",
+                str(ctx.material.get("material_text", "")),
+                budget,
+                "素材",
             ),
             "budget": budget,
             "key_data": understanding.get("key_data", []),
+            "sources": _sources_summary(ctx),
+            "source_files": _github_source_files(ctx),
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
         deps, "fact_extraction", prompt, "fact_extraction", version
     )
     facts = validate_facts(data)
-    kept, dropped = filter_fabricated_data(facts["facts"], ctx.material.get("material_text", ""))
-    facts["facts"] = kept
-    if dropped:
-        ctx.warnings.append(f"事实提取剔除 {len(dropped)} 条疑似编造条目")
+    # 确定性证据核验：语义单位匹配 + 路径/行号校验 + 多来源/冲突识别
+    verified = verify_facts(facts["facts"], _ctx_sources(ctx), **_material_kwargs(ctx))
+    facts["facts"] = verified
+    counts = Counter(str(item.get("verification_status") or "UNVERIFIED") for item in verified)
+    facts["verification_summary"] = {
+        "total": len(verified),
+        "verified": counts.get("VERIFIED", 0),
+        "partially_verified": counts.get("PARTIALLY_VERIFIED", 0),
+        "unverified": counts.get("UNVERIFIED", 0),
+        "conflicted": counts.get("CONFLICTED", 0),
+    }
+    if counts.get("UNVERIFIED") or counts.get("CONFLICTED"):
+        ctx.warnings.append(
+            f"事实核查：{counts.get('UNVERIFIED', 0)} 条未验证、"
+            f"{counts.get('CONFLICTED', 0)} 条存在来源冲突（写作时将要求使用不确定性措辞）"
+        )
+    facts["tokens"] = {"input": input_tokens, "output": output_tokens}
     return facts
 
 
@@ -287,6 +915,7 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
         "angle": str(data.get("angle") or "技术解读"),
         "rationale": str(data.get("rationale") or ""),
         "hook": str(data.get("hook") or ""),
+        "tokens": {"input": input_tokens, "output": output_tokens},
     }
 
 
@@ -300,6 +929,9 @@ async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
     facts = ctx.output("fact_extraction")
     angle = ctx.output("angle_selection")
     budget = ctx.budget("material_for_outline")
+    outline_facts, _ = _select_compact_facts(
+        ctx, "outline", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
+    )
     prompt, version = await deps.prompts.render(
         "outline",
         {
@@ -308,10 +940,14 @@ async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
             "hook": angle.get("hook", ""),
             "summary": understanding.get("summary", ""),
             "key_points": understanding.get("key_points", []),
-            "facts": facts.get("facts", []),
+            "facts": outline_facts,
             "target_words": ctx.target_words,
-            "material": GenerationContext.truncate_with_note(
-                ctx.material.get("material_text", ""), budget
+            "material": _ctx_truncate(
+                ctx,
+                "outline",
+                str(ctx.material.get("material_text", "")),
+                budget,
+                "素材",
             ),
             "user_requirements": ctx.instruction or "无特殊要求",
         },
@@ -321,6 +957,7 @@ async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
         deps, "outline", prompt, "outline", version
     )
     outline = validate_outline(data, ctx.target_words)
+    outline["tokens"] = {"input": input_tokens, "output": output_tokens}
     if outline.get("drift_warning"):
         ctx.warnings.append(outline["drift_warning"])
     return outline
@@ -335,12 +972,15 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     facts = ctx.output("fact_extraction")
     angle = ctx.output("angle_selection")
     outline = ctx.output("outline")
+    review_facts, _ = _select_compact_facts(
+        ctx, "outline_review", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
+    )
     prompt, version = await deps.prompts.render(
         "outline_review",
         {
             "angle": angle.get("angle", ""),
             "outline": outline.get("sections", []),
-            "facts": facts.get("facts", []),
+            "facts": review_facts,
             "target_words": ctx.target_words,
         },
     )
@@ -349,7 +989,12 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     )
     issues = [str(i) for i in (data.get("issues") or [])]
     revised = data.get("revised_outline")
-    result: dict[str, Any] = {"ok": bool(data.get("ok")), "issues": issues, "revised": False}
+    result: dict[str, Any] = {
+        "ok": bool(data.get("ok")),
+        "issues": issues,
+        "revised": False,
+        "tokens": {"input": input_tokens, "output": output_tokens},
+    }
     if revised:
         try:
             new_outline = validate_outline(revised, ctx.target_words)
@@ -377,103 +1022,182 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
 
     template_key = await deps.prompts.writing_template_key(ctx.mode)
     regen_section = str(ctx.extra.get("regen_section") or "")
-    existing = ctx.outputs.get("writing", {}).get("sections", [])
-    written: dict[str, dict] = {s.get("section_id"): s for s in existing}
+    existing_complete = (ctx.outputs.get("writing") or {}).get("sections", [])
+    existing_partial = (ctx.outputs.get("_writing_partial") or {}).get("sections", [])
+    written: dict[str, dict] = {}
+    for item in (existing_complete or existing_partial or []):
+        sid = item.get("section_id")
+        if sid:
+            written[str(sid)] = item
     material_budget = ctx.budget("material_for_writing")
     facts_budget = ctx.budget("facts_for_writing")
     prev_budget = ctx.budget("previous_context")
-    github_analysis = ctx.material.get("github_analysis")
+    github_analysis = _compact_github_analysis(
+        ctx,
+        "writing",
+        ctx.material.get("github_analysis"),
+        ctx.budget("github_analysis_for_writing"),
+    )
+    material_text = str(ctx.material.get("material_text") or "")
 
     tokens_in = tokens_out = 0
     prompts_used: list[str] = []
-    outline_for_prompt = {"sections": sections}
+    outline_for_prompt = {"sections": _compact_outline(sections)}
+    all_facts = facts.get("facts", [])
 
-    for index, section in enumerate(sections, start=1):
-        section_id = section["section_id"]
-        if regen_section and section_id != regen_section and section_id in written:
-            continue  # 单章重生成：跳过已完成章节
-        deps.check_cancel()
-        await deps.progress(
-            "writing", f"写作 {index}/{total}：{section['title']}（模板 {template_key}）"
-        )
+    try:
+        for index, section in enumerate(sections, start=1):
+            section_id = section["section_id"]
+            if section_id in written and (not regen_section or section_id != regen_section):
+                continue  # 已写章节复用（单章重生成只重写目标章节；断点恢复只补缺失章节）
+            deps.check_cancel()
+            await deps.progress(
+                "writing", f"写作 {index}/{total}：{section['title']}（模板 {template_key}）"
+            )
 
-        # 前文上下文：已写章节的结尾 + 已用标题（防重复、保衔接）
-        previous_contents = [s["content"] for s in existing if s.get("content")]
-        previous_tail = previous_contents[-1][-prev_budget:] if previous_contents else ""
-        written_titles = [s.get("title") for s in existing if s.get("title") and s.get("section_id") != section_id]
+            # 前文摘要：只取前一章结尾 + 之前章节标题（不含当前章节与后续章节）
+            previous_sections = [
+                written[str(s["section_id"])]
+                for s in sections[: index - 1]
+                if str(s["section_id"]) in written
+            ]
+            previous_contents = [
+                str(s.get("content")) for s in previous_sections if s.get("content")
+            ]
+            previous_tail = previous_contents[-1][-prev_budget:] if previous_contents else ""
+            written_titles = [
+                s.get("title") for s in previous_sections if s.get("title")
+            ]
 
-        # faithful 模式按块翻译（原文分块走独立模板，不走大纲）
-        if ctx.mode == "faithful":
-            chunk = _faithful_chunk_for(section, ctx.material.get("material_text", ""))
-            prompt, version = await deps.prompts.render(
-                template_key,
-                {
-                    "chunk": GenerationContext.truncate_with_note(chunk, material_budget, "原文片段"),
+            section_facts: list[dict] = []
+            included_fact_ids: list[str] = []
+            if ctx.mode == "faithful":
+                chunk = _faithful_chunk_for(section, material_text)
+                prompt, version = await deps.prompts.render(
+                    template_key,
+                    {
+                        "chunk": _ctx_truncate(
+                            ctx,
+                            "writing",
+                            chunk,
+                            material_budget,
+                            f"原文片段（第{index}章）",
+                        ),
+                        "style_context": ctx.style_context or None,
+                    },
+                )
+            else:
+                section_facts, requested_fact_ids = _select_section_facts(all_facts, section)
+                all_compact = compact_facts_for_prompt(section_facts)
+                compact_section_facts, _ = _select_compact_facts(
+                    ctx,
+                    "writing",
+                    section_facts,
+                    facts_budget,
+                    f"第{index}章事实清单",
+                )
+                facts_text = json.dumps(compact_section_facts, ensure_ascii=False)
+                if len(compact_section_facts) < len(all_compact):
+                    facts_text += (
+                        f"\n[系统提示：第{index}章事实清单因上下文预算被截断，已保留 "
+                        f"{len(compact_section_facts)}/{len(all_compact)} 条完整事实，"
+                        "请勿假设未提供事实的内容]"
+                    )
+                included_fact_ids = [
+                    str(item.get("fact_id"))
+                    for item in compact_section_facts
+                    if item.get("fact_id")
+                ]
+                material_excerpt = _select_material_for_section(
+                    ctx,
+                    "writing",
+                    section,
+                    material_text,
+                    material_budget,
+                    index=index,
+                    total=total,
+                )
+                common_vars = {
+                    "title": ctx.material.get("title", ""),
+                    "angle": angle.get("angle", ""),
+                    "outline": outline_for_prompt,
+                    "section_index": index,
+                    "section_total": total,
+                    "section_title": section["title"],
+                    "section_length": section["estimated_length"],
+                    "section_key_points": section["key_points"],
+                    "section_fact_ids": requested_fact_ids,
+                    "facts": facts_text,
+                    "material": material_excerpt,
+                    "previous_tail": previous_tail,
+                    "written_titles": written_titles,
                     "style_context": ctx.style_context or None,
-                },
+                    "user_requirements": ctx.instruction or "无特殊要求",
+                    "github_analysis": github_analysis or {},
+                    "summary": understanding.get("summary", ""),
+                }
+                prompt, version = await deps.prompts.render(
+                    template_key, common_vars, style_rules=ctx.style_rules
+                )
+
+            section_stage_id = await deps.begin_ai(
+                "writing", template_key, version, prompt, item_key=str(section_id)
             )
-        else:
-            common_vars = {
-                "title": ctx.material.get("title", ""),
-                "angle": angle.get("angle", ""),
-                "outline": outline_for_prompt,
-                "section_index": index,
-                "section_total": total,
-                "section_title": section["title"],
-                "section_length": section["estimated_length"],
-                "section_key_points": section["key_points"],
-                "facts": GenerationContext.truncate_with_note(
-                    json.dumps(facts.get("facts", []), ensure_ascii=False), facts_budget, "事实清单"
-                ),
-                "material": GenerationContext.truncate_with_note(
-                    ctx.material.get("material_text", ""), material_budget
-                ),
-                "previous_tail": previous_tail,
-                "written_titles": written_titles,
-                "style_context": ctx.style_context or None,
-                "user_requirements": ctx.instruction or "无特殊要求",
-                "github_analysis": github_analysis or {},
-                "summary": understanding.get("summary", ""),
+            result = await deps.call_provider(
+                section_stage_id,
+                GenerateRequest(prompt=prompt, max_tokens=8000, temperature=0.7),
+            )
+            inp = int(result.input_tokens or 0)
+            outp = int(result.output_tokens or 0)
+            tokens_in += inp
+            tokens_out += outp
+            prompts_used.append(version)
+
+            content = (result.text or "").strip()
+            if not content:
+                error = ValidationError(f"章节 {section_id} 生成结果为空")
+                await deps.end_ai(
+                    section_stage_id,
+                    status=STAGE_FAILED,
+                    error=str(error),
+                    error_code="empty_response",
+                    input_tokens=inp,
+                    output_tokens=outp,
+                )
+                raise error
+            await deps.end_ai(
+                section_stage_id,
+                status=STAGE_SUCCESS,
+                output={"section_id": section_id, "chars": len(content)},
+                input_tokens=inp,
+                output_tokens=outp,
+            )
+            overlap = section_overlap_warning(content, previous_contents)
+            if overlap:
+                ctx.warnings.append(f"章节 {section_id}：{overlap}")
+
+            written[str(section_id)] = {
+                "section_id": section_id,
+                "title": section["title"],
+                "content": content,
+                "template_version": version,
+                "fact_ids": included_fact_ids if ctx.mode != "faithful" else [],
+                "input_tokens": inp,
+                "output_tokens": outp,
             }
-            prompt, version = await deps.prompts.render(template_key, common_vars, style_rules=ctx.style_rules)
-
-        section_stage_id = await deps.begin_ai(
-            "writing", template_key, version, prompt
-        )
-        try:
-            result = await deps.provider.generate(
-                GenerateRequest(prompt=prompt, max_tokens=8000, temperature=0.7)
+            # 逐章落库已完成章节：进程在后续章节 AI 调用中被硬杀也能断点恢复，不重写已完成章节
+            await deps.recorder.save_writing_partial(
+                ctx.run_id,
+                [written[str(s["section_id"])] for s in sections if str(s["section_id"]) in written],
             )
-        except Exception as exc:
-            await deps.end_ai(section_stage_id, status="FAILED", error=str(exc))
-            raise
-        tokens_in += result.input_tokens or 0
-        tokens_out += result.output_tokens or 0
-        prompts_used.append(version)
+    except BaseException:
+        # 章节写作中途失败/取消：保留已完成章节，恢复时只补写缺失章节，不重复调用模型
+        partial_sections = [written[s["section_id"]] for s in sections if s["section_id"] in written]
+        if partial_sections:
+            ctx.outputs["_writing_partial"] = {"sections": partial_sections}
+        raise
 
-        content = (result.text or "").strip()
-        if not content:
-            await deps.end_ai(section_stage_id, status="FAILED", error="章节生成结果为空")
-            raise ValidationError(f"章节 {section_id} 生成结果为空")
-        await deps.end_ai(
-            section_stage_id, status="SUCCESS",
-            output={"section_id": section_id, "chars": len(content)},
-            input_tokens=result.input_tokens or 0, output_tokens=result.output_tokens or 0,
-        )
-        overlap = section_overlap_warning(content, previous_contents)
-        if overlap:
-            ctx.warnings.append(f"章节 {section_id}：{overlap}")
-
-        written[section_id] = {
-            "section_id": section_id,
-            "title": section["title"],
-            "content": content,
-            "template_version": version,
-            "input_tokens": result.input_tokens or 0,
-            "output_tokens": result.output_tokens or 0,
-        }
-        existing = [written[s["section_id"]] for s in sections if s["section_id"] in written]
-
+    ctx.outputs.pop("_writing_partial", None)
     return {
         "sections": [written[s["section_id"]] for s in sections if s["section_id"] in written],
         "template_key": template_key,
@@ -593,7 +1317,10 @@ async def stage_title_generation(ctx: GenerationContext, deps: StageDeps) -> dic
         })
     if len(titles) < 5:
         raise ValidationError(f"标题候选不足 5 个（收到 {len(titles)}）")
-    return {"titles": titles}
+    return {
+        "titles": titles,
+        "tokens": {"input": input_tokens, "output": output_tokens},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -605,11 +1332,16 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     assembled = ctx.output("article_assembly")
     facts = ctx.output("fact_extraction")
     budget = ctx.budget("article_for_review")
+    review_facts, _ = _select_compact_facts(
+        ctx, "quality_review", facts.get("facts", []), ctx.budget("facts_for_review"), "事实清单"
+    )
     prompt, version = await deps.prompts.render(
         "quality_review",
         {
-            "article": GenerationContext.truncate_with_note(assembled["content"], budget, "文章"),
-            "facts": facts.get("facts", []),
+            "article": _ctx_truncate(
+                ctx, "quality_review", str(assembled["content"]), budget, "文章"
+            ),
+            "facts": review_facts,
             "target_words": ctx.target_words,
         },
     )
@@ -625,6 +1357,7 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         "score": data.get("score"),
         "issues": [str(i) for i in (data.get("issues") or [])][:10],
         "suggestions": [str(s) for s in (data.get("suggestions") or [])][:5],
+        "tokens": {"input": input_tokens, "output": output_tokens},
     }
 
 
@@ -647,25 +1380,47 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     budget = ctx.budget("article_for_deai")
     prompt, version = await deps.prompts.render(
         "deai",
-        {"article": GenerationContext.truncate_with_note(assembled["content"], budget, "文章")},
+        {
+            "article": _ctx_truncate(
+                ctx, "deai", str(assembled["content"]), budget, "文章"
+            )
+        },
     )
     stage_run_id = await deps.begin_ai("deai", "deai", version, prompt)
-    result = await deps.provider.generate(GenerateRequest(prompt=prompt, max_tokens=8000, temperature=0.5))
+    result = await deps.call_provider(
+        stage_run_id,
+        GenerateRequest(prompt=prompt, max_tokens=8000, temperature=0.5),
+    )
+    inp = int(result.input_tokens or 0)
+    outp = int(result.output_tokens or 0)
     revised = (result.text or "").strip()
-    # 输出不可用时保底原文（InkFlow 实证规则）
+    # 输出不可用时保底原文（InkFlow 实证规则），但仍记录真实 Token 与告警
     if not revised or len(revised) < len(assembled["content"]) * 0.5:
-        await deps.end_ai(stage_run_id, status="SUCCESS", output={"kept_original": True})
-        ctx.warnings.append("去 AI 味输出异常，保留原文")
-        return {"content": assembled["content"], "skipped": True, "template_version": version}
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_SUCCESS,
+            output={"kept_original": True, "empty_response": not bool(revised)},
+            input_tokens=inp,
+            output_tokens=outp,
+        )
+        ctx.warnings.append("去 AI 味输出异常（空内容或明显过短），保留原文")
+        return {
+            "content": assembled["content"],
+            "skipped": True,
+            "template_version": version,
+            "tokens": {"input": inp, "output": outp},
+        }
     await deps.end_ai(
-        stage_run_id, status="SUCCESS",
-        input_tokens=result.input_tokens or 0, output_tokens=result.output_tokens or 0,
+        stage_run_id,
+        status=STAGE_SUCCESS,
+        input_tokens=inp,
+        output_tokens=outp,
     )
     return {
         "content": revised,
         "skipped": False,
         "template_version": version,
-        "tokens": {"input": result.input_tokens or 0, "output": result.output_tokens or 0},
+        "tokens": {"input": inp, "output": outp},
     }
 
 
@@ -682,19 +1437,33 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     review = ctx.outputs.get("quality_review", {})
 
     content = deai["content"]
-    source_refs = _collect_source_references(ctx)
+    sources = _ctx_sources(ctx)
+    mat_kwargs = _material_kwargs(ctx)
+    all_facts = facts.get("facts", [])
+    # 事实覆盖率 + 无来源数字断言检测（在追加参考来源之前统计，避免行号被误判为正文数据）
+    coverage = check_fact_coverage(content, all_facts, sources, **mat_kwargs)
+    if coverage.get("unsupported_claims"):
+        ctx.warnings.append(
+            f"最终校验：发现 {len(coverage['unsupported_claims'])} 处缺少来源的数字断言，建议核对或改写为不确定性措辞"
+        )
+    fact_refs = build_fact_references(all_facts, sources)
+    source_refs = _merge_references(_collect_source_references(ctx), fact_refs)
     if source_refs:
-        # 引用来源：明确列出原始素材链接，避免读者把生成内容当作无出处信息
+        # 引用来源：明确列出原始素材与证据链定位（文件/行号/commit），避免读者把生成内容当作无出处信息
         ref_lines = ["## 参考来源", ""]
         for ref in source_refs:
-            label = ref.get("title") or ref.get("url") or "原始素材"
-            if ref.get("url"):
-                ref_lines.append(f"- [{label}]({ref['url']})")
-            else:
-                ref_lines.append(f"- {label}")
+            ref_lines.append(format_reference_line(ref))
         if "## 参考来源" not in content:
             content = content.rstrip() + "\n\n" + "\n".join(ref_lines)
-    report = final_checks(content, facts.get("facts", []), target_words=ctx.target_words)
+    report = final_checks(content, all_facts, target_words=ctx.target_words)
+    report["fact_coverage"] = {
+        "facts_total": coverage["facts_total"],
+        "facts_referenced": coverage["facts_referenced"],
+        "coverage_ratio": coverage["coverage_ratio"],
+        "unsupported_claims_count": len(coverage["unsupported_claims"]),
+        "uncertain_claims_count": len(coverage["uncertain_claims"]),
+        "unverified_facts_count": len(coverage["unverified_facts"]),
+    }
 
     # 标题默认取评分最高者（用户选择可在前端改）
     candidates = titles.get("titles", [])
@@ -712,12 +1481,37 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "title_candidates": candidates,
         "understanding_summary": understanding.get("summary", ""),
         "source_references": source_refs,
+        "fact_references": fact_refs,
+        "fact_coverage": coverage,
+        "context_report": list(ctx.context_report),
         "material_source": {
             "source_id": ctx.source_id,
             "source_type": ctx.material.get("source_type", ""),
             "material_chars": len(ctx.material.get("material_text", "")),
         },
     }
+
+
+def _merge_references(primary: list[dict], extra: list[dict]) -> list[dict]:
+    """合并原始来源与证据链参考来源：主来源在前（保持原有顺序），按 URL/文件/定位去重。"""
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for ref in [*(primary or []), *(extra or [])]:
+        if not isinstance(ref, dict):
+            continue
+        key = "|".join(
+            [
+                str(ref.get("url") or ""),
+                str(ref.get("file_path") or ""),
+                str(ref.get("location") or ""),
+                str(ref.get("title") or ""),
+            ]
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(ref)
+    return merged[:16]
 
 
 def _collect_source_references(ctx: GenerationContext) -> list[dict]:

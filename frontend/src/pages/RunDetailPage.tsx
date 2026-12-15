@@ -7,9 +7,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   RotateCcw,
+  ShieldCheck,
   Square,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import {
@@ -18,13 +19,15 @@ import {
 } from "@/components/editor/ArticleEditorWorkspace";
 import { TitleCandidatesPanel } from "@/components/editor/TitleCandidatesPanel";
 import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
+import { RunFactCheckPanel } from "@/components/run/RunFactCheckPanel";
 import { RunMaterialSidebar } from "@/components/run/RunMaterialSidebar";
 import { RunPipelineSidebar, STAGE_LABELS } from "@/components/run/RunPipelineSidebar";
 import { Button } from "@/components/ui/Button";
 import { Badge, ErrorState, Spinner } from "@/components/ui/Card";
+import { Drawer } from "@/components/ui/Drawer";
 import { Select } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
-import type { TitleCandidate, WrittenSection } from "@/lib/types";
+import type { FactEvidenceItem, TitleCandidate, WrittenSection } from "@/lib/types";
 import { cn, truncate } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
@@ -42,6 +45,7 @@ export function RunDetailPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const editorRef = useRef<ArticleEditorHandle | null>(null);
+  const [factsOpen, setFactsOpen] = useState(false);
 
   const leftOpen = useUiStore((s) => s.runLeftOpen);
   const centerOpen = useUiStore((s) => s.runCenterOpen);
@@ -119,6 +123,17 @@ export function RunDetailPage() {
   const runTitle =
     run.selected_title || run.instruction || (run.mode === "creative" ? "创作任务" : "生成任务");
   const statusLabel = RUN_STATUS_LABELS[run.status] ?? run.status;
+  const facts =
+    ((run.stage_outputs?.fact_extraction as { facts?: FactEvidenceItem[] } | undefined)?.facts) ??
+    [];
+  const factSummary = (
+    run.stage_outputs?.fact_extraction as
+      | { verification_summary?: { verified?: number; total?: number } }
+      | undefined
+  )?.verification_summary;
+  const factRisk = facts.filter(
+    (f) => f.verification_status === "UNVERIFIED" || f.verification_status === "CONFLICTED",
+  ).length;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
@@ -204,6 +219,30 @@ export function RunDetailPage() {
           >
             <ListTree size={13} />
             阶段栏
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cn(
+              "h-7 px-2 text-[11.5px]",
+              factsOpen ? "text-foreground" : "text-muted",
+              factRisk > 0 && "text-danger",
+            )}
+            onClick={() => setFactsOpen(true)}
+            title="事实核查与来源证据链"
+          >
+            <ShieldCheck size={13} />
+            事实核查
+            {facts.length > 0 && (
+              <span
+                className={cn(
+                  "rounded px-1 text-[10px] tabular-nums",
+                  factRisk > 0 ? "bg-danger-bg text-danger" : "bg-muted-bg text-muted",
+                )}
+              >
+                {factSummary?.verified ?? 0}/{factSummary?.total ?? facts.length}
+              </span>
+            )}
           </Button>
 
           {isRunning && (
@@ -315,6 +354,28 @@ export function RunDetailPage() {
           )}
         </section>
       </div>
+
+      {/* 事实核查与来源证据链面板 */}
+      <Drawer
+        open={factsOpen}
+        onClose={() => setFactsOpen(false)}
+        title="事实核查与来源证据链"
+        subtitle={
+          facts.length > 0
+            ? `${facts.length} 条事实 · ${factSummary?.verified ?? 0} 条已验证 · ${factRisk} 条未验证/冲突`
+            : "事实提取完成后可查看证据链"
+        }
+        width="42rem"
+      >
+        <RunFactCheckPanel
+          run={run}
+          onLocate={(fact) => {
+            if (fact.source_url) {
+              window.open(fact.source_url, "_blank", "noopener,noreferrer");
+            }
+          }}
+        />
+      </Drawer>
     </div>
   );
 }

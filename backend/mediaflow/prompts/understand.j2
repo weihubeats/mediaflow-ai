@@ -25,7 +25,11 @@ GitHub 仓库分析（结构化报告，重点参考）：
   "summary": "300 字以内的中文摘要",
   "key_points": ["关键点（3-8 条，尊重素材，不编造）"],
   "key_data": [
-    {"value": "素材中出现的具体数值/版本号/年份/百分比", "context": "该数值对应的上下文"}
+    {"value": "素材中出现的具体数值/版本号/年份/百分比", "context": "该数值对应的上下文",
+     "evidence": {"evidence_type": "README | SOURCE_CODE | DOCUMENTATION | BLOG | RELEASE | ISSUE | MANUAL_INPUT",
+                  "source_location": "证据定位（段落/行号/小节）",
+                  "source_file_path": "GitHub 来源填文件路径，否则空字符串",
+                  "source_excerpt": "逐字摘录的素材原文"}}
   ],
   "key_entities": ["关键实体：项目名/技术/人物/公司"],
   "technical_details": ["值得写进文章的技术细节"],
@@ -41,5 +45,7 @@ GitHub 仓库分析（结构化报告，重点参考）：
 
 硬性要求：
 - key_data 忠实摘录素材原文出现的具体数字，一条数字一条；素材没有数字则输出 []
+- 每条 key_data 必须带 evidence.source_excerpt（逐字摘录原文）与 evidence.source_location；GitHub 源码/README 证据填 source_file_path
+- 不得把「100 个节点」这类数据改写成不同语义的单位或对象
 - limitations 只能来自素材原文明确表达的内容
 - 所有文本使用中文

@@ -20,6 +20,7 @@ VERSION_SOURCE_MANUAL = "manual"
 VERSION_SOURCE_AI = "ai"
 VERSION_SOURCE_RESTORE = "restore"
 VERSION_SOURCE_DEAI = "deai"
+VERSION_SOURCE_QUALITY = "quality"
 
 
 class Article(Base, UUIDPkMixin, TimestampMixin):
@@ -70,4 +71,5 @@ class ExportRecord(Base, UUIDPkMixin):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     images_copied: Mapped[int] = mapped_column(Integer, default=0)
     word_count: Mapped[int] = mapped_column(Integer, default=0)
+    publish_request_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

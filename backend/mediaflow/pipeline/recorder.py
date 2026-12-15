@@ -1,6 +1,7 @@
 """StageRecorder：阶段进度与输出持久化（第八节）。
 
 全部短事务：不跨 AI 调用持有任何数据库事务。
+Prompt 03：阶段尝试次数、耗时、Token、费用、错误分类与 run 级汇总都在这里落库。
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.db.base import utcnow
 from mediaflow.models.pipeline import (
+    STAGE_FAILED,
     STAGE_RUNNING,
     STAGE_SUCCESS,
     GenerationRun,
@@ -27,6 +29,12 @@ _MAX_INPUT_SNAPSHOT = 20_000  # 渲染后 prompt 存档截断
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _duration_ms(started_at: datetime | None, finished_at: datetime) -> int | None:
+    if started_at is None:
+        return None
+    return max(0, int((finished_at - started_at).total_seconds() * 1000))
 
 
 class StageRecorder:
@@ -69,6 +77,37 @@ class StageRecorder:
                 run.updated_at = utcnow()
                 await session.commit()
 
+    async def clear_extra(self, run_id: str, keys: list[str]) -> None:
+        """消费一次性恢复载荷（如 start_stage / regen_section），避免影响后续自然恢复。"""
+        async with self._factory() as session:
+            run = await session.get(GenerationRun, run_id)
+            if run is None:
+                return
+            extra = dict(run.extra or {})
+            changed = False
+            for key in keys:
+                if key in extra:
+                    extra.pop(key, None)
+                    changed = True
+            if changed:
+                run.extra = extra
+                run.updated_at = utcnow()
+                await session.commit()
+
+    async def save_writing_partial(self, run_id: str, sections: list[dict]) -> None:
+        """章节写作逐章落库已完成章节（进程被硬杀后可恢复，不重复调用已完成章节）。"""
+        if not sections:
+            return
+        async with self._factory() as session:
+            run = await session.get(GenerationRun, run_id)
+            if run is None:
+                return
+            outputs = dict(run.stage_outputs or {})
+            outputs["_writing_partial"] = {"sections": sections}
+            run.stage_outputs = outputs
+            run.updated_at = utcnow()
+            await session.commit()
+
     async def finish_run(
         self,
         run_id: str,
@@ -81,6 +120,10 @@ class StageRecorder:
         provider_name: str | None = None,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        estimated_cost: float | None = None,
+        currency: str | None = None,
+        total_duration_ms: int | None = None,
+        retry_count: int | None = None,
         prompt_versions: dict | None = None,
         article_id: str | None = None,
     ) -> None:
@@ -102,6 +145,14 @@ class StageRecorder:
                 run.total_input_tokens = input_tokens
             if output_tokens is not None:
                 run.total_output_tokens = output_tokens
+            if estimated_cost is not None or status != "RUNNING":
+                run.estimated_cost = estimated_cost
+            if currency is not None:
+                run.currency = currency
+            if total_duration_ms is not None:
+                run.total_duration_ms = total_duration_ms
+            if retry_count is not None:
+                run.retry_count = retry_count
             if prompt_versions is not None:
                 run.prompt_versions = prompt_versions
             if article_id is not None:
@@ -110,6 +161,18 @@ class StageRecorder:
             await session.commit()
 
     # ---- Stage 级 ----
+
+    async def next_stage_attempt(self, run_id: str, stage_key: str) -> int:
+        """该阶段在本次 run 中的下一次尝试序号（无历史记录则为 1）。"""
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(StageRun.attempt).where(
+                        StageRun.run_id == run_id, StageRun.stage_key == stage_key
+                    )
+                )
+            ).scalars().all()
+        return (max(rows) if rows else 0) + 1
 
     async def start_stage(
         self,
@@ -120,6 +183,9 @@ class StageRecorder:
         template_key: str,
         template_version: str,
         model: str,
+        provider_name: str = "",
+        call_index: int = 1,
+        item_key: str = "",
         rendered_prompt: str | None = None,
     ) -> str:
         async with self._factory() as session:
@@ -127,10 +193,13 @@ class StageRecorder:
                 run_id=run_id,
                 stage_key=stage_key,
                 attempt=attempt,
+                call_index=call_index,
+                item_key=item_key,
                 status=STAGE_RUNNING,
                 template_key=template_key,
                 template_version=template_version,
                 model=model,
+                provider_name=provider_name,
                 input_snapshot={"prompt": rendered_prompt[:_MAX_INPUT_SNAPSHOT]} if rendered_prompt else None,
                 started_at=_now(),
             )
@@ -147,18 +216,120 @@ class StageRecorder:
         error: str | None = None,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        estimated_cost: float | None = None,
+        currency: str = "",
+        error_code: str = "",
     ) -> None:
         async with self._factory() as session:
             stage = await session.get(StageRun, stage_run_id)
             if stage is None:
                 return
+            finished_at = _now()
             stage.status = status
             stage.output = output
             stage.error_message = (error[:4000] if error else None)
+            stage.error_code = error_code[:32]
             stage.input_tokens = input_tokens
             stage.output_tokens = output_tokens
-            stage.finished_at = _now()
+            stage.estimated_cost = estimated_cost
+            stage.currency = currency or ""
+            stage.duration_ms = _duration_ms(stage.started_at, finished_at)
+            stage.finished_at = finished_at
             await session.commit()
+
+    async def fail_running_stages(
+        self,
+        run_id: str,
+        *,
+        error: str,
+        error_code: str = "interrupted",
+        status: str = STAGE_FAILED,
+    ) -> int:
+        """把残留的 RUNNING 阶段行收尾（取消/服务重启中断），避免永远停在 RUNNING。"""
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(StageRun).where(
+                        StageRun.run_id == run_id, StageRun.status == STAGE_RUNNING
+                    )
+                )
+            ).scalars().all()
+            finished_at = _now()
+            for stage in rows:
+                stage.status = status
+                stage.error_message = error[:4000]
+                stage.error_code = error_code[:32]
+                stage.finished_at = finished_at
+                stage.duration_ms = _duration_ms(stage.started_at, finished_at)
+            if rows:
+                await session.commit()
+            return len(rows)
+
+    async def fail_attempt_without_output(
+        self, run_id: str, stage_key: str, attempt: int, *, error: str, error_code: str = "stage_error"
+    ) -> None:
+        """AI 调用已返回但阶段校验失败：把该次无产出的成功调用行标为失败，保持尝试语义一致。"""
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(StageRun).where(
+                        StageRun.run_id == run_id,
+                        StageRun.stage_key == stage_key,
+                        StageRun.attempt == attempt,
+                        StageRun.status == STAGE_SUCCESS,
+                        StageRun.output.is_(None),
+                    )
+                )
+            ).scalars().all()
+            for stage in rows:
+                stage.status = STAGE_FAILED
+                stage.error_message = error[:4000]
+                stage.error_code = error_code[:32]
+            if rows:
+                await session.commit()
+
+    async def aggregate_usage(self, run_id: str) -> dict:
+        """按 StageRun 汇总 run 的 Token / 费用 / 耗时 / 重试次数（含失败尝试的真实消耗）。"""
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(StageRun).where(StageRun.run_id == run_id)
+                )
+            ).scalars().all()
+        total_in = sum(int(r.input_tokens or 0) for r in rows)
+        total_out = sum(int(r.output_tokens or 0) for r in rows)
+        token_rows = [
+            r for r in rows if r.input_tokens is not None or r.output_tokens is not None
+        ]
+        unpriced = any(r.estimated_cost is None for r in token_rows)
+        priced = [r for r in rows if r.estimated_cost is not None]
+        priced_currencies = {str(r.currency or "") for r in priced if r.currency}
+        # 不同币种不可直接相加：混合币种时返回 None（不虚构一个合并后的金额）
+        single_currency = len(priced_currencies) <= 1
+        estimated_cost = (
+            round(sum(float(r.estimated_cost or 0) for r in priced), 8)
+            if token_rows and not unpriced and single_currency
+            else None
+        )
+        currency = next(iter(priced_currencies)) if len(priced_currencies) == 1 else ""
+        total_duration_ms = sum(int(r.duration_ms or 0) for r in rows)
+        max_attempt: dict[str, int] = {}
+        for row in rows:
+            attempt = int(row.attempt or 1)
+            if attempt > max_attempt.get(row.stage_key, 0):
+                max_attempt[row.stage_key] = attempt
+        retry_count = sum(max(0, value - 1) for value in max_attempt.values())
+        return {
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "estimated_cost": estimated_cost,
+            "currency": currency,
+            "total_duration_ms": total_duration_ms,
+            "retry_count": retry_count,
+            "unpriced": bool(unpriced),
+            "mixed_currency": bool(token_rows and not unpriced and not single_currency),
+            "stage_attempts": max_attempt,
+        }
 
     async def latest_stage(self, run_id: str, stage_key: str) -> StageRun | None:
         async with self._factory() as session:

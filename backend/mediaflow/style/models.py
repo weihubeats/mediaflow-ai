@@ -53,6 +53,9 @@ class StyleRule(Base, UUIDPkMixin, TimestampMixin):
     weight: Mapped[float] = mapped_column(Float, default=1.0)
     evidence_count: Mapped[int] = mapped_column(Integer, default=1)
     evidence: Mapped[list] = mapped_column(JSON, default=list)  # [{article_id, before, after, note}]
+    supporting_examples: Mapped[list] = mapped_column(JSON, default=list)  # 支持该规则的真实终稿证据
+    contradicting_examples: Mapped[list] = mapped_column(JSON, default=list)  # 与该规则相悖的反例
+    last_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     platform: Mapped[str] = mapped_column(String(20), default="")  # 空 = 全平台
     article_type: Mapped[str] = mapped_column(String(32), default="")  # 空 = 全类型
@@ -121,3 +124,22 @@ class ImportedArticle(Base, UUIDPkMixin, TimestampMixin):
     article_type: Mapped[str] = mapped_column(String(32), default="")
     analysis: Mapped[dict] = mapped_column(JSON, default=dict)  # 提炼出的特征
     usage: Mapped[str] = mapped_column(String(64), default="style_reference")  # 用途标记
+
+
+class StyleABTest(Base, UUIDPkMixin, TimestampMixin):
+    """风格 A/B 试写记录（Prompt 04 第五节）：A=不注入风格，B=注入个人风格。"""
+
+    __tablename__ = "style_ab_tests"
+
+    topic: Mapped[str] = mapped_column(String(255), default="")
+    platform: Mapped[str] = mapped_column(String(20), default="generic")
+    article_type: Mapped[str] = mapped_column(String(32), default="")
+    plain_text: Mapped[str] = mapped_column(Text, default="")  # A：不注入个人风格
+    styled_text: Mapped[str] = mapped_column(Text, default="")  # B：注入个人风格
+    comparison: Mapped[dict] = mapped_column(JSON, default=dict)  # 结构/句式/语言/信息密度/标题/规则命中
+    style_context: Mapped[dict] = mapped_column(JSON, default=dict)
+    rule_snapshots: Mapped[list] = mapped_column(JSON, default=list)  # 本次注入的规则快照
+    model: Mapped[str] = mapped_column(String(100), default="")
+    provider_name: Mapped[str] = mapped_column(String(32), default="")
+    chosen: Mapped[str] = mapped_column(String(4), default="")  # "" | "A" | "B"
+    chosen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

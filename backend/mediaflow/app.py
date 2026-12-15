@@ -23,6 +23,7 @@ from mediaflow.deai.service import DeAIService
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
 from mediaflow.publishers.service import PublishService
+from mediaflow.quality.service import QualityService
 from mediaflow.scheduler import MediaflowScheduler
 from mediaflow.services.ai_service import AIService
 from mediaflow.services.article_service import ArticleService
@@ -33,6 +34,7 @@ from mediaflow.services.settings_service import SettingsService
 from mediaflow.services.source_service import SourceService
 from mediaflow.services.trending_service import TrendingService
 from mediaflow.storage.local import LocalStorageProvider
+from mediaflow.style.ab_service import ABTestService
 from mediaflow.style.context_builder import StyleContextBuilder
 from mediaflow.style.corpus_service import CorpusService
 from mediaflow.style.evolution_service import EvolutionService
@@ -84,6 +86,7 @@ class Container:
         self.pipeline_service: PipelineService | None = None
         self.prompt_manager: PromptManager | None = None
         self.deai_service: DeAIService | None = None
+        self.quality_service: QualityService | None = None
         self.deai_rules_service: DeAIRulesService | None = None
         self.rule_service: RuleService | None = None
         self.feedback_service: FeedbackService | None = None
@@ -91,6 +94,7 @@ class Container:
         self.import_service: ImportService | None = None
         self.corpus_service: CorpusService | None = None
         self.style_context_builder: StyleContextBuilder | None = None
+        self.ab_test_service: ABTestService | None = None
 
     async def startup(self) -> None:
         s = self.settings
@@ -131,6 +135,9 @@ class Container:
             settings_service=self.settings_service,
             article_service=self.article_service,
         )
+        recovered = await self.publish_service.recover_interrupted_requests()
+        if recovered:
+            logger.warning("发布请求恢复：%d 个中断请求已标记（PUBLISHING→UNKNOWN 或可重试）", recovered)
         self.source_service = SourceService(
             self.session_factory,
             task_service=self.task_service,
@@ -142,6 +149,7 @@ class Container:
         )
         self.prompt_manager = PromptManager(self.session_factory)
         self.deai_service = DeAIService(self.session_factory)
+        self.quality_service = QualityService(self.session_factory)
         self.deai_rules_service = DeAIRulesService(self.session_factory)
         self.rule_service = RuleService(self.session_factory)
         self.feedback_service = FeedbackService(self.session_factory)
@@ -149,6 +157,7 @@ class Container:
         self.import_service = ImportService(self.session_factory)
         self.corpus_service = CorpusService(self.session_factory)
         self.style_context_builder = StyleContextBuilder(self.session_factory)
+        self.ab_test_service = ABTestService(self.session_factory)
 
         # 注册 handler 并注入依赖定位器
         import mediaflow.services.ai_service  # noqa: F401

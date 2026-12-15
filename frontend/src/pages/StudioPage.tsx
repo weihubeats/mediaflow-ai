@@ -60,7 +60,7 @@ const PLATFORM_OPTIONS: Array<{ value: PlatformKey; label: string }> = [
   { value: "blog", label: "个人技术博客" },
   { value: "juejin", label: "掘金社区" },
   { value: "zhihu", label: "知乎专栏" },
-  { value: "x", label: "X / Twitter 长文" },
+  { value: "x", label: "X / Twitter（推文串）" },
   { value: "generic", label: "通用 Markdown" },
 ];
 
@@ -284,6 +284,12 @@ export function StudioPage() {
                   </option>
                 ))}
               </Select>
+              {platform === "x" ? (
+                <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                  X / Twitter 目标用于生成适合拆分为推文串的文章；X API 当前不支持长文发布，
+                  发布时请在发布中心使用推文串（ThreadComposer），不会把推文串伪装成长文。
+                </p>
+              ) : null}
             </div>
 
             <div>

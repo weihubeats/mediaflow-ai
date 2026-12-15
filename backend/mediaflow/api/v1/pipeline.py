@@ -28,6 +28,7 @@ async def create_run(request: Request, body: dict) -> dict:
         manual_text=body.get("manual_text"),
         manual_title=str(body.get("manual_title") or ""),
         style_rules=str(body.get("style_rules") or ""),
+        budgets=body.get("budgets") if isinstance(body.get("budgets"), dict) else None,
         platform=str(body.get("platform") or "generic"),
         article_type=str(body.get("article_type") or ""),
         body_style_context=body.get("style_context"),
@@ -64,6 +65,13 @@ async def stage_catalog(request: Request) -> dict:
 async def get_run(run_id: str, request: Request) -> dict:
     container = get_container(request)
     return await container.pipeline_service.get_run(run_id)
+
+
+@router.get("/pipeline/articles/{article_id}/cost")
+async def get_article_cost(article_id: str, request: Request) -> dict:
+    """单篇文章累计 Token 与估算费用（跨所有生成 run；未配置价格时 estimated_cost 为 null）。"""
+    container = get_container(request)
+    return await container.pipeline_service.article_cost(article_id)
 
 
 @router.post("/pipeline/runs/{run_id}/cancel")
@@ -117,6 +125,33 @@ async def regenerate_titles(run_id: str, request: Request, body: dict | None = N
     container = get_container(request)
     instruction = str((body or {}).get("instruction") or "")
     return await container.pipeline_service.regenerate_titles(run_id, instruction=instruction)
+
+
+# ---- 事实核查与来源证据链（Prompt 01） ----
+
+
+@router.get("/pipeline/runs/{run_id}/facts")
+async def list_run_facts(run_id: str, request: Request) -> dict:
+    """列出运行的全部事实、证据定位、核验状态、冲突与覆盖率。"""
+    container = get_container(request)
+    return await container.pipeline_service.list_facts(run_id)
+
+
+@router.post("/pipeline/runs/{run_id}/facts/recheck")
+async def recheck_run_facts(run_id: str, request: Request) -> dict:
+    """重新执行确定性证据核查（保留人工确认/推测标记）。"""
+    container = get_container(request)
+    return await container.pipeline_service.recheck_facts(run_id)
+
+
+@router.patch("/pipeline/runs/{run_id}/facts/{fact_id}")
+async def update_run_fact(run_id: str, fact_id: str, request: Request, body: dict) -> dict:
+    """人工确认事实或标记为推测：body.manual_override = confirmed | speculation | ""。"""
+    container = get_container(request)
+    override = str((body or {}).get("manual_override") or "")
+    return await container.pipeline_service.update_fact(
+        run_id, fact_id, manual_override=override
+    )
 
 
 # ---- Prompt 管理（第七节：在线编辑/版本/记录） ----

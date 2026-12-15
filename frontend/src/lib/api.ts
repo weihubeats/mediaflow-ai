@@ -102,15 +102,75 @@ export const api = {
   publishToPlatform: (
     platform: string,
     articleId: string,
-    opts?: { options?: Record<string, unknown>; mark_published?: boolean },
+    opts?: {
+      options?: Record<string, unknown>;
+      mark_published?: boolean;
+      request_id?: string;
+    },
   ) =>
     post<import("./types").PublishActionResult>(
       `/api/v1/publish/platform/${encodeURIComponent(platform)}`,
       {
         article_id: articleId,
+        request_id: opts?.request_id,
         options: opts?.options ?? {},
         mark_published: opts?.mark_published ?? false,
       },
+    ),
+  composeThread: (
+    articleId: string,
+    options?: {
+      first_tweet?: string;
+      ending?: string;
+      numbering?: boolean;
+      include_title?: boolean;
+    },
+  ) =>
+    post<import("./types").ThreadPreviewResponse>("/api/v1/publish/thread/preview", {
+      article_id: articleId,
+      options: options ?? {},
+    }),
+  publishThread: (body: {
+    article_id: string;
+    request_id?: string;
+    platform?: string;
+    tweets?: Array<{ text: string; source?: unknown }>;
+    options?: Record<string, unknown>;
+    mark_published?: boolean;
+  }) =>
+    post<import("./types").PublishRequestItem>("/api/v1/publish/thread", {
+      platform: "twitter",
+      ...body,
+    }),
+  listPublishRequests: (
+    params: { article_id?: string; platform?: string; limit?: number } = {},
+  ) => {
+    const search = new URLSearchParams();
+    if (params.article_id) search.set("article_id", params.article_id);
+    if (params.platform) search.set("platform", params.platform);
+    if (params.limit) search.set("limit", String(params.limit));
+    const q = search.toString();
+    return get<import("./types").PublishRequestItem[]>(
+      `/api/v1/publish/requests${q ? `?${q}` : ""}`,
+    );
+  },
+  getPublishRequest: (requestPk: string) =>
+    get<import("./types").PublishRequestItem>(
+      `/api/v1/publish/requests/${encodeURIComponent(requestPk)}`,
+    ),
+  retryPublishRequest: (requestPk: string) =>
+    post<import("./types").PublishRequestItem>(
+      `/api/v1/publish/requests/${encodeURIComponent(requestPk)}/retry`,
+      {},
+    ),
+  confirmPublishTweet: (
+    requestPk: string,
+    position: number,
+    body: { action: "published" | "not_published"; tweet_id?: string; url?: string },
+  ) =>
+    post<import("./types").PublishRequestItem>(
+      `/api/v1/publish/requests/${encodeURIComponent(requestPk)}/tweets/${position}/confirm`,
+      body,
     ),
   listPublishRecords: (params: { article_id?: string; limit?: number } = {}) => {
     const search = new URLSearchParams();
@@ -330,6 +390,8 @@ export const api = {
     );
   },
   getRun: (id: string) => get<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}`),
+  getArticleCost: (articleId: string) =>
+    get<import("./types").ArticleCostSummary>(`/api/v1/pipeline/articles/${articleId}/cost`),
   cancelRun: (id: string) =>
     post<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/cancel`),
   resumeRun: (id: string, fromStage?: string) =>
@@ -349,6 +411,21 @@ export const api = {
     post<import("./types").GenerationRunItem>(
       `/api/v1/pipeline/runs/${id}/titles/regenerate`,
       instruction ? { instruction } : {},
+    ),
+  getRunFacts: (id: string) =>
+    get<{
+      run_id: string;
+      facts: import("./types").FactEvidenceItem[];
+      summary: import("./types").FactVerificationSummary;
+      coverage: import("./types").FactCoverage | Record<string, never>;
+      unsupported_claims: import("./types").UnsupportedClaim[];
+    }>(`/api/v1/pipeline/runs/${id}/facts`),
+  recheckRunFacts: (id: string) =>
+    post<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/facts/recheck`),
+  updateRunFact: (id: string, factId: string, manualOverride: "" | "confirmed" | "speculation") =>
+    patch<import("./types").GenerationRunItem>(
+      `/api/v1/pipeline/runs/${id}/facts/${encodeURIComponent(factId)}`,
+      { manual_override: manualOverride },
     ),
   stageCatalog: () =>
     get<{ stages: import("./types").PipelineStage[] }>("/api/v1/pipeline/stages"),
@@ -391,6 +468,44 @@ export const api = {
     custom_rules?: Array<Record<string, unknown>>;
   }) => put<Record<string, unknown>>("/api/v1/deai/rules", body),
 
+  // quality（Prompt 02：深度文章质量评估引擎）
+  evaluateArticleQuality: (
+    articleId: string,
+    opts?: { run_id?: string; use_ai?: boolean; target_words?: number },
+  ) =>
+    post<import("./types").QualityReport>(
+      `/api/v1/quality/articles/${articleId}/evaluate`,
+      opts ?? {},
+    ),
+  listQualityReports: (articleId: string) =>
+    get<import("./types").QualityReport[]>(`/api/v1/quality/articles/${articleId}/reports`),
+  getQualityReport: (reportId: string) =>
+    get<import("./types").QualityReport>(`/api/v1/quality/reports/${reportId}`),
+  reviseQualityReport: (
+    reportId: string,
+    opts?: { issue_ids?: string[]; instructions?: string; use_ai?: boolean },
+  ) =>
+    post<import("./types").QualityReport>(
+      `/api/v1/quality/reports/${reportId}/revise`,
+      opts ?? {},
+    ),
+  fixQualityIssue: (
+    reportId: string,
+    issueId: string,
+    opts?: { instructions?: string; use_ai?: boolean },
+  ) =>
+    post<import("./types").QualityReport>(
+      `/api/v1/quality/reports/${reportId}/issues/${encodeURIComponent(issueId)}/fix`,
+      opts ?? {},
+    ),
+  acceptQualityReport: (reportId: string, opts?: { force?: boolean }) =>
+    post<import("./types").QualityReport>(
+      `/api/v1/quality/reports/${reportId}/accept`,
+      opts ?? {},
+    ),
+  rejectQualityReport: (reportId: string) =>
+    post<import("./types").QualityReport>(`/api/v1/quality/reports/${reportId}/reject`),
+
   // style（风格工场 & 终稿确认）
   styleRules: (params: { category?: string; platform?: string; enabled?: boolean } = {}) => {
     const search = new URLSearchParams();
@@ -405,16 +520,13 @@ export const api = {
   updateStyleRule: (id: string, changes: { enabled?: boolean; weight?: number; rule?: string }) =>
     patch<import("./types").StyleRuleItem>(`/api/v1/style/rules/${id}`, changes),
   deleteStyleRule: (id: string) => del(`/api/v1/style/rules/${id}`),
-  styleConflicts: () =>
-    get<
-      Array<{
-        rule_a: import("./types").StyleRuleItem;
-        rule_b: import("./types").StyleRuleItem;
-        similarity: number;
-      }>
-    >("/api/v1/style/conflicts"),
+  styleConflicts: () => get<import("./types").StyleConflict[]>("/api/v1/style/conflicts"),
   mergeStyleRules: (keepId: string, dropId: string) =>
     post<import("./types").StyleRuleItem>(`/api/v1/style/rules/${keepId}/merge/${dropId}`),
+  recordRuleContradiction: (id: string, body: { note?: string; article_id?: string }) =>
+    post<import("./types").StyleRuleItem>(`/api/v1/style/rules/${id}/contradiction`, body),
+  styleArticleRules: (articleId: string) =>
+    get<import("./types").StyleArticleRuleUsage>(`/api/v1/style/articles/${articleId}/rules`),
   previewFinalDraft: (articleId: string) =>
     get<import("./types").FinalDraftPreview>(`/api/v1/style/final-drafts/preview/${articleId}`),
   confirmFinalDraft: (body: {
@@ -478,9 +590,15 @@ export const api = {
       `/api/v1/style/context-preview?${search.toString()}`,
     );
   },
-  styleTest: (body: { topic: string; platform?: string }) =>
-    post<{ topic: string; plain: string; styled: string; disclaimer: string; model: string }>(
-      "/api/v1/style/test",
-      body,
-    ),
+  styleTest: (body: { topic: string; platform?: string; article_type?: string }) =>
+    post<import("./types").StyleABTestItem>("/api/v1/style/test", body),
+  styleABRun: (body: { topic: string; platform?: string; article_type?: string }) =>
+    post<import("./types").StyleABTestItem>("/api/v1/style/ab/run", body),
+  styleABHistory: () => get<import("./types").StyleABTestItem[]>("/api/v1/style/ab/history"),
+  styleABGet: (id: string) => get<import("./types").StyleABTestItem>(`/api/v1/style/ab/${id}`),
+  styleABChoose: (id: string, choice: "A" | "B") =>
+    post<{
+      test: import("./types").StyleABTestItem;
+      updated_rules: import("./types").StyleRuleItem[];
+    }>(`/api/v1/style/ab/${id}/choose`, { choice }),
 };

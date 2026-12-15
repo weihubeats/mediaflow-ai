@@ -135,11 +135,17 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) ->
         if estimated <= 0:
             estimated = max(200, target_words // len(sections))
         total += estimated
+        fact_ids = [
+            str(fid).strip()
+            for fid in (raw.get("fact_ids") or raw.get("required_fact_ids") or [])
+            if str(fid).strip()
+        ]
         normalized.append({
             "section_id": section_id,
             "title": title,
             "purpose": str(raw.get("purpose") or ""),
             "key_points": [str(k) for k in (raw.get("key_points") or []) if str(k).strip()],
+            "fact_ids": fact_ids,
             "source_references": [str(s) for s in (raw.get("source_references") or [])],
             "estimated_length": estimated,
         })
@@ -192,7 +198,8 @@ def final_checks(
     # 数值事实抽查：报告中出现的关键数值是否在正文里被引用（允许部分不引用，仅统计）
     facts_referenced = 0
     for fact in facts:
-        tokens = _distinctive_tokens(str(fact.get("value") or ""))
+        value = str(fact.get("fact_text") or fact.get("fact") or fact.get("value") or "")
+        tokens = _distinctive_tokens(value)
         if tokens and all(token in content for token in tokens):
             facts_referenced += 1
     return {

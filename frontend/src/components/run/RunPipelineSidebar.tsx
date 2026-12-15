@@ -16,7 +16,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/Button";
-import { Badge, ProgressBar } from "@/components/ui/Card";
+import { Badge } from "@/components/ui/Card";
 import { SegmentedTabs } from "@/components/ui/Drawer";
 import { Input, Textarea } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
@@ -24,9 +24,10 @@ import type {
   GenerationRunItem,
   OutlineSection,
   StageRunInfo,
+  StageSummary,
   WrittenSection,
 } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, formatCost, formatDuration } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
 export const STAGE_LABELS: Record<string, string> = {
@@ -81,8 +82,35 @@ export function RunPipelineSidebar({
     return map;
   }, [run.stage_runs]);
 
-  const completedPct = Math.round((run.completed_stages.length / STAGE_ORDER.length) * 100);
+  const stageSummaryMap = useMemo(() => {
+    const map = new Map<string, StageSummary>();
+    for (const item of run.stage_summaries ?? []) map.set(item.stage_key, item);
+    return map;
+  }, [run.stage_summaries]);
+
+  const observability = run.observability;
   const isRunning = run.status === "RUNNING" || run.status === "PENDING";
+  const remainingStages =
+    observability?.remaining_stages ??
+    STAGE_ORDER.filter((key) => !run.completed_stages.includes(key));
+  const totalDuration = observability?.total_duration_ms ?? run.total_duration_ms ?? 0;
+  const retryCount = observability?.retry_count ?? run.retry_count ?? 0;
+  const currentRetryCount = observability?.current_retry_count ?? 0;
+  const runCost = run.cost?.run;
+  const costText = formatCost(
+    runCost?.estimated_cost ?? run.estimated_cost,
+    runCost?.currency ?? run.currency,
+  );
+  const costHint = costText
+    ? `估算费用 ${costText}`
+    : runCost?.mixed_currency
+      ? "多币种费用未合并（仅显示 Token）"
+      : "未配置模型价格（仅显示 Token）";
+  const articleCost = run.cost?.article;
+  const articleCostText = articleCost
+    ? formatCost(articleCost.estimated_cost, articleCost.currency)
+    : null;
+  const failure = observability?.failure;
 
   const saveAndContinueOutline = useMutation({
     mutationFn: async () => {
@@ -130,18 +158,14 @@ export function RunPipelineSidebar({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-white">
-      {/* 总体阶段进度 */}
+      {/* 总体阶段进度（只展示真实阶段/耗时/Token/费用，不显示虚假百分比或 ETA） */}
       <div className="border-b border-border px-3 py-2.5">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-semibold text-foreground">生成进度</span>
+          <span className="font-semibold text-foreground">执行状态</span>
           <span className="text-[11px] tabular-nums text-muted">
-            {run.completed_stages.length}/{STAGE_ORDER.length}
+            已完成 {run.completed_stages.length}/{STAGE_ORDER.length} 阶段
           </span>
         </div>
-        <ProgressBar
-          className="mt-1.5 h-1"
-          value={run.status === "SUCCESS" ? 100 : completedPct}
-        />
         <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-muted">
           <span className="truncate">
             {run.status === "SUCCESS"
@@ -154,6 +178,37 @@ export function RunPipelineSidebar({
             {run.total_input_tokens}/{run.total_output_tokens} tk
           </span>
         </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-muted">
+          <span>耗时 {formatDuration(totalDuration)}</span>
+          <span>{costHint}</span>
+          {retryCount > 0 && (
+            <span className="text-warning">
+              累计重试 {retryCount} 次
+              {isRunning && currentRetryCount > 0 ? `（当前阶段 ${currentRetryCount} 次）` : ""}
+            </span>
+          )}
+        </div>
+        {articleCost && (
+          <div className="mt-1 text-[10.5px] text-muted">
+            单篇累计：{articleCost.total_input_tokens}/{articleCost.total_output_tokens} tk ·{" "}
+            {articleCostText
+              ? `估算 ${articleCostText}`
+              : articleCost.mixed_currency
+                ? "多币种未合并"
+                : "部分 run 未配置价格"}
+            {articleCost.runs_count > 1 ? ` · 共 ${articleCost.runs_count} 次生成` : ""}
+          </div>
+        )}
+        {isRunning && remainingStages.length > 0 && (
+          <div className="mt-1 truncate text-[10.5px] text-muted">
+            剩余 {remainingStages.length} 个阶段：
+            {remainingStages
+              .slice(0, 4)
+              .map((key) => STAGE_LABELS[key] ?? key)
+              .join("、")}
+            {remainingStages.length > 4 ? "…" : ""}
+          </div>
+        )}
       </div>
 
       {/* 子标签：阶段状态 / 大纲 / 章节列表 */}
@@ -188,18 +243,24 @@ export function RunPipelineSidebar({
                 const active = run.status === "RUNNING" && run.current_stage === key;
                 const failed = run.status === "FAILED" && run.current_stage === key;
                 const sr = stageRunsMap.get(key);
+                const summary = stageSummaryMap.get(key);
                 const stageOut = run.stage_outputs?.[key] as { skipped?: boolean } | undefined;
                 const hasTokens =
-                  sr?.input_tokens !== null && sr?.input_tokens !== undefined;
+                  summary !== undefined ||
+                  (sr?.input_tokens !== null && sr?.input_tokens !== undefined);
                 const hasDetail = Boolean(
                   active ||
                     failed ||
                     stageOut?.skipped ||
                     sr?.error_message ||
+                    summary ||
                     hasTokens ||
                     run.stage_outputs?.[key] ||
                     (!isRunning && done && key !== "source_analysis"),
                 );
+                const stageCost = summary
+                  ? formatCost(summary.estimated_cost, summary.currency)
+                  : null;
 
                 return (
                   <details
@@ -265,14 +326,53 @@ export function RunPipelineSidebar({
 
                     {hasDetail && (
                       <div className="space-y-1.5 border-t border-border/50 bg-muted-bg/20 px-2.5 py-2 text-[11px]">
-                        {hasTokens && (
-                          <div className="flex items-center gap-3 text-[10.5px] text-muted">
-                            <span>输入 {sr?.input_tokens?.toLocaleString()} tokens</span>
-                            <span>输出 {sr?.output_tokens?.toLocaleString()} tokens</span>
+                        {summary ? (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] text-muted">
+                              <span>耗时 {formatDuration(summary.duration_ms)}</span>
+                              {summary.has_ai === false ? (
+                                <span>本地处理阶段（无模型调用）</span>
+                              ) : (
+                                <>
+                                  <span>输入 {summary.input_tokens.toLocaleString()} tk</span>
+                                  <span>输出 {summary.output_tokens.toLocaleString()} tk</span>
+                                  <span>
+                                    {stageCost
+                                      ? `费用 ${stageCost}`
+                                      : summary.mixed_currency
+                                        ? "多币种未合并"
+                                        : "未配置价格"}
+                                  </span>
+                                </>
+                              )}
+                              {summary.retry_count > 0 && (
+                                <span className="text-warning">
+                                  重试 {summary.retry_count} 次
+                                </span>
+                              )}
+                              {summary.calls > 1 && <span>调用 {summary.calls} 次</span>}
+                            </div>
+                            {summary.has_ai !== false &&
+                              (summary.provider_name || summary.model) && (
+                                <div className="text-[10px] text-muted/80">
+                                  {summary.provider_name || "-"} / {summary.model || "-"}
+                                </div>
+                              )}
                           </div>
+                        ) : (
+                          hasTokens && (
+                            <div className="flex items-center gap-3 text-[10.5px] text-muted">
+                              <span>输入 {sr?.input_tokens?.toLocaleString()} tokens</span>
+                              <span>输出 {sr?.output_tokens?.toLocaleString()} tokens</span>
+                              {sr?.duration_ms != null && (
+                                <span>耗时 {formatDuration(sr.duration_ms)}</span>
+                              )}
+                            </div>
+                          )
                         )}
                         {sr?.error_message && (
                           <div className="rounded bg-danger-bg p-1.5 text-danger">
+                            {sr.error_code ? `[${sr.error_code}] ` : ""}
                             {sr.error_message}
                           </div>
                         )}
@@ -306,8 +406,15 @@ export function RunPipelineSidebar({
               })}
             </div>
             {run.error_message && (
-              <div className="rounded-md bg-danger-bg p-2.5 text-xs text-danger">
-                {run.error_message}
+              <div className="space-y-1 rounded-md bg-danger-bg p-2.5 text-xs text-danger">
+                {failure?.stage_key && (
+                  <div className="text-[10.5px] opacity-80">
+                    失败阶段：{STAGE_LABELS[failure.stage_key] ?? failure.stage_key}
+                    {failure.attempt ? ` · 第 ${failure.attempt} 次尝试` : ""}
+                    {failure.error_code ? ` · ${failure.error_code}` : ""}
+                  </div>
+                )}
+                <div>{run.error_message}</div>
               </div>
             )}
           </>

@@ -3,6 +3,7 @@ import { DatabaseBackup, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { AISettingsPanel, normalizeAiSettings } from "@/components/settings/AISettingsPanel";
+import { PricingPanel } from "@/components/settings/PricingPanel";
 import {
   ExternalServicesPanel,
   normalizeGithubSettings,
@@ -143,6 +144,15 @@ export function SettingsPage() {
     onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
   });
 
+  const savePricing = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api.updateSettings("pricing", patch),
+    onSuccess: () => {
+      setMessage("模型价格表已保存");
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
+  });
+
   const saveTrending = useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.updateSettings("trending", patch),
     onSuccess: () => {
@@ -215,6 +225,19 @@ export function SettingsPage() {
           onSave={(payload) => saveAi.mutate(payload)}
           saving={saveAi.isPending}
           onReset={() => setAi(normalizeAiSettings(settings.data.ai))}
+        />
+      </Section>
+
+      <Section
+        title="模型价格表"
+        subtitle="配置各 Provider / 模型的输入与输出单价（每百万 Token），用于估算 Pipeline 阶段与单篇文章费用。"
+      >
+        <PricingPanel
+          value={settings.data.pricing}
+          saving={savePricing.isPending}
+          onSave={(pricing) =>
+            savePricing.mutate(pricing as unknown as Record<string, unknown>)
+          }
         />
       </Section>
 

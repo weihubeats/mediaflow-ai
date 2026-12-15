@@ -1,0 +1,1072 @@
+"""事实证据链（FactEvidence）：统一结构、确定性验证、覆盖率与参考来源。
+
+原则：
+- 数字/版本/性能指标不能只靠「字符串出现在素材里」判定为真：
+  必须同时校验数字紧邻的语义单位（如「100 个节点」≠「100 个用户」）；
+- GitHub 源码证据保留文件路径、行号与 commit SHA；博客保留 URL/标题/段落定位；
+- 所有验证均为确定性规则，不依赖额外基础设施，结果落 stage_outputs 与 fact_evidences 表。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+FACT_TYPES = (
+    "numeric",
+    "performance",
+    "version",
+    "feature",
+    "architecture",
+    "claim",
+    "command",
+    "quote",
+    "other",
+)
+
+EVIDENCE_TYPES = (
+    "README",
+    "SOURCE_CODE",
+    "DOCUMENTATION",
+    "BLOG",
+    "RELEASE",
+    "ISSUE",
+    "MANUAL_INPUT",
+)
+
+VERIFICATION_STATUSES = ("VERIFIED", "PARTIALLY_VERIFIED", "UNVERIFIED", "CONFLICTED")
+
+UNCERTAINTY_MARKERS = (
+    "据称", "可能", "预计", "尚未证实", "未证实", "待核实", "无法确认", "无法核实",
+    "尚未核实", "未核实", "素材未提供", "未在来源", "仅供参考", "尚不确定", "有待确认",
+    "不同来源", "存在冲突", "尚无证据", "未找到直接证据", "未经证实",
+)
+
+_EVIDENCE_ALIASES = {
+    "FILE": "SOURCE_CODE",
+    "CODE": "SOURCE_CODE",
+    "SOURCE": "SOURCE_CODE",
+    "SOURCE_CODE": "SOURCE_CODE",
+    "GITHUB": "SOURCE_CODE",
+    "README": "README",
+    "DOC": "DOCUMENTATION",
+    "DOCS": "DOCUMENTATION",
+    "DOCUMENTATION": "DOCUMENTATION",
+    "API": "DOCUMENTATION",
+    "BLOG": "BLOG",
+    "ARTICLE": "BLOG",
+    "WEB": "BLOG",
+    "POST": "BLOG",
+    "TWITTER": "BLOG",
+    "RELEASE": "RELEASE",
+    "ISSUE": "ISSUE",
+    "PR": "ISSUE",
+    "MANUAL": "MANUAL_INPUT",
+    "MANUAL_INPUT": "MANUAL_INPUT",
+    "TEXT": "MANUAL_INPUT",
+}
+
+_PATH_RE = re.compile(
+    r"[\w./-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|md|rst|json|toml|yaml|yml|sh|rb|php|c|cpp|h|cs|swift|vue|svelte)",
+    re.IGNORECASE,
+)
+_NUM_RE = re.compile(r"\d+(?:\.\d+)*")
+_CLAIM_RE = re.compile(
+    r"\d+(?:\.\d+)*(?:\s*(?:%|％|倍|万|亿|ms|毫秒|秒|分钟|小时|天|GB|MB|KB|TB|个|条|次|张|人|节点|用户|线程|并发|核|行|字|字符))?"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
+
+
+@dataclass
+class FactEvidence:
+    fact_id: str = ""
+    fact_text: str = ""
+    fact_type: str = "claim"
+    source_id: str = ""
+    source_url: str = ""
+    source_title: str = ""
+    source_location: str = ""
+    source_excerpt: str = ""
+    source_file_path: str = ""
+    source_line_start: int | None = None
+    source_line_end: int | None = None
+    evidence_type: str = "MANUAL_INPUT"
+    confidence: float = 0.0
+    verification_status: str = "UNVERIFIED"
+    # ---- 扩展字段（多来源 / 冲突 / 人工干预 / 源码版本）----
+    commit_sha: str = ""
+    supporting_sources: list[dict] = field(default_factory=list)
+    conflicts: list[dict] = field(default_factory=list)
+    verification_note: str = ""
+    manual_override: str = ""  # "" | "confirmed" | "speculation"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> FactEvidence:
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in (data or {}).items() if k in known})
+
+
+def normalize_evidence_type(value: Any, default: str = "MANUAL_INPUT") -> str:
+    key = str(value or "").strip().upper().replace("-", "_").replace(" ", "_")
+    return _EVIDENCE_ALIASES.get(key, default)
+
+
+def normalize_fact_type(value: Any, fact_text: str = "") -> str:
+    key = str(value or "").strip().lower()
+    if key in FACT_TYPES:
+        return key
+    text = fact_text or ""
+    if re.search(r"%|％|性能|吞吐|延迟|耗时|qps|qps|倍|加速|提升", text, re.IGNORECASE):
+        return "performance"
+    if re.search(r"\bv?\d+\.\d+(?:\.\d+)?\b|版本", text):
+        return "version"
+    if re.search(r"\d", text):
+        return "numeric"
+    if re.search(r"(?:pip|npm|yarn|docker|git|curl|brew)\s+[a-z-]+", text, re.IGNORECASE):
+        return "command"
+    return "claim"
+
+
+def normalize_status(value: Any, default: str = "UNVERIFIED") -> str:
+    key = str(value or "").strip().upper()
+    return key if key in VERIFICATION_STATUSES else default
+
+
+# ---------------------------------------------------------------------------
+# 文本规范化与匹配工具
+# ---------------------------------------------------------------------------
+
+
+def _normalize(text: str) -> str:
+    value = str(text or "").lower()
+    value = re.sub(r"[`*_>#]+", " ", value)
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", _normalize(text))
+
+
+def _bigrams(text: str) -> set[str]:
+    compact = _compact(text)
+    if len(compact) < 2:
+        return set()
+    return {compact[i : i + 2] for i in range(len(compact) - 1)}
+
+
+def _overlap_ratio(left: str, right: str) -> float:
+    a, b = _bigrams(left), _bigrams(right)
+    if not a:
+        return 0.0
+    return len(a & b) / len(a)
+
+
+def number_units(text: str) -> list[tuple[str, str]]:
+    """提取数字及其紧邻语义单位，例如「支持 100 个节点」→ [("100", "个节点")]。"""
+    norm = _normalize(text)
+    out: list[tuple[str, str]] = []
+    for match in _NUM_RE.finditer(norm):
+        num = match.group(0)
+        tail = norm[match.end() : match.end() + 10].lstrip()
+        unit_match = re.match(r"([%％]?[\u4e00-\u9fffA-Za-z]{0,4})", tail)
+        unit = unit_match.group(1) if unit_match else ""
+        out.append((num, unit))
+    return out
+
+
+def _unit_present(num: str, unit: str, compact_text: str) -> bool:
+    if unit:
+        return f"{num}{unit}" in compact_text
+    return re.search(rf"(?<![\d.]){re.escape(num)}(?![\d.])", compact_text) is not None
+
+
+def claim_supported_by_text(fact_text: str, candidate_text: str) -> tuple[bool, float]:
+    """判断 fact_text 是否被 candidate_text 支持；返回 (是否完全支持, 匹配分)。"""
+    fact = str(fact_text or "").strip()
+    candidate = str(candidate_text or "")
+    if not fact or not candidate:
+        return False, 0.0
+    units = number_units(fact)
+    if units:
+        compact = _compact(candidate)
+        matched = sum(1 for num, unit in units if _unit_present(num, unit, compact))
+        ratio = matched / len(units)
+        return matched == len(units), ratio
+    overlap = _overlap_ratio(fact, candidate)
+    probe = _compact(fact)[:14]
+    if len(probe) >= 8 and probe in _compact(candidate):
+        return True, 1.0
+    return overlap >= 0.6, overlap
+
+
+# ---------------------------------------------------------------------------
+# 来源文档索引
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SourceDocument:
+    source_id: str
+    source_url: str
+    source_title: str
+    evidence_type: str
+    text: str
+    location: str = ""
+    file_path: str = ""
+    line_start: int | None = None
+    line_end: int | None = None
+    commit_sha: str = ""
+    url: str = ""
+
+
+def _split_paragraphs(text: str) -> list[tuple[str, int, int]]:
+    """按空行切分段落并记录 1-based 起止行号。"""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    paragraphs: list[tuple[str, int, int]] = []
+    buffer: list[str] = []
+    start = 0
+    for index, line in enumerate(lines, start=1):
+        if line.strip():
+            if not buffer:
+                start = index
+            buffer.append(line)
+        elif buffer:
+            paragraphs.append(("\n".join(buffer), start, index - 1))
+            buffer = []
+    if buffer:
+        paragraphs.append(("\n".join(buffer), start, len(lines)))
+    return paragraphs
+
+
+def _looks_like_path(ref: str) -> bool:
+    return bool(_PATH_RE.fullmatch(str(ref or "").strip()))
+
+
+def _evidence_kind_to_type(kind: str, ref: str = "", source_type: str = "") -> str:
+    kind = str(kind or "").lower()
+    if kind == "readme":
+        return "README"
+    if kind in ("file", "source", "code"):
+        if str(ref or "").lower().endswith((".md", ".rst", ".txt")):
+            return "DOCUMENTATION"
+        return "SOURCE_CODE"
+    if kind == "release":
+        return "RELEASE"
+    if kind == "issue":
+        return "ISSUE"
+    if kind == "api":
+        if "release" in str(ref or "").lower():
+            return "RELEASE"
+        if "issue" in str(ref or "").lower():
+            return "ISSUE"
+        return "DOCUMENTATION"
+    if kind == "heuristic":
+        return "DOCUMENTATION"
+    if source_type == "manual":
+        return "MANUAL_INPUT"
+    if source_type in ("blog", "web", "twitter", "article"):
+        return "BLOG"
+    return "DOCUMENTATION"
+
+
+def _source_default_type(source: dict) -> str:
+    source_type = str(source.get("source_type") or "").lower()
+    metadata = source.get("metadata") or source.get("metadata_json") or {}
+    target_kind = str(metadata.get("target_kind") or "").lower() if isinstance(metadata, dict) else ""
+    if source_type == "manual":
+        return "MANUAL_INPUT"
+    if source_type == "github":
+        if target_kind == "release":
+            return "RELEASE"
+        if target_kind in ("issue", "pull", "pr"):
+            return "ISSUE"
+        return "README"
+    return "BLOG"
+
+
+def normalize_sources(
+    sources: list[dict] | None = None,
+    *,
+    material_text: str = "",
+    manual_title: str = "",
+) -> list[dict]:
+    """把 ctx.material 中的来源统一为 source dict 列表（兼容单来源 / 手动素材 / 旧运行）。"""
+    result: list[dict] = []
+    for item in sources or []:
+        if isinstance(item, dict) and (item.get("id") or item.get("content") or item.get("analysis")):
+            result.append(item)
+    if not result and material_text.strip():
+        result.append(
+            {
+                "id": "manual",
+                "url": "",
+                "title": manual_title or "手动输入素材",
+                "source_type": "manual",
+                "content": material_text,
+                "markdown_content": material_text,
+                "metadata": {},
+                "analysis": None,
+            }
+        )
+    return result
+
+
+def build_documents(sources: list[dict], *, material_text: str = "") -> tuple[list[SourceDocument], set[str], list[dict]]:
+    """构建可检索证据文档列表 + 已知文件路径集合 + 来源摘要。"""
+    docs: list[SourceDocument] = []
+    known_paths: set[str] = set()
+    summaries: list[dict] = []
+
+    for source in sources:
+        source_id = str(source.get("id") or "")
+        source_url = str(source.get("url") or "")
+        source_title = str(source.get("title") or source_url or "未命名来源")
+        source_type = str(source.get("source_type") or "")
+        metadata = source.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        analysis = source.get("analysis")
+        commit_sha = ""
+        if isinstance(analysis, dict):
+            commit_sha = str(analysis.get("commit_sha") or metadata.get("commit_sha") or "")
+        summaries.append(
+            {
+                "source_id": source_id,
+                "source_url": source_url,
+                "source_title": source_title,
+                "source_type": source_type,
+                "commit_sha": commit_sha,
+            }
+        )
+
+        default_type = _source_default_type(source)
+        content = str(source.get("markdown_content") or source.get("content") or "")
+        for p_index, (paragraph, line_start, line_end) in enumerate(_split_paragraphs(content), start=1):
+            docs.append(
+                SourceDocument(
+                    source_id=source_id,
+                    source_url=source_url,
+                    source_title=source_title,
+                    evidence_type=default_type,
+                    text=paragraph,
+                    location=f"第 {line_start}-{line_end} 行（段落 {p_index}）",
+                    file_path="README.md" if source_type == "github" and default_type == "README" else "",
+                    line_start=line_start,
+                    line_end=line_end,
+                    commit_sha=commit_sha,
+                    url=source_url,
+                )
+            )
+
+        if isinstance(analysis, dict):
+            repo_url = str(analysis.get("repo_url") or source_url or "")
+            branch = str(analysis.get("branch") or metadata.get("branch") or "")
+            sha = str(analysis.get("commit_sha") or commit_sha or branch)
+            sampling = analysis.get("sampling") or {}
+            for file_info in sampling.get("files") or []:
+                if isinstance(file_info, dict) and file_info.get("path"):
+                    path = str(file_info["path"])
+                    known_paths.add(path)
+                    excerpt = str(file_info.get("excerpt") or "")
+                    if excerpt:
+                        blob_url = (
+                            f"{repo_url.rstrip('/')}/blob/{sha}/{path}" if repo_url and sha else ""
+                        )
+                        docs.append(
+                            SourceDocument(
+                                source_id=source_id,
+                                source_url=source_url,
+                                source_title=source_title,
+                                evidence_type=normalize_evidence_type(
+                                    file_info.get("evidence_type"), "SOURCE_CODE"
+                                ),
+                                text=excerpt,
+                                location=f"{path}:{file_info.get('line_start', 1)}-{file_info.get('line_end', 1)}",
+                                file_path=path,
+                                line_start=file_info.get("line_start"),
+                                line_end=file_info.get("line_end"),
+                                commit_sha=sha,
+                                url=blob_url,
+                            )
+                        )
+            for entry in analysis.get("evidence_index") or []:
+                if not isinstance(entry, dict):
+                    continue
+                path = str(entry.get("path") or "")
+                if path:
+                    known_paths.add(path)
+                excerpt = str(entry.get("excerpt") or "")
+                if not excerpt:
+                    continue
+                docs.append(
+                    SourceDocument(
+                        source_id=source_id,
+                        source_url=source_url,
+                        source_title=source_title,
+                        evidence_type=normalize_evidence_type(
+                            entry.get("evidence_type"),
+                            _evidence_kind_to_type(str(entry.get("kind") or ""), path, source_type),
+                        ),
+                        text=excerpt,
+                        location=str(entry.get("location") or path or "分析报告"),
+                        file_path=path,
+                        line_start=entry.get("line_start"),
+                        line_end=entry.get("line_end"),
+                        commit_sha=str(entry.get("commit_sha") or sha),
+                        url=str(entry.get("url") or ""),
+                    )
+                )
+            for section in analysis.get("sections") or []:
+                if not isinstance(section, dict):
+                    continue
+                text = str(section.get("content") or "")
+                if not text.strip():
+                    continue
+                evidence_list = section.get("evidence") or []
+                first = evidence_list[0] if evidence_list and isinstance(evidence_list[0], dict) else {}
+                ref = str(first.get("ref") or first.get("path") or "")
+                path = str(first.get("path") or (ref if _looks_like_path(ref) else ""))
+                if path:
+                    known_paths.add(path)
+                evidence_type = normalize_evidence_type(
+                    first.get("evidence_type"),
+                    _evidence_kind_to_type(str(first.get("kind") or ""), ref, source_type),
+                )
+                docs.append(
+                    SourceDocument(
+                        source_id=source_id,
+                        source_url=source_url,
+                        source_title=source_title,
+                        evidence_type=evidence_type,
+                        text=text,
+                        location=f"分析报告 · {section.get('title') or section.get('key') or ''}",
+                        file_path=path,
+                        line_start=first.get("line_start"),
+                        line_end=first.get("line_end"),
+                        commit_sha=str(first.get("commit_sha") or sha),
+                        url=str(first.get("url") or ""),
+                    )
+                )
+
+    if not docs and material_text.strip():
+        for p_index, (paragraph, line_start, line_end) in enumerate(
+            _split_paragraphs(material_text), start=1
+        ):
+            docs.append(
+                SourceDocument(
+                    source_id="",
+                    source_url="",
+                    source_title="素材",
+                    evidence_type="MANUAL_INPUT",
+                    text=paragraph,
+                    location=f"第 {line_start}-{line_end} 行（段落 {p_index}）",
+                    line_start=line_start,
+                    line_end=line_end,
+                )
+            )
+    return docs, known_paths, summaries
+
+
+# ---------------------------------------------------------------------------
+# 事实归一化与确定性验证
+# ---------------------------------------------------------------------------
+
+
+def coerce_fact(raw: dict, index: int) -> dict:
+    """把 AI/旧版事实条目归一化为 FactEvidence 字典（不丢失旧字段）。"""
+    raw = raw if isinstance(raw, dict) else {"fact": str(raw)}
+    evidence_raw = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
+    fact_text = str(
+        raw.get("fact_text")
+        or raw.get("fact")
+        or raw.get("text")
+        or raw.get("value")
+        or ""
+    ).strip()
+    fact_id = str(raw.get("fact_id") or raw.get("id") or f"fact-{index}")
+    source_ref = str(
+        raw.get("source_ref")
+        or evidence_raw.get("source_ref")
+        or evidence_raw.get("ref")
+        or ""
+    ).strip()
+    claimed_path = str(
+        raw.get("source_file_path")
+        or evidence_raw.get("source_file_path")
+        or evidence_raw.get("file_path")
+        or evidence_raw.get("path")
+        or ""
+    ).strip()
+    if not claimed_path:
+        path_match = _PATH_RE.search(source_ref)
+        if path_match:
+            claimed_path = path_match.group(0)
+    claimed_excerpt = str(
+        raw.get("source_excerpt")
+        or evidence_raw.get("source_excerpt")
+        or evidence_raw.get("excerpt")
+        or ""
+    ).strip()
+    fact = FactEvidence(
+        fact_id=fact_id,
+        fact_text=fact_text,
+        fact_type=normalize_fact_type(raw.get("fact_type") or evidence_raw.get("fact_type"), fact_text),
+        source_id=str(raw.get("source_id") or evidence_raw.get("source_id") or ""),
+        source_url=str(raw.get("source_url") or evidence_raw.get("source_url") or evidence_raw.get("url") or ""),
+        source_title=str(raw.get("source_title") or evidence_raw.get("source_title") or ""),
+        source_location=str(
+            raw.get("source_location") or evidence_raw.get("source_location") or evidence_raw.get("location") or ""
+        ),
+        source_excerpt=claimed_excerpt,
+        source_file_path=claimed_path,
+        source_line_start=raw.get("source_line_start") or evidence_raw.get("source_line_start") or evidence_raw.get("line_start"),
+        source_line_end=raw.get("source_line_end") or evidence_raw.get("source_line_end") or evidence_raw.get("line_end"),
+        evidence_type=normalize_evidence_type(
+            raw.get("evidence_type")
+            or evidence_raw.get("evidence_type")
+            or evidence_raw.get("type"),
+            "MANUAL_INPUT",
+        ),
+        confidence=float(raw.get("confidence") or evidence_raw.get("confidence") or 0.0),
+        verification_status=normalize_status(raw.get("verification_status"), "UNVERIFIED"),
+        commit_sha=str(raw.get("commit_sha") or evidence_raw.get("commit_sha") or ""),
+        supporting_sources=list(raw.get("supporting_sources") or []),
+        conflicts=list(raw.get("conflicts") or []),
+        verification_note=str(raw.get("verification_note") or ""),
+        manual_override=str(raw.get("manual_override") or ""),
+    )
+    if fact.source_excerpt == "" and source_ref and not _looks_like_path(source_ref):
+        fact.source_location = fact.source_location or source_ref
+    data = fact.to_dict()
+    # 保留旧字段兼容下游（deai/前端旧代码可能读取 fact / source_ref）
+    data["fact"] = fact.fact_text
+    data["source_ref"] = source_ref or fact.source_location or fact.source_file_path or fact.source_url
+    return data
+
+
+def _best_sentence(paragraph: str, fact_text: str) -> str:
+    units = number_units(fact_text)
+    for sentence in _SENTENCE_SPLIT_RE.split(paragraph):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if units:
+            sentence_compact = _compact(sentence)
+            if any(_unit_present(num, unit, sentence_compact) for num, unit in units):
+                return sentence
+        elif _overlap_ratio(fact_text, sentence) >= 0.5:
+            return sentence
+    return paragraph.strip()
+
+
+def _sentence_template(sentence: str) -> str:
+    """把句子中的数字替换为占位符，用于发现不同来源的冲突数据。"""
+    return _NUM_RE.sub("{N}", _normalize(sentence))
+
+
+def _conflicts_for(
+    fact_text: str,
+    best_doc: SourceDocument,
+    best_sentence: str,
+    docs: list[SourceDocument],
+) -> list[dict]:
+    template = _sentence_template(best_sentence)
+    if "{N}" not in template:
+        return []
+    best_compact = _compact(best_sentence)
+    best_numbers = [m.group(0) for m in _NUM_RE.finditer(best_compact)]
+    conflicts: list[dict] = []
+    seen: set[str] = set()
+    for doc in docs:
+        for paragraph, line_start, line_end in _split_paragraphs(doc.text):
+            for sentence in _SENTENCE_SPLIT_RE.split(paragraph):
+                sentence = sentence.strip()
+                if not sentence or _sentence_template(sentence) != template:
+                    continue
+                numbers = [m.group(0) for m in _NUM_RE.finditer(_compact(sentence))]
+                if numbers and numbers != best_numbers:
+                    key = f"{doc.source_id}:{doc.location}:{sentence[:40]}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    conflicts.append(
+                        {
+                            "source_id": doc.source_id,
+                            "source_url": doc.source_url,
+                            "source_title": doc.source_title,
+                            "source_location": f"第 {line_start}-{line_end} 行",
+                            "source_excerpt": sentence[:240],
+                            "source_file_path": doc.file_path,
+                            "evidence_type": doc.evidence_type,
+                            "value": "、".join(numbers),
+                            "conflicts_with": best_doc.source_title,
+                        }
+                    )
+    return conflicts
+
+
+def verify_fact(fact: dict, docs: list[SourceDocument], known_paths: set[str]) -> dict:
+    """对单条事实执行确定性证据核验，返回补齐后的 FactEvidence 字典。"""
+    result = dict(fact)
+    fact_text = str(result.get("fact_text") or "")
+    claimed_excerpt = str(result.get("source_excerpt") or "")
+    claimed_path = str(result.get("source_file_path") or "")
+    claimed_excerpt_compact = _compact(claimed_excerpt)
+
+    best_score = 0.0
+    best_doc: SourceDocument | None = None
+    best_sentence = ""
+    best_partial = False
+    supporting: list[dict] = []
+    seen_support: set[str] = set()
+
+    for doc in docs:
+        for paragraph, line_start, line_end in _split_paragraphs(doc.text):
+            paragraph_compact = _compact(paragraph)
+            score = 0.0
+            partial = False
+            if len(claimed_excerpt_compact) >= 6 and claimed_excerpt_compact in paragraph_compact:
+                score = 1.0
+            else:
+                supported, ratio = claim_supported_by_text(fact_text, paragraph)
+                if supported:
+                    score = 0.95
+                    if claimed_path and doc.file_path and doc.file_path == claimed_path:
+                        score = 1.0
+                elif ratio >= 0.4:
+                    partial = True
+                    score = 0.45
+            if score <= 0:
+                continue
+            sentence = _best_sentence(paragraph, fact_text)
+            entry = {
+                "source_id": doc.source_id,
+                "source_url": doc.source_url,
+                "source_title": doc.source_title,
+                "source_location": f"第 {line_start}-{line_end} 行" if not doc.location else doc.location,
+                "source_excerpt": sentence[:240],
+                "source_file_path": doc.file_path,
+                "source_line_start": doc.line_start if doc.line_start is not None else line_start,
+                "source_line_end": doc.line_end if doc.line_end is not None else line_end,
+                "evidence_type": doc.evidence_type,
+                "commit_sha": doc.commit_sha,
+                "url": doc.url,
+                "score": round(score, 2),
+            }
+            key = f"{doc.source_id}:{entry['source_location']}:{entry['source_excerpt'][:40]}"
+            if key not in seen_support:
+                seen_support.add(key)
+                supporting.append(entry)
+            if score > best_score or (score == best_score and doc.file_path and doc.file_path == claimed_path):
+                best_score = score
+                best_doc = doc
+                best_sentence = sentence
+                best_partial = partial
+
+    supporting.sort(key=lambda item: item.get("score", 0), reverse=True)
+    supporting_sources = [
+        {k: v for k, v in item.items() if k != "score"} for item in supporting[1:6]
+    ]
+    if supporting:
+        primary = supporting[0]
+        result.update(
+            {
+                "source_id": primary["source_id"],
+                "source_url": primary.get("url") or primary["source_url"],
+                "source_title": primary["source_title"],
+                "source_location": primary["source_location"],
+                "source_excerpt": primary["source_excerpt"],
+                "source_file_path": primary["source_file_path"],
+                "source_line_start": primary["source_line_start"],
+                "source_line_end": primary["source_line_end"],
+                "evidence_type": primary["evidence_type"],
+                "commit_sha": primary["commit_sha"],
+            }
+        )
+        if primary.get("url") and not result.get("source_url"):
+            result["source_url"] = primary["url"]
+
+    conflicts = (
+        _conflicts_for(fact_text, best_doc, best_sentence, docs)
+        if best_doc is not None and best_sentence
+        else []
+    )
+    result["conflicts"] = conflicts
+    result["supporting_sources"] = supporting_sources
+
+    note = ""
+    status = "UNVERIFIED"
+    confidence = 0.0
+    if conflicts:
+        status = "CONFLICTED"
+        confidence = 0.55
+        note = f"不同来源存在冲突数据：{conflicts[0].get('source_title') or '其他来源'} 为 {conflicts[0].get('value')}"
+    elif best_score >= 0.75:
+        if claimed_path and known_paths and claimed_path not in known_paths:
+            status = "PARTIALLY_VERIFIED"
+            confidence = 0.6
+            note = f"声明的证据文件 {claimed_path} 不存在于已采样文件/分析报告中"
+        elif claimed_path and best_doc and best_doc.file_path and best_doc.file_path != claimed_path:
+            status = "PARTIALLY_VERIFIED"
+            confidence = 0.65
+            note = f"声明的证据文件 {claimed_path} 与命中证据文件 {best_doc.file_path} 不一致，已按实际来源修正"
+        else:
+            status = "VERIFIED"
+            confidence = round(min(1.0, best_score), 2)
+            note = "已在来源中找到明确证据"
+    elif best_partial or best_score >= 0.4:
+        status = "PARTIALLY_VERIFIED"
+        confidence = 0.45
+        note = "仅有部分信息得到来源支持（数值存在但语义上下文/单位不一致，或仅部分匹配）"
+    else:
+        status = "UNVERIFIED"
+        confidence = 0.0
+        note = "未在来源中找到可靠证据"
+
+    if result.get("manual_override") == "confirmed":
+        status = "VERIFIED"
+        confidence = max(confidence, 0.8)
+        note = "人工确认属实"
+    elif result.get("manual_override") == "speculation":
+        status = "UNVERIFIED"
+        confidence = min(confidence, 0.3)
+        note = "人工标记为推测内容"
+
+    result.update(
+        {
+            "fact_type": normalize_fact_type(result.get("fact_type"), fact_text),
+            "verification_status": status,
+            "confidence": round(float(confidence), 2),
+            "verification_note": note,
+        }
+    )
+    return result
+
+
+def verify_facts(
+    raw_facts: list[dict],
+    sources: list[dict] | None = None,
+    *,
+    material_text: str = "",
+    manual_title: str = "",
+) -> list[dict]:
+    """归一化并确定性验证一组事实，返回 FactEvidence 字典列表。"""
+    normalized_sources = normalize_sources(
+        sources, material_text=material_text, manual_title=manual_title
+    )
+    docs, known_paths, _ = build_documents(normalized_sources, material_text=material_text)
+    verified: list[dict] = []
+    seen_ids: set[str] = set()
+    for index, raw in enumerate(raw_facts or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        coerced = coerce_fact(raw, index)
+        if not coerced["fact_text"]:
+            continue
+        base_id = coerced["fact_id"]
+        fact_id = base_id
+        suffix = 2
+        while fact_id in seen_ids:
+            fact_id = f"{base_id}-{suffix}"
+            suffix += 1
+        coerced["fact_id"] = fact_id
+        seen_ids.add(fact_id)
+        verified.append(verify_fact(coerced, docs, known_paths))
+    return verified
+
+
+def reverify_facts(
+    facts: list[dict],
+    sources: list[dict] | None = None,
+    *,
+    material_text: str = "",
+    manual_title: str = "",
+) -> list[dict]:
+    """重新核查（保留 fact_id 与人工确认/推测标记）。"""
+    preserved: dict[str, dict] = {}
+    for fact in facts or []:
+        if isinstance(fact, dict) and fact.get("fact_id"):
+            preserved[str(fact["fact_id"])] = {
+                "manual_override": fact.get("manual_override") or "",
+                "fact_type": fact.get("fact_type") or "",
+            }
+    verified = verify_facts(facts, sources, material_text=material_text, manual_title=manual_title)
+    for fact in verified:
+        meta = preserved.get(fact["fact_id"])
+        if meta:
+            if meta.get("manual_override"):
+                fact["manual_override"] = meta["manual_override"]
+                # 应用人工覆盖状态
+                if meta["manual_override"] == "confirmed":
+                    fact["verification_status"] = "VERIFIED"
+                    fact["confidence"] = max(float(fact.get("confidence") or 0), 0.8)
+                    fact["verification_note"] = "人工确认属实"
+                elif meta["manual_override"] == "speculation":
+                    fact["verification_status"] = "UNVERIFIED"
+                    fact["confidence"] = min(float(fact.get("confidence") or 0), 0.3)
+                    fact["verification_note"] = "人工标记为推测内容"
+    return verified
+
+
+# ---------------------------------------------------------------------------
+# 覆盖率与无证据断言检查
+# ---------------------------------------------------------------------------
+
+
+def _is_claim_sentence(sentence: str) -> bool:
+    if not _NUM_RE.search(sentence):
+        return False
+    # 排除纯标题编号 / 列表序号 / Markdown 年份无关项
+    stripped = sentence.strip()
+    if re.fullmatch(r"#{1,6}\s*\d+[\s.、:：-]*.*", stripped) and len(stripped) < 40:
+        return False
+    return bool(_CLAIM_RE.search(sentence))
+
+
+def _has_uncertainty(sentence: str) -> bool:
+    return any(marker in sentence for marker in UNCERTAINTY_MARKERS)
+
+
+def check_fact_coverage(
+    content: str,
+    facts: list[dict],
+    sources: list[dict] | None = None,
+    *,
+    material_text: str = "",
+    manual_title: str = "",
+) -> dict:
+    """正文事实覆盖率 + 无来源关键数字检测（确定性）。"""
+    text = content or ""
+    normalized_sources = normalize_sources(
+        sources, material_text=material_text, manual_title=manual_title
+    )
+    docs, _, _ = build_documents(normalized_sources, material_text=material_text)
+    source_corpus = "\n".join(doc.text for doc in docs)
+    source_compact = _compact(source_corpus)
+
+    referenced_ids: list[str] = []
+    unreferenced: list[dict] = []
+    for fact in facts or []:
+        fact_text = str(fact.get("fact_text") or fact.get("fact") or "")
+        if not fact_text:
+            continue
+        supported, ratio = claim_supported_by_text(fact_text, text)
+        if supported or ratio >= 0.6 or _overlap_ratio(fact_text, text) >= 0.5:
+            referenced_ids.append(str(fact.get("fact_id") or ""))
+        else:
+            unreferenced.append(
+                {
+                    "fact_id": str(fact.get("fact_id") or ""),
+                    "fact_text": fact_text,
+                    "verification_status": fact.get("verification_status") or "UNVERIFIED",
+                }
+            )
+
+    verified_facts = [
+        fact
+        for fact in (facts or [])
+        if fact.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED")
+    ]
+
+    unsupported: list[dict] = []
+    uncertain: list[dict] = []
+    for line_no, line in enumerate(text.split("\n"), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        for sentence in _SENTENCE_SPLIT_RE.split(line):
+            sentence = sentence.strip()
+            if not _is_claim_sentence(sentence):
+                continue
+            fact_compacts = [
+                _compact(str(fact.get("fact_text") or "")) for fact in verified_facts
+            ]
+            unsupported_units: list[str] = []
+            for num, unit in number_units(sentence):
+                supported_num = False
+                # 1) 被已核实事实支持（同数值 + 同语义单位）
+                for fact_compact in fact_compacts:
+                    if _unit_present(num, unit, fact_compact):
+                        supported_num = True
+                        break
+                # 2) 直接出现在来源原文里的数字（未提取为 fact）也算有来源
+                if not supported_num and _unit_present(num, unit, source_compact):
+                    supported_num = True
+                if not supported_num:
+                    unsupported_units.append(f"{num}{unit}")
+            if not unsupported_units:
+                continue
+            item = {
+                "sentence": sentence[:200],
+                "line": line_no,
+                "numbers": unsupported_units,
+            }
+            if _has_uncertainty(sentence):
+                uncertain.append(item)
+            else:
+                unsupported.append(item)
+
+    total = len(facts or [])
+    coverage_ratio = round(len(referenced_ids) / total, 3) if total else 1.0
+    return {
+        "facts_total": total,
+        "facts_referenced": len(referenced_ids),
+        "referenced_fact_ids": referenced_ids,
+        "unreferenced_facts": unreferenced,
+        "coverage_ratio": coverage_ratio,
+        "unsupported_claims": unsupported,
+        "uncertain_claims": uncertain,
+        "unverified_facts": [
+            {
+                "fact_id": fact.get("fact_id"),
+                "fact_text": fact.get("fact_text") or fact.get("fact"),
+                "verification_status": fact.get("verification_status") or "UNVERIFIED",
+            }
+            for fact in (facts or [])
+            if fact.get("verification_status") in ("UNVERIFIED", "CONFLICTED")
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 参考来源汇总
+# ---------------------------------------------------------------------------
+
+
+def build_fact_references(facts: list[dict], sources: list[dict] | None = None) -> list[dict]:
+    """从已核实事实的证据链汇总参考来源（含 GitHub 文件路径/行号/commit）。"""
+    refs: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(item: dict) -> None:
+        url = str(item.get("url") or "").strip()
+        title = str(item.get("title") or url or "原始素材").strip()
+        key = "|".join(
+            [
+                str(item.get("source_id") or ""),
+                url,
+                str(item.get("file_path") or ""),
+                str(item.get("location") or ""),
+            ]
+        )
+        if key in seen or (
+            not url and not item.get("file_path") and not (item.get("title") or item.get("source_title"))
+        ):
+            return
+        seen.add(key)
+        refs.append(
+            {
+                "title": title,
+                "url": url,
+                "source_id": str(item.get("source_id") or ""),
+                "source_type": str(item.get("source_type") or ""),
+                "evidence_type": str(item.get("evidence_type") or ""),
+                "location": str(item.get("location") or ""),
+                "file_path": str(item.get("file_path") or ""),
+                "line_start": item.get("line_start"),
+                "line_end": item.get("line_end"),
+                "commit_sha": str(item.get("commit_sha") or ""),
+            }
+        )
+
+    for fact in facts or []:
+        if fact.get("verification_status") not in ("VERIFIED", "PARTIALLY_VERIFIED"):
+            continue
+        _add(
+            {
+                "title": fact.get("source_title"),
+                "url": fact.get("source_url"),
+                "source_id": fact.get("source_id"),
+                "evidence_type": fact.get("evidence_type"),
+                "location": fact.get("source_location"),
+                "file_path": fact.get("source_file_path"),
+                "line_start": fact.get("source_line_start"),
+                "line_end": fact.get("source_line_end"),
+                "commit_sha": fact.get("commit_sha"),
+            }
+        )
+        for extra in fact.get("supporting_sources") or []:
+            _add(
+                {
+                    "title": extra.get("source_title"),
+                    "url": extra.get("source_url") or extra.get("url"),
+                    "source_id": extra.get("source_id"),
+                    "evidence_type": extra.get("evidence_type"),
+                    "location": extra.get("source_location"),
+                    "file_path": extra.get("source_file_path"),
+                    "line_start": extra.get("source_line_start"),
+                    "line_end": extra.get("source_line_end"),
+                    "commit_sha": extra.get("commit_sha"),
+                }
+            )
+    for source in normalize_sources(sources):
+        url = str(source.get("url") or "").strip()
+        if url:
+            _add(
+                {
+                    "title": str(source.get("title") or url),
+                    "url": url,
+                    "source_id": str(source.get("id") or ""),
+                    "source_type": str(source.get("source_type") or ""),
+                    "evidence_type": _source_default_type(source),
+                }
+            )
+    return refs[:12]
+
+
+def format_reference_line(ref: dict) -> str:
+    title = ref.get("title") or ref.get("url") or "原始素材"
+    url = str(ref.get("url") or "")
+    if ref.get("file_path"):
+        line_part = ""
+        if ref.get("line_start"):
+            line_part = f"#L{ref['line_start']}"
+            if ref.get("line_end") and ref["line_end"] != ref["line_start"]:
+                line_part += f"-L{ref['line_end']}"
+        if url and "#L" not in url:
+            url = f"{url}{line_part}"
+        suffix = f"（{ref['file_path']}"
+        if ref.get("line_start"):
+            suffix += f":{ref['line_start']}"
+            if ref.get("line_end") and ref["line_end"] != ref["line_start"]:
+                suffix += f"-{ref['line_end']}"
+        suffix += "）"
+    else:
+        suffix = f"（{ref['location']}）" if ref.get("location") else ""
+    if url:
+        return f"- [{title}{suffix}]({url})"
+    return f"- {title}{suffix}"
+
+
+def compact_facts_for_prompt(facts: list[dict], limit: int = 30) -> list[dict]:
+    """给 Prompt 的事实证据精简视图（保留 fact_id/状态/证据定位，控制长度）。
+
+    证据摘录超过 400 字符时截断并显式标记 source_excerpt_truncated，
+    不假装证据完整（Prompt 03）。
+    """
+    compact: list[dict] = []
+    for fact in (facts or [])[:limit]:
+        excerpt = str(fact.get("source_excerpt") or "")
+        compact.append(
+            {
+                "fact_id": fact.get("fact_id"),
+                "fact_text": fact.get("fact_text") or fact.get("fact"),
+                "fact_type": fact.get("fact_type"),
+                "verification_status": fact.get("verification_status"),
+                "evidence_type": fact.get("evidence_type"),
+                "source_title": fact.get("source_title"),
+                "source_location": fact.get("source_location"),
+                "source_file_path": fact.get("source_file_path"),
+                "source_line_start": fact.get("source_line_start"),
+                "source_line_end": fact.get("source_line_end"),
+                "source_url": fact.get("source_url"),
+                "source_excerpt": excerpt[:400],
+                "source_excerpt_truncated": len(excerpt) > 400,
+                "verification_note": fact.get("verification_note") or "",
+            }
+        )
+    return compact

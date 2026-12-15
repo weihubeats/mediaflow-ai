@@ -29,3 +29,24 @@ export function truncate(text: string, max = 80): string {
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;
 }
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return "-";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  return `${minutes}m ${rest}s`;
+}
+
+export function formatCost(
+  cost: number | null | undefined,
+  currency?: string,
+): string | null {
+  if (cost === null || cost === undefined || !Number.isFinite(cost)) return null;
+  const code = (currency || "").toUpperCase();
+  const symbol = code === "CNY" ? "¥" : code === "USD" ? "$" : code ? `${code} ` : "";
+  const fixed = Math.abs(cost) < 0.01 ? cost.toFixed(4) : cost.toFixed(2);
+  return `${symbol}${fixed}`;
+}

@@ -2,7 +2,11 @@
 
 你是写作风格分析师。用户对 AI 初稿做了人工修改并确认终稿。请对比分析这些修改，提取用户的真实写作偏好。
 
-注意：不是用户的所有修改都代表风格偏好。只有**反复出现、方向一致**的修改模式才算偏好；孤立的措辞调整只给低置信度。
+注意：
+- 不是用户的所有修改都代表风格偏好。只有**反复出现、方向一致**的修改模式才算偏好；孤立的措辞调整只给低置信度。
+- **事实修正（数字、参数、版本、日期、链接、错误信息纠正）不是写作风格，绝对不要提**；这些修改已从下方片段中剔除。
+- 补充技术细节只能用于判断「内容深度偏好」（例如是否喜欢补充具体命令/源码路径/参数），不要把具体技术事实写成规则。
+- 范文/他人内容不是用户原创，这里只分析用户自己的终稿修改。
 
 文章标题：{{ title }}
 目标平台：{{ platform }}
@@ -11,11 +15,44 @@
 【Diff 统计】
 {{ diff_stats | tojson }}
 全文相似度：{{ similarity }}
+{% if fact_corrections_count %}
+已隔离的事实修正操作：{{ fact_corrections_count }} 处（不参与风格学习）
+{% endif %}
 {% if deai_diff_summary %}
 去 AI 味阶段的修改统计：{{ deai_diff_summary | tojson }}（这部分是引擎自动改的，不算用户偏好）
 {% endif %}
 
-【代表性修改片段（before → after）】
+【段落重排（哪些段落被移动/调整顺序）】
+{% for op in moved_blocks %}
+- 原位置：{{ op.before[:100] }}
+  新位置：{{ op.after[:100] }}
+{% else %}
+- 无
+{% endfor %}
+
+【标题变化】
+{% for op in heading_changes %}
+- 原：{{ op.before[:100] }}
+  改：{{ op.after[:100] }}
+{% else %}
+- 无
+{% endfor %}
+
+【被删除的空洞结论/套话】
+{% for op in hollow_removals %}
+- 删除：{{ op.before[:120] }}
+{% else %}
+- 无
+{% endfor %}
+
+【补充的技术细节（只用于判断内容深度偏好，不要学具体事实）】
+{% for op in technical_additions %}
+- 补充：{{ op.after[:120] }}
+{% else %}
+- 无
+{% endfor %}
+
+【代表性风格修改片段（before → after）】
 {% for excerpt in excerpts %}
 - 类型 {{ excerpt.type }}：
   原：{{ excerpt.before[:120] }}
@@ -38,11 +75,33 @@
   "content_preferences": [...],
   "title_preferences": [...],
   "formatting_preferences": [...],
+  "opening_patterns": [
+    {"rule": "用户通常如何开头（如：用具体问题/反常识判断切入）", "evidence": "...", "confidence": 0.6, "suggested_action": "..."}
+  ],
+  "ending_patterns": [
+    {"rule": "用户通常如何结束文章（如：用具体行动建议收束，不写空洞总结）", "evidence": "...", "confidence": 0.6, "suggested_action": "..."}
+  ],
+  "technical_depth_patterns": [
+    {"rule": "如何解释技术原理/使用案例和数据（如：先给结论再补命令和源码路径）", "evidence": "...", "confidence": 0.6, "suggested_action": "..."}
+  ],
+  "judgment_patterns": [
+    {"rule": "如何表达个人判断（如：用'我的判断是'直接表态并给出理由）", "evidence": "...", "confidence": 0.6, "suggested_action": "..."}
+  ],
+  "uncertainty_patterns": [
+    {"rule": "如何表达不确定性（如：对未验证信息写'尚未证实'而不是绝对化）", "evidence": "...", "confidence": 0.6, "suggested_action": "..."}
+  ],
+  "title_patterns": [
+    {"rule": "用户习惯使用什么标题（如：小标题用问句，大标题点明结论）", "evidence": "...", "confidence": 0.6, "suggested_action": "..."}
+  ],
+  "platform_habits": [
+    {"rule": "不同平台的表达习惯（如：公众号分段短、X 用短句和线程）", "evidence": "...", "confidence": 0.6, "suggested_action": "..."}
+  ],
   "avoid_patterns": ["用户明确去掉的表达模式（如：'首先/其次'连接词开场）"]
 }
 
 要求：
 - category 只能是 LANGUAGE/STRUCTURE/CONTENT/TITLE/FORMATTING/PLATFORM
 - confidence 如实评估：孤立修改 0.4-0.6；方向一致的多次修改 0.6-0.8；删掉整段的强动作 0.7-0.9
-- 事实修正（数字/参数改动）不是风格偏好，不要提
+- 事实修正（数字/参数/版本/链接改动）不是风格偏好，不要提
 - 每条 rule 必须具体可执行，禁止"提升文笔"这种空话
+- 没有观察到的维度返回空数组

@@ -12,6 +12,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { Button } from "@/components/ui/Button";
+import { PublishRequestsPanel } from "@/components/publish/PublishRequestsPanel";
+import { ThreadComposer } from "@/components/publish/ThreadComposer";
 import {
   Badge,
   Card,
@@ -25,6 +27,7 @@ import {
 import { Checkbox, Select } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
 import { computeTextMetrics } from "@/lib/diffUtils";
+import { makeRequestId } from "@/lib/twitter";
 import type {
   ExportFormat,
   PublishCapabilityMode,
@@ -111,7 +114,10 @@ const COPY_TARGETS: Record<string, { label: string; hint: string }> = {
     label: "复制 WordPress 富文本",
     hint: "已生成语义化 HTML，可粘贴到 WordPress 编辑器",
   },
-  twitter: { label: "复制推文文本", hint: "纯文本已复制，可直接粘贴到 X 发布框" },
+  twitter: {
+    label: "复制推文文本",
+    hint: "已复制单条推文纯文本；整篇长文请切换到推文串拆分发布（X 长文发布当前 API 不支持）",
+  },
   xiaohongshu: { label: "复制小红书正文", hint: "纯文本已复制，可直接粘贴到小红书笔记编辑器" },
   local_markdown: { label: "复制 Markdown", hint: "Markdown 全文已复制到剪贴板" },
 };
@@ -177,8 +183,25 @@ async function writeTextClipboard(text: string): Promise<boolean> {
   }
 }
 
-function statusTone(rec: { status: string }): "success" | "danger" {
-  return rec.status === "SUCCESS" ? "success" : "danger";
+function statusTone(rec: { status: string }): "success" | "danger" | "warning" {
+  if (rec.status === "SUCCESS") return "success";
+  if (rec.status === "PARTIAL_SUCCESS" || rec.status === "UNKNOWN" || rec.status === "PENDING" || rec.status === "PUBLISHING") {
+    return "warning";
+  }
+  return "danger";
+}
+
+function exportStatusLabel(status: string): string {
+  return (
+    {
+      SUCCESS: "成功",
+      FAILED: "失败",
+      PARTIAL_SUCCESS: "部分成功",
+      UNKNOWN: "状态未知",
+      PENDING: "等待发布",
+      PUBLISHING: "发布中",
+    }[status] ?? status
+  );
 }
 
 export function PublishPage() {
@@ -189,7 +212,10 @@ export function PublishPage() {
   const [platform, setPlatform] = useState("local_markdown");
   const [exportFormat, setExportFormat] = useState<ExportFormat>("markdown");
   const [markPublished, setMarkPublished] = useState(true);
+  const [twitterMode, setTwitterMode] = useState<"single" | "thread">("single");
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const publishRequestRef = useRef<{ key: string; id: string } | null>(null);
+  const publishLockRef = useRef(false);
 
   const articles = useQuery({
     queryKey: ["articles", { publishPicker: true }],
@@ -251,6 +277,22 @@ export function PublishPage() {
   const selectedCapability: PublishProviderCapability | undefined = providerList.find(
     (item) => item.platform === platform,
   );
+  const twitterContentModes = selectedCapability?.content_modes ?? [];
+  const longFormMode = twitterContentModes.find((item) => item.key === "long_form");
+  const longFormReason =
+    longFormMode?.reason ??
+    "当前 X API v2 /2/tweets 不支持长文（Article）发布，普通账户权限也无对应接口；请使用单条推文或推文串，推文串不会被伪装成长文";
+
+  useEffect(() => {
+    if (platform !== "twitter") setTwitterMode("single");
+  }, [platform]);
+
+  const requestIdFor = (key: string) => {
+    if (publishRequestRef.current?.key === key) return publishRequestRef.current.id;
+    const id = makeRequestId();
+    publishRequestRef.current = { key, id };
+    return id;
+  };
 
   const sanitizedPreviewHtml = useMemo(() => {
     const raw = preview.data?.html;
@@ -260,6 +302,7 @@ export function PublishPage() {
 
   const afterPublishSuccess = (title: string, description: string) => {
     queryClient.invalidateQueries({ queryKey: ["publish", "records"] });
+    queryClient.invalidateQueries({ queryKey: ["publish", "requests"] });
     queryClient.invalidateQueries({ queryKey: ["exports"] });
     queryClient.invalidateQueries({ queryKey: ["articles"] });
     queryClient.invalidateQueries({ queryKey: ["article", selectedId] });
@@ -281,20 +324,37 @@ export function PublishPage() {
 
   const publishMutation = useMutation({
     mutationFn: () =>
-      api.publishToPlatform(platform, selectedId, { mark_published: markPublished }),
+      api.publishToPlatform(platform, selectedId, {
+        mark_published: markPublished,
+        request_id: requestIdFor(`${selectedId}:${platform}`),
+      }),
     onSuccess: (res) => {
+      publishRequestRef.current = null;
       afterPublishSuccess(
         `${selectedCapability?.label ?? platform} 发布成功`,
         res.target_url || res.message || "已提交到平台",
       );
     },
-    onError: (err) =>
+    onError: (err) => {
+      publishRequestRef.current = null;
       pushToast({
         tone: "danger",
         title: `${selectedCapability?.label ?? platform} 发布失败`,
         description: (err as ApiError).message,
-      }),
+      });
+      queryClient.invalidateQueries({ queryKey: ["publish", "requests"] });
+      queryClient.invalidateQueries({ queryKey: ["publish", "records"] });
+    },
+    onSettled: () => {
+      publishLockRef.current = false;
+    },
   });
+
+  const handlePublishClick = () => {
+    if (publishMutation.isPending || publishLockRef.current) return;
+    publishLockRef.current = true;
+    publishMutation.mutate();
+  };
 
   const statusMutation = useMutation({
     mutationFn: (status: string) => api.updateArticle(selectedId, { status }),
@@ -535,6 +595,13 @@ export function PublishPage() {
         </div>
       );
     }
+    if (platform === "twitter" && twitterMode === "thread") {
+      return (
+        <span className="text-[11px] text-muted">
+          推文串将在编辑器中按回复链逐条发布；发布后可在左侧「发布任务记录」查看逐条状态与重试
+        </span>
+      );
+    }
     const blocked = !detail?.publishable;
     return (
       <div className="flex flex-wrap items-center gap-2">
@@ -543,7 +610,7 @@ export function PublishPage() {
         ) : null}
         <Button
           disabled={blocked || publishMutation.isPending}
-          onClick={() => publishMutation.mutate()}
+          onClick={handlePublishClick}
         >
           {publishMutation.isPending ? (
             <Spinner className="h-3.5 w-3.5 border-white border-t-transparent" />
@@ -760,7 +827,7 @@ export function PublishPage() {
                       <span className="truncate font-medium text-foreground">{rec.title}</span>
                       <div className="flex shrink-0 items-center gap-1">
                         <Badge tone="info">{formatLabel(rec.format)}</Badge>
-                        <Badge tone={statusTone(rec)}>{rec.status === "SUCCESS" ? "成功" : "失败"}</Badge>
+                        <Badge tone={statusTone(rec)}>{exportStatusLabel(rec.status)}</Badge>
                       </div>
                     </div>
                     <div className="mt-0.5 text-[11px] text-muted">
@@ -807,6 +874,12 @@ export function PublishPage() {
               )}
             </CardContent>
           </Card>
+
+          <PublishRequestsPanel
+            onChanged={() => {
+              queryClient.invalidateQueries({ queryKey: ["article", selectedId] });
+            }}
+          />
         </div>
 
         {/* 右：选中平台详情 + 平台化预览 + 发布/导出操作 */}
@@ -884,8 +957,75 @@ export function PublishPage() {
           </CardHeader>
 
           <div className="max-h-[calc(100vh-13rem)] min-h-[28rem] flex-1 overflow-y-auto bg-slate-100/70 p-5">
+            {platform === "twitter" && selectedCapability ? (
+              <div className="mb-3 rounded-lg border border-border bg-white p-3">
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="tablist"
+                  aria-label="X 发布方式"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={twitterMode === "single"}
+                    onClick={() => setTwitterMode("single")}
+                    className={cn(
+                      "cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors",
+                      twitterMode === "single"
+                        ? "border-primary bg-primary/10 font-semibold text-primary"
+                        : "border-border text-slate-600 hover:bg-slate-50",
+                    )}
+                  >
+                    单条推文
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={twitterMode === "thread"}
+                    onClick={() => setTwitterMode("thread")}
+                    className={cn(
+                      "cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors",
+                      twitterMode === "thread"
+                        ? "border-primary bg-primary/10 font-semibold text-primary"
+                        : "border-border text-slate-600 hover:bg-slate-50",
+                    )}
+                  >
+                    推文串
+                  </button>
+                  <button
+                    type="button"
+                    disabled
+                    title={longFormReason}
+                    aria-label="X 长文（当前 API 不支持）"
+                    className="cursor-not-allowed rounded-md border border-border px-2.5 py-1 text-xs text-slate-400 line-through"
+                  >
+                    X 长文（当前 API 不支持）
+                  </button>
+                </div>
+                <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
+                  {twitterMode === "single"
+                    ? "单条推文：仅适用于符合 280 加权长度限制的短内容；整篇文章请使用「推文串」拆分发布。"
+                    : "推文串：按语义段落拆分为多条相互回复的推文，每条独立受 280 加权限制；推文串不会被伪装成 X 长文。"}
+                </p>
+                <p className="mt-1 text-[11px] leading-relaxed text-amber-700">
+                  X 长文说明：{longFormReason}
+                </p>
+              </div>
+            ) : null}
             {!selectedId ? (
               <EmptyState title="请在上方选择一篇文章预览发布效果" />
+            ) : platform === "twitter" && twitterMode === "thread" ? (
+              <ThreadComposer
+                articleId={selectedId}
+                articleTitle={articleDetail.data?.title ?? ""}
+                markPublished={markPublished}
+                onPublished={() => {
+                  queryClient.invalidateQueries({ queryKey: ["publish", "requests"] });
+                  queryClient.invalidateQueries({ queryKey: ["publish", "records"] });
+                  queryClient.invalidateQueries({ queryKey: ["articles"] });
+                  queryClient.invalidateQueries({ queryKey: ["article", selectedId] });
+                }}
+              />
             ) : preview.isPending ? (
               <div className="flex h-full items-center justify-center py-16">
                 <Spinner />
@@ -917,6 +1057,13 @@ export function PublishPage() {
                     ))}
                   </ul>
                 )}
+                {platform === "twitter" && twitterMode === "single" && detail.suggested_mode === "thread" ? (
+                  <div>
+                    <Button size="sm" variant="outline" onClick={() => setTwitterMode("thread")}>
+                      切换到推文串拆分发布
+                    </Button>
+                  </div>
+                ) : null}
                 {detail.warnings.length > 0 && (
                   <ul className="space-y-1 rounded-md border border-warning/30 bg-warning-bg/40 px-3 py-2 text-[11px] text-warning">
                     {detail.warnings.map((warn) => (

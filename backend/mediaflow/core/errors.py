@@ -44,3 +44,10 @@ class StorageError(MediaflowError):
 class ExternalServiceError(MediaflowError):
     status_code = 502
     code = "external_service_error"
+
+
+class PublishOutcomeUnknownError(ExternalServiceError):
+    """外部发布请求超时/服务端异常：平台可能已接收，结果未知，禁止自动重试。"""
+
+    status_code = 504
+    code = "publish_outcome_unknown"

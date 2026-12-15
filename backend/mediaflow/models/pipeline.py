@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from mediaflow.db.base import Base, TimestampMixin, UUIDPkMixin, utcnow
@@ -27,6 +27,7 @@ STAGE_RUNNING = "RUNNING"
 STAGE_SUCCESS = "SUCCESS"
 STAGE_FAILED = "FAILED"
 STAGE_SKIPPED = "SKIPPED"
+STAGE_CANCELLED = "CANCELLED"
 
 # 生成模式
 MODE_CREATIVE = "creative"
@@ -60,6 +61,11 @@ class GenerationRun(Base, UUIDPkMixin, TimestampMixin):
     provider_name: Mapped[str] = mapped_column(String(32), default="")
     total_input_tokens: Mapped[int] = mapped_column(Integer, default=0)
     total_output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    # 估算费用（仅当该 run 的全部 AI 调用都有配置价格时非空；未配置价格保持 NULL）
+    estimated_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="")
+    total_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
 
     instruction: Mapped[str] = mapped_column(Text, default="")
     target_words: Mapped[int] = mapped_column(Integer, default=3000)
@@ -83,8 +89,16 @@ class StageRun(Base, UUIDPkMixin):
     template_key: Mapped[str] = mapped_column(String(64), default="")
     template_version: Mapped[str] = mapped_column(String(64), default="")
     model: Mapped[str] = mapped_column(String(100), default="")
+    provider_name: Mapped[str] = mapped_column(String(32), default="")
+    # 同一次阶段执行内的第几次 AI 调用（writing 按章节递增），attempt 表示阶段第几次尝试
+    call_index: Mapped[int] = mapped_column(Integer, default=1)
+    item_key: Mapped[str] = mapped_column(String(64), default="")
     input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="")
+    error_code: Mapped[str] = mapped_column(String(32), default="")
 
     input_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 渲染后的 prompt（截断存储）
     output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -110,3 +124,37 @@ class PromptTemplateVersion(Base, UUIDPkMixin):
     version: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class FactEvidence(Base, UUIDPkMixin, TimestampMixin):
+    """事实证据链（每条事实一行）：核验状态、来源定位、冲突与人工标记。"""
+
+    __tablename__ = "fact_evidences"
+    __table_args__ = (
+        UniqueConstraint("run_id", "fact_id", name="uq_fact_evidences_run_fact"),
+    )
+
+    run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("generation_runs.id", ondelete="CASCADE"), index=True
+    )
+    fact_id: Mapped[str] = mapped_column(String(64), index=True)
+    fact_text: Mapped[str] = mapped_column(Text, default="")
+    fact_type: Mapped[str] = mapped_column(String(32), default="claim")
+
+    source_id: Mapped[str] = mapped_column(String(64), default="")
+    source_url: Mapped[str] = mapped_column(Text, default="")
+    source_title: Mapped[str] = mapped_column(String(255), default="")
+    source_location: Mapped[str] = mapped_column(String(255), default="")
+    source_excerpt: Mapped[str] = mapped_column(Text, default="")
+    source_file_path: Mapped[str] = mapped_column(String(255), default="")
+    source_line_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_line_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    evidence_type: Mapped[str] = mapped_column(String(32), default="MANUAL_INPUT")
+    commit_sha: Mapped[str] = mapped_column(String(64), default="")
+
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    verification_status: Mapped[str] = mapped_column(String(32), default="UNVERIFIED", index=True)
+    verification_note: Mapped[str] = mapped_column(Text, default="")
+    supporting_sources: Mapped[list] = mapped_column(JSON, default=list)
+    conflicts: Mapped[list] = mapped_column(JSON, default=list)
+    manual_override: Mapped[str] = mapped_column(String(16), default="")

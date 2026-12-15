@@ -12,6 +12,7 @@ from mediaflow.api.v1 import (
     health,
     pipeline,
     publish,
+    quality,
     settings,
     sources,
     style,
@@ -30,6 +31,7 @@ api_router.include_router(trending.router)
 api_router.include_router(sources.router)
 api_router.include_router(pipeline.router)
 api_router.include_router(deai.router)
+api_router.include_router(quality.router)
 api_router.include_router(style.router)
 api_router.include_router(publish.router)
 api_router.include_router(settings.router)

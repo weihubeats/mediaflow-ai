@@ -73,6 +73,83 @@ async def publish_to_platform(platform: str, request: Request, body: dict | None
         article_id,
         mark_published=bool(body.get("mark_published", False)),
         options=options,
+        request_id=body.get("request_id"),
+    )
+
+
+@router.post("/thread/preview")
+async def preview_thread(request: Request, body: dict) -> dict:
+    """X/Twitter 推文串预览：按语义拆分，返回逐条加权长度与来源段落关联。"""
+    container = get_container(request)
+    body = body or {}
+    article_id = str(body.get("article_id") or "").strip()
+    if not article_id:
+        raise ValidationError("缺少 article_id")
+    options = body.get("options") if isinstance(body.get("options"), dict) else {}
+    return await container.publish_service.thread_preview(article_id, options=options)
+
+
+@router.post("/thread")
+async def publish_thread(request: Request, body: dict) -> dict:
+    """发布 X/Twitter 推文串（逐条回复链；支持用户编辑/重排后的 tweets 或服务端拆分）。"""
+    container = get_container(request)
+    body = body or {}
+    article_id = str(body.get("article_id") or "").strip()
+    if not article_id:
+        raise ValidationError("缺少 article_id")
+    platform = str(body.get("platform") or "twitter")
+    options = body.get("options") if isinstance(body.get("options"), dict) else {}
+    tweets = body.get("tweets")
+    if tweets is not None and not isinstance(tweets, list):
+        raise ValidationError("tweets 必须是数组")
+    return await container.publish_service.publish_thread(
+        article_id,
+        platform=platform,
+        request_id=body.get("request_id"),
+        tweets=tweets,
+        options=options,
+        mark_published=bool(body.get("mark_published", False)),
+    )
+
+
+@router.get("/requests")
+async def list_publish_requests(
+    request: Request,
+    article_id: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict]:
+    """发布任务记录：文章、版本、平台、推文数量、逐条状态、平台 ID/URL 与失败原因。"""
+    container = get_container(request)
+    return await container.publish_service.list_requests(
+        article_id=article_id, platform=platform, limit=limit
+    )
+
+
+@router.get("/requests/{request_pk}")
+async def get_publish_request(request_pk: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.publish_service.get_request(request_pk)
+
+
+@router.post("/requests/{request_pk}/retry")
+async def retry_publish_request(request_pk: str, request: Request) -> dict:
+    """用户主动重试失败部分：已成功推文不会重复发布。"""
+    container = get_container(request)
+    return await container.publish_service.retry_request(request_pk)
+
+
+@router.post("/requests/{request_pk}/tweets/{position}/confirm")
+async def confirm_publish_tweet(request_pk: str, position: int, request: Request, body: dict) -> dict:
+    """人工确认状态未知的推文：published（可附平台 ID/URL）或 not_published。"""
+    container = get_container(request)
+    body = body or {}
+    return await container.publish_service.confirm_tweet(
+        request_pk,
+        position,
+        action=str(body.get("action") or ""),
+        tweet_id=body.get("tweet_id"),
+        url=body.get("url"),
     )
 
 

@@ -91,15 +91,15 @@ class PromptManager:
             from mediaflow.core.errors import ValidationError
 
             raise ValidationError("模板内容不能为空")
-        # 校验模板可渲染（用空变量渲染试探语法）
+        # 校验模板语法（用 ChainableUndefined 渲染：缺变量由渲染期兜底，tojson 缺变量可能抛 TypeError）
         try:
-            jinja2.Template(content, undefined=jinja2.StrictUndefined).render()
-        except jinja2.exceptions.UndefinedError:
-            pass  # 变量缺失在渲染期兜底，语法本身 OK
+            jinja2.Template(content, undefined=jinja2.ChainableUndefined).render()
         except jinja2.TemplateSyntaxError as exc:
             from mediaflow.core.errors import ValidationError
 
             raise ValidationError(f"模板语法错误: {exc}") from exc
+        except (jinja2.exceptions.UndefinedError, TypeError, ValueError):
+            pass  # 变量缺失在渲染期兜底，语法本身 OK
 
         async with self._factory() as session:
             row = await session.get(PromptTemplate, key)

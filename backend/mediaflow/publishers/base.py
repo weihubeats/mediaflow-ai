@@ -5,6 +5,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
+from mediaflow.core.errors import ValidationError
+
 
 @dataclass(frozen=True)
 class PublishPayload:
@@ -31,7 +33,17 @@ class PublishResult:
 class PublisherProvider(ABC):
     name: str = "abstract"
     label: str = "Abstract"
+    supports_thread: bool = False
 
     @abstractmethod
     async def publish(self, payload: PublishPayload) -> PublishResult:
         """发布/导出文章；返回可访问地址。真实平台失败必须抛错，不能模拟成功。"""
+
+    async def publish_tweet(
+        self,
+        text: str,
+        *,
+        in_reply_to_tweet_id: str | None = None,
+    ) -> PublishResult:
+        """逐条发布推文（推文串用）；仅支持 Thread 的平台实现，不支持时明确报错。"""
+        raise ValidationError(f"{self.label} 不支持逐条推文发布")
