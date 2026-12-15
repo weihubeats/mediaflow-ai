@@ -494,12 +494,36 @@ class PipelineRunner:
 
         final = ctx.output("final_validation")
         service = ArticleService(self._factory)
+        # 短事务读取运行快照中的来源/类型/平台用于内容资产关联（读取后关闭会话再落库）
+        source_ids: list[str] = []
+        article_type = ""
+        publish_platform = ""
+        async with self._factory() as session:
+            row = await session.get(GenerationRun, ctx.run_id)
+            if row is not None:
+                snapshot = dict(row.config_snapshot or {})
+                extra = dict(row.extra or {})
+                article_type = str(snapshot.get("article_type") or "")
+                platform = str(snapshot.get("platform") or "")
+                publish_platform = "" if platform == "generic" else platform
+                for sid in extra.get("source_ids") or []:
+                    value = str(sid or "").strip()
+                    if value and value not in source_ids:
+                        source_ids.append(value)
+                if row.source_id and str(row.source_id) not in source_ids:
+                    source_ids.insert(0, str(row.source_id))
+        if ctx.source_id and str(ctx.source_id) not in source_ids:
+            source_ids.insert(0, str(ctx.source_id))
         result = await service.persist_ai_result(
             article_id=ctx.article_id,
             title=str(final.get("title") or ""),
             content=str(final.get("content") or ""),
             note=f"管线生成（{ctx.mode}）",
             bind_run_id=ctx.run_id,
+            source_ids=source_ids,
+            article_type=article_type,
+            publish_platform=publish_platform,
+            creation_source="pipeline",
         )
         return str(result["article_id"])
 

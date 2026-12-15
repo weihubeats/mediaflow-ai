@@ -349,6 +349,17 @@ class TrendingService:
             detail = await services.pipeline_service.get_run(run_id)
             article_id = detail.get("article_id") if isinstance(detail, dict) else getattr(detail, "article_id", None)
 
+        if article_id is not None:
+            # 关联内容生产链路：热点选题 + 来源素材 + 创建来源（trending）
+            from mediaflow.services.article_service import ArticleService
+
+            article_service = getattr(services, "article_service", None) or ArticleService(
+                self._factory
+            )
+            await article_service.link_topic(str(article_id), topic_id)
+            await article_service.link_source(str(article_id), source.id)
+            await article_service.update(str(article_id), creation_source="trending")
+
         async with self._factory() as session:
             topic = await self._get(session, topic_id)
             meta = dict(_loads(topic.source_metadata, {}) or {})

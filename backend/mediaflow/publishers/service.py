@@ -246,7 +246,7 @@ class PublishService:
                 )
             )
         except Exception as exc:
-            await self._record(
+            failed_record = await self._record(
                 article_id=article.id,
                 version_no=article.current_version_no,
                 title=article.title,
@@ -260,6 +260,14 @@ class PublishService:
                 images_copied=0,
                 word_count=word_count_of(article.content),
                 error_message=str(exc)[:2000],
+            )
+            await self._articles.record_export_publication(
+                article.id,
+                platform=record_platform,
+                export_status="FAILED",
+                version_no=article.current_version_no,
+                error_message=str(exc)[:2000],
+                export_id=failed_record.get("id"),
             )
             raise
         record = await self._record(
@@ -275,6 +283,14 @@ class PublishService:
             target_url="",
             images_copied=result.images_copied,
             word_count=word_count_of(article.content),
+        )
+        await self._articles.record_export_publication(
+            article.id,
+            platform=record_platform,
+            export_status="SUCCESS",
+            url=result.url,
+            version_no=article.current_version_no,
+            export_id=record.get("id"),
         )
         if mark_published and article.status != "published":
             await self._articles.update(article.id, status="published")
@@ -340,7 +356,7 @@ class PublishService:
             )
         except Exception as exc:
             message = redact(getattr(exc, "message", str(exc)), secrets)
-            await self._record(
+            failed_record = await self._record(
                 article_id=article.id,
                 version_no=article.current_version_no,
                 title=article.title,
@@ -354,6 +370,14 @@ class PublishService:
                 images_copied=0,
                 word_count=word_count_of(article.content),
                 error_message=message[:2000],
+            )
+            await self._articles.record_export_publication(
+                article.id,
+                platform=platform,
+                export_status="FAILED",
+                version_no=article.current_version_no,
+                error_message=message[:2000],
+                export_id=failed_record.get("id"),
             )
             if isinstance(exc, MediaflowError):
                 exc.message = message
@@ -373,6 +397,14 @@ class PublishService:
             target_url=result.url,
             images_copied=result.images_copied,
             word_count=word_count_of(article.content),
+        )
+        await self._articles.record_export_publication(
+            article.id,
+            platform=platform,
+            export_status="SUCCESS",
+            url=result.url,
+            version_no=article.current_version_no,
+            export_id=record.get("id"),
         )
         if mark_published and article.status != "published":
             await self._articles.update(article.id, status="published")
@@ -718,6 +750,9 @@ class PublishService:
             snapshot = _json_obj(request.article_snapshot)
             status = request.status
             article_id = request.article_id
+            version_no = request.article_version_no
+            root_url = request.root_url
+            error_message = request.error_message
             existing = (
                 await session.execute(
                     select(ExportRecord)
@@ -753,6 +788,16 @@ class PublishService:
             await session.refresh(record)
             data = serialize_record(record)
             session.expunge(record)
+        if article_id:
+            await self._articles.record_export_publication(
+                article_id,
+                platform="twitter",
+                export_status=status,
+                url=root_url,
+                version_no=version_no,
+                error_message=error_message,
+                export_id=data.get("id"),
+            )
         if mark_published and status == PUBLISH_SUCCESS and article_id:
             article = await self._articles.get(article_id)
             if article is not None and article.status != "published":

@@ -15,31 +15,107 @@ class ArticleListItem(BaseModel):
     id: str
     title: str
     status: str
+    status_label: str = ""
     tags: list[str]
+    tag_ids: list[str] = []
     current_version_no: int
     created_at: str | None
     updated_at: str | None
     last_version_at: str | None
+    category_id: str | None = None
+    category_name: str | None = None
+    article_type: str = ""
+    publish_platform: str = ""
+    creation_source: str = "manual"
+    last_published_at: str | None = None
 
 
 class ArticleDetail(ArticleListItem):
     content: str
+    lineage: dict = {}
 
 
 class ArticleCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     content: str = ""
     tags: list[str] = []
+    tag_ids: list[str] = []
     status: str = "draft"
+    category_id: str | None = None
+    article_type: str = ""
+    publish_platform: str = ""
+    creation_source: str = "manual"
 
 
 class ArticleUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     content: str | None = None
     tags: list[str] | None = None
+    tag_ids: list[str] | None = None
     status: str | None = None
+    category_id: str | None = None
+    article_type: str | None = None
+    publish_platform: str | None = None
+    creation_source: str | None = None
     expected_updated_at: str | None = None
     expected_version_no: int | None = None
+
+
+class BatchIdsRequest(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=500)
+
+
+class BatchDeleteRequest(BatchIdsRequest):
+    confirm: bool = False
+
+
+class BatchExportRequest(BatchIdsRequest):
+    format: str = "markdown"
+
+
+class LinkSourceRequest(BaseModel):
+    source_id: str
+    role: str = "primary"
+
+
+class LinkTopicRequest(BaseModel):
+    topic_id: str
+
+
+class LinkRepoRequest(BaseModel):
+    full_name: str = Field(min_length=1, max_length=255)
+    url: str = ""
+    source_id: str | None = None
+
+
+class PublicationUpdateRequest(BaseModel):
+    status: str
+    url: str | None = None
+    version_no: int | None = None
+    error_message: str | None = None
+    export_id: str | None = None
+
+
+class CategoryCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    color: str = ""
+    sort_order: int = 0
+
+
+class CategoryUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    color: str | None = None
+    sort_order: int | None = None
+
+
+class TagCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    color: str = ""
+
+
+class TagUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    color: str | None = None
 
 
 class VersionItem(BaseModel):

@@ -183,10 +183,19 @@ export const api = {
   },
 
   // articles & versions
-  listArticles: (params: { q?: string; status?: string; limit?: number; offset?: number }) => {
+  listArticles: (params: import("./types").ArticleListParams = {}) => {
     const search = new URLSearchParams();
     if (params.q) search.set("q", params.q);
     if (params.status) search.set("status", params.status);
+    if (params.category_id) search.set("category_id", params.category_id);
+    for (const tagId of params.tag_ids ?? []) search.append("tag_ids", tagId);
+    if (params.tag_match) search.set("tag_match", params.tag_match);
+    if (params.created_from) search.set("created_from", params.created_from);
+    if (params.created_to) search.set("created_to", params.created_to);
+    if (params.updated_from) search.set("updated_from", params.updated_from);
+    if (params.updated_to) search.set("updated_to", params.updated_to);
+    if (params.sort) search.set("sort", params.sort);
+    if (params.order) search.set("order", params.order);
     search.set("limit", String(params.limit ?? 20));
     search.set("offset", String(params.offset ?? 0));
     return get<import("./types").PagedResponse<import("./types").ArticleListItem>>(
@@ -194,11 +203,84 @@ export const api = {
     );
   },
   getArticle: (id: string) => get<import("./types").ArticleDetail>(`/api/v1/articles/${id}`),
-  createArticle: (body: { title: string; content?: string; tags?: string[]; status?: string }) =>
-    post<import("./types").ArticleDetail>("/api/v1/articles", body),
+  createArticle: (body: {
+    title: string;
+    content?: string;
+    tags?: string[];
+    tag_ids?: string[];
+    status?: string;
+    category_id?: string | null;
+    article_type?: string;
+    publish_platform?: string;
+    creation_source?: string;
+  }) => post<import("./types").ArticleDetail>("/api/v1/articles", body),
   updateArticle: (id: string, body: import("./types").ArticleUpdatePayload) =>
     patch<import("./types").ArticleDetail>(`/api/v1/articles/${id}`, body),
   deleteArticle: (id: string) => del<{ deleted: string }>(`/api/v1/articles/${id}`),
+  batchArchiveArticles: (ids: string[]) =>
+    post<import("./types").BatchOperationResult>("/api/v1/articles/batch/archive", { ids }),
+  batchDeleteArticles: (ids: string[], confirm: boolean) =>
+    post<import("./types").BatchOperationResult>("/api/v1/articles/batch/delete", {
+      ids,
+      confirm,
+    }),
+  batchExportArticles: (ids: string[], format: "markdown" | "json" | "txt" = "markdown") =>
+    post<import("./types").BatchExportResult>("/api/v1/articles/batch/export", { ids, format }),
+  getArticleLineage: (id: string) =>
+    get<import("./types").ArticleLineage>(`/api/v1/articles/${id}/lineage`),
+  linkArticleSource: (id: string, sourceId: string, role = "primary") =>
+    post<{ article_id: string; source_id: string; linked: boolean }>(
+      `/api/v1/articles/${id}/sources`,
+      { source_id: sourceId, role },
+    ),
+  unlinkArticleSource: (id: string, sourceId: string) =>
+    del<{ unlinked: string }>(`/api/v1/articles/${id}/sources/${sourceId}`),
+  linkArticleTopic: (id: string, topicId: string) =>
+    post<{ article_id: string; topic_id: string; linked: boolean }>(
+      `/api/v1/articles/${id}/topics`,
+      { topic_id: topicId },
+    ),
+  unlinkArticleTopic: (id: string, topicId: string) =>
+    del<{ unlinked: string }>(`/api/v1/articles/${id}/topics/${topicId}`),
+  linkArticleRepo: (id: string, body: { full_name: string; url?: string; source_id?: string }) =>
+    post<import("./types").ArticleLineageRepo>(`/api/v1/articles/${id}/repos`, body),
+  unlinkArticleRepo: (id: string, repoId: string) =>
+    del<{ unlinked: string }>(`/api/v1/articles/${id}/repos/${repoId}`),
+  updateArticlePublication: (
+    id: string,
+    platform: string,
+    body: { status: string; url?: string; version_no?: number; error_message?: string },
+  ) =>
+    put<import("./types").ArticlePublicationItem>(
+      `/api/v1/articles/${id}/publications/${encodeURIComponent(platform)}`,
+      body,
+    ),
+
+  // article categories / tags（独立管理）
+  listArticleCategories: () =>
+    get<import("./types").ArticleCategoryItem[]>("/api/v1/article-categories"),
+  createArticleCategory: (body: { name: string; color?: string; sort_order?: number }) =>
+    post<import("./types").ArticleCategoryItem>("/api/v1/article-categories", body),
+  updateArticleCategory: (
+    id: string,
+    body: { name?: string; color?: string; sort_order?: number },
+  ) =>
+    patch<import("./types").ArticleCategoryItem>(
+      `/api/v1/article-categories/${encodeURIComponent(id)}`,
+      body,
+    ),
+  deleteArticleCategory: (id: string) =>
+    del<{ deleted: string }>(`/api/v1/article-categories/${encodeURIComponent(id)}`),
+  listArticleTags: () => get<import("./types").ArticleTagItem[]>("/api/v1/article-tags"),
+  createArticleTag: (body: { name: string; color?: string }) =>
+    post<import("./types").ArticleTagItem>("/api/v1/article-tags", body),
+  updateArticleTag: (id: string, body: { name?: string; color?: string }) =>
+    patch<import("./types").ArticleTagItem>(
+      `/api/v1/article-tags/${encodeURIComponent(id)}`,
+      body,
+    ),
+  deleteArticleTag: (id: string) =>
+    del<{ deleted: string }>(`/api/v1/article-tags/${encodeURIComponent(id)}`),
   saveVersion: (id: string, note?: string, source?: string) => {
     const search = new URLSearchParams();
     if (note) search.set("note", note);

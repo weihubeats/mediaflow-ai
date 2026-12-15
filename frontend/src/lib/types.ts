@@ -1,18 +1,127 @@
 /** 后端 API 类型（与 backend/mediaflow/api/schemas.py 对齐） */
 
+export interface ArticleLineageSource {
+  id: string;
+  title: string;
+  url: string;
+  source_type: string;
+  target_kind: string;
+  fetch_status: string;
+  role: string;
+  created_at: string | null;
+}
+
+export interface ArticleLineageRepo {
+  id: string | null;
+  article_id: string;
+  source_id: string | null;
+  full_name: string;
+  url: string;
+  derived: boolean;
+  created_at: string | null;
+}
+
+export interface ArticleLineageTopic {
+  id: string;
+  title: string;
+  url: string;
+  source: string;
+  category: string;
+  status: string;
+  metric: number | null;
+  hot_score: number;
+  linked_at: string | null;
+}
+
+export interface ArticleLineageAsset {
+  id: string;
+  filename: string;
+  url: string;
+  relative_path: string;
+  mime: string;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  format: string | null;
+  source_id: string | null;
+  created_at: string | null;
+}
+
+export interface ArticleLineageRun {
+  id: string;
+  mode: string;
+  status: string;
+  current_stage: string;
+  selected_title: string | null;
+  source_id: string | null;
+  task_id: string | null;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ArticlePublicationItem {
+  id: string;
+  article_id: string;
+  platform: string;
+  status: string;
+  status_label: string;
+  url: string;
+  version_no: number;
+  error_message: string | null;
+  published_at: string | null;
+  last_export_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ArticlePublishRecordItem {
+  id: string;
+  platform: string;
+  provider: string;
+  format: string;
+  status: string;
+  version_no: number;
+  url: string;
+  location: string;
+  error_message: string | null;
+  publish_request_id: string | null;
+  created_at: string | null;
+}
+
+export interface ArticleLineage {
+  sources: ArticleLineageSource[];
+  github_repos: ArticleLineageRepo[];
+  trending_topics: ArticleLineageTopic[];
+  assets: ArticleLineageAsset[];
+  pipeline_runs: ArticleLineageRun[];
+  publish_records: ArticlePublishRecordItem[];
+  publications: ArticlePublicationItem[];
+}
+
 export interface ArticleListItem {
   id: string;
   title: string;
   status: string;
+  status_label?: string;
   tags: string[];
+  tag_ids?: string[];
   current_version_no: number;
   created_at: string | null;
   updated_at: string | null;
   last_version_at: string | null;
+  category_id?: string | null;
+  category_name?: string | null;
+  article_type?: string;
+  publish_platform?: string;
+  creation_source?: string;
+  last_published_at?: string | null;
 }
 
 export interface ArticleDetail extends ArticleListItem {
   content: string;
+  lineage?: ArticleLineage;
 }
 
 export interface ArticleUpdatePayload {
@@ -20,8 +129,64 @@ export interface ArticleUpdatePayload {
   content?: string;
   status?: string;
   tags?: string[];
+  tag_ids?: string[];
+  category_id?: string | null;
+  article_type?: string;
+  publish_platform?: string;
+  creation_source?: string;
   expected_updated_at?: string;
   expected_version_no?: number;
+}
+
+export interface ArticleListParams {
+  q?: string;
+  status?: string;
+  category_id?: string;
+  tag_ids?: string[];
+  tag_match?: "any" | "all";
+  created_from?: string;
+  created_to?: string;
+  updated_from?: string;
+  updated_to?: string;
+  sort?: string;
+  order?: "asc" | "desc";
+  limit?: number;
+  offset?: number;
+}
+
+export interface ArticleCategoryItem {
+  id: string;
+  name: string;
+  color: string;
+  sort_order: number;
+  article_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ArticleTagItem {
+  id: string;
+  name: string;
+  color: string;
+  article_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface BatchOperationResult {
+  updated?: number;
+  ids?: string[];
+  deleted?: string[];
+  deleted_count?: number;
+  missing: string[];
+  status?: string;
+}
+
+export interface BatchExportResult {
+  format: string;
+  filename: string;
+  content: string;
+  count: number;
 }
 
 export interface VersionItem {
