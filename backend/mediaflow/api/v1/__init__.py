@@ -4,7 +4,21 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from mediaflow.api.v1 import ai, articles, assets, deai, health, pipeline, settings, sources, style, system, tasks, trending
+from mediaflow.api.v1 import (
+    ai,
+    articles,
+    assets,
+    deai,
+    health,
+    pipeline,
+    publish,
+    settings,
+    sources,
+    style,
+    system,
+    tasks,
+    trending,
+)
 
 api_router = APIRouter()
 api_router.include_router(health.router)
@@ -17,5 +31,6 @@ api_router.include_router(sources.router)
 api_router.include_router(pipeline.router)
 api_router.include_router(deai.router)
 api_router.include_router(style.router)
+api_router.include_router(publish.router)
 api_router.include_router(settings.router)
 api_router.include_router(system.router)

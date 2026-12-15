@@ -109,6 +109,15 @@ class TopicItem(BaseModel):
     metric: int | None
     summary: str | None
     bookmarked: bool = False
+    category: str = "other"
+    language: str = ""
+    hot_score: float = 0
+    published_at: str | None = None
+    status: str = "new"
+    ai_summary: str | None = None
+    ai_analysis: dict | None = None
+    relevance_score: float | None = None
+    source_metadata: dict = {}
     collected_at: str | None
 
 
@@ -137,6 +146,7 @@ class TrendingCollectRequest(BaseModel):
 class PublishRequest(BaseModel):
     article_id: str
     platform: str = "markdown"
+    format: str = "markdown"
     mark_published: bool = False
 
 

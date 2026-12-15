@@ -1,0 +1,162 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { TrendingPage } from "@/pages/TrendingPage";
+
+const topic = {
+  id: "topic-1",
+  source: "github",
+  title: "acme/local-first-kit",
+  url: "https://github.com/acme/local-first-kit",
+  metric: 1234,
+  summary: "A local-first toolkit",
+  bookmarked: false,
+  category: "opensource",
+  language: "en",
+  hot_score: 77.6,
+  published_at: "2026-12-15T08:00:00Z",
+  status: "new",
+  ai_summary: "中文摘要（模型推断）",
+  relevance_score: 0.8,
+  collected_at: "2026-12-15T09:00:00Z",
+  source_metadata: {},
+  ai_analysis: {
+    origin: {
+      title: "acme/local-first-kit",
+      source: "github",
+      url: "https://github.com/acme/local-first-kit",
+      summary: "A local-first toolkit",
+      metric: 1234,
+      label: "来源原文",
+    },
+    inference: {
+      summary_zh: "中文摘要（模型推断）",
+      background: "背景推断内容",
+      core_event: "核心事件推断",
+      technical_value: "技术价值推断",
+      potential_impact: "潜在影响推断",
+      article_angles: [{ name: "解读 acme/local-first-kit", reason: "值得写" }],
+      titles: ["推荐标题一"],
+      relevance_score: 0.8,
+    },
+    disclaimer: "摘要、背景、影响和标题是模型推断，不等于来源已证实的事实。",
+  },
+};
+
+function renderPage() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <TrendingPage />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("Prompt 06 热点探索页面", () => {
+  it("renders views, card fields and AI analysis dialog separating facts from inference", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      let body: unknown = {};
+      if (url.includes("/api/v1/trending/sources")) {
+        body = [
+          {
+            name: "github",
+            label: "GitHub Trending",
+            group: "github",
+            configurable: false,
+            enabled: true,
+          },
+        ];
+      } else if (url.includes("/api/v1/trending?")) {
+        body = { items: [topic], total: 1, limit: 80, offset: 0 };
+      } else if (url.includes("/api/v1/tasks?")) {
+        body = { items: [], total: 0, limit: 6, offset: 0 };
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPage();
+
+    for (const label of ["今日热点", "GitHub 热榜", "技术资讯", "AI 话题", "我的选题", "已生成文章"]) {
+      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    }
+
+    expect(await screen.findByText("acme/local-first-kit")).toBeInTheDocument();
+    expect(screen.getAllByText("GitHub Trending").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("开源项目").length).toBeGreaterThan(0);
+    expect(screen.getByText(/热度 78/)).toBeInTheDocument();
+    expect(screen.getByText(/原始指标 1234/)).toBeInTheDocument();
+    expect(screen.getByText(/AI 摘要（推断）：中文摘要（模型推断）/)).toBeInTheDocument();
+    expect(screen.getByText(/推荐创作角度：解读 acme\/local-first-kit/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /查看 AI 分析/ }));
+    expect(screen.getByText("原始来源信息（事实，不经模型改写）")).toBeInTheDocument();
+    expect(screen.getByText("背景推断内容")).toBeInTheDocument();
+    expect(screen.getByText("技术价值推断")).toBeInTheDocument();
+    expect(screen.getByText("推荐标题一")).toBeInTheDocument();
+    expect(screen.getAllByText(/不等于来源已证实的事实/).length).toBeGreaterThan(0);
+  });
+
+  it("sets a custom category for a topic via the dialog", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      let body: unknown = {};
+      if (url.includes("/api/v1/trending/sources")) {
+        body = [
+          {
+            name: "github",
+            label: "GitHub Trending",
+            group: "github",
+            configurable: false,
+            enabled: true,
+          },
+        ];
+      } else if (url.includes("/api/v1/trending?") && url.includes("?")) {
+        body = { items: [topic], total: 1, limit: 80, offset: 0 };
+      } else if (url.includes("/api/v1/tasks?")) {
+        body = { items: [], total: 0, limit: 6, offset: 0 };
+      } else if (url.includes("/api/v1/trending/topic-1/status") && init?.method === "PATCH") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { category?: string; status?: string };
+        body = { ...topic, status: parsed.status ?? topic.status, category: parsed.category ?? topic.category };
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPage();
+    await screen.findByText("acme/local-first-kit");
+
+    fireEvent.click(screen.getByRole("button", { name: /^分类$/ }));
+    const input = screen.getByPlaceholderText("例如：前端工程化");
+    fireEvent.change(input, { target: { value: "前端工程化" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存分类" }));
+
+    await waitFor(() => {
+      const patchCall = fetchMock.mock.calls.find(
+        ([, init]) => (init as RequestInit | undefined)?.method === "PATCH",
+      );
+      expect(patchCall).toBeTruthy();
+      const body = JSON.parse(String((patchCall?.[1] as RequestInit).body)) as {
+        category?: string;
+        status?: string;
+      };
+      expect(body.category).toBe("前端工程化");
+      expect(body.status).toBe("new");
+    });
+  });
+});

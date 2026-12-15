@@ -1,0 +1,764 @@
+"""Markdown 解析与多平台格式转换（发布中心）。
+
+发布给不同平台前必须经过本模块转换，禁止把 Markdown 原文直接发送给所有平台：
+- 标题、正文、图片、代码块、引用、超链接统一解析为块级结构；
+- 各平台按自身限制输出 HTML / 纯文本 / 微信富文本，并给出长度与图片警告；
+- 所有输出默认转义原始 HTML（Markdown 里的 <script> 不会透传）。
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+_IMAGE_ONLY_RE = re.compile(r"^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)\s*$")
+_IMAGE_INLINE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)")
+_LINK_INLINE_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)")
+_FENCE_RE = re.compile(r"^\s*```+\s*([\w+-]*)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
+_UL_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
+_OL_RE = re.compile(r"^\s*(\d+)[.)]\s+(.*)$")
+
+
+@dataclass
+class Block:
+    kind: str  # heading/paragraph/code/quote/list/image/hr/table
+    text: str = ""
+    level: int = 0
+    lang: str = ""
+    items: list[str] = field(default_factory=list)
+    ordered: bool = False
+    url: str = ""
+    alt: str = ""
+    rows: list[list[str]] = field(default_factory=list)
+
+
+@dataclass
+class ParsedMarkdown:
+    blocks: list[Block]
+    images: list[dict[str, str]]
+    links: list[dict[str, str]]
+
+
+def _split_table_row(line: str) -> list[str]:
+    raw = line.strip().strip("|")
+    return [cell.strip() for cell in raw.split("|")]
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = _split_table_row(line)
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell or "") for cell in cells)
+
+
+def parse_markdown(markdown: str) -> ParsedMarkdown:
+    """确定性解析 Markdown 为块级结构，同时收集图片与链接清单。"""
+    lines = (markdown or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    blocks: list[Block] = []
+    images: list[dict[str, str]] = []
+    links: list[dict[str, str]] = []
+    seen_images: set[str] = set()
+    seen_links: set[str] = set()
+
+    def add_images_links(text: str) -> None:
+        for match in _IMAGE_INLINE_RE.finditer(text or ""):
+            alt, url = match.group(1).strip(), match.group(2).strip()
+            if url not in seen_images:
+                seen_images.add(url)
+                images.append({"alt": alt, "url": url})
+        for match in _LINK_INLINE_RE.finditer(text or ""):
+            label, url = match.group(1).strip(), match.group(2).strip()
+            if url not in seen_links:
+                seen_links.add(url)
+                links.append({"text": label, "url": url})
+
+    index = 0
+    total = len(lines)
+    while index < total:
+        line = lines[index]
+        stripped = line.strip()
+        if not stripped:
+            index += 1
+            continue
+
+        # 代码块
+        fence = _FENCE_RE.match(line)
+        if fence:
+            lang = fence.group(1) or ""
+            index += 1
+            code_lines: list[str] = []
+            while index < total and not lines[index].lstrip().startswith("```"):
+                code_lines.append(lines[index])
+                index += 1
+            if index < total:
+                index += 1
+            blocks.append(Block(kind="code", lang=lang, text="\n".join(code_lines)))
+            continue
+
+        # 单独一行图片 → image 块
+        image_only = _IMAGE_ONLY_RE.match(line)
+        if image_only:
+            alt, url = image_only.group(1).strip(), image_only.group(2).strip()
+            add_images_links(line)
+            blocks.append(Block(kind="image", alt=alt, url=url, text=alt))
+            index += 1
+            continue
+
+        heading = _HEADING_RE.match(stripped)
+        if heading:
+            add_images_links(heading.group(2))
+            blocks.append(Block(kind="heading", level=len(heading.group(1)), text=heading.group(2).strip()))
+            index += 1
+            continue
+
+        if _HR_RE.match(stripped):
+            blocks.append(Block(kind="hr"))
+            index += 1
+            continue
+
+        # 引用：连续 > 行，内部递归解析（支持引用里的代码/段落）
+        if stripped.startswith(">"):
+            quote_lines: list[str] = []
+            while index < total and lines[index].strip().startswith(">"):
+                quote_lines.append(re.sub(r"^\s*>\s?", "", lines[index]))
+                index += 1
+            inner = parse_markdown("\n".join(quote_lines))
+            blocks.append(Block(kind="quote", text="\n".join(quote_lines), rows=[]))
+            # quote 内部块暂存为 items 的渲染文本（用 html/text 渲染器递归处理）
+            blocks[-1].items = [inner]
+            for img in inner.images:
+                if img["url"] not in seen_images:
+                    seen_images.add(img["url"])
+                    images.append(img)
+            for link in inner.links:
+                if link["url"] not in seen_links:
+                    seen_links.add(link["url"])
+                    links.append(link)
+            continue
+
+        # 无序列表
+        if _UL_RE.match(line):
+            items: list[str] = []
+            while index < total and lines[index].strip() and _UL_RE.match(lines[index]):
+                item_text = _UL_RE.match(lines[index]).group(1)  # type: ignore[union-attr]
+                add_images_links(item_text)
+                items.append(item_text.strip())
+                index += 1
+            blocks.append(Block(kind="list", items=items, ordered=False))
+            continue
+
+        # 有序列表
+        if _OL_RE.match(line):
+            items = []
+            while index < total and lines[index].strip() and _OL_RE.match(lines[index]):
+                item_text = _OL_RE.match(lines[index]).group(2)  # type: ignore[union-attr]
+                add_images_links(item_text)
+                items.append(item_text.strip())
+                index += 1
+            blocks.append(Block(kind="list", items=items, ordered=True))
+            continue
+
+        # 表格：header 行 + 分隔行
+        if "|" in stripped and index + 1 < total and _is_table_separator(lines[index + 1]):
+            header = _split_table_row(stripped)
+            rows = [header]
+            index += 2
+            while index < total and "|" in lines[index] and lines[index].strip():
+                rows.append(_split_table_row(lines[index]))
+                add_images_links(lines[index])
+                index += 1
+            blocks.append(Block(kind="table", rows=rows))
+            continue
+
+        # 段落：连续非空且不是新块起始
+        para_lines = [stripped]
+        add_images_links(stripped)
+        index += 1
+        while index < total:
+            nxt = lines[index]
+            nxt_stripped = nxt.strip()
+            if not nxt_stripped:
+                break
+            if (
+                _FENCE_RE.match(nxt)
+                or _HEADING_RE.match(nxt_stripped)
+                or _HR_RE.match(nxt_stripped)
+                or nxt_stripped.startswith(">")
+                or _UL_RE.match(nxt)
+                or _OL_RE.match(nxt)
+                or _IMAGE_ONLY_RE.match(nxt)
+                or ("|" in nxt_stripped and index + 1 < total and _is_table_separator(lines[index + 1]))
+            ):
+                break
+            para_lines.append(nxt_stripped)
+            add_images_links(nxt_stripped)
+            index += 1
+        blocks.append(Block(kind="paragraph", text="\n".join(para_lines)))
+
+    return ParsedMarkdown(blocks=blocks, images=images, links=links)
+
+
+# ---------------------------------------------------------------------------
+# 行内渲染
+# ---------------------------------------------------------------------------
+
+
+def _token_store() -> tuple[list[str], Any]:
+    tokens: list[str] = []
+
+    def put(value: str) -> str:
+        tokens.append(value)
+        return f"\x00MFTOK{len(tokens) - 1}\x00"
+
+    return tokens, put
+
+
+def _restore(text: str, tokens: list[str]) -> str:
+    for index, value in enumerate(tokens):
+        text = text.replace(f"\x00MFTOK{index}\x00", value)
+    return text
+
+
+def _image_src(url: str, image_map: dict[str, str] | None) -> str:
+    if image_map and url in image_map:
+        return image_map[url]
+    if image_map:
+        # /files/images/... 也可能以 storage key 形式出现在映射键
+        key = url[7:] if url.startswith("/files/") else url
+        if key in image_map:
+            return image_map[key]
+    return url
+
+
+def inline_html(text: str, *, image_map: dict[str, str] | None = None,
+                links_new_tab: bool = True, image_style: str = "") -> str:
+    """转义文本并渲染行内 Markdown：粗体/斜体/删除线/行内码/链接/图片。"""
+    tokens, put = _token_store()
+
+    def _img(match: re.Match) -> str:
+        alt, url = match.group(1).strip(), _image_src(match.group(2).strip(), image_map)
+        style = f' style="{image_style}"' if image_style else ""
+        return put(f'<img src="{html_lib.escape(url, quote=True)}" alt="{html_lib.escape(alt, quote=True)}"{style}>')
+
+    text = _IMAGE_INLINE_RE.sub(_img, text or "")
+
+    def _link(match: re.Match) -> str:
+        label, url = match.group(1), match.group(2).strip()
+        extra = ' target="_blank" rel="noopener noreferrer"' if links_new_tab else ""
+        rendered_label = _render_emphasis(html_lib.escape(label))
+        return put(f'<a href="{html_lib.escape(url, quote=True)}"{extra}>{rendered_label}</a>')
+
+    text = _LINK_INLINE_RE.sub(_link, text)
+
+    def _code(match: re.Match) -> str:
+        return put(f"<code>{html_lib.escape(match.group(1))}</code>")
+
+    text = re.sub(r"`([^`\n]+)`", _code, text)
+    escaped = html_lib.escape(text)
+    escaped = _render_emphasis(escaped)
+    return _restore(escaped, tokens).replace("\n", "<br>\n")
+
+
+def _render_emphasis(text: str) -> str:
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", text)
+    text = re.sub(r"__([^_\n]+)__", r"<strong>\1</strong>", text)
+    text = re.sub(r"~~([^~\n]+)~~", r"<del>\1</del>", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", text)
+    text = re.sub(r"(?<![_\w])_([^_\n]+)_(?![_\w])", r"<em>\1</em>", text)
+    return text
+
+
+def inline_text(text: str, *, image_placeholder: str = "[图片：{alt}]") -> str:
+    """Markdown 行内语法 → 纯文本（保留链接地址，去掉强调符号）。"""
+    if not text:
+        return ""
+
+    def _img(match: re.Match) -> str:
+        alt = match.group(1).strip() or match.group(2).strip()
+        return image_placeholder.format(alt=alt)
+
+    text = _IMAGE_INLINE_RE.sub(_img, text)
+
+    def _link(match: re.Match) -> str:
+        label, url = match.group(1).strip(), match.group(2).strip()
+        if label == url:
+            return url
+        return f"{label}（{url}）"
+
+    text = _LINK_INLINE_RE.sub(_link, text)
+    text = re.sub(r"`([^`\n]+)`", r"\1", text)
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+    text = re.sub(r"__([^_\n]+)__", r"\1", text)
+    text = re.sub(r"~~([^~\n]+)~~", r"\1", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", text)
+    text = re.sub(r"(?<![_\w])_([^_\n]+)_(?![_\w])", r"\1", text)
+    return html_lib.unescape(text)
+
+
+# ---------------------------------------------------------------------------
+# HTML 渲染（默认文档 / 微信公众号内联样式 / WordPress）
+# ---------------------------------------------------------------------------
+
+_DOC_CSS = """
+*{box-sizing:border-box}body{margin:0;background:#f6f8fa;color:#24292f;
+font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+article{max-width:820px;margin:32px auto;padding:40px 48px;background:#fff;border-radius:12px;
+box-shadow:0 2px 12px rgba(15,23,42,.06);line-height:1.85;font-size:16px;}
+h1,h2,h3,h4{line-height:1.4;margin:1.4em 0 .7em;font-weight:700}
+h1{font-size:1.8em;border-bottom:1px solid #e5e7eb;padding-bottom:.35em}
+h2{font-size:1.4em;border-bottom:1px solid #eef1f4;padding-bottom:.25em}
+h3{font-size:1.18em}
+p{margin:.85em 0}
+a{color:#2563eb;text-decoration:none;word-break:break-all}
+a:hover{text-decoration:underline}
+pre{background:#0f172a;color:#e2e8f0;padding:16px 18px;border-radius:8px;overflow-x:auto;font-size:13.5px;line-height:1.6}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#f1f5f9;
+padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{margin:1em 0;padding:.4em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+img{max-width:100%;height:auto;border-radius:6px;display:block;margin:1em auto}
+ul,ol{padding-left:1.7em;margin:.8em 0}
+li{margin:.35em 0}
+hr{border:0;border-top:1px solid #e5e7eb;margin:2em 0}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+th,td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top}
+th{background:#f8fafc}
+""".strip()
+
+_WECHAT_STYLES = {
+    "section": "font-size:16px;line-height:1.85;color:#333;letter-spacing:.02em;word-break:break-word;",
+    "h1": "font-size:24px;font-weight:700;line-height:1.4;margin:0 0 20px;",
+    "h2": "font-size:20px;font-weight:700;line-height:1.4;margin:28px 0 14px;padding-left:10px;border-left:4px solid #2563eb;",
+    "h3": "font-size:18px;font-weight:700;line-height:1.4;margin:22px 0 10px;",
+    "p": "font-size:16px;line-height:1.85;margin:14px 0;color:#333;",
+    "pre": (
+        "background:#f6f8fa;border:1px solid #e5e7eb;border-radius:6px;"
+        "padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.6;"
+    ),
+    "code": "font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:2px 5px;border-radius:3px;font-size:90%;",
+    "blockquote": "margin:16px 0;padding:10px 14px;border-left:3px solid #93c5fd;background:#f8fafc;color:#555;font-size:15px;",
+    "img": "max-width:100%;height:auto;display:block;margin:16px auto;border-radius:4px;",
+    "ul": "margin:12px 0;padding-left:22px;",
+    "ol": "margin:12px 0;padding-left:22px;",
+    "li": "font-size:16px;line-height:1.8;margin:6px 0;",
+    "a": "color:#2563eb;text-decoration:none;word-break:break-all;",
+    "hr": "border:0;border-top:1px solid #e5e7eb;margin:24px 0;",
+}
+
+
+def _inline_style(tag: str, extra: str = "") -> str:
+    style = _WECHAT_STYLES.get(tag, "")
+    return f' style="{style}{extra}"' if style else (f' style="{extra}"' if extra else "")
+
+
+def render_blocks_html(
+    blocks: list[Block],
+    *,
+    mode: str = "document",
+    image_map: dict[str, str] | None = None,
+    heading_offset: int = 0,
+) -> str:
+    wechat = mode == "wechat"
+    wp = mode == "wordpress"
+    parts: list[str] = []
+
+    def styled(tag: str, attrs_extra: str = "") -> str:
+        if wechat:
+            return _inline_style(tag, attrs_extra)
+        return f' class="{tag}"' if wp else ""
+
+    for block in blocks:
+        if block.kind == "heading":
+            tag = f"h{max(1, min(6, block.level + heading_offset))}"
+            inner = inline_html(
+                block.text,
+                image_map=image_map,
+                image_style=_WECHAT_STYLES["img"] if wechat else "",
+            )
+            parts.append(f"<{tag}{styled(tag)}>{inner}</{tag}>")
+        elif block.kind == "paragraph":
+            inner = inline_html(
+                block.text,
+                image_map=image_map,
+                image_style=_WECHAT_STYLES["img"] if wechat else "",
+            )
+            parts.append(f"<p{styled('p')}>{inner}</p>")
+        elif block.kind == "code":
+            code = html_lib.escape(block.text)
+            lang_attr = f' class="language-{html_lib.escape(block.lang, quote=True)}"' if (block.lang and not wechat) else ""
+            pre_style = _inline_style("pre") if wechat else ""
+            code_style = _inline_style("code") if wechat else ""
+            parts.append(
+                f'<pre{styled("pre") or pre_style}><code{lang_attr}{code_style}>{code}</code></pre>'
+            )
+        elif block.kind == "quote":
+            inner_md: ParsedMarkdown | None = block.items[0] if block.items else None
+            if isinstance(inner_md, ParsedMarkdown):
+                inner_html = render_blocks_html(
+                    inner_md.blocks, mode=mode, image_map=image_map, heading_offset=heading_offset
+                )
+            else:
+                inner_html = inline_html(block.text, image_map=image_map)
+            if wechat:
+                parts.append(f'<blockquote{_inline_style("blockquote")}>{inner_html}</blockquote>')
+            else:
+                parts.append(f"<blockquote{styled('blockquote')}>{inner_html}</blockquote>")
+        elif block.kind == "list":
+            tag = "ol" if block.ordered else "ul"
+            items_html = []
+            for item in block.items:
+                inner = inline_html(
+                    item,
+                    image_map=image_map,
+                    image_style=_WECHAT_STYLES["img"] if wechat else "",
+                )
+                items_html.append(f"<li{_inline_style('li') if wechat else styled('li')}>{inner}</li>")
+            list_style = _inline_style(tag) if wechat else styled(tag)
+            parts.append(f"<{tag}{list_style}>" + "".join(items_html) + f"</{tag}>")
+        elif block.kind == "image":
+            src = _image_src(block.url, image_map)
+            alt = html_lib.escape(block.alt, quote=True)
+            src_escaped = html_lib.escape(src, quote=True)
+            if wechat:
+                parts.append(f'<p style="text-align:center;"><img src="{src_escaped}" alt="{alt}"{_inline_style("img")}></p>')
+            elif wp:
+                parts.append(
+                    f'<figure class="wp-block-image"><img src="{src_escaped}" alt="{alt}" class="wp-image"/></figure>'
+                )
+            else:
+                parts.append(f'<p class="image"><img src="{src_escaped}" alt="{alt}"></p>')
+        elif block.kind == "hr":
+            parts.append(f"<hr{_inline_style('hr') if wechat else styled('hr')}>")
+        elif block.kind == "table":
+            if not block.rows:
+                continue
+            head_html = "".join(
+                f"<th>{inline_html(cell, image_map=image_map)}</th>" for cell in block.rows[0]
+            )
+            body_rows = []
+            for row in block.rows[1:]:
+                cells = "".join(f"<td>{inline_html(cell, image_map=image_map)}</td>" for cell in row)
+                body_rows.append(f"<tr>{cells}</tr>")
+            table = f"<table><thead><tr>{head_html}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>"
+            if wechat:
+                table = f'<section style="overflow-x:auto;">{table}</section>'
+            parts.append(table)
+    return "\n".join(parts)
+
+
+def render_wechat_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+    parsed = parse_markdown(markdown)
+    inner = render_blocks_html(parsed.blocks, mode="wechat", image_map=image_map)
+    return f'<section id="mediaflow-wechat-content"{_inline_style("section")}>{inner}</section>'
+
+
+def render_wordpress_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+    parsed = parse_markdown(markdown)
+    return render_blocks_html(parsed.blocks, mode="wordpress", image_map=image_map)
+
+
+def render_standalone_html(title: str, markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+    parsed = parse_markdown(markdown)
+    body = render_blocks_html(parsed.blocks, mode="document", image_map=image_map)
+    safe_title = html_lib.escape(title or "未命名文章")
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{safe_title}</title>\n<style>\n{_DOC_CSS}\n</style>\n</head>\n<body>\n<article>\n"
+        f"<h1>{safe_title}</h1>\n{body}\n</article>\n</body>\n</html>\n"
+    )
+
+
+def render_plain_text(title: str, markdown: str) -> str:
+    """Markdown → 纯文本：保留段落/标题/列表/引用/代码结构，去掉全部 Markdown 标记。"""
+    parsed = parse_markdown(markdown)
+    lines: list[str] = []
+    if title.strip():
+        lines.extend([title.strip(), ""])
+
+    def _render_blocks(blocks: list[Block], indent: str = "") -> None:
+        for block in blocks:
+            if block.kind == "heading":
+                lines.extend([inline_text(block.text), ""])
+            elif block.kind == "paragraph":
+                lines.extend([inline_text(block.text), ""])
+            elif block.kind == "code":
+                lines.append(f"[代码块{(' ' + block.lang) if block.lang else ''}]")
+                lines.extend(block.text.split("\n"))
+                lines.append("")
+            elif block.kind == "quote":
+                inner = block.items[0] if block.items else None
+                if isinstance(inner, ParsedMarkdown) and inner.blocks:
+                    for sub in inner.blocks:
+                        if sub.kind in ("heading", "paragraph"):
+                            lines.append(f"> {inline_text(sub.text)}")
+                        elif sub.kind == "code":
+                            lines.extend(f"> {row}" for row in sub.text.split("\n"))
+                        elif sub.kind == "list":
+                            for idx, item in enumerate(sub.items, start=1):
+                                prefix = f"{idx}. " if sub.ordered else "- "
+                                lines.append(f"> {prefix}{inline_text(item)}")
+                        elif sub.kind == "image":
+                            lines.append(f"> [图片：{sub.alt or sub.url}]")
+                else:
+                    quote_marks = [
+                        f"> {inline_text(row)}" for row in block.text.split("\n") if row.strip()
+                    ]
+                    lines.extend(quote_marks or [f"> {inline_text(block.text)}"])
+                lines.append("")
+            elif block.kind == "list":
+                for idx, item in enumerate(block.items, start=1):
+                    prefix = f"{idx}. " if block.ordered else "- "
+                    lines.append(prefix + inline_text(item))
+                lines.append("")
+            elif block.kind == "image":
+                lines.append(f"[图片：{block.alt or block.url}]")
+                lines.append("")
+            elif block.kind == "table":
+                for row in block.rows:
+                    lines.append(" | ".join(inline_text(cell) for cell in row))
+                lines.append("")
+            elif block.kind == "hr":
+                lines.append("----------------")
+                lines.append("")
+
+    _render_blocks(parsed.blocks)
+    return "\n".join(lines).strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Twitter / X 文本与加权长度
+# ---------------------------------------------------------------------------
+
+
+def twitter_weighted_length(text: str) -> int:
+    """X 的长度口径近似：CJK/全角字符计 2，其余计 1，URL 统一按 23 计。"""
+    value = text or ""
+    urls = re.findall(r"https?://\S+", value)
+    for url in urls:
+        value = value.replace(url, "")
+    weight = 23 * len(urls)
+    for char in value:
+        code = ord(char)
+        if (
+            0x1100 <= code <= 0x115F
+            or 0x2E80 <= code <= 0xA4CF
+            or 0xAC00 <= code <= 0xD7A3
+            or 0xF900 <= code <= 0xFAFF
+            or 0xFE30 <= code <= 0xFE4F
+            or 0xFF00 <= code <= 0xFF60
+            or 0xFFE0 <= code <= 0xFFE6
+        ):
+            weight += 2
+        else:
+            weight += 1
+    return weight
+
+
+def _strip_images_for_twitter(markdown: str) -> str:
+    parsed = parse_markdown(markdown)
+    kept: list[Block] = [b for b in parsed.blocks if b.kind not in ("image", "hr")]
+    lines: list[str] = []
+    for block in kept:
+        if block.kind == "heading":
+            lines.append(inline_text(block.text))
+        elif block.kind == "paragraph":
+            lines.append(inline_text(block.text))
+        elif block.kind == "list":
+            for idx, item in enumerate(block.items, start=1):
+                prefix = f"{idx}. " if block.ordered else "• "
+                lines.append(prefix + inline_text(item))
+        elif block.kind == "quote":
+            inner = parse_markdown(block.text)
+            lines.append("“" + " ".join(inline_text(b.text) for b in inner.blocks if b.text) + "”")
+        elif block.kind == "code":
+            lines.append(re.sub(r"\s+", " ", block.text).strip()[:120])
+        elif block.kind == "table":
+            for row in block.rows:
+                lines.append(" | ".join(inline_text(cell) for cell in row))
+    text = "\n".join(line.strip() for line in lines if line.strip())
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def render_twitter_text(title: str, markdown: str) -> str:
+    body = _strip_images_for_twitter(markdown)
+    title_clean = inline_text(title).strip()
+    if not title_clean:
+        return body
+    if not body:
+        return title_clean
+    if body.startswith(title_clean):
+        return body
+    return f"{title_clean}\n\n{body}"
+
+
+# ---------------------------------------------------------------------------
+# 平台格式化入口（预览与发布共用）
+# ---------------------------------------------------------------------------
+
+
+def format_for_platform(
+    platform: str,
+    title: str,
+    markdown: str,
+    *,
+    image_map: dict[str, str] | None = None,
+    options: dict | None = None,
+) -> dict[str, Any]:
+    """按平台约束转换标题与正文，返回统一预览结构。
+
+    返回字段：
+    - content: 平台要发送的正文（HTML 或纯文本）
+    - title: 平台标题（可能截断？不，超限给出 error 不偷偷截断）
+    - format, char_count, max_length, length_unit
+    - warnings: 非阻断提示（图片、本地链接等）
+    - errors: 阻断发布的超限/缺失问题
+    """
+    options = options or {}
+    warnings: list[str] = []
+    errors: list[str] = []
+    parsed = parse_markdown(markdown or "")
+    html_image_map = image_map or {}
+
+    if platform == "local_markdown":
+        content = f"# {title.strip()}\n\n{(markdown or '').strip()}\n"
+        result = {
+            "platform": platform,
+            "format": "markdown",
+            "title": title.strip(),
+            "content": content,
+            "char_count": len(content),
+            "max_length": None,
+            "length_unit": "chars",
+            "warnings": warnings,
+            "errors": errors,
+            "images": [i["url"] for i in parsed.images],
+            "links": parsed.links,
+        }
+        return result
+
+    if platform == "wechat":
+        html = render_wechat_html(markdown, image_map=html_image_map)
+        text_len = len(render_plain_text(title, markdown))
+        title_max = 64
+        content_max = 20000
+        if len(title.strip()) > title_max:
+            errors.append(f"标题超过微信公众号限制（{len(title)}/{title_max} 字）")
+        if text_len > content_max:
+            errors.append(f"正文超过微信公众号限制（{text_len}/{content_max} 字）")
+        if any(url.startswith("/files/") for url in [i["url"] for i in parsed.images]):
+            warnings.append("存在本地图片：发布时将依次上传到微信素材接口并替换链接")
+        if parsed.links:
+            warnings.append("微信公众号正文中的外部链接可能无法点击，建议在文末以文字列出参考来源")
+        return {
+            "platform": platform,
+            "format": "wechat_html",
+            "title": title.strip(),
+            "content": html,
+            "html": html,
+            "text": render_plain_text(title, markdown),
+            "char_count": text_len,
+            "max_length": content_max,
+            "title_max_length": title_max,
+            "length_unit": "chars",
+            "warnings": warnings,
+            "errors": errors,
+            "images": [i["url"] for i in parsed.images],
+            "links": parsed.links,
+        }
+
+    if platform == "wordpress":
+        html = render_wordpress_html(markdown, image_map=html_image_map)
+        text_len = len(markdown or "")
+        content_max = 100000
+        if len(title) > 200:
+            errors.append(f"标题超过 WordPress 建议长度（{len(title)}/200）")
+        if text_len > content_max:
+            errors.append(f"正文超过 WordPress 限制（{text_len}/{content_max} 字符）")
+        local_images = [i["url"] for i in parsed.images if i["url"].startswith("/files/")]
+        if local_images:
+            warnings.append(f"有 {len(local_images)} 张本地图片：发布时将上传到 WordPress 媒体库并替换为媒体 URL")
+        return {
+            "platform": platform,
+            "format": "wordpress_html",
+            "title": title.strip(),
+            "content": html,
+            "html": html,
+            "text": render_plain_text(title, markdown),
+            "char_count": len(html),
+            "max_length": content_max,
+            "length_unit": "chars",
+            "warnings": warnings,
+            "errors": errors,
+            "images": [i["url"] for i in parsed.images],
+            "links": parsed.links,
+        }
+
+    if platform == "twitter":
+        text = render_twitter_text(title, markdown)
+        weighted = twitter_weighted_length(text)
+        max_len = 280
+        if weighted > max_len:
+            errors.append(f"推文超过 X 长度限制（加权 {weighted}/{max_len}，中文按 2 计）")
+        if parsed.images:
+            warnings.append("X 发布当前仅发送文本，图片请在客户端补充或使用媒体上传")
+        if parsed.links:
+            warnings.append("链接会按 X 的 t.co 规则计为 23 字符")
+        return {
+            "platform": platform,
+            "format": "plain_text",
+            "title": "",
+            "content": text,
+            "char_count": weighted,
+            "max_length": max_len,
+            "length_unit": "weighted",
+            "warnings": warnings,
+            "errors": errors,
+            "images": [i["url"] for i in parsed.images],
+            "links": parsed.links,
+        }
+
+    # 不支持 API 的平台（知乎/小红书）→ 仅提供手动导出预览
+    if platform in ("zhihu", "xiaohongshu"):
+        text = render_plain_text(title, markdown)
+        warnings.append("当前平台未开放直接发布 API，仅支持导出后手动发布")
+        if len(parsed.images) > 9:
+            warnings.append("图片超过 9 张时部分平台会折叠，请手动筛选")
+        return {
+            "platform": platform,
+            "format": "manual_text",
+            "title": title.strip(),
+            "content": text,
+            "text": text,
+            "char_count": len(text),
+            "max_length": None,
+            "length_unit": "chars",
+            "warnings": warnings,
+            "errors": errors,
+            "images": [i["url"] for i in parsed.images],
+            "links": parsed.links,
+        }
+
+    raise ValueError(f"未知发布平台: {platform}")
+
+
+def replace_local_images(markdown: str, replacements: dict[str, str]) -> str:
+    """把 Markdown/HTML 中的本地图片地址替换为平台上传后的 URL。"""
+    if not replacements:
+        return markdown
+    out = markdown
+    for old, new in replacements.items():
+        out = out.replace(f"]({old})", f"]({new})")
+        out = out.replace(f'src="{old}"', f'src="{new}"')
+        out = out.replace(f"src='{old}'", f"src='{new}'")
+    return out
+
+
+def local_image_urls(markdown: str) -> list[str]:
+    parsed = parse_markdown(markdown or "")
+    return [img["url"] for img in parsed.images if img["url"].startswith("/files/")]

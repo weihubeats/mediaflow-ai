@@ -16,6 +16,8 @@ class GenerateRequest:
     system: str | None = None
     max_tokens: int = 4096
     temperature: float | None = None
+    # 结构化 JSON 阶段：请求模型强制返回 JSON 对象（OpenAI 兼容 response_format）
+    json_mode: bool = False
 
 
 @dataclass(frozen=True)

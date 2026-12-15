@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import time
+
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.ai.base import AIProvider, GenerateRequest
@@ -11,7 +13,12 @@ from mediaflow.core.errors import ExternalServiceError, ValidationError
 from mediaflow.models.article import VERSION_SOURCE_AI
 from mediaflow.models.task import TaskRecord
 from mediaflow.services.article_service import ArticleService
-from mediaflow.services.settings_service import SETTING_AI, SettingsService
+from mediaflow.services.settings_service import (
+    SECRET_FIELDS,
+    SETTING_AI,
+    SettingsService,
+    resolve_masked_secrets,
+)
 from mediaflow.tasks.context import TaskContext
 from mediaflow.tasks.registry import task_handler
 from mediaflow.tasks.service import TaskService
@@ -97,10 +104,27 @@ class AIService:
         )
 
     async def test_provider(self, ai_config: dict | None = None) -> dict:
-        """连通性测试：用传入配置（未传则用当前设置）构造 Provider 并 ping。"""
-        config = ai_config if ai_config is not None else await self._settings.get(SETTING_AI)
+        """连通性测试：用传入配置（未传则用当前设置）构造 Provider 并 ping。
+
+        传入的临时配置可携带设置页回显的脱敏密钥，会先还原为已保存的真实密钥；
+        响应带 provider / model / latency_ms 便于设置页展示结果。
+        """
+        saved = await self._settings.get(SETTING_AI)
+        if ai_config is None:
+            config = saved
+        else:
+            config = resolve_masked_secrets(
+                ai_config, saved, SECRET_FIELDS.get(SETTING_AI, ())
+            )
+        provider_name = str(config.get("provider") or "mock")
+        started = time.perf_counter()
         provider = self.build_provider(config)
-        return await provider.health_check()
+        result = dict(await provider.health_check())
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        result.setdefault("provider", provider_name)
+        result.setdefault("model", getattr(provider, "model", ""))
+        result["latency_ms"] = elapsed_ms
+        return result
 
     async def assist_paragraph(
         self,

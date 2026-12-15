@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.core.errors import NotFoundError, ValidationError
@@ -16,7 +18,16 @@ SETTING_BACKUP = "backup"
 SETTING_GITHUB = "github"
 SETTING_READER = "reader"
 SETTING_TWITTER = "twitter"
-KNOWN_KEYS = (SETTING_AI, SETTING_TRENDING, SETTING_BACKUP, SETTING_GITHUB, SETTING_READER, SETTING_TWITTER)
+SETTING_PUBLISH = "publish"
+KNOWN_KEYS = (
+    SETTING_AI,
+    SETTING_TRENDING,
+    SETTING_BACKUP,
+    SETTING_GITHUB,
+    SETTING_READER,
+    SETTING_TWITTER,
+    SETTING_PUBLISH,
+)
 
 DEFAULT_SETTINGS: dict[str, dict] = {
     SETTING_AI: {
@@ -31,6 +42,12 @@ DEFAULT_SETTINGS: dict[str, dict] = {
         "sources": ["hackernews", "v2ex", "demo"],
         "max_per_source": 15,
         "schedule_interval_minutes": 180,  # 0 表示关闭定时采集
+        "rss_feeds": [],
+        "custom_rss_feeds": [],
+        "reddit": {"enabled": False, "subreddits": ["programming"]},
+        "producthunt": {"enabled": False, "token": ""},
+        "x_enabled": False,
+        "x_query": "(AI OR opensource) -is:retweet",
     },
     SETTING_BACKUP: {
         "retention": 10,           # 保留最近 N 份
@@ -46,7 +63,30 @@ DEFAULT_SETTINGS: dict[str, dict] = {
     },
     SETTING_TWITTER: {
         "bearer_token": "",        # 官方 API（可选）
-        "extract_base_url": "",    # 提取服务（可选，如 https://api.fxtwitter.com）；空 = 关闭
+        # 优先使用公共可用提取服务；留空表示明确关闭，可改为自建服务地址
+        "extract_base_url": "https://api.fxtwitter.com",
+    },
+    # 发布中心：真实平台发布的授权凭证（API 返回脱敏；未配置时仅展示授权要求，不假装发布）
+    SETTING_PUBLISH: {
+        "wechat": {
+            "app_id": "",
+            "app_secret": "",
+            "thumb_media_id": "",
+            "author": "",
+            "publish_mode": "publish",  # publish=提交发布；draft=仅存草稿
+        },
+        "twitter": {
+            "consumer_key": "",
+            "consumer_secret": "",
+            "access_token": "",
+            "access_token_secret": "",
+        },
+        "wordpress": {
+            "base_url": "",
+            "username": "",
+            "application_password": "",
+            "default_status": "publish",
+        },
     },
 }
 
@@ -56,6 +96,15 @@ SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     SETTING_GITHUB: ("token",),
     SETTING_READER: ("api_key",),
     SETTING_TWITTER: ("bearer_token",),
+    SETTING_TRENDING: ("token",),
+    SETTING_PUBLISH: (
+        "app_secret",
+        "consumer_key",
+        "consumer_secret",
+        "access_token",
+        "access_token_secret",
+        "application_password",
+    ),
 }
 
 
@@ -70,6 +119,14 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return out
 
 
+def _mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "*" * len(value)
+    return f"{value[:4]}****{value[-4:]}"
+
+
 def _clear_secret_nones(patch: dict, secret_fields: tuple[str, ...]) -> dict:
     """把 patch 里 secret 字段的 None 处理成 ""（显式清除语义）。"""
     out: dict = {}
@@ -81,6 +138,70 @@ def _clear_secret_nones(patch: dict, secret_fields: tuple[str, ...]) -> dict:
         else:
             out[key] = value
     return out
+
+
+def _drop_masked_secrets(patch: dict, current: dict, secret_fields: tuple[str, ...]) -> dict:
+    """丢弃「脱敏原值」回传：前端保存整份表单时，机密字段带着掩码回来不能覆盖真实密钥。"""
+    out: dict = {}
+    for key, value in patch.items():
+        current_value = current.get(key) if isinstance(current, dict) else None
+        if isinstance(value, dict):
+            out[key] = (
+                _drop_masked_secrets(value, current_value, secret_fields)
+                if isinstance(current_value, dict)
+                else value
+            )
+        elif (
+            key in secret_fields
+            and isinstance(value, str)
+            and isinstance(current_value, str)
+            and current_value
+            and value == _mask_secret(current_value)
+        ):
+            continue
+        else:
+            out[key] = value
+    return out
+
+
+def resolve_masked_secrets(patch: dict, current: dict, secret_fields: tuple[str, ...]) -> dict:
+    """把临时配置里的脱敏值替换成已保存的真实密钥（测试连通性场景）。
+
+    与 `_drop_masked_secrets` 对应：设置页拿回显的掩码值做连通性测试时，
+    后端需要还原成真实密钥，否则会把 "sk-1****abcd" 当成 Key 去请求。
+    """
+    out: dict = {}
+    for key, value in patch.items():
+        current_value = current.get(key) if isinstance(current, dict) else None
+        if isinstance(value, dict):
+            out[key] = (
+                resolve_masked_secrets(value, current_value, secret_fields)
+                if isinstance(current_value, dict)
+                else value
+            )
+        elif (
+            key in secret_fields
+            and isinstance(value, str)
+            and isinstance(current_value, str)
+            and current_value
+            and value == _mask_secret(current_value)
+        ):
+            out[key] = current_value
+        else:
+            out[key] = value
+    return out
+
+
+# 进程内按 key 串行化「读-合并-写」，避免并发增量更新相互覆盖/撞唯一约束。
+_UPDATE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _update_lock(key: str) -> asyncio.Lock:
+    lock = _UPDATE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _UPDATE_LOCKS[key] = lock
+    return lock
 
 
 class SettingsService:
@@ -108,27 +229,22 @@ class SettingsService:
         if not isinstance(patch, dict):
             raise ValidationError("设置更新必须是对象")
 
-        current = await self.get(key)
-        patch = _clear_secret_nones(patch, SECRET_FIELDS.get(key, ()))
-        merged = _deep_merge(current, patch)
-        async with self._factory() as session:
-            await self._repo(session).put_value(key, merged)
-            await session.commit()
-        return merged
+        async with _update_lock(key):
+            current = await self.get(key)
+            secret_fields = SECRET_FIELDS.get(key, ())
+            patch = _clear_secret_nones(patch, secret_fields)
+            patch = _drop_masked_secrets(patch, current, secret_fields)
+            merged = _deep_merge(current, patch)
+            async with self._factory() as session:
+                await self._repo(session).put_value(key, merged)
+                await session.commit()
+            return merged
 
     async def all_masked(self) -> dict[str, dict]:
         return {key: self.mask(await self.get(key), key) for key in KNOWN_KEYS}
 
     def mask(self, value: dict, key: str) -> dict:
         """脱敏副本：密钥字段只留前后 4 位。"""
-
-        def _mask_str(v: str) -> str:
-            if not v:
-                return ""
-            if len(v) <= 8:
-                return "*" * len(v)
-            return f"{v[:4]}****{v[-4:]}"
-
         out = _deep_merge({}, value)
 
         def _walk(node: dict) -> None:
@@ -136,7 +252,7 @@ class SettingsService:
                 if isinstance(v, dict):
                     _walk(v)
                 elif k in SECRET_FIELDS.get(key, ()) and isinstance(v, str):
-                    node[k] = _mask_str(v)
+                    node[k] = _mask_secret(v)
 
         _walk(out)
         return out

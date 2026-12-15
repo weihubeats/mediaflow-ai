@@ -35,7 +35,7 @@ import { TitleCandidatesPanel } from "@/components/editor/TitleCandidatesPanel";
 import { VersionHistoryPanel } from "@/components/editor/VersionHistoryPanel";
 import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
 import { Button } from "@/components/ui/Button";
-import { Badge, Card, Spinner } from "@/components/ui/Card";
+import { Card, Spinner } from "@/components/ui/Card";
 import { DiffViewer } from "@/components/ui/DiffViewer";
 import { Drawer, SegmentedTabs } from "@/components/ui/Drawer";
 import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
@@ -52,7 +52,7 @@ import type {
   ParagraphAction,
   TitleCandidate,
 } from "@/lib/types";
-import { formatTime } from "@/lib/utils";
+import { cn, formatTime } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
 export type AssistDrawerTab =
@@ -454,17 +454,28 @@ export const ArticleEditorWorkspace = forwardRef<
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* 顶栏：保存状态 + 自动保存开关 + 核心动作栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-white px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2.5">
+      {/* 顶栏：保存状态 + 字数 + 视图切换 + 工具分组 + 确认终稿 */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-border bg-white px-3 py-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {headerLeft}
-          <Badge tone={conflict ? "danger" : dirty ? "warning" : "success"}>
+          <span
+            className={cn(
+              "inline-flex items-center gap-1.5 text-[11.5px] font-medium",
+              conflict ? "text-danger" : dirty ? "text-warning" : "text-success",
+            )}
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full",
+                conflict ? "bg-danger" : dirty ? "bg-warning" : "bg-success",
+              )}
+            />
             {conflict ? "冲突保护中" : dirty ? "未保存修改" : saveStateText}
-          </Badge>
-          <span className="text-[11.5px] text-muted">
-            {metrics.wordCount} 字 · {metrics.paragraphs} 段 · 约 {metrics.readingMinutes} 分钟阅读
           </span>
-          <label className="inline-flex cursor-pointer items-center gap-1 text-[11.5px] text-muted">
+          <span className="text-[11px] text-muted">
+            {metrics.wordCount} 字 · {metrics.paragraphs} 段 · 约 {metrics.readingMinutes} 分钟
+          </span>
+          <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted">
             <Checkbox
               checked={autoSaveEnabled}
               onChange={(e) => setAutoSaveEnabled(e.target.checked)}
@@ -473,7 +484,7 @@ export const ArticleEditorWorkspace = forwardRef<
           </label>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1">
           <SegmentedTabs
             value={viewMode}
             onChange={setViewMode}
@@ -485,44 +496,75 @@ export const ArticleEditorWorkspace = forwardRef<
           />
           <Button
             size="sm"
-            variant="outline"
+            variant="ghost"
+            className="h-7 px-2"
+            title="保存 (⌘S)"
+            aria-label="保存"
             onClick={() => manualSave.mutate()}
             disabled={manualSave.isPending}
           >
-            <Save size={13} /> 保存
+            <Save size={13} />
+            <span className="hidden xl:inline">保存</span>
           </Button>
-          <Button
-            size="sm"
-            variant={drawerTab === "titles" ? "default" : "outline"}
-            onClick={() => setDrawerTab((t) => (t === "titles" ? null : "titles"))}
-          >
-            <Heading size={13} /> 标题候选
-          </Button>
-          <Button
-            size="sm"
-            variant={drawerTab === "paragraph" ? "default" : "outline"}
-            onClick={() => setDrawerTab((t) => (t === "paragraph" ? null : "paragraph"))}
-          >
-            <Sparkles size={13} /> AI 辅助
-          </Button>
-          <Button
-            size="sm"
-            variant={drawerTab === "deai" ? "default" : "outline"}
-            onClick={() => setDrawerTab((t) => (t === "deai" ? null : "deai"))}
-          >
-            <WandSparkles size={13} /> 去 AI 味
-          </Button>
-          <Button
-            size="sm"
-            variant={drawerTab === "versions" ? "default" : "outline"}
-            onClick={() => setDrawerTab((t) => (t === "versions" ? null : "versions"))}
-          >
-            <History size={13} /> 历史版本
-          </Button>
+
+          <span className="mx-0.5 h-4 w-px bg-border" />
+
+          <div className="flex items-center gap-0.5 rounded-lg border border-border bg-muted-bg/40 p-0.5">
+            <Button
+              size="sm"
+              variant="ghost"
+              title="标题候选与评分"
+              className={cn(
+                "h-7 px-2 text-[11.5px]",
+                drawerTab === "titles" && "bg-white text-primary shadow-xs",
+              )}
+              onClick={() => setDrawerTab((t) => (t === "titles" ? null : "titles"))}
+            >
+              <Heading size={13} /> 标题
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              title="AI 辅助写作（段落精修 & 全文指令）"
+              className={cn(
+                "h-7 px-2 text-[11.5px]",
+                drawerTab === "paragraph" && "bg-white text-primary shadow-xs",
+              )}
+              onClick={() => setDrawerTab((t) => (t === "paragraph" ? null : "paragraph"))}
+            >
+              <Sparkles size={13} /> AI 辅助
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              title="去 AI 味引擎"
+              className={cn(
+                "h-7 px-2 text-[11.5px]",
+                drawerTab === "deai" && "bg-white text-primary shadow-xs",
+              )}
+              onClick={() => setDrawerTab((t) => (t === "deai" ? null : "deai"))}
+            >
+              <WandSparkles size={13} /> 去 AI 味
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              title="历史版本与版本 Diff"
+              className={cn(
+                "h-7 px-2 text-[11.5px]",
+                drawerTab === "versions" && "bg-white text-primary shadow-xs",
+              )}
+              onClick={() => setDrawerTab((t) => (t === "versions" ? null : "versions"))}
+            >
+              <History size={13} /> 版本
+            </Button>
+          </div>
+
           {!embedded && (
             <Button
               size="sm"
-              variant="outline"
+              variant="ghost"
+              className="h-7 px-2 text-[11.5px]"
               onClick={() => exportMarkdown.mutate()}
               disabled={exportMarkdown.isPending}
             >
@@ -531,6 +573,7 @@ export const ArticleEditorWorkspace = forwardRef<
           )}
           <Button
             size="sm"
+            className="h-7"
             onClick={() => setDrawerTab((t) => (t === "final" ? null : "final"))}
           >
             <FileCheck2 size={13} /> 确认终稿
@@ -585,9 +628,9 @@ export const ArticleEditorWorkspace = forwardRef<
       )}
 
       {/* 标题输入栏 */}
-      <div className="flex items-center gap-2 border-b border-border bg-white px-4 py-2">
+      <div className="border-b border-border bg-white px-3 py-1.5">
         <Input
-          className="!h-9 border-transparent bg-muted-bg/40 !text-[15px] font-semibold focus:border-primary focus:bg-white"
+          className="!h-8 border-transparent bg-transparent px-1 !text-[15px] font-semibold focus:border-transparent focus:bg-transparent"
           value={title}
           onChange={(e) => {
             setTitle(e.target.value);
@@ -595,7 +638,7 @@ export const ArticleEditorWorkspace = forwardRef<
             setDirty(true);
             dirtyRef.current = true;
           }}
-          placeholder="输入文章标题，或点击右上角「标题候选」由 AI 生成评分方案…"
+          placeholder="输入文章标题，或点击右上角「标题」由 AI 生成评分方案…"
           aria-label="文章标题"
         />
       </div>
@@ -628,12 +671,12 @@ export const ArticleEditorWorkspace = forwardRef<
 
         {viewMode !== "edit" && (
           <div className="flex min-h-72 flex-col overflow-hidden bg-background/40">
-            <div className="flex items-center justify-between border-b border-border bg-muted-bg/35 px-3.5 py-1.5 text-xs text-muted">
+            <div className="flex items-center justify-between border-b border-border bg-white px-3.5 py-1 text-[11px] text-muted">
               <span className="inline-flex items-center gap-1.5 font-medium">
-                {viewMode === "split" ? <Columns2 size={13} /> : <Eye size={13} />}
-                Markdown 实时预览
+                {viewMode === "split" ? <Columns2 size={12} /> : <Eye size={12} />}
+                实时预览
               </span>
-              <span>{metrics.headings} 个章节小标题</span>
+              <span>{metrics.headings} 个章节</span>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
               {title.trim() && (

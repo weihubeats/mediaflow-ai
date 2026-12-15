@@ -22,6 +22,7 @@ from mediaflow.deai.rules_config import DeAIRulesService
 from mediaflow.deai.service import DeAIService
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
+from mediaflow.publishers.service import PublishService
 from mediaflow.scheduler import MediaflowScheduler
 from mediaflow.services.ai_service import AIService
 from mediaflow.services.article_service import ArticleService
@@ -78,6 +79,7 @@ class Container:
         self.trending_service: TrendingService | None = None
         self.backup_service: BackupService | None = None
         self.publisher: LocalMarkdownPublisher | None = None
+        self.publish_service: PublishService | None = None
         self.source_service: SourceService | None = None
         self.pipeline_service: PipelineService | None = None
         self.prompt_manager: PromptManager | None = None
@@ -123,6 +125,12 @@ class Container:
         )
         self.backup_service = BackupService(s.database_path, s.backups_dir)
         self.publisher = LocalMarkdownPublisher(self.storage)
+        self.publish_service = PublishService(
+            self.session_factory,
+            storage=self.storage,
+            settings_service=self.settings_service,
+            article_service=self.article_service,
+        )
         self.source_service = SourceService(
             self.session_factory,
             task_service=self.task_service,

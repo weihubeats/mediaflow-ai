@@ -181,7 +181,7 @@ class PipelineService:
             TASK_TYPE_PIPELINE,
             {"run_id": run_id},
             timeout_seconds=1800,
-            max_attempts=1,  # 管线自带阶段级恢复，任务层不自动重试（避免阶段输出不一致）
+            max_attempts=3,  # 允许服务重启恢复重跑；阶段级恢复保证不重复已完成阶段
         )
         await self._bind_task(run_id, task.id)
         run = await self.get_run(run_id)
@@ -343,7 +343,7 @@ class PipelineService:
             TASK_TYPE_PIPELINE,
             {"run_id": run_id},
             timeout_seconds=1800,
-            max_attempts=1,
+            max_attempts=3,
         )
         await self._bind_task(run_id, task.id)
         return {"run": await self.get_run(run_id), "task_id": task.id}
@@ -394,7 +394,7 @@ class PipelineService:
             row.updated_at = utcnow()
             await session.commit()
         task = await self._tasks.create(
-            TASK_TYPE_PIPELINE, {"run_id": run_id}, timeout_seconds=1800, max_attempts=1
+            TASK_TYPE_PIPELINE, {"run_id": run_id}, timeout_seconds=1800, max_attempts=3
         )
         await self._bind_task(run_id, task.id)
         return {"run": await self.get_run(run_id), "task_id": task.id}

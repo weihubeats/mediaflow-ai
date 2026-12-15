@@ -64,7 +64,14 @@ class _OpenAIStyleProvider(AIProvider):
         }
         if request.temperature is not None:
             body["temperature"] = request.temperature
+        if request.json_mode:
+            body["response_format"] = {"type": "json_object"}
+        body.update(self._extra_body())
         return body
+
+    def _extra_body(self) -> dict:
+        """模型专属扩展参数（默认无）。"""
+        return {}
 
     async def generate(self, request: GenerateRequest) -> GenerateResult:
         try:
@@ -82,28 +89,46 @@ class _OpenAIStyleProvider(AIProvider):
         data = resp.json()
         try:
             choice = data["choices"][0]
-            text = choice["message"]["content"] or ""
+            message = choice.get("message") or {}
+            # 推理模型可能只返回 reasoning 而没有 content 字段，不能按缺失键处理成结构异常
+            text = message.get("content") or ""
         except (KeyError, IndexError, TypeError) as exc:
             raise ExternalServiceError(f"{self.name} 响应结构异常: {data}") from exc
 
         usage = data.get("usage") or {}
+        finish_reason = choice.get("finish_reason")
+        if not str(text).strip():
+            reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+            reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+            hints = [f"finish_reason={finish_reason}"]
+            if reasoning_tokens is not None:
+                hints.append(f"reasoning_tokens={reasoning_tokens}")
+            if reasoning:
+                hints.append(f"reasoning_chars={len(str(reasoning))}")
+            raise ExternalServiceError(
+                f"{self.name} 返回空内容（{'，'.join(hints)}），"
+                "可能是思考过程耗尽了 max_tokens；请提高 max_tokens 或关闭模型思考模式"
+            )
         return GenerateResult(
             text=text,
             model=data.get("model") or self._model,
             provider=self.name,
             input_tokens=usage.get("prompt_tokens"),
             output_tokens=usage.get("completion_tokens"),
-            finish_reason=choice.get("finish_reason"),
+            finish_reason=finish_reason,
             raw={"usage": usage},
         )
 
     async def health_check(self) -> dict:
         try:
+            # 推理模型会先消耗 reasoning token，max_tokens=8 会导致仅返回 reasoning、没有正文
             result = await self.generate(
-                GenerateRequest(prompt="ping", max_tokens=8)
+                GenerateRequest(prompt="ping，只回复 pong", max_tokens=1024)
             )
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "message": str(exc)}
+        if not result.text.strip():
+            return {"ok": False, "message": "连通成功但模型返回空内容（可能被 max_tokens 截断）"}
         return {"ok": True, "message": f"连通正常，模型 {result.model}"}
 
     @staticmethod
@@ -155,3 +180,18 @@ class OpenAICompatibleProvider(_OpenAIStyleProvider):
             base_url=base_url,
             timeout_seconds=timeout_seconds,
         )
+
+    def _extra_body(self) -> dict:
+        """商汤 SenseNova 模型默认开启思考模式：思考与正文共享 max_tokens，
+        长素材的 JSON 阶段容易被思考耗尽 token 导致空正文/超时，这里显式关闭。
+        """
+        host = ""
+        try:
+            from urllib.parse import urlparse
+
+            host = (urlparse(self._base_url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        if host == "token.sensenova.cn" or "sensenova" in (self._model or "").lower():
+            return {"thinking": {"type": "disabled"}}
+        return {}

@@ -8,8 +8,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
+import httpx
 import pytest
+import respx
 
 from mediaflow.ai.base import AIProvider, GenerateRequest, GenerateResult
 
@@ -138,3 +141,157 @@ async def test_openai_style_provider_error_surface():
                               base_url="http://127.0.0.1:9/v1")
     with pytest.raises(ExternalServiceError):
         await provider.generate(GenerateRequest(prompt="hi"))
+
+
+async def test_ai_test_endpoint_returns_metadata_for_temp_config(client):
+    """设置页用未保存的临时配置测试连通性：返回 provider / model / 延迟。"""
+    resp = await client.post(
+        "/api/v1/ai/test",
+        json={"provider": "mock", "timeout_seconds": 15},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["provider"] == "mock"
+    assert body["model"]
+    assert isinstance(body["latency_ms"], int)
+
+
+@respx.mock
+async def test_ai_test_endpoint_resolves_masked_key(client):
+    """临时配置带脱敏密钥时，用已保存真实密钥请求 Provider，不把掩码当 Key 发出。"""
+    import httpx
+
+    captured: dict[str, str | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["auth"] = request.headers.get("authorization")
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {"message": {"content": "pong"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=handler)
+    await client.put(
+        "/api/v1/settings/ai",
+        json={
+            "provider": "openai",
+            "openai": {"api_key": "sk-real-secret-abcd", "model": "gpt-4o-mini"},
+        },
+    )
+    masked = (await client.get("/api/v1/settings")).json()["ai"]["openai"]["api_key"]
+    assert masked == "sk-r****abcd"
+
+    resp = await client.post(
+        "/api/v1/ai/test",
+        json={
+            "provider": "openai",
+            "timeout_seconds": 30,
+            "openai": {"api_key": masked, "model": "gpt-4o-mini", "base_url": ""},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["provider"] == "openai"
+    assert body["model"] == "gpt-4o-mini"
+    assert isinstance(body["latency_ms"], int)
+    assert captured["auth"] == "Bearer sk-real-secret-abcd"
+
+
+@respx.mock
+async def test_health_check_handles_reasoning_model_without_content_field():
+    """推理模型只返回 reasoning、没有 content 字段时，不报结构异常而是给出可读结果。"""
+    from mediaflow.ai.openai_provider import OpenAICompatibleProvider
+
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "sensenova-6.8-flash-lite",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "reasoning": "thinking..."},
+                        "finish_reason": "length",
+                    }
+                ],
+            },
+        )
+
+    respx.post("https://token.sensenova.cn/v1/chat/completions").mock(side_effect=handler)
+    provider = OpenAICompatibleProvider(
+        api_key="sk-test",
+        model="sensenova-6.8-flash-lite",
+        base_url="https://token.sensenova.cn/v1",
+    )
+    result = await provider.health_check()
+    assert result["ok"] is False
+    assert "空内容" in result["message"]
+    assert "finish_reason=length" in result["message"]
+    # 推理模型需要更大的 max_tokens，避免 8 token 全被 reasoning 消耗
+    assert captured["max_tokens"] == 1024
+    # SenseNova 默认开启思考模式，结构化阶段会耗尽 token，需显式关闭
+    assert captured["thinking"] == {"type": "disabled"}
+
+
+@respx.mock
+async def test_openai_official_does_not_send_sensenova_thinking_field():
+    from mediaflow.ai.openai_provider import OpenAIProvider
+
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+            },
+        )
+
+    respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=handler)
+    provider = OpenAIProvider(api_key="sk-test", model="gpt-4o-mini")
+    result = await provider.generate(GenerateRequest(prompt="ping", max_tokens=64))
+    assert result.text == "pong"
+    assert "thinking" not in captured
+
+
+@respx.mock
+async def test_json_mode_sets_response_format_for_compatible_provider():
+    """结构化阶段启用 json_mode 时携带 response_format，避免模型输出散文。"""
+    from mediaflow.ai.openai_provider import OpenAICompatibleProvider
+
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "sensenova-6.8-flash-lite",
+                "choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+            },
+        )
+
+    respx.post("https://token.sensenova.cn/v1/chat/completions").mock(side_effect=handler)
+    provider = OpenAICompatibleProvider(
+        api_key="sk-test",
+        model="sensenova-6.8-flash-lite",
+        base_url="https://token.sensenova.cn/v1",
+    )
+    result = await provider.generate(
+        GenerateRequest(prompt="输出 JSON", max_tokens=64, json_mode=True)
+    )
+    assert result.text == '{"ok": true}'
+    assert captured["response_format"] == {"type": "json_object"}
+    assert captured["thinking"] == {"type": "disabled"}

@@ -123,7 +123,12 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
     stage_run_id = await deps.begin_ai(stage_key, template_key, template_version, prompt)
     try:
         result = await deps.provider.generate(
-            GenerateRequest(prompt=prompt, max_tokens=max_tokens, temperature=temperature)
+            GenerateRequest(
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                json_mode=True,
+            )
         )
         data = load_json_from_llm(result.text)
     except Exception as exc:
@@ -677,6 +682,18 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     review = ctx.outputs.get("quality_review", {})
 
     content = deai["content"]
+    source_refs = _collect_source_references(ctx)
+    if source_refs:
+        # 引用来源：明确列出原始素材链接，避免读者把生成内容当作无出处信息
+        ref_lines = ["## 参考来源", ""]
+        for ref in source_refs:
+            label = ref.get("title") or ref.get("url") or "原始素材"
+            if ref.get("url"):
+                ref_lines.append(f"- [{label}]({ref['url']})")
+            else:
+                ref_lines.append(f"- {label}")
+        if "## 参考来源" not in content:
+            content = content.rstrip() + "\n\n" + "\n".join(ref_lines)
     report = final_checks(content, facts.get("facts", []), target_words=ctx.target_words)
 
     # 标题默认取评分最高者（用户选择可在前端改）
@@ -694,12 +711,38 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "warnings": list(ctx.warnings),
         "title_candidates": candidates,
         "understanding_summary": understanding.get("summary", ""),
+        "source_references": source_refs,
         "material_source": {
             "source_id": ctx.source_id,
             "source_type": ctx.material.get("source_type", ""),
             "material_chars": len(ctx.material.get("material_text", "")),
         },
     }
+
+
+def _collect_source_references(ctx: GenerationContext) -> list[dict]:
+    """汇总可引用的原始来源（URL/标题/来源类型），手工素材不产生引用。"""
+    refs: list[dict] = []
+    seen: set[str] = set()
+    source_row = ctx.material.get("source_row") or {}
+    if isinstance(source_row, dict):
+        url = str(source_row.get("url") or "").strip()
+        title = str(source_row.get("title") or "").strip()
+        if url and url not in seen:
+            seen.add(url)
+            refs.append({
+                "title": title or url,
+                "url": url,
+                "source_id": str(source_row.get("id") or ctx.source_id or ""),
+                "source_type": str(source_row.get("source_type") or ""),
+            })
+    # 合并多来源时 runner 会把 primary 的 url 保留在 source_row；补充 source_ids 文本里的标题线索
+    for item in (ctx.output("fact_extraction").get("facts") or []):
+        ref = str(item.get("source_ref") or "").strip()
+        if ref.startswith(("http://", "https://")) and ref not in seen:
+            seen.add(ref)
+            refs.append({"title": ref, "url": ref, "source_id": "", "source_type": ""})
+    return refs[:8]
 
 
 # 阶段注册表：key -> 函数

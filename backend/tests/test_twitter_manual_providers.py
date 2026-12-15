@@ -54,8 +54,8 @@ async def test_extract_service_fallback():
 
 
 async def test_no_capability_lands_on_manual_required():
-    """无 Token、无提取服务、公开页拿不到 → MANUAL_REQUIRED（诚实降级）。"""
-    provider = TwitterProvider()
+    """无 Token、显式关闭提取服务、公开页拿不到 → MANUAL_REQUIRED（诚实降级）。"""
+    provider = TwitterProvider(config=TwitterConfig(extract_base_url=""))
     with respx.mock:
         respx.get("https://x.com/alice/status/1").mock(return_value=httpx.Response(404))
         doc = await provider.fetch("https://x.com/alice/status/1")
@@ -80,7 +80,14 @@ async def test_inspect_capabilities():
     info = await provider.inspect("https://x.com/a/status/9")
     assert info["tweet_id"] == "9"
     assert info["capabilities"]["official_api"] is True
-    assert info["capabilities"]["extract_service"] is False
+    # 未显式关闭时默认启用公共提取服务（fxtwitter）
+    assert info["capabilities"]["extract_service"] is True
+
+    disabled = TwitterProvider(
+        config=TwitterConfig(bearer_token="t", extract_base_url="")
+    )
+    info_disabled = await disabled.inspect("https://x.com/a/status/9")
+    assert info_disabled["capabilities"]["extract_service"] is False
 
 
 async def test_manual_provider():

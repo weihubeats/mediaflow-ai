@@ -101,6 +101,7 @@ class MockProvider(AIProvider):
             "style_import": self._style_import,
             "style_test": self._style_test,
             "paragraph_assist": self._paragraph_assist,
+            "trending_analyze": self._trending_analyze,
         }.get(stage)
         if handler is None:
             return "OK"
@@ -416,3 +417,22 @@ class MockProvider(AIProvider):
             explanation = "已完成段落优化"
 
         return json.dumps({"revised": revised, "explanation": explanation}, ensure_ascii=False)
+
+    def _trending_analyze(self, prompt: str) -> str:
+        title_match = re.search(r"标题：(.+)", prompt)
+        title = (title_match.group(1).strip() if title_match else "这条热点")[:80]
+        return json.dumps(
+            {
+                "summary_zh": f"{title}。摘要只转述来源标题和摘要里已经出现的信息。",
+                "background": "推断：讨论来自开发者社区，具体起因需要回到原文核对。",
+                "core_event": "来源确认了标题中的事件；社区后续反应尚未在原文中证实。",
+                "technical_value": "推断：适合写成面向开发者的解读，但价值判断不是来源事实。",
+                "potential_impact": "推断：可能影响工具选型，影响范围未被来源量化。",
+                "article_angles": [
+                    {"name": "核对原文后的技术解读", "reason": "先写来源能证实的事实，再单独标出推断"}
+                ],
+                "titles": [f"{title}：先核对来源"],
+                "relevance_score": 0.72,
+            },
+            ensure_ascii=False,
+        )

@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  ChevronDown,
   ExternalLink,
+  ListTree,
   PanelLeftClose,
   PanelLeftOpen,
   RotateCcw,
@@ -23,8 +25,16 @@ import { Badge, ErrorState, Spinner } from "@/components/ui/Card";
 import { Select } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
 import type { TitleCandidate, WrittenSection } from "@/lib/types";
-import { truncate } from "@/lib/utils";
+import { cn, truncate } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
+
+const RUN_STATUS_LABELS: Record<string, string> = {
+  PENDING: "排队中",
+  RUNNING: "生成中",
+  SUCCESS: "已完成",
+  FAILED: "失败",
+  CANCELLED: "已取消",
+};
 
 /** 独立创作任务详情页（三栏自适应工作台，支持侧栏收起、任务切换状态恢复、页面刷新不丢状态）。 */
 export function RunDetailPage() {
@@ -106,35 +116,28 @@ export function RunDetailPage() {
     (run.stage_outputs?.deai?.content as string | undefined) ||
     (run.stage_outputs?.article_assembly?.content as string | undefined) ||
     writtenSections.map((s) => s.content).join("\n\n");
+  const runTitle =
+    run.selected_title || run.instruction || (run.mode === "creative" ? "创作任务" : "生成任务");
+  const statusLabel = RUN_STATUS_LABELS[run.status] ?? run.status;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
-      {/* 顶栏：返回创作中心 + 任务切换器 + 状态控制 + 三栏折叠控制 */}
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-white px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Link
-            to="/studio"
-            className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-primary"
-          >
-            <ArrowLeft size={14} /> 创作中心
-          </Link>
+      {/* 顶栏：返回 + 任务标题/状态 + 任务切换 + 折叠与主操作 */}
+      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-white px-3">
+        <Link
+          to="/studio"
+          title="返回创作中心"
+          className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted transition-colors hover:bg-muted-bg hover:text-foreground"
+        >
+          <ArrowLeft size={14} />
+          <span className="hidden xl:inline">创作中心</span>
+        </Link>
+        <span className="h-4 w-px shrink-0 bg-border" />
 
-          {/* 任务切换下拉框（切换后 URL 与全部三栏状态同步恢复） */}
-          {recentRuns.data && recentRuns.data.items.length > 0 && (
-            <Select
-              className="w-64"
-              value={run.id}
-              onChange={(e) => navigate(`/studio/runs/${e.target.value}`)}
-              aria-label="切换生成任务"
-            >
-              {recentRuns.data.items.map((r) => (
-                <option key={r.id} value={r.id}>
-                  [{r.status}] {truncate(r.selected_title || r.instruction || `${r.mode} 任务`, 26)}
-                </option>
-              ))}
-            </Select>
-          )}
-
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="truncate text-[13px] font-semibold text-foreground" title={runTitle}>
+            {runTitle}
+          </span>
           <Badge
             tone={
               run.status === "SUCCESS"
@@ -143,56 +146,93 @@ export function RunDetailPage() {
                   ? "danger"
                   : isRunning
                     ? "warning"
-                    : "info"
+                    : "muted"
             }
+            className="shrink-0"
           >
-            {run.status}
+            {statusLabel}
           </Badge>
           {isRunning && run.current_stage && (
-            <span className="text-xs text-primary">
+            <span className="hidden shrink-0 text-[11px] text-primary md:inline">
               正在执行：{STAGE_LABELS[run.current_stage] ?? run.current_stage}
             </span>
           )}
-          <span className="hidden text-[11px] text-muted xl:inline">
-            {run.model || "默认模型"} · Tokens {run.total_input_tokens}/{run.total_output_tokens}
-          </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button size="sm" variant="ghost" onClick={toggleLeft}>
+        <div className="flex shrink-0 items-center gap-1">
+          {recentRuns.data && recentRuns.data.items.length > 0 && (
+            <label
+              className="relative inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-muted-bg hover:text-foreground"
+              title="切换最近生成任务"
+            >
+              <ChevronDown size={13} />
+              切换任务
+              <Select
+                className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                value={run.id}
+                onChange={(e) => navigate(`/studio/runs/${e.target.value}`)}
+                aria-label="切换生成任务"
+              >
+                {recentRuns.data.items.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    [{RUN_STATUS_LABELS[r.status] ?? r.status}]{" "}
+                    {truncate(r.selected_title || r.instruction || `${r.mode} 任务`, 34)}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          )}
+
+          <span className="mx-0.5 h-4 w-px bg-border" />
+
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cn("h-7 px-2 text-[11.5px]", leftOpen ? "text-foreground" : "text-muted")}
+            onClick={toggleLeft}
+            title={leftOpen ? "收起素材栏" : "展开素材栏"}
+          >
             {leftOpen ? <PanelLeftClose size={13} /> : <PanelLeftOpen size={13} />}
-            {leftOpen ? "收起素材栏" : "展开素材栏"}
+            素材栏
           </Button>
-          <Button size="sm" variant="ghost" onClick={toggleCenter}>
-            {centerOpen ? <PanelLeftClose size={13} /> : <PanelLeftOpen size={13} />}
-            {centerOpen ? "收起阶段栏" : "展开阶段栏"}
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cn("h-7 px-2 text-[11.5px]", centerOpen ? "text-foreground" : "text-muted")}
+            onClick={toggleCenter}
+            title={centerOpen ? "收起阶段栏" : "展开阶段栏"}
+          >
+            <ListTree size={13} />
+            阶段栏
           </Button>
 
           {isRunning && (
             <Button
               size="sm"
               variant="outline"
+              className="h-7"
               onClick={() => cancelMutation.mutate()}
               disabled={cancelMutation.isPending}
             >
-              <Square size={12} /> 取消任务
+              <Square size={11} /> 取消
             </Button>
           )}
 
           {(run.status === "FAILED" || run.status === "CANCELLED") && (
             <Button
               size="sm"
+              className="h-7"
               onClick={() => resumeMutation.mutate()}
               disabled={resumeMutation.isPending}
             >
-              <RotateCcw size={12} /> 从断点继续
+              <RotateCcw size={11} /> 从断点继续
             </Button>
           )}
 
           {run.article_id && (
-            <Link to={`/articles/${run.article_id}`}>
-              <Button size="sm" variant="outline">
-                <ExternalLink size={12} /> 独立全屏编辑器
+            <Link to={`/articles/${run.article_id}`} title="在独立全屏编辑器中打开">
+              <Button size="sm" variant="outline" className="h-7">
+                <ExternalLink size={12} /> 全屏编辑器
               </Button>
             </Link>
           )}
@@ -203,7 +243,7 @@ export function RunDetailPage() {
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         {/* 左栏：素材与仓库结构 */}
         {leftOpen && (
-          <aside className="h-80 w-full shrink-0 border-b border-border lg:h-full lg:w-76 lg:border-r lg:border-b-0 xl:w-84">
+          <aside className="h-80 w-full shrink-0 border-b border-border lg:h-full lg:w-64 lg:border-r lg:border-b-0 xl:w-72">
             <RunMaterialSidebar
               run={run}
               onInsertImage={(url, alt) => editorRef.current?.insertImageMarkdown(url, alt)}
@@ -213,7 +253,7 @@ export function RunDetailPage() {
 
         {/* 中栏：阶段进度 / 大纲 / 章节 */}
         {centerOpen && (
-          <section className="h-80 w-full shrink-0 border-b border-border lg:h-full lg:w-76 lg:border-r lg:border-b-0 xl:w-84">
+          <section className="h-80 w-full shrink-0 border-b border-border lg:h-full lg:w-64 lg:border-r lg:border-b-0 xl:w-72">
             <RunPipelineSidebar
               run={run}
               onJumpToSection={(heading) => editorRef.current?.scrollToSection(heading)}

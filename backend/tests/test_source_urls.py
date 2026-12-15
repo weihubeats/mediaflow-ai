@@ -20,7 +20,10 @@ def test_detect_source_type():
     assert detect_source_type("https://github.com/o/r") == "github"
     assert detect_source_type("https://x.com/user/status/123") == "twitter"
     assert detect_source_type("https://twitter.com/user/status/123") == "twitter"
-    assert detect_source_type("https://blog.example.com/post") == "web"
+    assert detect_source_type("https://blog.example.com/post") == "blog"
+    assert detect_source_type("https://example.com/about") == "web"
+    assert detect_source_type("https://example.com/blog/hello-world") == "blog"
+    assert detect_source_type("https://example.com/2026/12/hello") == "blog"
     assert detect_source_type("https://medium.com/@user/post-abc") == "blog"
 
 

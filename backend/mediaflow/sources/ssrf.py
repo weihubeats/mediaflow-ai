@@ -185,6 +185,18 @@ class SafeHttpClient:
 
     async def get_json(self, url: str, *, headers: dict | None = None) -> object:
         result = await self.get(url, headers=headers)
+        return self._decode_json(result)
+
+    async def post_json(self, url: str, payload: dict, *, headers: dict | None = None) -> object:
+        result = await self._request("POST", url, headers=headers, json_body=payload)
+        return self._decode_json(result)
+
+    async def post_raw(self, url: str, data: bytes, *, headers: dict | None = None) -> httpx.Response:
+        """POST 原始字节（multipart 上传等），仍受 SSRF 校验与大小上限保护。"""
+        return await self._request("POST", url, headers=headers, raw_body=data)
+
+    @staticmethod
+    def _decode_json(result: httpx.Response) -> object:
         import json
 
         try:
@@ -192,7 +204,15 @@ class SafeHttpClient:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValidationError(f"响应不是合法 JSON: {result.url}") from exc
 
-    async def _request(self, method: str, url: str, *, headers: dict | None) -> SafeFetchResult:
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict | None,
+        json_body: dict | None = None,
+        raw_body: bytes | None = None,
+    ) -> httpx.Response:
         current = url
         seen: set[str] = set()
 
@@ -202,7 +222,7 @@ class SafeHttpClient:
                 raise UnsafeURLError(f"检测到重定向循环: {current}")
             seen.add(current)
 
-            response = await self._send_capped(method, current, headers)
+            response = await self._send_capped(method, current, headers, json_body, raw_body)
 
             if 300 <= response.status_code < 400:
                 location = response.headers.get("location")
@@ -221,10 +241,25 @@ class SafeHttpClient:
 
         raise ValidationError(f"重定向次数超过上限（{self._max_redirects}）")
 
-    async def _send_capped(self, method: str, url: str, headers: dict | None) -> httpx.Response:
+    async def _send_capped(
+        self,
+        method: str,
+        url: str,
+        headers: dict | None,
+        json_body: dict | None = None,
+        raw_body: bytes | None = None,
+    ) -> httpx.Response:
         """发请求并流式读取，超过大小上限立即中断连接。"""
+        build_kwargs: dict = {}
+        if json_body is not None:
+            build_kwargs["json"] = json_body
+        elif raw_body is not None:
+            build_kwargs["content"] = raw_body
         request = self._client.build_request(
-            method, url, headers={**(headers or {}), **self._headers}
+            method,
+            url,
+            headers={**(headers or {}), **self._headers},
+            **build_kwargs,
         )
         response = await self._client.send(request, stream=True)
         received = 0

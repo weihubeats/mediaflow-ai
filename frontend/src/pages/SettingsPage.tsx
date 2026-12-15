@@ -2,25 +2,50 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DatabaseBackup, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { Card, CardContent, CardHeader, CardTitle, Spinner } from "@/components/ui/Card";
+import { AISettingsPanel, normalizeAiSettings } from "@/components/settings/AISettingsPanel";
+import {
+  ExternalServicesPanel,
+  normalizeGithubSettings,
+  normalizeReaderSettings,
+  normalizeTwitterSettings,
+  type GithubSettingsState,
+  type ReaderSettingsState,
+  type TwitterSettingsState,
+} from "@/components/settings/ExternalServicesPanel";
+import {
+  PublishCredentialsPanel,
+  normalizePublishSettings,
+  type PublishSettingsState,
+} from "@/components/settings/PublishCredentialsPanel";
+import {
+  TrendingSettingsPanel,
+  buildTrendingPayload,
+  feedsToText,
+  normalizeTrendingSettings,
+} from "@/components/settings/TrendingSettingsPanel";
 import { Button } from "@/components/ui/Button";
-import { Checkbox, Input, Select } from "@/components/ui/Input";
+import { Card, CardContent, CardHeader, CardTitle, Spinner } from "@/components/ui/Card";
+import { Input } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
+import type { AISettings, BackupSettings, TrendingSettings } from "@/lib/types";
 import { formatBytes, formatTime } from "@/lib/utils";
-import type { AISettings, BackupSettings, ProviderConfig, TrendingSettings } from "@/lib/types";
 
-const PROVIDER_LABELS: Record<string, string> = {
-  mock: "Mock（离线演示，无需配置）",
-  openai: "OpenAI",
-  anthropic: "Anthropic",
-  openai_compatible: "OpenAI-Compatible（自定义接口）",
-};
-
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+function Section({
+  id,
+  title,
+  subtitle,
+  children,
+}: {
+  id?: string;
+  title: string;
+  subtitle?: string;
+  children: React.ReactNode;
+}) {
   return (
-    <Card className="mb-4">
+    <Card id={id} className="mb-4">
       <CardHeader>
         <CardTitle>{title}</CardTitle>
+        {subtitle && <p className="mt-1 text-[12px] text-muted">{subtitle}</p>}
       </CardHeader>
       <CardContent>{children}</CardContent>
     </Card>
@@ -48,29 +73,26 @@ export function SettingsPage() {
 
   const [ai, setAi] = useState<AISettings | null>(null);
   const [trending, setTrending] = useState<TrendingSettings | null>(null);
+  const [rssText, setRssText] = useState("");
+  const [customRssText, setCustomRssText] = useState("");
   const [backup, setBackup] = useState<BackupSettings | null>(null);
-  const [githubToken, setGithubToken] = useState("");
-  const [reader, setReader] = useState<{ enabled: boolean; base_url: string; api_key: string } | null>(null);
-  const [twitter, setTwitter] = useState<{ bearer_token: string; extract_base_url: string } | null>(null);
+  const [github, setGithub] = useState<GithubSettingsState | null>(null);
+  const [reader, setReader] = useState<ReaderSettingsState | null>(null);
+  const [twitter, setTwitter] = useState<TwitterSettingsState | null>(null);
+  const [publish, setPublish] = useState<PublishSettingsState | null>(null);
 
   useEffect(() => {
     if (settings.data) {
-      setAi(settings.data.ai as AISettings);
-      setTrending(settings.data.trending as TrendingSettings);
+      setAi(normalizeAiSettings(settings.data.ai));
+      const trendingCfg = normalizeTrendingSettings(settings.data.trending);
+      setTrending(trendingCfg);
+      setRssText(feedsToText(trendingCfg.rss_feeds));
+      setCustomRssText(feedsToText(trendingCfg.custom_rss_feeds));
       setBackup(settings.data.backup as BackupSettings);
-      const github = (settings.data.github ?? {}) as { token?: string };
-      const readerCfg = (settings.data.reader ?? {}) as { enabled?: boolean; base_url?: string; api_key?: string };
-      const twitterCfg = (settings.data.twitter ?? {}) as { bearer_token?: string; extract_base_url?: string };
-      setGithubToken(github.token ?? "");
-      setReader({
-        enabled: readerCfg.enabled ?? true,
-        base_url: readerCfg.base_url ?? "https://r.jina.ai",
-        api_key: readerCfg.api_key ?? "",
-      });
-      setTwitter({
-        bearer_token: twitterCfg.bearer_token ?? "",
-        extract_base_url: twitterCfg.extract_base_url ?? "",
-      });
+      setGithub(normalizeGithubSettings(settings.data.github));
+      setReader(normalizeReaderSettings(settings.data.reader));
+      setTwitter(normalizeTwitterSettings(settings.data.twitter));
+      setPublish(normalizePublishSettings(settings.data.publish));
     }
   }, [settings.data]);
 
@@ -101,8 +123,19 @@ export function SettingsPage() {
     onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
   });
 
+  const savePublish = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api.updateSettings("publish", patch),
+    onSuccess: () => {
+      setMessage("发布平台凭证已保存");
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+      queryClient.invalidateQueries({ queryKey: ["publish", "providers"] });
+    },
+    onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
+  });
+
   const saveAi = useMutation({
-    mutationFn: (patch: Record<string, unknown>) => api.updateSettings("ai", patch),
+    mutationFn: (patch: AISettings) =>
+      api.updateSettings("ai", patch as unknown as Record<string, unknown>),
     onSuccess: () => {
       setMessage("AI 设置已保存");
       queryClient.invalidateQueries({ queryKey: ["settings"] });
@@ -129,12 +162,6 @@ export function SettingsPage() {
     onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
   });
 
-  const testAi = useMutation({
-    mutationFn: () => api.aiTest(),
-    onSuccess: (result) => setMessage(result.ok ? `连通正常：${result.message}` : `连通失败：${result.message}`),
-    onError: (error) => setMessage(`测试失败：${(error as ApiError).message}`),
-  });
-
   const backupNow = useMutation({
     mutationFn: () => api.createBackup(),
     onSuccess: (result) => {
@@ -149,29 +176,23 @@ export function SettingsPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["backups"] }),
   });
 
-  if (settings.isPending || !ai || !trending || !backup) {
+  if (
+    settings.isPending ||
+    !settings.data ||
+    !ai ||
+    !trending ||
+    !backup ||
+    !publish ||
+    !github ||
+    !reader ||
+    !twitter
+  ) {
     return (
       <div className="flex justify-center py-24">
         <Spinner />
       </div>
     );
   }
-
-  const providerConfig = (name: string): ProviderConfig => {
-    const sections = (ai as unknown as Record<string, ProviderConfig | Record<string, ProviderConfig>>);
-    const section = sections[name];
-    if (section && typeof section === "object" && "api_key" in section) {
-      return section as ProviderConfig;
-    }
-    return { api_key: "", model: "", base_url: "" };
-  };
-
-  const updateProviderField = (name: string, field: keyof ProviderConfig, value: string) => {
-    setAi({
-      ...ai,
-      [name]: { ...providerConfig(name), [field]: value },
-    } as AISettings);
-  };
 
   const info = system.data;
 
@@ -182,112 +203,44 @@ export function SettingsPage() {
         {message && <span className="text-xs text-success">{message}</span>}
       </div>
 
-      <Section title="AI 服务">
-        <Field label="Provider">
-          <Select
-            value={ai.provider}
-            onChange={(e) => setAi({ ...ai, provider: e.target.value })}
-            className="max-w-72"
-          >
-            {providers.data?.providers.map((p) => (
-              <option key={p.name} value={p.name}>
-                {PROVIDER_LABELS[p.name] ?? p.label}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        {ai.provider !== "mock" && (
-          <>
-            <Field label="API Key">
-              <Input
-                className="max-w-72"
-                type="password"
-                placeholder="留空表示不修改；输入后点击保存"
-                value={providerConfig(ai.provider).api_key}
-                onChange={(e) => updateProviderField(ai.provider, "api_key", e.target.value)}
-              />
-            </Field>
-            <Field label="模型">
-              <Input
-                className="max-w-72"
-                placeholder={providers.data?.providers.find((p) => p.name === ai.provider)?.default_model ?? "model"}
-                value={providerConfig(ai.provider).model}
-                onChange={(e) => updateProviderField(ai.provider, "model", e.target.value)}
-              />
-            </Field>
-            {(ai.provider === "openai" || ai.provider === "openai_compatible") && (
-              <Field label="Base URL">
-                <Input
-                  className="max-w-72"
-                  placeholder={ai.provider === "openai" ? "https://api.openai.com/v1" : "例如 http://127.0.0.1:11434/v1"}
-                  value={providerConfig(ai.provider).base_url}
-                  onChange={(e) => updateProviderField(ai.provider, "base_url", e.target.value)}
-                />
-              </Field>
-            )}
-          </>
-        )}
-        <div className="flex gap-2">
-          <Button onClick={() => saveAi.mutate({ ...ai })} disabled={saveAi.isPending}>
-            保存 AI 设置
-          </Button>
-          <Button variant="outline" onClick={() => testAi.mutate()} disabled={testAi.isPending}>
-            测试连通
-          </Button>
-        </div>
-        <p className="mt-2 text-[11px] text-muted/70">
-          密钥保存在本地数据库（settings 表），API 返回时脱敏；不配置时使用 Mock 可离线体验。
-        </p>
+      <Section
+        title="AI 服务"
+        subtitle="选择模型提供方并管理凭证；保存后立即生效，之后发起的生成任务都会使用新的配置。"
+      >
+        <AISettingsPanel
+          ai={ai}
+          saved={normalizeAiSettings(settings.data.ai)}
+          providers={providers.data?.providers ?? []}
+          onChange={setAi}
+          onSave={(payload) => saveAi.mutate(payload)}
+          saving={saveAi.isPending}
+          onReset={() => setAi(normalizeAiSettings(settings.data.ai))}
+        />
       </Section>
 
-      <Section title="热点采集">
-        <Field label="定时采集">
-          <Checkbox
-            checked={trending.enabled}
-            onChange={(e) => setTrending({ ...trending, enabled: e.target.checked })}
-          />
-          <span className="text-xs text-muted">启用后按间隔自动入队</span>
-        </Field>
-        <Field label="来源">
-          <div className="flex gap-3">
-            {sources.data?.map((s) => (
-              <label key={s.name} className="flex items-center gap-1.5 text-[13px]">
-                <Checkbox
-                  checked={trending.sources.includes(s.name)}
-                  onChange={(e) => {
-                    const next = e.target.checked
-                      ? [...trending.sources, s.name]
-                      : trending.sources.filter((name) => name !== s.name);
-                    setTrending({ ...trending, sources: next });
-                  }}
-                />
-                {s.label}
-              </label>
-            ))}
-          </div>
-        </Field>
-        <Field label="每源条数上限">
-          <Input
-            type="number"
-            className="w-24"
-            value={trending.max_per_source}
-            onChange={(e) => setTrending({ ...trending, max_per_source: Number(e.target.value) })}
-          />
-        </Field>
-        <Field label="间隔（分钟）">
-          <Input
-            type="number"
-            className="w-24"
-            value={trending.schedule_interval_minutes}
-            onChange={(e) =>
-              setTrending({ ...trending, schedule_interval_minutes: Number(e.target.value) })
-            }
-          />
-          <span className="text-xs text-muted">0 表示关闭定时采集</span>
-        </Field>
-        <Button onClick={() => saveTrending.mutate({ ...trending })} disabled={saveTrending.isPending}>
-          保存热点设置
-        </Button>
+      <Section
+        title="热点采集"
+        subtitle="配置采集调度、信息来源与各来源所需凭证；采集结果会进入「热点探索」供 AI 分析与选题创作。"
+      >
+        <TrendingSettingsPanel
+          trending={trending}
+          saved={normalizeTrendingSettings(settings.data.trending)}
+          sources={sources.data ?? []}
+          twitterToken={twitter?.bearer_token ?? ""}
+          rssText={rssText}
+          customRssText={customRssText}
+          onChange={(patch) => setTrending((prev) => ({ ...(prev as TrendingSettings), ...patch }))}
+          onRssTextChange={setRssText}
+          onCustomRssTextChange={setCustomRssText}
+          onSave={() => saveTrending.mutate(buildTrendingPayload(trending, rssText, customRssText))}
+          onReset={() => {
+            const savedTrending = normalizeTrendingSettings(settings.data.trending);
+            setTrending(savedTrending);
+            setRssText(feedsToText(savedTrending.rss_feeds));
+            setCustomRssText(feedsToText(savedTrending.custom_rss_feeds));
+          }}
+          saving={saveTrending.isPending}
+        />
       </Section>
 
       <Section title="备份">
@@ -335,83 +288,42 @@ export function SettingsPage() {
         </ul>
       </Section>
 
-      <Section title="GitHub 采集">
-        <Field label="Token（可选）">
-          <Input
-            className="max-w-72"
-            type="password"
-            placeholder="不配置走匿名 API（60 次/小时）；配置后 5000 次/小时"
-            value={githubToken}
-            onChange={(e) => setGithubToken(e.target.value)}
-          />
-        </Field>
-        <div className="flex gap-2">
-          <Button onClick={() => saveGithub.mutate({ token: githubToken === "" ? null : githubToken })} disabled={saveGithub.isPending}>
-            保存 GitHub 设置
-          </Button>
-          <Button variant="outline" onClick={() => saveGithub.mutate({ token: null })} disabled={saveGithub.isPending}>
-            清除 Token
-          </Button>
-        </div>
-        <p className="mt-2 text-[11px] text-muted/70">
-          Token 保存在本地数据库，API 返回时脱敏；匿名限流用尽时抓取任务会给出重置时间提示。
-        </p>
+      <Section
+        id="settings-twitter"
+        title="外部服务与采集凭证"
+        subtitle="GitHub、Reader 与 X/Twitter 抓取服务；有公共可用数据源的优先使用公共默认，没有的留空即可。"
+      >
+        <ExternalServicesPanel
+          github={github}
+          savedGithub={normalizeGithubSettings(settings.data.github)}
+          reader={reader}
+          savedReader={normalizeReaderSettings(settings.data.reader)}
+          twitter={twitter}
+          savedTwitter={normalizeTwitterSettings(settings.data.twitter)}
+          onChangeGithub={setGithub}
+          onChangeReader={setReader}
+          onChangeTwitter={setTwitter}
+          onSaveGithub={(patch) => saveGithub.mutate(patch)}
+          onSaveReader={(patch) => saveReader.mutate(patch)}
+          onSaveTwitter={(patch) => saveTwitter.mutate(patch)}
+          savingGithub={saveGithub.isPending}
+          savingReader={saveReader.isPending}
+          savingTwitter={saveTwitter.isPending}
+        />
       </Section>
 
-      <Section title="Reader / Wayback（博客降级）">
-        <Field label="Reader API">
-          <Checkbox
-            checked={reader?.enabled ?? true}
-            onChange={(e) => setReader({ ...(reader ?? { base_url: "https://r.jina.ai", api_key: "" }), enabled: e.target.checked })}
-          />
-          <Input
-            className="max-w-56"
-            placeholder="https://r.jina.ai"
-            value={reader?.base_url ?? ""}
-            onChange={(e) => setReader({ enabled: reader?.enabled ?? true, base_url: e.target.value, api_key: reader?.api_key ?? "" })}
-          />
-        </Field>
-        <Field label="Reader Key（可选）">
-          <Input
-            className="max-w-72"
-            type="password"
-            placeholder="留空使用免费额度"
-            value={reader?.api_key ?? ""}
-            onChange={(e) => setReader({ enabled: reader?.enabled ?? true, base_url: reader?.base_url ?? "https://r.jina.ai", api_key: e.target.value })}
-          />
-        </Field>
-        <Button onClick={() => saveReader.mutate({ ...reader })} disabled={saveReader.isPending}>
-          保存 Reader 设置
-        </Button>
-        <p className="mt-2 text-[11px] text-muted/70">
-          直连抓取失败时按 Reader → Wayback 存档 → 手动粘贴 降级。
-        </p>
-      </Section>
-
-      <Section title="X / Twitter">
-        <Field label="官方 API Token">
-          <Input
-            className="max-w-72"
-            type="password"
-            placeholder="Bearer Token（可选）"
-            value={twitter?.bearer_token ?? ""}
-            onChange={(e) => setTwitter({ ...(twitter ?? { extract_base_url: "" }), bearer_token: e.target.value })}
-          />
-        </Field>
-        <Field label="提取服务">
-          <Input
-            className="max-w-72"
-            placeholder="如 https://api.fxtwitter.com（空 = 关闭）"
-            value={twitter?.extract_base_url ?? ""}
-            onChange={(e) => setTwitter({ bearer_token: twitter?.bearer_token ?? "", extract_base_url: e.target.value })}
-          />
-        </Field>
-        <Button onClick={() => saveTwitter.mutate({ ...twitter })} disabled={saveTwitter.isPending}>
-          保存 Twitter 设置
-        </Button>
-        <p className="mt-2 text-[11px] text-muted/70">
-          能力阶梯：官方 API → 提取服务 → 公开页面（通常不可行）→ 手动粘贴。
-        </p>
+      <Section
+        title="发布平台凭证（发布中心）"
+        subtitle="只配置已实现真实发布的平台；未配置的平台不会假装发布，仅支持导出后手动发布。"
+      >
+        <PublishCredentialsPanel
+          publish={publish}
+          saved={normalizePublishSettings(settings.data.publish)}
+          onChange={setPublish}
+          onSave={() => savePublish.mutate({ ...publish })}
+          onReset={() => setPublish(normalizePublishSettings(settings.data.publish))}
+          saving={savePublish.isPending}
+        />
       </Section>
 
       <Section title="数据目录">

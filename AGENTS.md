@@ -132,3 +132,79 @@ cd frontend && npm run test && npx tsc -b && npm run build
   风格化文本对照；
 - 管线集成：create_run 时自动构建风格画像 → config_snapshot["style_context"]
   → runner 传给 ctx → writing/understand 模板通过 `{% if style_context %}` 注入。
+
+## 热点探索与智能选题（trending/，Prompt 06）
+
+- **来源 Provider 隔离**：`trending/providers.py` 的 `TrendingSource` 子类只管拉取并输出
+  `TopicDraft`；新增来源用 `register_source(cls)` 注册（或直接 `SOURCE_REGISTRY[name] = cls`），
+  启用/落库/去重/失败隔离/重试都在 `TrendingService` 与任务系统，不要改采集流程；
+- **外部请求必须走 `SafeHttpClient`**：GitHub/HN/V2EX/RSS/Reddit/Product Hunt/X 均经
+  SSRF 防护客户端；需要授权的来源（Reddit/ProductHunt/X/RSS）未配置时抛
+  `ValidationError` 写明原因，不匿名假装可抓；
+- **去重三重判定**：`topic_url_hash`（URL 规范化去掉跟踪参数）跨来源判重 + 标题相似度 +
+  长摘要相似度（`summaries_similar` 要求 ≥24 字）；同 URL 仅同来源刷新热度指标，
+  避免混用不同来源口径；`(source, url_hash)` 唯一约束冲突必须复用/跳过，不能 INSERT 撞约束；
+- **业务字段**：`category/language/source_metadata/hot_score/collected_at/published_at/
+  status/ai_summary/ai_analysis/relevance_score`；状态机 `new/saved/ignored/created`
+  （收藏→saved，标记已创作→created 且保留 bookmarked），自定义分类可经 PATCH status 传
+  `category` 并记 `source_metadata.category_origin = "user"`；
+- **AI 分析区分事实与推断**：`ai_analysis` JSON 固定 `{origin, inference, disclaimer}`，
+  `origin` 保存来源标题/链接/摘要/指标/时间，`inference` 存摘要/背景/核心事件/技术价值/
+  潜在影响/文章方向/推荐标题/相关度；Prompt `trending_analyze.j2` 首行带 stage 标记，
+  未配置 Key 时 `MockProvider._trending_analyze` 离线回填；分析失败保留原行不变，不覆盖标题摘要；
+- **热点转文章不可跳过原文**：`compose()` 先经 `SourceService.enqueue_fetch` 建 Source 并等待
+  `source_fetch` 任务，正文不足 `MIN_ARTICLE_CHARS=280` 直接失败；通过后附同分类相关线索
+  （明确标注未核实全文）再进 `pipeline_service.create_run(mode="technical")`，成功后状态
+  `created` 并把 `run_id/article_id/source_id` 写回 `source_metadata`；
+- **定时与重试**：`scheduler.py` 按 `trending.schedule_interval_minutes` 节流入队
+  `trending_collect`（APScheduler + SQLite 任务队列，无 Redis/Celery）；单源/全量刷新都走
+  `enqueue_collect`，`/collect/retry` 仅允许 `trending_collect` 任务，任务日志在
+  `task_logs`（handler 经 `ctx.log` 记录逐源统计与失败原因）；
+- **设置密钥回写保护**：`SettingsService.update` 会丢弃与当前掩码相同的机密字段值
+  （`_drop_masked_secrets`），前端保存整份设置表单不会把真实 Token 覆盖成 `abcd****wxyz`；
+- **前端**：`TrendingPage` 六个视图（今日热点/GitHub 热榜/技术资讯/AI 话题/我的选题/
+  已生成文章）+ 分类筛选 + 自定义分类；卡片展示来源/分类/热度/原始指标/发布时间/AI 摘要/
+  推荐角度/一键生成文章；AI 分析弹窗分栏展示来源事实与模型推断；`SettingsPage` 用卡片面板
+  分区配置：`AISettingsPanel`（Provider 卡片/测试连通/脱敏密钥）、`TrendingSettingsPanel`
+  （调度/来源卡片/RSS/Reddit/ProductHunt/X）、`ExternalServicesPanel`（GitHub/Reader/X
+  服务卡片，公共数据源优先默认：GitHub 匿名 API、Reader `https://r.jina.ai`、X 公共提取
+  服务 `https://api.fxtwitter.com`，需授权凭证留空）、`PublishCredentialsPanel`（微信/X/
+  WordPress 平台卡片）；密钥仅存本地数据库 settings 表，`.env*` 不入库。
+
+## 发布中心、端到端与稳定性（publishers/，Prompt 07）
+
+- **导出六格式**（`publishers/exporters.py`）：`markdown` / `zip` / `html` / `txt` / `pdf` /
+  `docx`，全部落 `exports/YYYY-MM-DD/` 相对 key，经 StorageProvider 读写；导出记录
+  `export_records` 在迁移 0008 增加 `format/status/target_url/error_message`，失败也要
+  写 FAILED 记录再抛错；不要绕过 0008 直接改历史迁移。
+- **PublisherProvider 能力四态**（`publishers/platforms.py` 的 `capability()`）：
+  `manual_export_only`（local_markdown）/ `requires_authorization`（已实现但缺凭证）/
+  `real_publish`（凭证齐全）/ `unsupported`（知乎/小红书）。**禁止模拟发布成功**：
+  缺凭证或 unsupported 必须拒绝并说明原因；发布/导出前先 `preview` 做平台格式转换。
+- **平台格式转换**（`formatting.py`）：自定义 Markdown 解析为 Block 再按平台渲染，
+  禁止把 Markdown 原文直接发给平台；微信内联样式 `<section id="mediaflow-wechat-content">`、
+  WordPress 语义化 class、X/Twitter 纯文本 + 加权长度（URL=23、CJK=2、上限 280）、
+  知乎/小红书手动文本；本地图片在真实发布前先上传平台换 URL。
+- **凭证安全**：凭证存 `settings.publish`（`SECRET_FIELDS[SETTING_PUBLISH]` 含
+  wechat app_secret / twitter 4 个密钥 / wordpress application_password）；接口读取与
+  保存均脱敏（`****` 掩码回写不覆盖真实值）；平台错误信息必须经 `redact()` 再返回/落库，
+  日志不写明文；测试断言日志/错误中无明文密钥。
+- **真实平台 API**：微信（token → media/uploadimg → material/add_material → draft/add →
+  freepublish/submit）、X（API v2 + OAuth 1.0a HMAC-SHA1）、WordPress（REST Basic Auth，
+  Application Password）。新增平台实现 `PublisherProvider` 并在 `build_publisher` /
+  `PlatformSpec.catalog()` 注册，不要改 `PublishService` 编排逻辑。
+- **设置并发**：`SettingsService.update` 按 key 进程内 `asyncio.Lock` 串行化读改写，
+  `SqlAlchemySettingRepository.put_value` 用 SQLite 原子 upsert（`ON CONFLICT(key)`）；
+  并发保存/并发写测试见 `tests/test_stability.py`。
+- **端到端场景**（`tests/test_e2e_scenarios.py`）：A GitHub 仓库创作（抓取/分析/图片/
+  12 阶段/引用来源/导出）、B 博客创作（抓取/图片/生成/引用）、C 个人风格进化
+  （生成→人工修改→确认终稿→提案→审核→再生成注入风格）、D 服务重启恢复（停服后重启
+  任务续跑、attempts=2、无重复执行/无重复版本、备份完整）。写测试时注意：
+  `detect_source_type` 仅识别白名单博客域名（如 `blog.csdn.net`），任意域名返回 `web`；
+  `deai` 的 ScriptedProvider hook 需剥离模板尾部规则（`_clean_deai`）。
+- **稳定性专项**（`tests/test_stability.py`）：Worker 并发上限与每任务只执行一次、
+  12 并发文章创建 + 设置更新不撞锁、5000 条大仓库树有界采样与总字符预算、超大图片响应
+  被拒、上下文截断提示、OpenAI Provider 超时可读错误与 max_tokens/Token 截断识别。
+- **本地独立验收**：`backend/.venv/bin/python scripts/acceptance.py`（自动创建/清理临时
+  `MEDIAFLOW_DATA_HOME`，离线跑完整管线+发布中心+风格+备份+重启，不污染 `~/.mediaflow`；
+  `--keep` 保留目录）。手工验收仍可用 `MEDIAFLOW_DATA_HOME=/tmp/mf-e2e scripts/restart.sh`。

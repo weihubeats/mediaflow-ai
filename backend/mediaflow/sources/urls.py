@@ -26,19 +26,40 @@ def normalize_url(url: str) -> str:
     return result.rstrip("/")
 
 
+_KNOWN_BLOG_HOSTS = (
+    "medium.com", "juejin.cn", "zhihu.com", "jianshu.com", "csdn.net", "cnblogs.com",
+    "sspai.com", "segmentfault.com", "oschina.net", "v2ex.com", "substack.com",
+    "hashnode.dev", "dev.to",
+)
+_BLOG_PATH_PATTERNS = (
+    re.compile(r"^/(?:blog|posts?|articles?|p|news|tech|notes?)(?:/|$)", re.IGNORECASE),
+    re.compile(r"^/\d{4}/\d{1,2}(?:/|$)"),
+    re.compile(r"^/\d{4}/\d{1,2}/\d{1,2}/"),
+)
+
+
+def _is_likely_blog_url(host: str, path: str) -> bool:
+    if host in _KNOWN_BLOG_HOSTS or any(host.endswith("." + d) for d in _KNOWN_BLOG_HOSTS):
+        return True
+    if host.startswith("blog.") or ".blog." in host:
+        return True
+    if "/blog/" in path.lower():
+        return True
+    return any(pattern.search(path) for pattern in _BLOG_PATH_PATTERNS)
+
+
 def detect_source_type(url: str) -> str:
-    """纯 URL 识别来源类型（不做网络请求）。"""
-    host = (urlparse(normalize_url(url)).hostname or "").lower()
-    if host == "twitter.com" or host == "x.com" or host.endswith(".twitter.com"):
+    """纯 URL 识别来源类型（不做网络请求）：GitHub / X / 博客 / 普通网页。"""
+    parsed = urlparse(normalize_url(url))
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host in ("twitter.com", "x.com", "mobile.twitter.com", "m.twitter.com") or host.endswith(
+        ".twitter.com"
+    ):
         return SOURCE_TWITTER
     if host == "github.com" or host.endswith(".github.com"):
         return SOURCE_GITHUB
-    if host in ("medium.com", "juejin.cn", "zhihu.com", "jianshu.com", "csdn.net", "cnblogs.com",
-                "sspai.com", "blog.csdn.net", "segmentfault.com", "oschina.net", "v2ex.com") or any(
-        host.endswith("." + d) for d in
-        ("medium.com", "juejin.cn", "zhihu.com", "jianshu.com", "csdn.net", "cnblogs.com",
-         "sspai.com", "segmentfault.com", "oschina.net", "v2ex.com", "substack.com", "hashnode.dev", "dev.to")
-    ):
+    if _is_likely_blog_url(host, path):
         return SOURCE_BLOG
     return SOURCE_WEB
 

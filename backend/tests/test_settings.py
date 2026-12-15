@@ -58,3 +58,46 @@ async def test_trending_and_backup_settings(client):
 async def test_unknown_setting_key(client):
     resp = await client.put("/api/v1/settings/nope", json={})
     assert resp.status_code == 404
+
+
+async def test_masked_secret_roundtrip_preserves_real_value(client, app):
+    put = await client.put(
+        "/api/v1/settings/trending",
+        json={"producthunt": {"enabled": True, "token": "ph-secret-token-123456"}},
+    )
+    masked = put.json()["producthunt"]["token"]
+    assert "****" in masked and "ph-secret-token-123456" not in masked
+
+    # 模拟前端保存整份表单：机密字段带着脱敏值回来，不能把真实密钥覆盖成掩码
+    again = await client.put(
+        "/api/v1/settings/trending",
+        json={
+            "producthunt": {"enabled": True, "token": masked},
+            "max_per_source": 20,
+        },
+    )
+    assert again.status_code == 200
+    stored = await app.state.container.settings_service.get("trending")
+    assert stored["producthunt"]["token"] == "ph-secret-token-123456"
+    assert stored["max_per_source"] == 20
+
+    # 同一机制覆盖嵌套 AI 密钥
+    await client.put("/api/v1/settings/ai", json={"openai": {"api_key": "sk-ai-secret-123456"}})
+    ai = (await client.get("/api/v1/settings/ai")).json()
+    assert "****" in ai["openai"]["api_key"]
+    await client.put("/api/v1/settings/ai", json={"openai": {"api_key": ai["openai"]["api_key"], "model": "gpt-4o"}})
+    stored_ai = await app.state.container.settings_service.get("ai")
+    assert stored_ai["openai"]["api_key"] == "sk-ai-secret-123456"
+    assert stored_ai["openai"]["model"] == "gpt-4o"
+
+
+async def test_public_data_source_defaults(client):
+    """有公共可用数据源的服务默认使用公共地址；需要凭证的保持留空。"""
+    settings = (await client.get("/api/v1/settings")).json()
+    assert settings["github"]["token"] == ""
+    assert settings["reader"]["enabled"] is True
+    assert settings["reader"]["base_url"] == "https://r.jina.ai"
+    assert settings["reader"]["api_key"] == ""
+    assert settings["twitter"]["bearer_token"] == ""
+    assert settings["twitter"]["extract_base_url"] == "https://api.fxtwitter.com"
+    assert settings["publish"]["wechat"]["app_secret"] == ""

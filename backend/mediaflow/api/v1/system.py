@@ -1,4 +1,4 @@
-"""系统 API：备份管理 / 导出发布。"""
+"""系统 API：备份管理 / 导出发布（兼容旧接口，新发布中心见 /publish/*）。"""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ from fastapi import APIRouter, Query, Request
 from sqlalchemy import select
 
 from mediaflow.api.deps import get_container
-from mediaflow.api.schemas import PublishRequest, iso_z
+from mediaflow.api.schemas import PublishRequest
 from mediaflow.models.article import ExportRecord
-from mediaflow.publishers.local_markdown import PublishPayload
+from mediaflow.publishers.service import serialize_record
 
 router = APIRouter(prefix="/system", tags=["system"])
 
@@ -35,41 +35,14 @@ async def delete_backup(filename: str, request: Request) -> dict:
 
 @router.post("/publish")
 async def publish_article(body: PublishRequest, request: Request) -> dict:
-    """导出文章为本地 Markdown bundle（PublisherProvider 抽象的 V1 实现），并记录导出历史。"""
+    """旧版发布接口（兼容）：始终执行本地导出；platform 字段仅作为渠道标签记录。"""
     container = get_container(request)
-    article = await container.article_service.get(body.article_id)
-    result = await container.publisher.publish(
-        PublishPayload(article_id=article.id, title=article.title, content_markdown=article.content)
+    return await container.publish_service.export(
+        body.article_id,
+        body.format or "markdown",
+        platform=body.platform or "markdown",
+        mark_published=body.mark_published,
     )
-    word_count = len((article.content or "").replace(" ", "").replace("\n", ""))
-    async with container.session_factory() as session:
-        record = ExportRecord(
-            article_id=article.id,
-            version_no=article.current_version_no,
-            title=article.title,
-            provider=result.provider,
-            platform=(body.platform or "markdown")[:32],
-            location=result.location,
-            url=result.url,
-            images_copied=result.images_copied,
-            word_count=word_count,
-        )
-        session.add(record)
-        await session.commit()
-        record_id = record.id
-
-    if body.mark_published and article.status != "published":
-        await container.article_service.update(article.id, status="published")
-
-    return {
-        "id": record_id,
-        "provider": result.provider,
-        "platform": body.platform or "markdown",
-        "location": result.location,
-        "url": result.url,
-        "images_copied": result.images_copied,
-        "word_count": word_count,
-    }
 
 
 @router.get("/exports")
@@ -85,19 +58,4 @@ async def list_exports(
         if article_id:
             stmt = stmt.where(ExportRecord.article_id == article_id)
         rows = (await session.execute(stmt)).scalars().all()
-    return [
-        {
-            "id": r.id,
-            "article_id": r.article_id,
-            "version_no": r.version_no,
-            "title": r.title,
-            "provider": r.provider,
-            "platform": r.platform,
-            "location": r.location,
-            "url": r.url,
-            "images_copied": r.images_copied,
-            "word_count": r.word_count,
-            "created_at": iso_z(r.created_at),
-        }
-        for r in rows
-    ]
+    return [serialize_record(r) for r in rows]

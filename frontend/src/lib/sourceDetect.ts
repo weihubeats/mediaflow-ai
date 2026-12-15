@@ -8,19 +8,43 @@ const KNOWN_BLOG_HOSTS = [
   "substack.com", "hashnode.dev", "dev.to", "jikipedia.com",
 ];
 
+const BLOG_PATH_PATTERNS = [
+  /^\/(?:blog|posts?|articles?|p|news|tech|notes?)(?:\/|$)/i,
+  /^\/\d{4}\/\d{1,2}(?:\/|$)/,
+  /^\/\d{4}\/\d{1,2}\/\d{1,2}\//,
+];
+
+function isLikelyBlogUrl(host: string, pathname: string): boolean {
+  if (KNOWN_BLOG_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) return true;
+  if (/^blog\./i.test(host) || /\.blog\./i.test(host)) return true;
+  if (/\/blog\//i.test(pathname)) return true;
+  return BLOG_PATH_PATTERNS.some((pattern) => pattern.test(pathname));
+}
+
 export function detectSourceType(input: string): DetectedType {
   const value = input.trim();
   if (!value) return "empty";
   let host = "";
+  let pathname = "";
   try {
     const raw = /^https?:\/\//i.test(value) ? value : `https://${value}`;
-    host = new URL(raw).hostname.toLowerCase();
+    const parsed = new URL(raw);
+    host = parsed.hostname.toLowerCase();
+    pathname = parsed.pathname || "";
   } catch {
     return "web";
   }
-  if (host === "twitter.com" || host === "x.com" || host.endsWith(".twitter.com")) return "twitter";
+  if (
+    host === "twitter.com" ||
+    host === "x.com" ||
+    host === "mobile.twitter.com" ||
+    host === "m.twitter.com" ||
+    host.endsWith(".twitter.com")
+  ) {
+    return "twitter";
+  }
   if (host === "github.com" || host.endsWith(".github.com")) return "github";
-  if (KNOWN_BLOG_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) return "blog";
+  if (isLikelyBlogUrl(host, pathname)) return "blog";
   return "web";
 }
 
@@ -33,7 +57,7 @@ export function detectLabel(type: DetectedType): string {
     case "blog":
       return "博客文章";
     case "web":
-      return "网页";
+      return "普通网页";
     case "empty":
       return "";
   }

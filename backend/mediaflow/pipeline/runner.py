@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import UTC
 
@@ -67,6 +68,10 @@ class PipelineRunner:
         run = await self._load_run(run_id)
         if run is None:
             raise ValueError(f"生成运行不存在: {run_id}")
+        if run.status == RUN_SUCCESS:
+            # 幂等保护：若任务已完成但 Worker 崩溃在标记任务成功之前，恢复重跑时不得重复落文章/版本
+            logger.info("生成运行已完成，跳过重复执行 run=%s", run_id)
+            return RUN_SUCCESS
 
         ctx = await self._build_context(run)
         provider = await self._build_provider(ctx)
@@ -252,7 +257,24 @@ class PipelineRunner:
         # 手动粘贴素材：source_analysis 阶段直接从 material 读取
         if extra_dict.get("manual_text") and not extra_sids:
             ctx.material["manual_text"] = extra_dict["manual_text"]
+            ctx.material["material_text"] = extra_dict["manual_text"]
             ctx.material["title"] = extra_dict.get("manual_title") or ""
+            ctx.material["source_type"] = "manual"
+        elif source_data:
+            # 断点续跑/从中间阶段重跑会跳过 source_analysis，这里提前恢复素材上下文，
+            # 避免 understand 等下游阶段拿到空素材
+            material_text = str(source_data.get("content") or "")
+            title = str(source_data.get("title") or "")
+            source_type = str(source_data.get("source_type") or "manual")
+            analysis = source_data.get("analysis")
+            github_analysis = analysis if isinstance(analysis, dict) else None
+            if not material_text and github_analysis:
+                material_text = json.dumps(github_analysis, ensure_ascii=False)[:20000]
+                title = title or str(github_analysis.get("project") or "GitHub 项目")
+            ctx.material["material_text"] = material_text
+            ctx.material["title"] = title
+            ctx.material["source_type"] = source_type
+            ctx.material["github_analysis"] = github_analysis
         outputs = dict(run.stage_outputs or {})
         ctx.warnings = [str(w) for w in outputs.pop(WARNINGS_KEY, [])]
         ctx.outputs = outputs
@@ -275,6 +297,8 @@ class PipelineRunner:
             if source is None:
                 return None
             return {
+                "id": source.id,
+                "url": source.url,
                 "content": source.content,
                 "markdown_content": source.markdown_content,
                 "title": source.title,
@@ -338,6 +362,23 @@ class PipelineRunner:
                 tags=["AI 生成"],
             )
             article_id = article.id
+        # 先把 article_id 绑定回 run（崩溃恢复时据此更新同一篇文章，不创建重复文章）
+        async with self._factory() as session:
+            from mediaflow.models.pipeline import GenerationRun
+
+            run_row = await session.get(GenerationRun, ctx.run_id)
+            if run_row is not None:
+                run_row.article_id = article_id
+                await session.commit()
+        latest_versions = await service.list_versions(article_id)
+        if latest_versions:
+            latest = await service.get_version(article_id, latest_versions[0].version_no)
+            if (
+                latest.source == VERSION_SOURCE_AI
+                and latest.title == article.title
+                and latest.content == article.content
+            ):
+                return article_id  # 崩溃恢复：版本已落库，不重复保存
         await service.save_version(article_id, note=f"管线生成（{ctx.mode}）", source=VERSION_SOURCE_AI)
         return article_id
 

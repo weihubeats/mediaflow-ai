@@ -212,6 +212,26 @@ async def test_resume_from_specified_stage(client, scripted_provider):
     assert len(scripted_provider.prompts.get("understand", [])) == 1
 
 
+async def test_resume_from_understand_restores_material_context(client, scripted_provider):
+    """从 understand 续跑（跳过 source_analysis）时仍需从来源重新装载素材，不能给空内容。"""
+    material = "恢复上下文唯一标记：顺序写吞吐提升 42%。"
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": material, "target_words": 1200,
+    })
+    run_id = resp.json()["run"]["id"]
+    await _wait_run_status(client, run_id)
+
+    resp = await client.post(
+        f"/api/v1/pipeline/runs/{run_id}/resume", json={"from_stage": "understand"}
+    )
+    assert resp.status_code == 200
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS"
+    understand_prompts = scripted_provider.prompts.get("understand", [])
+    assert len(understand_prompts) == 2
+    assert material in understand_prompts[-1]
+
+
 async def test_cancel_preserves_completed_stages(client, scripted_provider, fast_worker):
     await client._transport.app.state.container.worker.stop()
     await fast_worker.start()

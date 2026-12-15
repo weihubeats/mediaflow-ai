@@ -7,8 +7,8 @@
 
 ```
 浏览器 ──> FastAPI（127.0.0.1:8200）
-            ├─ /api/v1/*    JSON REST（articles / assets / tasks / ai / trending / settings / system）
-            ├─ /files/*     静态素材（LocalStorageProvider.get_url 的服务端实现）
+            ├─ /api/v1/*    JSON REST（health/system/articles/assets/tasks/ai/sources/pipeline/trending/deai/style/publish/settings）
+            ├─ /files/*     静态素材与导出文件（LocalStorageProvider.get_url 的服务端实现）
             └─ /*           frontend/dist SPA（路由兜底回 index.html）
 ```
 
@@ -19,7 +19,7 @@ api/  ──>  services/  ──>  repositories/  ──>  SQLAlchemy 2 (async, 
               │
               ├──>  ai/            AIProvider 抽象（mock / openai / anthropic / openai_compatible）
               ├──>  storage/       StorageProvider 抽象（V1: LocalStorageProvider）
-              ├──>  publishers/    PublisherProvider 抽象（V1: LocalMarkdownPublisher）
+              ├──>  publishers/    PublisherProvider 抽象（local_markdown / 微信 / X / WordPress / 不支持平台）
               └──>  tasks/         TaskService + asyncio Worker + SQLite 队列
 ```
 
@@ -74,5 +74,70 @@ api/  ──>  services/  ──>  repositories/  ──>  SQLAlchemy 2 (async, 
 
 四层抽象全部保留：`Repository`（`repositories/base.py`）、`StorageProvider`
 （`storage/base.py`）、`AIProvider`（`ai/base.py`）、`PublisherProvider`
-（`publishers/local_markdown.py`）。未来接 PostgreSQL/对象存储/真实发布平台时
-新增实现类即可，Service 与 API 层不动；不提前引入任何 V1.0 用不到的基础设施。
+（`publishers/base.py`）。未来接 PostgreSQL/对象存储/新发布平台时新增实现类即可，
+Service 与 API 层不动；不提前引入任何 V1.0 用不到的基础设施。
+
+## 多阶段生成管线（pipeline/）
+
+`pipeline/runner.py` 负责编排/进度/取消/恢复，`pipeline/stages.py` 每阶段只做
+「渲染 Prompt → 调 Provider → 校验」；阶段顺序 12 个：
+`source_analysis → understand → fact_extraction → angle_selection → outline →
+outline_review → writing → article_assembly → title_generation → quality_review →
+deai → final_validation`。阶段结果经 `StageRecorder` 短事务落库（AI 调用期间不持有事务）；
+`StageRun` 记录 prompt 快照/模板版本/Token。`extra.start_stage` 用于强制重跑（单章重生成），
+未指定则自然恢复跳过已有输出的阶段。`final_validation` 汇总来源引用并追加「## 参考来源」。
+
+## 发布中心（publishers/，Prompt 07）
+
+```
+PublishService (publishers/service.py)
+  ├─ 能力目录 capability/list_capabilities（platforms.py）
+  ├─ 平台格式转换 format_for_platform（formatting.py）
+  ├─ 本地导出 export_article（exporters.py）— 6 种格式
+  └─ PublisherProvider 实现
+       ├─ LocalMarkdownPublisher   手动导出（markdown/zip/html/txt/pdf/docx）
+       ├─ WeChatPublisher          官方 API：token → media/uploadimg → material/add_material → draft/add → freepublish/submit
+       ├─ TwitterPublisher         X API v2 + OAuth 1.0a（加权长度 280 校验）
+       ├─ WordPressPublisher       REST API Basic Auth：/wp-json/wp/v2/media → /wp-json/wp/v2/posts
+       └─ UnsupportedPublisher     知乎/小红书：当前平台 API 不支持，仅手动导出文本
+```
+
+- **能力模式四态**：`manual_export_only` / `requires_authorization` / `real_publish` /
+  `unsupported`。未配置凭证的已实现平台返回 `requires_authorization` 并列出缺失字段，
+  拒绝发起真实发布；`unsupported` 平台禁止发布只提供导出；**绝不模拟发布成功**。
+- **格式转换**：自定义 Markdown 解析 → Block 模型 → 平台渲染器：
+  - 微信：内联样式 `<section id="mediaflow-wechat-content">`，发布前上传本地图片换微信 URL；
+  - WordPress：语义化 HTML（`wp-block-image` 等）；
+  - X/Twitter：纯文本、去 Markdown 标记、URL=23 / CJK=2 加权长度校验；
+  - 知乎/小红书：手动导出文本；
+  - 通用：标题/正文/图片/代码块/引用/超链接/列表/表格/分隔线分别处理，不直接发送 Markdown 原文。
+- **导出实现**：Markdown + 图片（相对路径改写，落 `exports/YYYY-MM-DD/`）、ZIP（Markdown+图片）、
+  独立 HTML（内嵌样式）、TXT（占位符）、PDF（Pillow A4 多页栅格，系统 CJK 字体）、
+  DOCX（最小 OOXML ZIP：document/styles/rels/media，支持图片与超链接）。全部经
+  StorageProvider 读写相对路径，数据库只存 `location`（相对 key）与 `/files/...` URL。
+- **发布记录**：`export_records`（迁移 0008 新增 format/status/target_url/error_message +
+  `ix_export_records_status`）；失败也会写入 FAILED 记录（错误信息脱敏后保存）。
+- **凭证安全**：凭证存 `settings.publish`（`SECRET_FIELDS` 脱敏读取，保存时忽略掩码回写）；
+  `platforms.redact` 在错误信息返回/记录前抹去密钥值，日志不写明文。
+- **预览**：`POST /publish/preview` 输出平台转换后的 `content`/`html`/`text`、字数或
+  加权长度、警告与错误（如本地图片/外部链接/超长推文），不产生真实发布动作。
+
+## 稳定性与并发加固
+
+- **SQLite 写并发**：WAL + busy_timeout 5000ms；设置更新使用 `SettingsService.update`
+  按 key 进程内 `asyncio.Lock` 串行化「读-合并-写」，仓储 `put_value` 使用 SQLite 原子
+  upsert（`INSERT ... ON CONFLICT(key) DO UPDATE`），并发保存不再撞唯一约束；
+- **Worker 并发**：`TaskWorker(concurrency=N)` 有界并发，任务认领走 CAS 条件 UPDATE，
+  同一任务不会被两个 Worker/两个槽位重复执行；停止时不伪造终态；
+- **资源上限**：`SafeHttpClient` 流式读取 + max_bytes（图片默认 25MB）、重定向次数/DNS
+  逐跳校验；GitHub 分析树条目 20000 / README 30k / 单文件 12k / 源码 20 个 / 总预算 150k；
+  管线上下文预算 `GenerationContext.budgets` 截断并附系统提示；AI 请求固定 max_tokens
+  并透传 timeout_seconds；
+- **测试覆盖**：`tests/test_stability.py`（并发写、Worker 并发边界、大仓库限额、超大图片拒绝、
+  截断边界、AI 超时/Token 上限）与 `tests/test_e2e_scenarios.py`（场景 A/B/C/D）。
+
+## 迁移与备份
+
+- 迁移：Alembic 启动自动 upgrade head，版本清单与 0008 说明见 [migrations.md](migrations.md)；
+- 备份：SQLite Backup API 在线一致性快照 + `integrity_check`，保留 N 份；恢复步骤见
+  [usage.md](usage.md#本地备份与恢复)。

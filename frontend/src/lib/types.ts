@@ -80,6 +80,26 @@ export interface TaskLogItem {
   created_at: string | null;
 }
 
+export interface TopicAngle {
+  name: string;
+  reason?: string;
+}
+
+export interface TopicAnalysis {
+  origin?: Record<string, unknown>;
+  inference?: {
+    summary_zh?: string;
+    background?: string;
+    core_event?: string;
+    technical_value?: string;
+    potential_impact?: string;
+    article_angles?: TopicAngle[];
+    titles?: string[];
+    relevance_score?: number;
+  };
+  disclaimer?: string;
+}
+
 export interface TopicItem {
   id: string;
   source: string;
@@ -88,6 +108,15 @@ export interface TopicItem {
   metric: number | null;
   summary: string | null;
   bookmarked: boolean;
+  category: string;
+  language: string;
+  hot_score: number;
+  published_at: string | null;
+  status: "new" | "saved" | "ignored" | "created" | string;
+  ai_summary: string | null;
+  ai_analysis: TopicAnalysis | null;
+  relevance_score: number | null;
+  source_metadata: Record<string, unknown>;
   collected_at: string | null;
 }
 
@@ -105,11 +134,19 @@ export interface ProviderConfig {
   base_url: string;
 }
 
+export type TrendingFeed = string | { name?: string; url: string };
+
 export interface TrendingSettings {
   enabled: boolean;
   sources: string[];
   max_per_source: number;
   schedule_interval_minutes: number;
+  rss_feeds?: TrendingFeed[];
+  custom_rss_feeds?: TrendingFeed[];
+  reddit?: { enabled: boolean; subreddits: string[] };
+  producthunt?: { enabled: boolean; token: string };
+  x_enabled?: boolean;
+  x_query?: string;
 }
 
 export interface BackupSettings {
@@ -121,6 +158,8 @@ export interface SourceInfo {
   name: string;
   label: string;
   enabled: boolean;
+  group?: string;
+  configurable?: boolean;
 }
 
 export interface SystemInfo {
@@ -157,11 +196,84 @@ export interface ExportRecordItem {
   title: string;
   provider: string;
   platform: string;
+  format: string;
+  status: string;
   location: string;
   url: string;
+  target_url: string;
+  error_message: string | null;
   images_copied: number;
   word_count: number;
   created_at: string | null;
+}
+
+export type ExportFormat = "markdown" | "zip" | "html" | "txt" | "pdf" | "docx";
+
+export interface ExportFormatOption {
+  key: ExportFormat;
+  label: string;
+}
+
+export type PublishCapabilityMode =
+  | "manual_export_only"
+  | "requires_authorization"
+  | "real_publish"
+  | "unsupported";
+
+export interface PublishProviderCapability {
+  platform: string;
+  name: string;
+  label: string;
+  description: string;
+  implementation: string;
+  mode: PublishCapabilityMode;
+  status: string;
+  status_label: string;
+  reason: string;
+  configured: boolean;
+  missing: string[];
+  required_fields: string[];
+  can_publish: boolean;
+  supports_manual_export: boolean;
+  manual_export_formats: string[];
+  formats: string[];
+  limits: Record<string, number | string>;
+  warnings: string[];
+}
+
+export interface PublishProvidersResponse {
+  providers: PublishProviderCapability[];
+  export_formats: ExportFormatOption[];
+}
+
+export interface PublishPreviewResponse {
+  article_id: string;
+  article_title: string;
+  platform: string;
+  provider: string;
+  format: string;
+  title: string;
+  content: string;
+  html?: string;
+  text?: string;
+  char_count: number;
+  max_length: number | null;
+  title_max_length?: number;
+  length_unit: string;
+  warnings: string[];
+  errors: string[];
+  images: string[];
+  links: Array<{ label?: string; url: string }>;
+  capability: PublishProviderCapability;
+  publishable: boolean;
+  export_format_label?: string;
+}
+
+export interface PublishActionResult extends ExportRecordItem {
+  size_bytes?: number;
+  format_label?: string;
+  message?: string;
+  meta?: Record<string, unknown>;
 }
 
 export interface PagedResponse<T> {

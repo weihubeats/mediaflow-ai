@@ -5,6 +5,8 @@ from __future__ import annotations
 from abc import abstractmethod
 from datetime import datetime
 
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
 from mediaflow.db.base import utcnow
 from mediaflow.models.setting import Setting
 from mediaflow.repositories.base import Repository
@@ -26,11 +28,13 @@ class SqlAlchemySettingRepository(SettingRepository):
         return row.value if row else None
 
     async def put_value(self, key: str, value: dict, now: datetime | None = None) -> None:
+        # 原子 upsert：并发写入同一 key 时不会因「先查后插」撞 UNIQUE 约束。
+        # 注意 SQLite 单写者下仍建议上层串行化读改写（SettingsService.update 有锁）。
         now = now or utcnow()
-        row = await self.session.get(Setting, key)
-        if row is None:
-            self.session.add(Setting(key=key, value=value, updated_at=now))
-        else:
-            row.value = value
-            row.updated_at = now
+        stmt = sqlite_insert(Setting).values(key=key, value=value, updated_at=now)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[Setting.key],
+            set_={"value": value, "updated_at": now},
+        )
+        await self.session.execute(stmt)
         await self.session.flush()

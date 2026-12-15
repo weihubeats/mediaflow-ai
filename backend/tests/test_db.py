@@ -99,3 +99,25 @@ async def test_uuid_pk_and_fk_enforced(tmp_path):
         assert left == 0
 
     await engine.dispose()
+
+
+def test_migration_adds_trending_intel_columns(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "trending.db"
+    run_migrations(db)
+    con = sqlite3.connect(db)
+    columns = {row[1] for row in con.execute("PRAGMA table_info(trending_topics)")}
+    con.close()
+    for name in (
+        "category",
+        "language",
+        "source_metadata",
+        "hot_score",
+        "published_at",
+        "status",
+        "ai_summary",
+        "ai_analysis",
+        "relevance_score",
+    ):
+        assert name in columns, f"缺列: {name}"

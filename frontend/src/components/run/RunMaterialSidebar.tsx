@@ -106,14 +106,14 @@ export function RunMaterialSidebar({
       )}
 
       {/* 左栏子视图切换 */}
-      <div className="border-b border-border px-2.5 py-2">
+      <div className="border-b border-border px-2 py-1.5">
         <SegmentedTabs
           className="w-full justify-between"
           value={subTab}
           onChange={setSubTab}
           options={[
-            { value: "overview", label: "观点&技术栈" },
-            { value: "raw", label: "原始素材" },
+            { value: "overview", label: "概览" },
+            { value: "raw", label: "原文" },
             {
               value: "images",
               label: "图片",
@@ -121,73 +121,79 @@ export function RunMaterialSidebar({
             },
             {
               value: "repo",
-              label: "仓库结构",
+              label: "仓库",
               badge: repoAnalysis.data?.sampling.files.length || undefined,
             },
           ]}
         />
       </div>
 
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3 text-xs">
         {/* 1. 来源信息 + 核心观点 + 技术栈 */}
         {subTab === "overview" && (
           <>
-            {/* 来源信息卡 */}
-            <div className="rounded-lg border border-border bg-muted-bg/25 p-2.5">
-              <div className="mb-1 flex items-center justify-between">
-                <span className="inline-flex items-center gap-1 font-semibold text-foreground">
-                  <Link2 size={13} className="text-primary" /> 来源信息
+            {/* 来源信息 */}
+            <section>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-muted">
+                  <Link2 size={12} className="text-primary" /> 来源信息
                 </span>
                 {activeSource && <Badge tone="info">{activeSource.source_type}</Badge>}
               </div>
-              {activeSource ? (
-                <div className="space-y-1 text-[11.5px]">
-                  <div className="font-medium text-foreground">
-                    {activeSource.title || activeSource.url}
+              <div className="rounded-lg bg-muted-bg/35 p-2.5">
+                {activeSource ? (
+                  <div className="space-y-1 text-[11.5px]">
+                    <div className="text-[12px] leading-snug font-semibold text-foreground">
+                      {activeSource.title || activeSource.url}
+                    </div>
+                    {activeSource.author && (
+                      <div className="text-[11px] text-muted">作者：{activeSource.author}</div>
+                    )}
+                    {activeSource.url && (
+                      <a
+                        href={activeSource.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex max-w-full items-center gap-1 text-[11px] text-primary hover:underline"
+                      >
+                        <span className="truncate">{activeSource.url}</span>
+                        <ExternalLink size={11} className="shrink-0" />
+                      </a>
+                    )}
+                    {activeSource.description && (
+                      <p className="line-clamp-3 text-[11px] leading-relaxed text-muted">
+                        {activeSource.description}
+                      </p>
+                    )}
                   </div>
-                  {activeSource.author && (
-                    <div className="text-muted">作者：{activeSource.author}</div>
-                  )}
-                  {activeSource.url && (
-                    <a
-                      href={activeSource.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 break-all text-primary hover:underline"
-                    >
-                      {truncate(activeSource.url, 48)} <ExternalLink size={11} />
-                    </a>
-                  )}
-                  {activeSource.description && (
-                    <div className="text-muted">{activeSource.description}</div>
-                  )}
-                </div>
-              ) : run.manual_source ? (
-                <div className="text-[11.5px] text-muted">
-                  手动输入素材：《{run.manual_source.title}》（{run.manual_source.content.length} 字）
-                </div>
-              ) : (
-                <div className="text-[11.5px] text-muted">文章驱动素材</div>
-              )}
-            </div>
+                ) : run.manual_source ? (
+                  <div className="text-[11.5px] text-muted">
+                    手动输入素材：《{run.manual_source.title}》（
+                    {run.manual_source.content.length} 字）
+                  </div>
+                ) : (
+                  <div className="text-[11.5px] text-muted">文章驱动素材</div>
+                )}
+              </div>
+            </section>
 
             {/* 核心观点与提取事实 */}
-            <div className="rounded-lg border border-border bg-white p-2.5">
-              <div className="mb-1.5 flex items-center gap-1 font-semibold text-foreground">
-                <Lightbulb size={13} className="text-warning" /> 核心观点与关键事实
+            <section>
+              <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-muted">
+                <Lightbulb size={12} className="text-warning" /> 核心观点
               </div>
               {understand.summary ? (
                 <div className="space-y-2">
-                  <p className="leading-relaxed text-muted">{understand.summary}</p>
+                  <p className="text-[11.5px] leading-relaxed text-muted">{understand.summary}</p>
                   {understand.key_points && understand.key_points.length > 0 && (
-                    <ul className="list-disc space-y-1 pl-4 text-[11.5px] text-foreground">
+                    <ul className="list-disc space-y-1 rounded-lg bg-muted-bg/35 py-2 pr-2.5 pl-6 text-[11.5px] text-foreground/90">
                       {understand.key_points.map((pt, i) => (
                         <li key={i}>{pt}</li>
                       ))}
                     </ul>
                   )}
                   {understand.key_data && understand.key_data.length > 0 && (
-                    <div className="flex flex-wrap gap-1 pt-1">
+                    <div className="flex flex-wrap gap-1">
                       {understand.key_data.map((d, i) => (
                         <Badge key={i} tone="success" title={d.context}>
                           {d.value}
@@ -196,60 +202,67 @@ export function RunMaterialSidebar({
                     </div>
                   )}
                   {facts.facts && facts.facts.length > 0 && (
-                    <div className="border-t border-border pt-2">
-                      <div className="mb-1 text-[11px] font-medium text-muted">
-                        已核验可引用事实（{facts.facts.length}）：
-                      </div>
-                      <ul className="space-y-1 text-[11px] text-muted">
-                        {facts.facts.slice(0, 6).map((f, i) => (
+                    <details className="group rounded-lg border border-border bg-white">
+                      <summary className="flex cursor-pointer list-none items-center justify-between px-2.5 py-1.5 text-[11px] text-muted hover:text-foreground">
+                        <span>已核验可引用事实</span>
+                        <span className="rounded-full bg-muted-bg px-1.5 text-[10px] tabular-nums">
+                          {facts.facts.length}
+                        </span>
+                      </summary>
+                      <ul className="space-y-1 border-t border-border/60 p-2.5 text-[11px] text-muted">
+                        {facts.facts.map((f, i) => (
                           <li key={i}>• {f.fact}</li>
                         ))}
                       </ul>
-                    </div>
+                    </details>
                   )}
                 </div>
               ) : (
-                <div className="py-3 text-center text-[11px] text-muted">
+                <div className="rounded-lg border border-dashed border-border py-5 text-center text-[11px] text-muted">
                   等待「AI 理解素材」阶段产出核心观点…
                 </div>
               )}
-            </div>
+            </section>
 
             {/* 技术栈 */}
-            <div className="rounded-lg border border-border bg-white p-2.5">
-              <div className="mb-1.5 flex items-center gap-1 font-semibold text-foreground">
-                <Cpu size={13} className="text-info" /> 技术栈与关键实体
+            <section>
+              <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-muted">
+                <Cpu size={12} className="text-info" /> 技术栈与关键实体
               </div>
-              {techStackSection ? (
-                <pre className="whitespace-pre-wrap text-[11px] leading-relaxed text-muted">
-                  {techStackSection.content}
-                </pre>
-              ) : null}
-              {(understand.key_entities?.length || understand.technical_details?.length) ? (
-                <div className="mt-1.5 space-y-1.5">
-                  {understand.key_entities && understand.key_entities.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {understand.key_entities.map((ent, i) => (
-                        <Badge key={i} tone="info">
-                          {ent}
-                        </Badge>
-                      ))}
-                    </div>
+              <div className="space-y-2">
+                {understand.key_entities && understand.key_entities.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {understand.key_entities.map((ent, i) => (
+                      <Badge key={i} tone="info">
+                        {ent}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+                {understand.technical_details && understand.technical_details.length > 0 && (
+                  <ul className="list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-muted">
+                    {understand.technical_details.map((td, i) => (
+                      <li key={i}>{td}</li>
+                    ))}
+                  </ul>
+                )}
+                {techStackSection && (
+                  <details className="group rounded-lg border border-border bg-white">
+                    <summary className="cursor-pointer list-none px-2.5 py-1.5 text-[11px] text-muted hover:text-foreground">
+                      仓库技术栈分析
+                    </summary>
+                    <pre className="border-t border-border/60 p-2.5 text-[11px] leading-relaxed whitespace-pre-wrap text-muted">
+                      {techStackSection.content}
+                    </pre>
+                  </details>
+                )}
+                {!techStackSection &&
+                  !understand.key_entities?.length &&
+                  !understand.technical_details?.length && (
+                    <div className="text-[11px] text-muted">暂无独立技术栈标注</div>
                   )}
-                  {understand.technical_details && understand.technical_details.length > 0 && (
-                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-muted">
-                      {understand.technical_details.map((td, i) => (
-                        <li key={i}>{td}</li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              ) : (
-                !techStackSection && (
-                  <div className="py-2 text-[11px] text-muted">暂无独立技术栈标注</div>
-                )
-              )}
-            </div>
+              </div>
+            </section>
           </>
         )}
 

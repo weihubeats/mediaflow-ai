@@ -79,6 +79,49 @@ export const api = {
     );
   },
 
+  // 发布中心（Prompt 07）：平台能力、预览、六种本地导出与真实平台发布
+  listPublishProviders: () =>
+    get<import("./types").PublishProvidersResponse>("/api/v1/publish/providers"),
+  previewPublish: (body: {
+    article_id: string;
+    platform?: string;
+    format?: string;
+    options?: Record<string, unknown>;
+  }) => post<import("./types").PublishPreviewResponse>("/api/v1/publish/preview", body),
+  exportArticle: (
+    articleId: string,
+    format: import("./types").ExportFormat | string,
+    opts?: { platform?: string; mark_published?: boolean },
+  ) =>
+    post<import("./types").PublishActionResult>("/api/v1/publish/export", {
+      article_id: articleId,
+      format,
+      platform: opts?.platform,
+      mark_published: opts?.mark_published ?? false,
+    }),
+  publishToPlatform: (
+    platform: string,
+    articleId: string,
+    opts?: { options?: Record<string, unknown>; mark_published?: boolean },
+  ) =>
+    post<import("./types").PublishActionResult>(
+      `/api/v1/publish/platform/${encodeURIComponent(platform)}`,
+      {
+        article_id: articleId,
+        options: opts?.options ?? {},
+        mark_published: opts?.mark_published ?? false,
+      },
+    ),
+  listPublishRecords: (params: { article_id?: string; limit?: number } = {}) => {
+    const search = new URLSearchParams();
+    if (params.article_id) search.set("article_id", params.article_id);
+    if (params.limit) search.set("limit", String(params.limit));
+    const q = search.toString();
+    return get<import("./types").ExportRecordItem[]>(
+      `/api/v1/publish/records${q ? `?${q}` : ""}`,
+    );
+  },
+
   // articles & versions
   listArticles: (params: { q?: string; status?: string; limit?: number; offset?: number }) => {
     const search = new URLSearchParams();
@@ -188,15 +231,31 @@ export const api = {
       paragraph_actions?: Array<{ key: string; label: string }>;
     }>("/api/v1/ai/providers"),
   aiTest: (config?: unknown) =>
-    post<{ ok: boolean; message: string }>("/api/v1/ai/test", config ?? null),
+    post<{
+      ok: boolean;
+      message: string;
+      provider?: string;
+      model?: string;
+      latency_ms?: number;
+    }>("/api/v1/ai/test", config ?? null),
 
   // trending
   listTrending: (
-    params: { source?: string; bookmarked?: boolean; limit?: number } = {},
+    params: {
+      source?: string;
+      bookmarked?: boolean;
+      view?: string;
+      category?: string;
+      status?: string;
+      limit?: number;
+    } = {},
   ) => {
     const search = new URLSearchParams();
     if (params.source) search.set("source", params.source);
     if (params.bookmarked !== undefined) search.set("bookmarked", String(params.bookmarked));
+    if (params.view) search.set("view", params.view);
+    if (params.category) search.set("category", params.category);
+    if (params.status) search.set("status", params.status);
     search.set("limit", String(params.limit ?? 50));
     return get<import("./types").PagedResponse<import("./types").TopicItem>>(
       `/api/v1/trending?${search.toString()}`,
@@ -205,11 +264,22 @@ export const api = {
   trendingSources: () => get<import("./types").SourceInfo[]>("/api/v1/trending/sources"),
   trendingCollect: (source?: string) =>
     post<import("./types").TaskItem>("/api/v1/trending/collect", source ? { source } : {}),
+  retryTrendingCollect: (taskId: string) =>
+    post<import("./types").TaskItem>("/api/v1/trending/collect/retry", { task_id: taskId }),
   toggleTrendingBookmark: (topicId: string, bookmarked?: boolean) =>
     patch<import("./types").TopicItem>(
       `/api/v1/trending/${topicId}/bookmark`,
       bookmarked === undefined ? {} : { bookmarked },
     ),
+  setTrendingStatus: (topicId: string, status: string, category?: string) =>
+    patch<import("./types").TopicItem>(`/api/v1/trending/${topicId}/status`, {
+      status,
+      category,
+    }),
+  analyzeTrending: (topicId: string) =>
+    post<import("./types").TaskItem>(`/api/v1/trending/${topicId}/analyze`),
+  composeTrending: (topicId: string) =>
+    post<import("./types").TaskItem>(`/api/v1/trending/${topicId}/compose`),
 
   // settings
   getSettings: () => get<Record<string, unknown>>("/api/v1/settings"),

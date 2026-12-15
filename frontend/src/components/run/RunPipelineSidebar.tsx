@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
+  ChevronRight,
   Circle,
   CircleX,
   ListOrdered,
@@ -25,6 +26,7 @@ import type {
   StageRunInfo,
   WrittenSection,
 } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
 export const STAGE_LABELS: Record<string, string> = {
@@ -128,114 +130,181 @@ export function RunPipelineSidebar({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-white">
-      {/* 总体阶段进度条 */}
-      <div className="border-b border-border bg-muted-bg/30 px-3 py-2.5">
-        <div className="mb-1.5 flex items-center justify-between text-xs">
-          <span className="font-semibold text-foreground">
-            管线进度 {run.completed_stages.length}/{STAGE_ORDER.length}
-          </span>
-          <span className="text-[11px] text-muted">
-            {run.status === "RUNNING" && run.stage_progress
-              ? run.stage_progress
-              : `状态：${run.status}`}
+      {/* 总体阶段进度 */}
+      <div className="border-b border-border px-3 py-2.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-semibold text-foreground">生成进度</span>
+          <span className="text-[11px] tabular-nums text-muted">
+            {run.completed_stages.length}/{STAGE_ORDER.length}
           </span>
         </div>
-        <ProgressBar value={run.status === "SUCCESS" ? 100 : completedPct} />
+        <ProgressBar
+          className="mt-1.5 h-1"
+          value={run.status === "SUCCESS" ? 100 : completedPct}
+        />
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-muted">
+          <span className="truncate">
+            {run.status === "SUCCESS"
+              ? "全部阶段已完成"
+              : run.status === "RUNNING" && run.current_stage
+                ? `正在执行：${STAGE_LABELS[run.current_stage] ?? run.current_stage}`
+                : `状态：${run.status}`}
+          </span>
+          <span className="shrink-0 tabular-nums" title="累计输入 / 输出 Tokens">
+            {run.total_input_tokens}/{run.total_output_tokens} tk
+          </span>
+        </div>
       </div>
 
       {/* 子标签：阶段状态 / 大纲 / 章节列表 */}
-      <div className="border-b border-border px-2.5 py-2">
+      <div className="border-b border-border px-2 py-1.5">
         <SegmentedTabs
           className="w-full justify-between"
           value={tab}
           onChange={setTab}
           options={[
-            { value: "stages", label: "生成阶段" },
+            { value: "stages", label: "阶段" },
             {
               value: "outline",
-              label: "文章大纲",
+              label: "大纲",
               badge: outlineData?.sections.length || undefined,
             },
             {
               value: "sections",
-              label: "章节列表",
+              label: "章节",
               badge: writtenSections.length || undefined,
             },
           ]}
         />
       </div>
 
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3 text-xs">
-        {/* 1. 阶段执行状态时间轴 */}
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2.5 text-xs">
+        {/* 1. 阶段执行状态时间轴（默认紧凑，仅当前/失败阶段自动展开） */}
         {tab === "stages" && (
           <>
-            {STAGE_ORDER.map((key, idx) => {
-              const done = run.completed_stages.includes(key);
-              const active = run.status === "RUNNING" && run.current_stage === key;
-              const failed = run.status === "FAILED" && run.current_stage === key;
-              const sr = stageRunsMap.get(key);
-              const stageOut = run.stage_outputs?.[key] as { skipped?: boolean } | undefined;
+            <div className="overflow-hidden rounded-lg border border-border bg-white">
+              {STAGE_ORDER.map((key, idx) => {
+                const done = run.completed_stages.includes(key);
+                const active = run.status === "RUNNING" && run.current_stage === key;
+                const failed = run.status === "FAILED" && run.current_stage === key;
+                const sr = stageRunsMap.get(key);
+                const stageOut = run.stage_outputs?.[key] as { skipped?: boolean } | undefined;
+                const hasTokens =
+                  sr?.input_tokens !== null && sr?.input_tokens !== undefined;
+                const hasDetail = Boolean(
+                  active ||
+                    failed ||
+                    stageOut?.skipped ||
+                    sr?.error_message ||
+                    hasTokens ||
+                    run.stage_outputs?.[key] ||
+                    (!isRunning && done && key !== "source_analysis"),
+                );
 
-              return (
-                <details
-                  key={key}
-                  open={active || failed}
-                  className={`rounded-lg border px-2.5 py-2 transition-colors ${
-                    active
-                      ? "border-primary bg-primary/[0.03]"
-                      : failed
-                        ? "border-danger/50 bg-danger-bg/30"
-                        : "border-border bg-white"
-                  }`}
-                >
-                  <summary className="flex cursor-pointer list-none items-center gap-2">
-                    {done && <CheckCircle2 size={14} className="shrink-0 text-success" />}
-                    {active && <Loader2 size={14} className="shrink-0 animate-spin text-primary" />}
-                    {failed && <CircleX size={14} className="shrink-0 text-danger" />}
-                    {!done && !active && !failed && (
-                      <Circle size={14} className="shrink-0 text-muted/40" />
+                return (
+                  <details
+                    key={key}
+                    open={active || failed}
+                    className={cn(
+                      "group border-b border-border/60 last:border-b-0",
+                      active && "bg-primary/[0.03]",
+                      failed && "bg-danger-bg/20",
                     )}
-                    <span className="font-medium text-foreground">
-                      {idx + 1}. {STAGE_LABELS[key]}
-                    </span>
-                    {stageOut?.skipped && <Badge tone="muted">已跳过</Badge>}
-                    <span className="ml-auto text-[10px] text-muted">
-                      {sr?.input_tokens !== null && sr?.input_tokens !== undefined
-                        ? `${sr.input_tokens}/${sr.output_tokens} tk`
-                        : ""}
-                    </span>
-                  </summary>
+                  >
+                    <summary
+                      className={cn(
+                        "flex cursor-pointer list-none items-center gap-2 px-2.5 py-2 transition-colors hover:bg-muted-bg/40",
+                        !hasDetail && "cursor-default",
+                      )}
+                    >
+                      {done && <CheckCircle2 size={14} className="shrink-0 text-success" />}
+                      {active && (
+                        <Loader2 size={14} className="shrink-0 animate-spin text-primary" />
+                      )}
+                      {failed && <CircleX size={14} className="shrink-0 text-danger" />}
+                      {!done && !active && !failed && (
+                        <Circle size={14} className="shrink-0 text-muted/35" />
+                      )}
+                      <span className="w-3 shrink-0 text-right text-[10px] tabular-nums text-muted/60">
+                        {idx + 1}
+                      </span>
+                      <span
+                        className={cn(
+                          "truncate text-[11.5px] font-medium",
+                          active
+                            ? "text-primary"
+                            : failed
+                              ? "text-danger"
+                              : done
+                                ? "text-foreground"
+                                : "text-muted",
+                        )}
+                      >
+                        {STAGE_LABELS[key]}
+                      </span>
+                      {stageOut?.skipped && (
+                        <span className="shrink-0 rounded bg-muted-bg px-1 text-[10px] text-muted">
+                          已跳过
+                        </span>
+                      )}
+                      {active && run.stage_progress && (
+                        <span className="ml-auto truncate text-right text-[10px] text-primary/80">
+                          {run.stage_progress}
+                        </span>
+                      )}
+                      {hasDetail && (
+                        <ChevronRight
+                          size={12}
+                          className={cn(
+                            "shrink-0 text-muted/50 transition-transform group-open:rotate-90",
+                            !(active && run.stage_progress) && "ml-auto",
+                          )}
+                        />
+                      )}
+                    </summary>
 
-                  <div className="mt-2 space-y-1.5 border-t border-border/70 pt-2 text-[11px]">
-                    {active && run.stage_progress && (
-                      <div className="text-primary">{run.stage_progress}</div>
-                    )}
-                    {sr?.error_message && (
-                      <div className="rounded bg-danger-bg p-1.5 text-danger">
-                        {sr.error_message}
+                    {hasDetail && (
+                      <div className="space-y-1.5 border-t border-border/50 bg-muted-bg/20 px-2.5 py-2 text-[11px]">
+                        {hasTokens && (
+                          <div className="flex items-center gap-3 text-[10.5px] text-muted">
+                            <span>输入 {sr?.input_tokens?.toLocaleString()} tokens</span>
+                            <span>输出 {sr?.output_tokens?.toLocaleString()} tokens</span>
+                          </div>
+                        )}
+                        {sr?.error_message && (
+                          <div className="rounded bg-danger-bg p-1.5 text-danger">
+                            {sr.error_message}
+                          </div>
+                        )}
+                        {run.stage_outputs?.[key] && (
+                          <details className="rounded-md border border-border/70 bg-white">
+                            <summary className="cursor-pointer list-none px-2 py-1 text-[10.5px] font-medium text-muted hover:text-foreground">
+                              查看阶段输出
+                            </summary>
+                            <pre className="max-h-40 overflow-y-auto border-t border-border/60 p-2 font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-muted">
+                              {JSON.stringify(run.stage_outputs[key], null, 2).slice(0, 1200)}
+                            </pre>
+                          </details>
+                        )}
+                        {!isRunning && done && key !== "source_analysis" && (
+                          <div className="flex justify-end">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-1.5 text-[10.5px] text-muted hover:text-foreground"
+                              disabled={resumeFromStage.isPending}
+                              onClick={() => resumeFromStage.mutate(key)}
+                            >
+                              <RotateCcw size={10} /> 从此阶段重新运行
+                            </Button>
+                          </div>
+                        )}
                       </div>
                     )}
-                    {run.stage_outputs?.[key] && (
-                      <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded bg-muted-bg/50 p-2 font-mono text-[10px] text-muted">
-                        {JSON.stringify(run.stage_outputs[key], null, 2).slice(0, 1000)}
-                      </pre>
-                    )}
-                    {!isRunning && done && key !== "source_analysis" && (
-                      <div className="flex justify-end">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={resumeFromStage.isPending}
-                          onClick={() => resumeFromStage.mutate(key)}
-                        >
-                          <RotateCcw size={11} /> 从此阶段重新运行
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                </details>
-              );
-            })}
+                  </details>
+                );
+              })}
+            </div>
             {run.error_message && (
               <div className="rounded-md bg-danger-bg p-2.5 text-xs text-danger">
                 {run.error_message}

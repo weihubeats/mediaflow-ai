@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AtSign,
   Bookmark,
   CheckCircle2,
   CloudDownload,
@@ -10,10 +11,11 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
   XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { Button } from "@/components/ui/Button";
@@ -22,7 +24,7 @@ import { SegmentedTabs } from "@/components/ui/Drawer";
 import { Input, Select, Textarea } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
 import { parseMultipleUrls } from "@/lib/diffUtils";
-import { detectLabel, detectSourceType } from "@/lib/sourceDetect";
+import { detectLabel, detectSourceType, type DetectedType } from "@/lib/sourceDetect";
 import type { SourceItem, TopicItem } from "@/lib/types";
 import { truncate } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
@@ -39,15 +41,28 @@ export interface QueuedSourceEntry {
   message: string | null;
 }
 
-type InputTab = "github" | "blog" | "twitter" | "manual" | "trending";
+type InputTab = "url" | "manual" | "trending";
 
-const TAB_PLACEHOLDERS: Record<Exclude<InputTab, "manual" | "trending">, string> = {
-  github:
-    "粘贴一个或多个 GitHub 仓库/文件链接（每行一个）：\nhttps://github.com/owner/repo\nhttps://github.com/owner/repo-2",
-  blog:
-    "粘贴一个或多个技术博客 / 公众号 / 掘金 / Medium 文章链接（每行一个）：\nhttps://juejin.cn/post/...\nhttps://blog.example.com/...",
-  twitter:
-    "粘贴 X / Twitter 推文或 Thread 链接（每行一个；若无 API 自动降级为手动粘贴）：\nhttps://x.com/user/status/...",
+const URL_PLACEHOLDER =
+  "粘贴一个或多个链接（每行一个，自动识别 GitHub 仓库 / X 推文 / 技术博客 / 普通网页）：\n" +
+  "https://github.com/owner/repo\n" +
+  "https://x.com/user/status/...\n" +
+  "https://juejin.cn/post/...";
+
+const TYPE_ICON: Record<DetectedType, typeof Globe> = {
+  github: Github,
+  twitter: AtSign,
+  blog: FileText,
+  web: Globe,
+  empty: Globe,
+};
+
+const TYPE_TONE: Record<DetectedType, "muted" | "info" | "success" | "warning" | "danger"> = {
+  github: "muted",
+  twitter: "info",
+  blog: "success",
+  web: "muted",
+  empty: "muted",
 };
 
 export function MultiSourceInput({
@@ -67,11 +82,21 @@ export function MultiSourceInput({
 }) {
   const queryClient = useQueryClient();
   const pushToast = useUiStore((s) => s.pushToast);
-  const [tab, setTab] = useState<InputTab>("github");
+  const [tab, setTab] = useState<InputTab>("url");
   const [urlBatchText, setUrlBatchText] = useState("");
   const [manualFallbackForKey, setManualFallbackForKey] = useState<string | null>(null);
   const [fallbackBody, setFallbackBody] = useState("");
   const [existingPickId, setExistingPickId] = useState("");
+
+  const urlPreview = useMemo(() => {
+    const { valid } = parseMultipleUrls(urlBatchText);
+    const items = valid.map((url) => ({ url, type: detectSourceType(url) }));
+    const counts: Partial<Record<DetectedType, number>> = {};
+    for (const item of items) {
+      counts[item.type] = (counts[item.type] ?? 0) + 1;
+    }
+    return { items, counts };
+  }, [urlBatchText]);
 
   const fetchedSources = useQuery({
     queryKey: ["sources", "fetched-picker"],
@@ -164,6 +189,7 @@ export function MultiSourceInput({
                     ...p,
                     sourceId: res.source.id,
                     taskId: res.task?.id ?? null,
+                    detectedType: res.source.source_type || detected,
                     title: res.source.title || url,
                     status: "RUNNING",
                     progress: Math.max(10, res.task?.progress ?? 10),
@@ -325,16 +351,14 @@ export function MultiSourceInput({
         <div>
           <CardTitle>一、输入创作素材（支持多 URL 并行抓取与组合创作）</CardTitle>
           <p className="mt-0.5 text-xs text-muted">
-            可同时添加 GitHub 仓库、技术博客、X 链接、已收藏热点或手动文本，每个来源状态独立追踪
+            粘贴任意链接即可自动识别 GitHub 仓库、X 推文、技术博客或普通网页，也可添加已收藏热点或手动文本
           </p>
         </div>
         <SegmentedTabs
           value={tab}
           onChange={setTab}
           options={[
-            { value: "github", label: "GitHub URL" },
-            { value: "blog", label: "博客 URL" },
-            { value: "twitter", label: "X URL" },
+            { value: "url", label: "URL 自动识别" },
             { value: "manual", label: "手动文本", badge: manualText.trim() ? "已填" : undefined },
             {
               value: "trending",
@@ -346,15 +370,48 @@ export function MultiSourceInput({
       </CardHeader>
 
       <CardContent className="space-y-4">
-        {/* URL 批量粘贴输入区（GitHub / 博客 / X） */}
-        {(tab === "github" || tab === "blog" || tab === "twitter") && (
+        {/* 统一 URL 输入区：粘贴后自动识别 GitHub / X / 博客 / 普通网页，无需手动切换 */}
+        {tab === "url" && (
           <div className="space-y-2">
             <Textarea
               className="min-h-24 font-mono text-xs"
-              placeholder={TAB_PLACEHOLDERS[tab]}
+              placeholder={URL_PLACEHOLDER}
               value={urlBatchText}
               onChange={(e) => setUrlBatchText(e.target.value)}
             />
+            {urlPreview.items.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-border bg-muted-bg/30 p-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                  <Sparkles size={12} className="text-primary" />
+                  <span className="font-medium text-foreground">
+                    自动识别到 {urlPreview.items.length} 条链接
+                  </span>
+                  {(Object.keys(urlPreview.counts) as DetectedType[]).map((type) => (
+                    <Badge key={type} tone={TYPE_TONE[type]}>
+                      {detectLabel(type)} × {urlPreview.counts[type]}
+                    </Badge>
+                  ))}
+                </div>
+                <div className="max-h-24 space-y-1 overflow-y-auto">
+                  {urlPreview.items.map(({ url, type }) => {
+                    const Icon = TYPE_ICON[type];
+                    return (
+                      <div
+                        key={url}
+                        className="flex items-center gap-1.5 text-[11px] text-muted"
+                        data-testid="url-preview-item"
+                      >
+                        <Icon size={12} className="shrink-0" />
+                        <Badge tone={TYPE_TONE[type]}>{detectLabel(type)}</Badge>
+                        <span className="truncate font-mono" title={url}>
+                          {url}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-1 items-center gap-1.5">
                 <Select
@@ -482,12 +539,8 @@ export function MultiSourceInput({
 
             <div className="space-y-2">
               {entries.map((entry) => {
-                const Icon =
-                  entry.detectedType === "github"
-                    ? Github
-                    : entry.detectedType === "blog"
-                      ? FileText
-                      : Globe;
+                const entryType = entry.detectedType as DetectedType;
+                const Icon = TYPE_ICON[entryType] ?? Globe;
                 return (
                   <div
                     key={entry.key}
@@ -643,6 +696,7 @@ function syncEntryWithSource(
         ? {
             ...p,
             sourceId: source.id,
+            detectedType: source.source_type || p.detectedType,
             taskId: source.fetch_status === "PENDING" ? source.task_id : null,
             title: source.title || source.url,
             status: source.fetch_status as QueuedSourceEntry["status"],

@@ -14,13 +14,16 @@ describe("detectSourceType", () => {
     expect(detectSourceType("https://twitter.com/user/status/2")).toBe("twitter");
   });
 
-  it("detects known blog hosts", () => {
+  it("detects blog hosts and article-like paths", () => {
     expect(detectSourceType("https://juejin.cn/post/123")).toBe("blog");
     expect(detectSourceType("https://medium.com/@u/post")).toBe("blog");
+    expect(detectSourceType("https://blog.example.com/post")).toBe("blog");
+    expect(detectSourceType("https://example.com/blog/hello-world")).toBe("blog");
+    expect(detectSourceType("https://example.com/2026/12/hello")).toBe("blog");
   });
 
   it("falls back to web", () => {
-    expect(detectSourceType("https://blog.example.com/post")).toBe("web");
+    expect(detectSourceType("https://example.com/about")).toBe("web");
     expect(detectSourceType("")).toBe("empty");
     expect(detectSourceType("not a url at all")).toBe("web");
   });

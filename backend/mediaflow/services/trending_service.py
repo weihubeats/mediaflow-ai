@@ -1,146 +1,73 @@
-"""热点采集：TrendingSource 抽象 + HackerNews / V2EX / Demo 实现。
+"""热点采集：Provider 注册表 + 任务落库。
 
-Demo 来源离线可用（验收与测试不依赖外网）；网络来源失败时逐源记录日志，
-任务聚合结果：全部失败才算任务失败。
+新增来源实现 TrendingSource 并放入 SOURCE_REGISTRY，不改采集任务的
+「逐源失败隔离、全部失败才失败、Worker 重试」流程。
+AI 调用和来源抓取都不持有数据库事务。
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
+import json
+import time
+from pathlib import Path
 
-import httpx
+from jinja2 import Template
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mediaflow.ai.base import GenerateRequest
+from mediaflow.ai.factory import build_provider
 from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.db.base import utcnow
-from mediaflow.models.topic import TrendingTopic
+from mediaflow.models.source import SOURCE_FETCHED
+from mediaflow.models.task import TASK_CANCELLED, TASK_FAILED, TASK_SUCCESS
+from mediaflow.models.topic import TOPIC_STATUSES, TrendingTopic
 from mediaflow.repositories.topics import SqlAlchemyTopicRepository
-from mediaflow.services.settings_service import SETTING_TRENDING, SettingsService
+from mediaflow.services.settings_service import SETTING_TRENDING, SETTING_TWITTER, SettingsService
 from mediaflow.tasks.context import TaskCancelledError, TaskContext
 from mediaflow.tasks.registry import task_handler
 from mediaflow.tasks.service import TaskService
+from mediaflow.trending.normalize import (
+    hot_score_from_metric,
+    summaries_similar,
+    titles_similar,
+    topic_url_hash,
+)
+from mediaflow.trending.providers import (
+    SOURCE_REGISTRY,
+    HackerNewsSource,
+    TopicDraft,
+    build_source,
+    source_catalog,
+)
 
 TASK_TYPE_TRENDING_COLLECT = "trending_collect"
+TASK_TYPE_TRENDING_ANALYZE = "trending_analyze"
+TASK_TYPE_TRENDING_COMPOSE = "trending_compose"
 
-_HTTP_TIMEOUT = 20.0
+NEWS_SOURCES = ("hackernews", "v2ex", "rss", "custom_rss", "reddit", "producthunt", "x")
+MIN_ARTICLE_CHARS = 280
+_PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "trending_analyze.j2"
 
+# 兼容旧测试与调用方
+TopicItem = TopicDraft
 
-@dataclass(frozen=True)
-class TopicItem:
-    title: str
-    url: str
-    metric: int | None = None
-    summary: str | None = None
-
-
-class TrendingSource(ABC):
-    """热点来源抽象：未来新增来源（微博热榜、Reddit…）实现本接口即可。"""
-
-    name: str = "abstract"
-    label: str = "Abstract"
-
-    @abstractmethod
-    async def fetch(self, *, limit: int) -> list[TopicItem]:
-        """拉取热点列表（不落库）。"""
-
-
-class HackerNewsSource(TrendingSource):
-    name = "hackernews"
-    label = "Hacker News"
-
-    def __init__(self, *, base_url: str = "https://hacker-news.firebaseio.com/v0"):
-        self._base = base_url.rstrip("/")
-
-    async def fetch(self, *, limit: int = 15) -> list[TopicItem]:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            resp = await client.get(f"{self._base}/topstories.json")
-            resp.raise_for_status()
-            story_ids = resp.json()[:limit]
-
-            semaphore = asyncio.Semaphore(5)
-
-            async def fetch_one(story_id: int) -> TopicItem | None:
-                async with semaphore:
-                    item_resp = await client.get(f"{self._base}/item/{story_id}.json")
-                    if item_resp.status_code != 200:
-                        return None
-                    data = item_resp.json() or {}
-                    title = data.get("title") or ""
-                    if not title:
-                        return None
-                    url = data.get("url") or f"https://news.ycombinator.com/item?id={story_id}"
-                    return TopicItem(title=title, url=url, metric=data.get("score"))
-
-            results = await asyncio.gather(*(fetch_one(sid) for sid in story_ids))
-            return [item for item in results if item is not None]
-
-
-class V2EXSource(TrendingSource):
-    name = "v2ex"
-    label = "V2EX"
-
-    def __init__(self, *, base_url: str = "https://www.v2ex.com"):
-        self._base = base_url.rstrip("/")
-
-    async def fetch(self, *, limit: int = 15) -> list[TopicItem]:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            resp = await client.get(f"{self._base}/api/topics/hot.json")
-            resp.raise_for_status()
-            items = resp.json()[:limit]
-        return [
-            TopicItem(
-                title=item.get("title", ""),
-                url=item.get("url", ""),
-                metric=item.get("replies"),
-                summary=(item.get("content") or "")[:120] or None,
-            )
-            for item in items
-            if item.get("title")
-        ]
-
-
-class DemoSource(TrendingSource):
-    """离线演示来源：固定数据，用于无外网环境验收与自动化测试。"""
-
-    name = "demo"
-    label = "Demo（离线演示）"
-
-    _FIXED = [
-        ("本地优先架构为什么正在回潮", "https://demo.local/local-first", 128),
-        ("SQLite 在 2026 年还能打吗：一份实测", "https://demo.local/sqlite-2026", 96),
-        ("单人也做内容矩阵：工作流分享", "https://demo.local/solo-content", 73),
-        ("用 FTS5 给笔记加全文搜索", "https://demo.local/fts5-notes", 64),
-        ("AI 写作辅助的正确打开方式", "https://demo.local/ai-writing", 51),
-        ("把长文拆成系列的最佳实践", "https://demo.local/article-series", 42),
-        ("静态站点图床自托管指南", "https://demo.local/self-host-images", 35),
-        ("FastAPI 后台任务的五种模式", "https://demo.local/fastapi-tasks", 29),
-    ]
-
-    async def fetch(self, *, limit: int = 15) -> list[TopicItem]:
-        return [
-            TopicItem(title=title, url=url, metric=metric) for title, url, metric in self._FIXED[:limit]
-        ]
-
-
-SOURCE_REGISTRY: dict[str, type[TrendingSource]] = {
-    HackerNewsSource.name: HackerNewsSource,
-    V2EXSource.name: V2EXSource,
-    DemoSource.name: DemoSource,
-}
-
-SOURCE_INFO = [
-    {"name": s.name, "label": s.label} for s in (HackerNewsSource, V2EXSource, DemoSource)
+__all__ = [
+    "HackerNewsSource",
+    "SOURCE_REGISTRY",
+    "TopicItem",
+    "TrendingService",
 ]
 
 
-def build_source(name: str) -> TrendingSource:
-    cls = SOURCE_REGISTRY.get(name)
-    if cls is None:
-        raise NotFoundError(f"未知热点来源: {name}")
-    return cls()
+def _loads(raw: str | None, fallback: object) -> object:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return fallback
 
 
 class TrendingService:
@@ -160,21 +87,71 @@ class TrendingService:
         *,
         source: str | None = None,
         bookmarked: bool | None = None,
+        view: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[TrendingTopic], int]:
+        sources = None
+        exclude_status = None
+        collected_after = None
+        if view == "github":
+            source = "github"
+        elif view == "news":
+            sources = list(NEWS_SOURCES)
+        elif view == "ai":
+            category = category or "ai"
+        elif view == "saved":
+            status = "saved"
+        elif view == "created":
+            status = "created"
+        elif view == "today":
+            collected_after = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+            exclude_status = "ignored"
+        elif view:
+            raise ValidationError(f"未知热点视图: {view}")
         async with self._factory() as session:
             repo = SqlAlchemyTopicRepository(session)
             return await repo.list(
-                source=source, bookmarked=bookmarked, limit=limit, offset=offset
+                source=source,
+                sources=sources,
+                bookmarked=bookmarked,
+                status=status,
+                exclude_status=exclude_status,
+                category=category,
+                collected_after=collected_after,
+                limit=limit,
+                offset=offset,
             )
 
     async def set_bookmark(self, topic_id: str, *, bookmarked: bool | None = None) -> TrendingTopic:
         async with self._factory() as session:
-            topic = await session.get(TrendingTopic, topic_id)
-            if topic is None:
-                raise NotFoundError(f"热点话题不存在: {topic_id}")
-            topic.bookmarked = (not topic.bookmarked) if bookmarked is None else bool(bookmarked)
+            topic = await self._get(session, topic_id)
+            desired = (not topic.bookmarked) if bookmarked is None else bool(bookmarked)
+            topic.bookmarked = desired
+            if desired and topic.status == "new":
+                topic.status = "saved"
+            if not desired and topic.status == "saved":
+                topic.status = "new"
+            topic.updated_at = utcnow()
+            await session.commit()
+            await session.refresh(topic)
+            return topic
+
+    async def set_status(self, topic_id: str, status: str, *, category: str | None = None) -> TrendingTopic:
+        if status not in TOPIC_STATUSES:
+            raise ValidationError(f"未知选题状态: {status}")
+        async with self._factory() as session:
+            topic = await self._get(session, topic_id)
+            topic.status = status
+            topic.bookmarked = status == "saved" or (topic.bookmarked and status == "created")
+            if category and category.strip():
+                topic.category = category.strip()[:32]
+                meta = dict(_loads(topic.source_metadata, {}) or {})
+                if isinstance(meta, dict):
+                    meta["category_origin"] = "user"
+                    topic.source_metadata = json.dumps(meta, ensure_ascii=False)
             topic.updated_at = utcnow()
             await session.commit()
             await session.refresh(topic)
@@ -188,30 +165,75 @@ class TrendingService:
             TASK_TYPE_TRENDING_COLLECT, {"source": source}, timeout_seconds=180, dedup=True
         )
 
+    async def enqueue_analyze(self, topic_id: str) -> object:
+        await self._require(topic_id)
+        return await self._tasks.create(
+            TASK_TYPE_TRENDING_ANALYZE, {"topic_id": topic_id}, timeout_seconds=120, dedup=True
+        )
+
+    async def enqueue_compose(self, topic_id: str) -> object:
+        await self._require(topic_id)
+        return await self._tasks.create(
+            TASK_TYPE_TRENDING_COMPOSE, {"topic_id": topic_id}, timeout_seconds=240, dedup=True
+        )
+
+    async def retry_collect(self, task_id: str) -> object:
+        """只允许重试热点采集任务，沿用任务系统的重试语义。"""
+        task = await self._tasks.get(task_id)
+        if task.type != TASK_TYPE_TRENDING_COLLECT:
+            raise ValidationError("只能重试热点采集任务")
+        return await self._tasks.retry(task_id)
+
     async def collect(self, source_name: str, *, limit: int = 15) -> dict:
-        """采集单来源并落库（去重）。返回统计。"""
+        """采集单来源并落库。URL 规范化、标题与摘要相似度都算重复。"""
+        config = await self._settings.get(SETTING_TRENDING)
+        twitter = await self._settings.get(SETTING_TWITTER)
         source = build_source(source_name)
+        bind = getattr(source, "bind", None)
+        if callable(bind):
+            bind(config, twitter=twitter)
         items = await source.fetch(limit=limit)
-        inserted = duplicates = 0
+        inserted = duplicates = similar = 0
         now = utcnow()
         async with self._factory() as session:
             repo = SqlAlchemyTopicRepository(session)
+            existing = list((await session.execute(select(TrendingTopic))).scalars().all())
             for item in items:
-                url_hash = hashlib.sha256(item.url.encode()).hexdigest()
-                if await repo.exists(source.name, url_hash):
+                if not (item.url or "").strip():
+                    continue
+                url_hash = topic_url_hash(item.url)
+                current = next((row for row in existing if row.url_hash == url_hash), None)
+                if current is not None:
+                    # 跨来源同一 URL 也视为重复；仅同来源刷新热度指标，避免混用口径
+                    if current.source == source.name:
+                        self._refresh_metrics(current, item, now)
                     duplicates += 1
                     continue
-                await repo.add(
-                    TrendingTopic(
-                        source=source.name,
-                        title=item.title[:500],
-                        url=item.url,
-                        url_hash=url_hash,
-                        metric=item.metric,
-                        summary=item.summary,
-                        collected_at=now,
-                    )
+                if any(
+                    titles_similar(item.title, row.title)
+                    or summaries_similar(item.summary, row.summary)
+                    for row in existing
+                ):
+                    duplicates += 1
+                    similar += 1
+                    continue
+                row = TrendingTopic(
+                    source=source.name,
+                    title=item.title[:500],
+                    url=item.url,
+                    url_hash=url_hash,
+                    metric=item.metric,
+                    summary=item.summary,
+                    category=(item.category or "other")[:32],
+                    language=(item.language or "")[:16],
+                    source_metadata=json.dumps(item.source_metadata or {}, ensure_ascii=False),
+                    hot_score=float(item.hot_score if item.hot_score is not None else hot_score_from_metric(item.metric)),
+                    published_at=item.published_at,
+                    status="new",
+                    collected_at=now,
                 )
+                await repo.add(row)
+                existing.append(row)
                 inserted += 1
             await session.commit()
         return {
@@ -219,19 +241,235 @@ class TrendingService:
             "fetched": len(items),
             "inserted": inserted,
             "duplicates": duplicates,
+            "similar": similar,
+        }
+
+    async def analyze(self, topic_id: str) -> dict:
+        async with self._factory() as session:
+            topic = await self._get(session, topic_id)
+            snapshot = {
+                "source": topic.source,
+                "title": topic.title,
+                "url": topic.url,
+                "summary": topic.summary or "",
+                "metric": topic.metric if topic.metric is not None else "",
+                "published_at": topic.published_at.isoformat() if topic.published_at else "",
+                "category": topic.category,
+            }
+        prompt = Template(_PROMPT_PATH.read_text(encoding="utf-8")).render(**snapshot)
+        ai_config = await self._settings.get("ai")
+        provider = build_provider(ai_config)
+        result = await provider.generate(GenerateRequest(prompt=prompt, max_tokens=1800, temperature=0.3))
+        parsed = _parse_analysis(result.text)
+        origin = {
+            "title": snapshot["title"],
+            "url": snapshot["url"],
+            "source": snapshot["source"],
+            "summary": snapshot["summary"],
+            "metric": snapshot["metric"],
+            "published_at": snapshot["published_at"],
+            "label": "来源原文",
+        }
+        analysis = {
+            "origin": origin,
+            "inference": parsed,
+            "disclaimer": "摘要、背景、影响和标题是模型推断，不等于来源已证实的事实。",
+        }
+        async with self._factory() as session:
+            topic = await self._get(session, topic_id)
+            topic.ai_summary = str(parsed["summary_zh"])[:2000]
+            topic.ai_analysis = json.dumps(analysis, ensure_ascii=False)
+            topic.relevance_score = float(parsed["relevance_score"])
+            topic.updated_at = utcnow()
+            await session.commit()
+        return analysis
+
+    async def compose(self, topic_id: str) -> dict:
+        """先采集来源全文，正文足够才进入创作管线。标题和摘要不能单独成文。"""
+        from mediaflow.tasks.handlers.deps import get_services
+
+        async with self._factory() as session:
+            topic = await self._get(session, topic_id)
+            topic_url = topic.url
+            title = topic.title
+            summary = topic.summary or ""
+            category = topic.category
+            source_name = topic.source
+        if not topic_url.startswith(("http://", "https://")):
+            raise ValidationError("这条热点没有可采集的原文链接，不能只凭标题生成文章")
+
+        services = get_services()
+        fetched = await services.source_service.enqueue_fetch(topic_url)
+        source = fetched["source"]
+        if not fetched["reused"] or source.fetch_status != SOURCE_FETCHED:
+            task_id = fetched.get("task_id")
+            if not task_id:
+                raise ValidationError("来源采集任务没有创建成功")
+            finished = await self._wait_task(str(task_id), timeout=90)
+            if finished.status != TASK_SUCCESS:
+                raise ValidationError(f"来源采集失败：{finished.last_error or finished.status}")
+            source = await services.source_service.get(source.id)
+
+        body = (source.markdown_content or source.content or "").strip()
+        if source.fetch_status != SOURCE_FETCHED or len(body) < MIN_ARTICLE_CHARS:
+            raise ValidationError(
+                f"来源正文只有 {len(body)} 字，不能拿热点标题和摘要生成深度文章。"
+                "请先抓到完整原文，或在素材中心粘贴正文。"
+            )
+
+        related = await self._related_clues(topic_id, category)
+        instruction = (
+            f"选题：{title}\n"
+            f"热点来源：{source_name} {topic_url}\n"
+            "写作必须基于已采集的来源全文。来源摘要和相关线索都不是全文，不能扩写成未证实的细节。\n"
+            f"来源摘要（仅作线索）：{summary[:300]}\n"
+        )
+        if related:
+            instruction += "相关线索（未核实全文）：\n" + "\n".join(f"- {item}" for item in related)
+
+        created = await services.pipeline_service.create_run(
+            mode="technical",
+            source_id=source.id,
+            instruction=instruction,
+            target_words=1800,
+            platform="generic",
+            article_type="tech_analysis",
+            use_style=True,
+            auto_deai=True,
+            auto_title=True,
+        )
+        pipeline_task_id = created["task_id"]
+        finished = await self._wait_task(pipeline_task_id, timeout=150)
+        if finished.status != TASK_SUCCESS:
+            raise ValidationError(f"文章生成失败：{finished.last_error or finished.status}")
+        run = created["run"]
+        run_id = run.id if hasattr(run, "id") else run["id"]
+        article_id = getattr(run, "article_id", None) or (run.get("article_id") if isinstance(run, dict) else None)
+        if article_id is None:
+            detail = await services.pipeline_service.get_run(run_id)
+            article_id = detail.get("article_id") if isinstance(detail, dict) else getattr(detail, "article_id", None)
+
+        async with self._factory() as session:
+            topic = await self._get(session, topic_id)
+            meta = dict(_loads(topic.source_metadata, {}) or {})
+            if not isinstance(meta, dict):
+                meta = {}
+            meta.update({"run_id": run_id, "article_id": article_id, "source_id": source.id})
+            topic.source_metadata = json.dumps(meta, ensure_ascii=False)
+            topic.status = "created"
+            topic.updated_at = utcnow()
+            await session.commit()
+        return {
+            "topic_id": topic_id,
+            "source_id": source.id,
+            "run_id": run_id,
+            "article_id": article_id,
+            "pipeline_task_id": pipeline_task_id,
+            "content_chars": len(body),
         }
 
     async def sources_status(self) -> list[dict]:
         config = await self._settings.get(SETTING_TRENDING)
         enabled = set(config.get("sources", []))
         return [
-            {
-                "name": info["name"],
-                "label": info["label"],
-                "enabled": info["name"] in enabled,
-            }
-            for info in SOURCE_INFO
+            {**info, "enabled": info["name"] in enabled}
+            for info in source_catalog()
         ]
+
+    async def _related_clues(self, topic_id: str, category: str) -> list[str]:
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(TrendingTopic)
+                    .where(TrendingTopic.category == category, TrendingTopic.id != topic_id)
+                    .limit(6)
+                )
+            ).scalars().all()
+        clues = []
+        for row in rows:
+            excerpt = (row.ai_summary or row.summary or "").strip()
+            if excerpt:
+                clues.append(f"{row.title}（{row.source} {row.url}，摘要线索：{excerpt[:80]}）")
+            if len(clues) >= 2:
+                break
+        return clues
+
+    async def _wait_task(self, task_id: str, *, timeout: float):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            task = await self._tasks.get(task_id)
+            if task.status in (TASK_SUCCESS, TASK_FAILED, TASK_CANCELLED):
+                return task
+            await asyncio.sleep(0.2)
+        raise ValidationError(f"等待任务超时: {task_id}")
+
+    async def _require(self, topic_id: str) -> None:
+        async with self._factory() as session:
+            await self._get(session, topic_id)
+
+    @staticmethod
+    async def _get(session: AsyncSession, topic_id: str) -> TrendingTopic:
+        topic = await session.get(TrendingTopic, topic_id)
+        if topic is None:
+            raise NotFoundError(f"热点话题不存在: {topic_id}")
+        return topic
+
+    @staticmethod
+    def _refresh_metrics(topic: TrendingTopic, item: TopicDraft, now) -> None:  # noqa: ANN001
+        if item.metric is not None:
+            topic.metric = item.metric
+        topic.hot_score = float(item.hot_score if item.hot_score is not None else hot_score_from_metric(item.metric))
+        if item.summary and not topic.summary:
+            topic.summary = item.summary
+        topic.collected_at = now
+        topic.updated_at = now
+
+
+def _parse_analysis(raw: str) -> dict:
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end <= start:
+        raise ValidationError("AI 热点分析没有返回 JSON")
+    try:
+        data = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise ValidationError("AI 热点分析 JSON 无法解析") from exc
+    if not isinstance(data, dict):
+        raise ValidationError("AI 热点分析格式不正确")
+    summary = str(data.get("summary_zh") or "").strip()[:2000]
+    raw_angles = data.get("article_angles") or []
+    raw_titles = data.get("titles") or []
+    angles: list[dict[str, str]] = []
+    if isinstance(raw_angles, list):
+        for item in raw_angles:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                reason = str(item.get("reason") or "").strip()
+                if name:
+                    angles.append({"name": name[:120], "reason": reason[:300]})
+            elif isinstance(item, str) and item.strip():
+                angles.append({"name": item.strip()[:120], "reason": ""})
+    titles = (
+        [str(item).strip()[:200] for item in raw_titles if str(item).strip()][:6]
+        if isinstance(raw_titles, list)
+        else []
+    )
+    if not summary or not angles or not titles:
+        raise ValidationError("AI 热点分析缺少摘要、方向或标题")
+    try:
+        score = float(data.get("relevance_score") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("relevance_score 不是数字") from exc
+    return {
+        "summary_zh": summary,
+        "background": str(data.get("background") or "").strip()[:2000],
+        "core_event": str(data.get("core_event") or "").strip()[:2000],
+        "technical_value": str(data.get("technical_value") or "").strip()[:2000],
+        "potential_impact": str(data.get("potential_impact") or "").strip()[:2000],
+        "article_angles": angles[:4],
+        "titles": titles,
+        "relevance_score": max(0.0, min(1.0, score)),
+    }
 
 
 @task_handler(TASK_TYPE_TRENDING_COLLECT)
@@ -244,7 +482,7 @@ async def trending_collect_handler(ctx: TaskContext) -> dict:
     if requested:
         sources = [str(requested)]
     else:
-        sources = [str(s) for s in config.get("sources", []) if s in SOURCE_REGISTRY]
+        sources = [str(name) for name in config.get("sources", []) if name in SOURCE_REGISTRY]
     if not sources:
         raise ValidationError("没有可用的热点来源（检查设置中的来源配置）")
 
@@ -256,11 +494,11 @@ async def trending_collect_handler(ctx: TaskContext) -> dict:
         base = 5 + index * (90 / len(sources))
         await ctx.set_progress(base, f"采集 {name}…")
         try:
-            stat = await _collect_with_service(ctx, name, max_per_source)
+            stat = await _service(ctx).collect(name, limit=max_per_source)
             results.append(stat)
             await ctx.log(
                 f"{name}: 拉取 {stat['fetched']} 条，新增 {stat['inserted']}，"
-                f"重复 {stat['duplicates']}"
+                f"重复 {stat['duplicates']}（其中相似标题 {stat['similar']}）"
             )
         except TaskCancelledError:
             raise
@@ -276,9 +514,33 @@ async def trending_collect_handler(ctx: TaskContext) -> dict:
     return {"results": results, "errors": errors}
 
 
-async def _collect_with_service(ctx: TaskContext, name: str, limit: int) -> dict:
-    """handler 复用容器里装配好的 TrendingService（含 session 工厂）。"""
+@task_handler(TASK_TYPE_TRENDING_ANALYZE)
+async def trending_analyze_handler(ctx: TaskContext) -> dict:
+    topic_id = str(ctx.payload.get("topic_id") or "")
+    await ctx.set_progress(20, "读取热点原文")
+    try:
+        analysis = await _service(ctx).analyze(topic_id)
+    except Exception as exc:
+        await ctx.log(f"AI 分析失败，原文未改写：{exc}", "ERROR")
+        raise
+    await ctx.log("AI 分析完成。推断内容已与来源原文分开保存。")
+    return {"topic_id": topic_id, "summary": analysis["inference"]["summary_zh"]}
+
+
+@task_handler(TASK_TYPE_TRENDING_COMPOSE)
+async def trending_compose_handler(ctx: TaskContext) -> dict:
+    topic_id = str(ctx.payload.get("topic_id") or "")
+    await ctx.set_progress(10, "采集热点原文")
+    try:
+        result = await _service(ctx).compose(topic_id)
+    except Exception as exc:
+        await ctx.log(f"热点转文章失败：{exc}", "ERROR")
+        raise
+    await ctx.log(f"已基于 {result['content_chars']} 字原文生成文章，run={result['run_id']}")
+    return result
+
+
+def _service(ctx: TaskContext) -> TrendingService:
     from mediaflow.tasks.handlers.deps import get_services
 
-    services = get_services()
-    return await services.trending_service.collect(name, limit=limit)
+    return get_services().trending_service

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from datetime import datetime
 
 from sqlalchemy import func, select
 
@@ -24,7 +25,12 @@ class TopicRepository(Repository[TrendingTopic]):
         self,
         *,
         source: str | None = None,
+        sources: list[str] | None = None,
         bookmarked: bool | None = None,
+        status: str | None = None,
+        exclude_status: str | None = None,
+        category: str | None = None,
+        collected_after: datetime | None = None,
         limit: int,
         offset: int,
     ) -> tuple[list[TrendingTopic], int]: ...
@@ -52,20 +58,41 @@ class SqlAlchemyTopicRepository(TopicRepository):
         self,
         *,
         source: str | None = None,
+        sources: list[str] | None = None,
         bookmarked: bool | None = None,
+        status: str | None = None,
+        exclude_status: str | None = None,
+        category: str | None = None,
+        collected_after: datetime | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[TrendingTopic], int]:
         stmt = select(TrendingTopic)
         count_stmt = select(func.count()).select_from(TrendingTopic)
+        filters = []
         if source:
-            stmt = stmt.where(TrendingTopic.source == source)
-            count_stmt = count_stmt.where(TrendingTopic.source == source)
+            filters.append(TrendingTopic.source == source)
+        if sources:
+            filters.append(TrendingTopic.source.in_(sources))
         if bookmarked is not None:
-            stmt = stmt.where(TrendingTopic.bookmarked == bookmarked)
-            count_stmt = count_stmt.where(TrendingTopic.bookmarked == bookmarked)
+            filters.append(TrendingTopic.bookmarked == bookmarked)
+        if status:
+            filters.append(TrendingTopic.status == status)
+        if exclude_status:
+            filters.append(TrendingTopic.status != exclude_status)
+        if category:
+            filters.append(TrendingTopic.category == category)
+        if collected_after is not None:
+            filters.append(TrendingTopic.collected_at >= collected_after)
+        if filters:
+            stmt = stmt.where(*filters)
+            count_stmt = count_stmt.where(*filters)
         total = int((await self.session.execute(count_stmt)).scalar_one())
-        stmt = stmt.order_by(TrendingTopic.collected_at.desc(), TrendingTopic.metric.desc()).limit(limit).offset(offset)
+        stmt = (
+            stmt.order_by(TrendingTopic.hot_score.desc(), TrendingTopic.collected_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
         return list((await self.session.execute(stmt)).scalars().all()), total
 
     async def count(self) -> int:

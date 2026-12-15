@@ -1,0 +1,26 @@
+[mediaflow-stage:trending_analyze]
+
+你是技术编辑。下面的「来源原文」是抓取到的事实，只能转述，不能改写数字。
+「请推断」部分必须明确是模型判断，不能伪装成来源已证实的内容。
+
+来源：{{ source }}
+标题：{{ title }}
+链接：{{ url }}
+来源摘要：{{ summary }}
+来源热度：{{ metric }}
+发布时间：{{ published_at }}
+分类：{{ category }}
+
+请输出 JSON：
+{
+  "summary_zh": "中文摘要，概括来源原文",
+  "background": "热点背景（推断）",
+  "core_event": "核心事件（先写来源能确认的，再标明推断）",
+  "technical_value": "技术价值（推断）",
+  "potential_impact": "潜在影响（推断）",
+  "article_angles": [{"name": "文章方向", "reason": "为什么适合写"}],
+  "titles": ["推荐标题"],
+  "relevance_score": 0.0
+}
+
+relevance_score 取 0 到 1。不要输出 JSON 以外的文字。

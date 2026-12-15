@@ -2,7 +2,7 @@
 
 能力阶梯：
 1. 官方授权 API（用户配置 bearer_token 时，/2/tweets/{id}）；
-2. 可配置的合法内容提取服务（如 fxtwitter 风格 JSON，base_url 可改可关）；
+2. 可配置的合法内容提取服务（默认公共 fxtwitter；base_url 可改可关）；
 3. 公开页面提取（x.com 需 JS 渲染，通常拿不到——诚实记录失败原因）；
 4. MANUAL_REQUIRED：用户手动粘贴（线程可整段粘贴，按序保留）。
 """
@@ -32,7 +32,7 @@ _TWEET_ID_RE = re.compile(r"/(?:status|statuses)/(\d+)")
 @dataclass(frozen=True)
 class TwitterConfig:
     bearer_token: str = ""
-    extract_base_url: str = ""   # 提取服务，如 https://api.fxtwitter.com；空 = 关闭
+    extract_base_url: str = "https://api.fxtwitter.com"  # 默认公共提取服务；空 = 关闭
 
 
 def parse_tweet_id(url: str) -> str | None:

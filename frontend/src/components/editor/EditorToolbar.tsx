@@ -84,8 +84,8 @@ export function EditorToolbar({
     setActivePopover((prev) => (prev === name ? null : name));
 
   return (
-    <div className="border-b border-border bg-muted-bg/35">
-      <div className="flex flex-wrap items-center gap-0.5 px-2.5 py-1.5">
+    <div className="border-b border-border bg-white">
+      <div className="flex flex-wrap items-center gap-0.5 px-2 py-1">
         <IconBtn title="一级标题" onClick={() => getCommands()?.insertHeading(1)}>
           <Heading1 size={14} />
         </IconBtn>
@@ -106,39 +106,15 @@ export function EditorToolbar({
           <Quote size={14} />
         </IconBtn>
         <span className="mx-1 h-4 w-px bg-border" />
-        <button
-          type="button"
-          onClick={() => toggle("code")}
-          className={`inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs transition-colors ${
-            activePopover === "code"
-              ? "bg-primary text-white"
-              : "text-foreground hover:bg-muted-bg"
-          }`}
-        >
-          <Code2 size={13} /> 代码块
-        </button>
-        <button
-          type="button"
-          onClick={() => toggle("link")}
-          className={`inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs transition-colors ${
-            activePopover === "link"
-              ? "bg-primary text-white"
-              : "text-foreground hover:bg-muted-bg"
-          }`}
-        >
-          <Link2 size={13} /> 插入链接
-        </button>
-        <button
-          type="button"
-          onClick={() => toggle("image")}
-          className={`inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs transition-colors ${
-            activePopover === "image"
-              ? "bg-primary text-white"
-              : "text-foreground hover:bg-muted-bg"
-          }`}
-        >
-          <ImagePlus size={13} /> 插入图片
-        </button>
+        <IconBtn title="插入代码块" active={activePopover === "code"} onClick={() => toggle("code")}>
+          <Code2 size={14} />
+        </IconBtn>
+        <IconBtn title="插入链接" active={activePopover === "link"} onClick={() => toggle("link")}>
+          <Link2 size={14} />
+        </IconBtn>
+        <IconBtn title="插入图片" active={activePopover === "image"} onClick={() => toggle("image")}>
+          <ImagePlus size={14} />
+        </IconBtn>
       </div>
 
       {/* 行内展开条：代码块 */}
@@ -294,10 +270,12 @@ export function EditorToolbar({
 
 function IconBtn({
   title,
+  active,
   onClick,
   children,
 }: {
   title: string;
+  active?: boolean;
   onClick: () => void;
   children: React.ReactNode;
 }) {
@@ -306,8 +284,11 @@ function IconBtn({
       type="button"
       title={title}
       aria-label={title}
+      aria-pressed={active}
       onClick={onClick}
-      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded text-foreground transition-colors hover:bg-muted-bg"
+      className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded transition-colors ${
+        active ? "bg-primary/10 text-primary" : "text-foreground hover:bg-muted-bg"
+      }`}
     >
       {children}
     </button>
