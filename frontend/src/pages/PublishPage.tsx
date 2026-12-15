@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import DOMPurify from "dompurify";
 import {
   AlertTriangle,
-  CheckCircle2,
   Copy,
   Download,
   ExternalLink,
@@ -31,7 +30,7 @@ import type {
   PublishCapabilityMode,
   PublishProviderCapability,
 } from "@/lib/types";
-import { formatTime, truncate } from "@/lib/utils";
+import { formatTime, cn, truncate } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
 const FALLBACK_FORMATS: Array<{ key: ExportFormat; label: string }> = [
@@ -61,10 +60,122 @@ const MODE_TONE: Record<PublishCapabilityMode, "success" | "warning" | "danger" 
 
 const MODE_HINT: Record<PublishCapabilityMode, string> = {
   real_publish: "已实现真实发布",
-  requires_authorization: "需要用户授权配置",
-  unsupported: "当前平台 API 不支持直接发布",
+  requires_authorization: "需要用户授权",
+  unsupported: "当前平台 API 不支持",
   manual_export_only: "仅支持本地手动导出",
 };
+
+const MODE_DOT: Record<PublishCapabilityMode, string> = {
+  real_publish: "bg-emerald-500",
+  requires_authorization: "bg-amber-500",
+  unsupported: "bg-rose-400",
+  manual_export_only: "bg-sky-500",
+};
+
+const SHORT_MODE_LABEL: Record<PublishCapabilityMode, string> = {
+  real_publish: "已授权",
+  requires_authorization: "需授权",
+  manual_export_only: "本地",
+  unsupported: "不支持",
+};
+
+const ARTICLE_STATUS_LABEL: Record<string, string> = {
+  draft: "草稿",
+  published: "已发布",
+  archived: "归档",
+};
+
+const MODE_ORDER: PublishCapabilityMode[] = [
+  "real_publish",
+  "requires_authorization",
+  "manual_export_only",
+  "unsupported",
+];
+
+const PLATFORM_GROUPS: Array<{ key: string; label: string; match: (cap: PublishProviderCapability) => boolean }> = [
+  { key: "local", label: "本地工具", match: (cap) => cap.implementation === "manual_export" },
+  { key: "direct", label: "平台直发", match: (cap) => cap.implementation === "real_publish" },
+  { key: "manual", label: "手动发布", match: (cap) => cap.implementation === "unsupported" },
+];
+
+const COPY_TARGETS: Record<string, { label: string; hint: string }> = {
+  wechat: {
+    label: "复制到微信公众号",
+    hint: "已按公众号内联样式排版，直接在公众号编辑器正文里粘贴即可",
+  },
+  zhihu: {
+    label: "复制知乎富文本",
+    hint: "已按知乎排版转换，粘贴到知乎文章编辑器保留标题层级与样式",
+  },
+  wordpress: {
+    label: "复制 WordPress 富文本",
+    hint: "已生成语义化 HTML，可粘贴到 WordPress 编辑器",
+  },
+  twitter: { label: "复制推文文本", hint: "纯文本已复制，可直接粘贴到 X 发布框" },
+  xiaohongshu: { label: "复制小红书正文", hint: "纯文本已复制，可直接粘贴到小红书笔记编辑器" },
+  local_markdown: { label: "复制 Markdown", hint: "Markdown 全文已复制到剪贴板" },
+};
+
+async function writeRichClipboard(html: string, plain: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof ClipboardItem !== "undefined") {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html": new Blob([html], { type: "text/html" }),
+          "text/plain": new Blob([plain], { type: "text/plain" }),
+        }),
+      ]);
+      return true;
+    }
+  } catch {
+    // 继续走 execCommand 兜底
+  }
+  try {
+    const holder = document.createElement("div");
+    holder.setAttribute("contenteditable", "true");
+    holder.style.position = "fixed";
+    holder.style.left = "-9999px";
+    holder.style.top = "0";
+    holder.innerHTML = html;
+    document.body.appendChild(holder);
+    const range = document.createRange();
+    range.selectNodeContents(holder);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    const ok = document.execCommand("copy");
+    selection?.removeAllRanges();
+    document.body.removeChild(holder);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function writeTextClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 继续走 execCommand 兜底
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 function statusTone(rec: { status: string }): "success" | "danger" {
   return rec.status === "SUCCESS" ? "success" : "danger";
@@ -196,46 +307,72 @@ export function PublishPage() {
 
   const copyMarkdown = async () => {
     if (!articleDetail.data) return;
-    await navigator.clipboard?.writeText(
+    const ok = await writeTextClipboard(
       `# ${articleDetail.data.title}\n\n${articleDetail.data.content}`,
     );
-    pushToast({ tone: "success", title: "Markdown 全文已复制到剪贴板" });
+    pushToast(
+      ok
+        ? { tone: "success", title: "Markdown 全文已复制到剪贴板" }
+        : { tone: "danger", title: "复制失败", description: "浏览器拒绝了剪贴板访问，请手动选中内容复制" },
+    );
   };
 
-  const copyRichHtml = async () => {
-    const html = previewContainerRef.current?.innerHTML;
-    if (!html) {
-      const fallback = preview.data?.html ?? preview.data?.content;
-      if (fallback) {
-        await navigator.clipboard?.writeText(fallback);
-        pushToast({ tone: "info", title: "已复制平台转换后的内容" });
-      }
+  const copyForPlatform = async () => {
+    if (!articleDetail.data) return;
+    if (platform === "local_markdown") {
+      await copyMarkdown();
       return;
     }
-    const plain = previewContainerRef.current?.innerText ?? "";
-    if (navigator.clipboard && "ClipboardItem" in window) {
-      const item = new ClipboardItem({
-        "text/html": new Blob([html], { type: "text/html" }),
-        "text/plain": new Blob([plain], { type: "text/plain" }),
-      });
-      await navigator.clipboard.write([item]);
-      pushToast({
-        tone: "success",
-        title: "平台排版富文本已复制",
-        description: "已按当前平台格式转换，可直接粘贴到编辑器",
-      });
-    } else {
-      await navigator.clipboard?.writeText(preview.data?.content ?? plain);
-      pushToast({ tone: "info", title: "已复制文本内容" });
+    const target = COPY_TARGETS[platform] ?? { label: "复制内容", hint: "内容已复制到剪贴板" };
+    const detailData = preview.data;
+    if (!detailData) return;
+
+    if (platform === "twitter" || platform === "xiaohongshu") {
+      const text = detailData.content ?? detailData.text ?? "";
+      const ok = await writeTextClipboard(text);
+      pushToast(
+        ok
+          ? { tone: "success", title: `${target.label}成功`, description: target.hint }
+          : { tone: "danger", title: "复制失败", description: "浏览器拒绝了剪贴板访问，请手动选中预览内容复制" },
+      );
+      return;
     }
+
+    const html = previewContainerRef.current?.innerHTML || detailData.html || "";
+    const plain = previewContainerRef.current?.innerText || detailData.text || detailData.content || "";
+    if (!html) {
+      const ok = await writeTextClipboard(plain);
+      pushToast(
+        ok
+          ? { tone: "success", title: `${target.label}成功`, description: target.hint }
+          : { tone: "danger", title: "复制失败", description: "当前没有可复制的内容" },
+      );
+      return;
+    }
+    const ok = await writeRichClipboard(html, plain);
+    if (!ok) {
+      pushToast({
+        tone: "danger",
+        title: "复制失败",
+        description: "浏览器拒绝了剪贴板访问，请手动选中预览内容复制",
+      });
+      return;
+    }
+    const localImages = (detailData.images ?? []).filter((url) => url.startsWith("/files/")).length;
+    pushToast({
+      tone: "success",
+      title: `${target.label}成功`,
+      description:
+        localImages > 0
+          ? `已复制富文本；其中 ${localImages} 张本地图片无法随剪贴板带入，请在平台编辑器中重新上传`
+          : target.hint,
+    });
   };
 
   const metrics = computeTextMetrics(articleDetail.data?.content ?? "");
   const detail = preview.data;
-  const htmlPreviewMode = Boolean(
-    detail && platform !== "local_markdown" && platform !== "twitter" && platform !== "zhihu"
-      && platform !== "xiaohongshu",
-  );
+  const htmlPreviewMode = Boolean(detail?.html) && platform !== "local_markdown";
+  const previewTitle = detail?.title || articleDetail.data?.title || "";
 
   const renderPreviewBody = () => {
     if (!detail) return null;
@@ -257,15 +394,87 @@ export function PublishPage() {
       );
     }
     if (htmlPreviewMode) {
+      const frameLabel =
+        platform === "wechat"
+          ? "微信公众号预览"
+          : platform === "zhihu"
+            ? "知乎文章预览"
+            : platform === "wordpress"
+              ? "WordPress 文章预览"
+              : "平台预览";
+      const frameHint =
+        platform === "wechat"
+          ? "内联样式 · 可直接粘贴"
+          : platform === "wordpress"
+            ? "语义化 HTML"
+            : "富文本 · 可直接粘贴";
+      const widthClass =
+        platform === "wechat"
+          ? "max-w-[420px] rounded-2xl"
+          : platform === "zhihu"
+            ? "max-w-2xl rounded-xl"
+            : "max-w-3xl rounded-xl";
       return (
-        <div
-          ref={previewContainerRef}
-          className={`mx-auto rounded-xl border border-border bg-white shadow-xs ${
-            platform === "wechat" ? "max-w-[440px] p-6" : "max-w-3xl p-8"
-          }`}
-          // 内容来自后端平台转换结果，并经 DOMPurify 消毒
-          dangerouslySetInnerHTML={{ __html: sanitizedPreviewHtml }}
-        />
+        <div className={cn("mx-auto w-full overflow-hidden border border-border bg-white shadow-sm", widthClass)}>
+          <div className="flex items-center justify-between gap-2 border-b border-border bg-slate-50 px-4 py-2 text-[11px] text-slate-500">
+            <span className="font-medium text-slate-600">{frameLabel}</span>
+            <span>{frameHint}</span>
+          </div>
+          <div className={platform === "wechat" ? "px-5 py-6" : "px-7 py-7"}>
+            {platform === "wechat" || platform === "zhihu" || platform === "wordpress" ? (
+              <h1
+                className={cn(
+                  "mb-5 font-bold leading-snug text-slate-900",
+                  platform === "wechat" ? "text-center text-[21px]" : "text-2xl",
+                )}
+              >
+                {previewTitle}
+              </h1>
+            ) : null}
+            <div
+              ref={previewContainerRef}
+              className={platform === "wordpress" ? "wp-preview" : undefined}
+              // 内容来自后端平台转换结果，并经 DOMPurify 消毒
+              dangerouslySetInnerHTML={{ __html: sanitizedPreviewHtml }}
+            />
+          </div>
+        </div>
+      );
+    }
+    if (platform === "twitter") {
+      return (
+        <div className="mx-auto w-full max-w-lg rounded-2xl border border-border bg-white p-4 shadow-sm">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-900 text-sm font-bold text-white">
+              X
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="font-semibold text-foreground">MediaFlow</span>
+                <span className="text-muted">@mediaflow · 现在</span>
+              </div>
+              <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-[15px] leading-relaxed text-foreground">
+                {detail.content}
+              </pre>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    if (platform === "xiaohongshu") {
+      return (
+        <div className="mx-auto w-full max-w-[380px] overflow-hidden rounded-2xl border border-border bg-white shadow-sm">
+          <div className="flex items-center justify-between gap-2 border-b border-border bg-slate-50 px-4 py-2 text-[11px] text-slate-500">
+            <span className="font-medium text-slate-600">小红书笔记预览</span>
+            <span>纯文本</span>
+          </div>
+          <div className="px-5 py-5">
+            <div className="mb-3 text-base font-semibold leading-snug text-slate-900">{previewTitle}</div>
+            <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-7 text-slate-700">
+              {detail.content}
+            </pre>
+          </div>
+        </div>
       );
     }
     return (
@@ -348,12 +557,12 @@ export function PublishPage() {
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5 p-6">
+    <div className="mx-auto max-w-7xl space-y-4 p-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-xl font-bold text-foreground">发布中心</h1>
           <p className="mt-0.5 text-xs text-muted">
-            六种本地导出（Markdown / ZIP / HTML / TXT / PDF / DOCX）、平台能力区分、发布前预览与发布记录
+            选择文章与平台，预览该平台排版效果，一键复制富文本粘贴到公众号 / 知乎 / WordPress，或导出本地文件
           </p>
         </div>
         {selectedId && (
@@ -372,90 +581,155 @@ export function PublishPage() {
         )}
       </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[340px_minmax(0,1fr)]">
-        {/* 左：文章选择、状态管理、本地导出与历史记录 */}
+      {/* 当前文章栏 */}
+      <Card>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="shrink-0 text-xs font-medium text-slate-500">当前文章</span>
+            <Select
+              className="min-w-0 max-w-xl flex-1"
+              value={selectedId}
+              onChange={(e) => {
+                setSelectedId(e.target.value);
+                setSearchParams({ article_id: e.target.value });
+              }}
+              aria-label="选择待发布文章"
+            >
+              <option value="">请选择文章…</option>
+              {articles.data?.items.map((a) => (
+                <option key={a.id} value={a.id}>
+                  [{ARTICLE_STATUS_LABEL[a.status] ?? a.status}] {truncate(a.title, 32)}
+                </option>
+              ))}
+            </Select>
+          </div>
+
+          {articleDetail.data && (
+            <>
+              <div className="flex items-center gap-2 text-xs text-slate-600">
+                <Badge tone={articleDetail.data.status === "published" ? "success" : "muted"}>
+                  {ARTICLE_STATUS_LABEL[articleDetail.data.status] ?? articleDetail.data.status}
+                </Badge>
+                <span>
+                  v{articleDetail.data.current_version_no} · {metrics.wordCount} 字
+                </span>
+              </div>
+              <div className="flex items-center gap-1">
+                {(["draft", "published", "archived"] as const).map((st) => (
+                  <Button
+                    key={st}
+                    size="sm"
+                    variant={articleDetail.data?.status === st ? "default" : "outline"}
+                    onClick={() => statusMutation.mutate(st)}
+                    disabled={statusMutation.isPending}
+                  >
+                    {st === "draft" ? "草稿" : st === "published" ? "已发布" : "归档"}
+                  </Button>
+                ))}
+              </div>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-500">
+                <Checkbox
+                  checked={markPublished}
+                  onChange={(e) => setMarkPublished(e.target.checked)}
+                />
+                成功后自动标记为「已发布」
+              </label>
+            </>
+          )}
+        </div>
+      </Card>
+
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
+        {/* 左栏：平台列表、本地导出与历史记录 */}
         <div className="space-y-4">
           <Card>
-            <CardHeader>
-              <CardTitle>选择待发布文章</CardTitle>
+            <CardHeader className="px-4 py-3">
+              <CardTitle>发布平台</CardTitle>
             </CardHeader>
-            <CardContent className="space-y-3">
-              <Select
-                value={selectedId}
-                onChange={(e) => {
-                  setSelectedId(e.target.value);
-                  setSearchParams({ article_id: e.target.value });
-                }}
-                aria-label="选择待发布文章"
-              >
-                <option value="">请选择文章…</option>
-                {articles.data?.items.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    [{a.status}] {truncate(a.title, 32)}
-                  </option>
-                ))}
-              </Select>
-
-              {articleDetail.data && (
-                <>
-                  <div className="flex flex-wrap items-center justify-between rounded-md bg-muted-bg/50 px-3 py-2 text-xs">
-                    <span>
-                      当前版本 <b>v{articleDetail.data.current_version_no}</b> · {metrics.wordCount}{" "}
-                      字
-                    </span>
-                    <Badge
-                      tone={articleDetail.data.status === "published" ? "success" : "muted"}
-                    >
-                      {articleDetail.data.status}
-                    </Badge>
+            <CardContent className="p-2">
+              {providers.isLoading ? (
+                <div className="flex justify-center py-4">
+                  <Spinner />
+                </div>
+              ) : providers.isError ? (
+                <ErrorState message={`平台能力加载失败：${(providers.error as ApiError).message}`} />
+              ) : (
+                <div className="space-y-3">
+                  {PLATFORM_GROUPS.map((group) => {
+                    const items = providerList.filter(group.match);
+                    if (!items.length) return null;
+                    return (
+                      <div key={group.key}>
+                        <div className="px-2 pb-1 text-[11px] font-medium text-slate-400">
+                          {group.label}
+                        </div>
+                        <div className="space-y-0.5">
+                          {items.map((item) => {
+                            const active = item.platform === platform;
+                            return (
+                              <button
+                                key={item.platform}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => setPlatform(item.platform)}
+                                className={cn(
+                                  "flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-2 text-left text-[13px] transition-colors",
+                                  active
+                                    ? "bg-primary/10 font-semibold text-primary"
+                                    : "text-slate-600 hover:bg-slate-50 hover:text-foreground",
+                                )}
+                              >
+                                <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", MODE_DOT[item.mode])} />
+                                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                                <span
+                                  className={cn(
+                                    "shrink-0 text-[10px] font-normal",
+                                    active ? "text-primary/70" : "text-slate-400",
+                                  )}
+                                >
+                                  {SHORT_MODE_LABEL[item.mode]}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="flex flex-wrap gap-x-2 gap-y-1 border-t border-border px-2 pt-2 text-[10px] text-slate-400">
+                    {MODE_ORDER.map((mode) => {
+                      const count = providerList.filter((item) => item.mode === mode).length;
+                      if (!count) return null;
+                      return (
+                        <span key={mode} className="inline-flex items-center gap-1">
+                          <span className={cn("h-1.5 w-1.5 rounded-full", MODE_DOT[mode])} />
+                          <span>{MODE_HINT[mode]}</span>
+                          <span className="tabular-nums">{count}</span>
+                        </span>
+                      );
+                    })}
                   </div>
-
-                  <div className="flex items-center gap-1.5 text-xs">
-                    <span className="text-muted">标记状态：</span>
-                    {(["draft", "published", "archived"] as const).map((st) => (
-                      <Button
-                        key={st}
-                        size="sm"
-                        variant={articleDetail.data?.status === st ? "default" : "outline"}
-                        onClick={() => statusMutation.mutate(st)}
-                        disabled={statusMutation.isPending}
-                      >
-                        {st === "draft" ? "草稿" : st === "published" ? "已发布" : "归档"}
-                      </Button>
-                    ))}
-                  </div>
-
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
-                    <Checkbox
-                      checked={markPublished}
-                      onChange={(e) => setMarkPublished(e.target.checked)}
-                    />
-                    导出或发布成功后自动将文章状态标记为「已发布」
-                  </label>
-                </>
+                </div>
               )}
             </CardContent>
           </Card>
 
           <Card>
-            <CardHeader>
+            <CardHeader className="px-4 py-3">
               <CardTitle>本地导出（exports 目录）</CardTitle>
             </CardHeader>
-            <CardContent className="space-y-3">
-              <label className="block space-y-1 text-xs text-muted">
-                <span>导出格式</span>
-                <Select
-                  aria-label="选择导出格式"
-                  value={exportFormat}
-                  onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
-                >
-                  {formatOptions.map((fmt) => (
-                    <option key={fmt.key} value={fmt.key}>
-                      {fmt.label}
-                    </option>
-                  ))}
-                </Select>
-              </label>
+            <CardContent className="space-y-2.5">
+              <Select
+                aria-label="选择导出格式"
+                value={exportFormat}
+                onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
+              >
+                {formatOptions.map((fmt) => (
+                  <option key={fmt.key} value={fmt.key}>
+                    {fmt.label}
+                  </option>
+                ))}
+              </Select>
               <Button
                 className="w-full"
                 disabled={!selectedId || exportMutation.isPending}
@@ -468,22 +742,9 @@ export function PublishPage() {
                 )}
                 导出 {formatLabel(exportFormat)}
               </Button>
-              <p className="text-[11px] text-muted/80">
-                所有导出文件保存在本地 exports 目录，图片自动打包或内嵌；不发起任何平台请求。
+              <p className="text-[11px] leading-relaxed text-muted/80">
+                保存到本地 exports 目录，图片自动打包或内嵌；不发起任何平台请求。
               </p>
-              {selectedCapability && (
-                <div className="rounded-md bg-muted-bg/50 px-3 py-2 text-[11px] text-muted">
-                  当前平台：<b className="text-foreground">{selectedCapability.label}</b> ·{" "}
-                  {selectedCapability.status_label}
-                  <button
-                    type="button"
-                    className="ml-2 cursor-pointer text-primary hover:underline"
-                    onClick={() => setPlatform("local_markdown")}
-                  >
-                    切到本地导出
-                  </button>
-                </div>
-              )}
             </CardContent>
           </Card>
 
@@ -540,84 +801,91 @@ export function PublishPage() {
                   </div>
                 ))
               ) : (
-                <EmptyState title="暂无导出或发布记录" />
+                <div className="px-4 py-8 text-center text-xs text-slate-400">
+                  暂无导出或发布记录
+                </div>
               )}
             </CardContent>
           </Card>
         </div>
 
-        {/* 右：平台能力矩阵 + 平台预览 + 发布/导出操作 */}
-        <Card className="flex min-h-[36rem] flex-col">
-          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle>平台能力与发布预览</CardTitle>
-              <p className="mt-0.5 text-[11px] text-muted">
-                真实发布 / 需要授权 / API 不支持 / 仅手动导出 四种状态明确区分；发布前先预览格式转换与限制检查
-              </p>
+        {/* 右：选中平台详情 + 平台化预览 + 发布/导出操作 */}
+        <Card className="flex min-w-0 flex-col overflow-hidden">
+          <CardHeader className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-base">
+                  {selectedCapability ? selectedCapability.label : "发布预览"}
+                </CardTitle>
+                {selectedCapability && (
+                  <Badge tone={MODE_TONE[selectedCapability.mode]}>
+                    {selectedCapability.status_label}
+                  </Badge>
+                )}
+              </div>
+              {selectedCapability && (
+                <>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                    {selectedCapability.description}
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                    {selectedCapability.missing.length > 0 ? (
+                      <span>
+                        缺少凭证：{selectedCapability.missing.join("、")}（
+                        <Link to="/settings" className="font-medium text-primary hover:underline">
+                          前往设置配置
+                        </Link>
+                        ）
+                      </span>
+                    ) : (
+                      <span>{selectedCapability.reason}</span>
+                    )}
+                    {typeof selectedCapability.limits?.title_max === "number" && (
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                        标题 ≤ {selectedCapability.limits.title_max} 字
+                      </span>
+                    )}
+                    {typeof selectedCapability.limits?.content_max === "number" && (
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                        正文 ≤ {selectedCapability.limits.content_max} 字
+                      </span>
+                    )}
+                    {typeof selectedCapability.limits?.max_length === "number" && (
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                        上限 {selectedCapability.limits.max_length}
+                        {selectedCapability.limits.length_unit === "weighted" ? " 加权" : " 字"}
+                      </span>
+                    )}
+                  </div>
+                  {selectedCapability.warnings.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-amber-700">
+                      {selectedCapability.warnings.map((w) => (
+                        <span key={w}>提示：{w}</span>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
-            <div className="flex gap-1.5">
-              <Button size="sm" variant="outline" onClick={copyMarkdown} disabled={!articleDetail.data}>
-                <Copy size={12} /> 复制 Markdown
-              </Button>
-              <Button size="sm" onClick={copyRichHtml} disabled={!preview.data}>
-                <CheckCircle2 size={12} /> 复制平台富文本
+            <div className="flex shrink-0 gap-1.5">
+              {platform !== "local_markdown" && (
+                <Button size="sm" variant="outline" onClick={copyMarkdown} disabled={!articleDetail.data}>
+                  <Copy size={12} /> 复制 Markdown
+                </Button>
+              )}
+              <Button
+                size="sm"
+                onClick={copyForPlatform}
+                disabled={!articleDetail.data || (platform !== "local_markdown" && !preview.data)}
+              >
+                <Copy size={12} /> {(COPY_TARGETS[platform] ?? COPY_TARGETS.local_markdown).label}
               </Button>
             </div>
           </CardHeader>
 
-          <CardContent className="space-y-2 border-b border-border">
-            {providers.isLoading ? (
-              <Spinner />
-            ) : providers.isError ? (
-              <ErrorState message={`平台能力加载失败：${(providers.error as ApiError).message}`} />
-            ) : (
-              <div className="grid grid-cols-2 gap-2 md:grid-cols-3">
-                {providerList.map((item) => {
-                  const active = item.platform === platform;
-                  return (
-                    <button
-                      key={item.platform}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setPlatform(item.platform)}
-                      className={`flex cursor-pointer flex-col items-start gap-1 rounded-md border px-2.5 py-2 text-left transition-colors ${
-                        active
-                          ? "border-primary bg-primary/5"
-                          : "border-border bg-white hover:bg-muted-bg/60"
-                      }`}
-                    >
-                      <span className="text-xs font-semibold text-foreground">{item.label}</span>
-                      <Badge tone={MODE_TONE[item.mode]}>{item.status_label}</Badge>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            {selectedCapability && (
-              <div className="rounded-md bg-muted-bg/50 px-3 py-2 text-[11px] leading-relaxed text-muted">
-                <div className="text-foreground">{selectedCapability.description}</div>
-                <div>
-                  状态：<b>{selectedCapability.status_label}</b> · {selectedCapability.reason}
-                </div>
-                {selectedCapability.missing.length > 0 && (
-                  <div>
-                    缺少凭证：{selectedCapability.missing.join("、")}（
-                    <Link to="/settings" className="text-primary hover:underline">
-                      前往设置配置
-                    </Link>
-                    ）
-                  </div>
-                )}
-                {selectedCapability.warnings.map((w) => (
-                  <div key={w}>提示：{w}</div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-
-          <CardContent className="min-h-0 flex-1 overflow-y-auto bg-muted-bg/25 p-6">
+          <div className="max-h-[calc(100vh-13rem)] min-h-[28rem] flex-1 overflow-y-auto bg-slate-100/70 p-5">
             {!selectedId ? (
-              <EmptyState title="请在左侧选择一篇文章预览发布效果" />
+              <EmptyState title="请在上方选择一篇文章预览发布效果" />
             ) : preview.isPending ? (
               <div className="flex h-full items-center justify-center py-16">
                 <Spinner />
@@ -632,7 +900,7 @@ export function PublishPage() {
                   </Badge>
                   <Badge tone="info">{detail.provider}</Badge>
                   <Badge tone="muted">{formatLabel(detail.format)}</Badge>
-                  <span className="text-muted">
+                  <span className="text-slate-500">
                     {detail.length_unit === "weighted"
                       ? `加权长度 ${detail.char_count}/${detail.max_length ?? "-"}`
                       : `字符数 ${detail.char_count}${
@@ -660,9 +928,9 @@ export function PublishPage() {
                 {renderPreviewBody()}
               </div>
             ) : null}
-          </CardContent>
+          </div>
 
-          <CardContent className="flex flex-wrap items-center justify-between gap-2 border-t border-border">
+          <CardContent className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-white">
             <div className="text-[11px] text-muted">
               {selectedCapability ? MODE_HINT[selectedCapability.mode] : "请选择发布平台"}
             </div>

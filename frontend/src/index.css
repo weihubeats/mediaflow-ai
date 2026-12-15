@@ -121,6 +121,117 @@ body {
   padding: 0.4em 0.7em;
 }
 
+/* WordPress 发布预览（后端输出语义化 class，这里补齐预览样式） */
+.wp-preview {
+  font-size: 15px;
+  line-height: 1.85;
+  color: #1f2937;
+  word-break: break-word;
+}
+.wp-preview h1,
+.wp-preview h2,
+.wp-preview h3,
+.wp-preview h4 {
+  font-weight: 700;
+  line-height: 1.4;
+  color: #0f172a;
+  margin: 1.4em 0 0.6em;
+}
+.wp-preview h1 {
+  font-size: 1.6em;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 0.3em;
+}
+.wp-preview h2 {
+  font-size: 1.35em;
+}
+.wp-preview h3 {
+  font-size: 1.15em;
+}
+.wp-preview p {
+  margin: 0.85em 0;
+}
+.wp-preview a {
+  color: #2563eb;
+  text-decoration: underline;
+  word-break: break-all;
+}
+.wp-preview blockquote {
+  margin: 1.1em 0;
+  padding: 0.6em 1em;
+  border-left: 4px solid #93c5fd;
+  background: #f8fafc;
+  color: #475569;
+}
+.wp-preview pre {
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 14px 16px;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 1.1em 0;
+}
+.wp-preview code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #f1f5f9;
+  padding: 0.15em 0.4em;
+  border-radius: 4px;
+  font-size: 0.9em;
+}
+.wp-preview pre code {
+  background: transparent;
+  padding: 0;
+  color: inherit;
+}
+.wp-preview .wp-block-image,
+.wp-preview .image {
+  margin: 1.2em 0;
+  text-align: center;
+}
+.wp-preview img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  display: inline-block;
+}
+.wp-preview ul,
+.wp-preview ol {
+  margin: 0.85em 0;
+  padding-left: 1.6em;
+}
+.wp-preview ul {
+  list-style: disc;
+}
+.wp-preview ol {
+  list-style: decimal;
+}
+.wp-preview li {
+  margin: 0.35em 0;
+}
+.wp-preview hr {
+  border: 0;
+  border-top: 1px solid var(--color-border);
+  margin: 2em 0;
+}
+.wp-preview table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1.1em 0;
+  font-size: 0.94em;
+}
+.wp-preview th,
+.wp-preview td {
+  border: 1px solid var(--color-border);
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+.wp-preview th {
+  background: #f8fafc;
+}
+
 /* CodeMirror 容器 */
 .cm-editor {
   height: 100%;

@@ -328,28 +328,97 @@ th{background:#f8fafc}
 """.strip()
 
 _WECHAT_STYLES = {
-    "section": "font-size:16px;line-height:1.85;color:#333;letter-spacing:.02em;word-break:break-word;",
-    "h1": "font-size:24px;font-weight:700;line-height:1.4;margin:0 0 20px;",
-    "h2": "font-size:20px;font-weight:700;line-height:1.4;margin:28px 0 14px;padding-left:10px;border-left:4px solid #2563eb;",
-    "h3": "font-size:18px;font-weight:700;line-height:1.4;margin:22px 0 10px;",
-    "p": "font-size:16px;line-height:1.85;margin:14px 0;color:#333;",
-    "pre": (
-        "background:#f6f8fa;border:1px solid #e5e7eb;border-radius:6px;"
-        "padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.6;"
+    "section": (
+        "font-size:16px;line-height:1.9;color:#3f3f3f;letter-spacing:.5px;word-break:break-word;"
+        "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;"
     ),
-    "code": "font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:2px 5px;border-radius:3px;font-size:90%;",
-    "blockquote": "margin:16px 0;padding:10px 14px;border-left:3px solid #93c5fd;background:#f8fafc;color:#555;font-size:15px;",
+    "h1": "font-size:22px;font-weight:700;line-height:1.4;color:#1f2937;text-align:center;margin:0 0 24px;",
+    "h2": (
+        "font-size:19px;font-weight:700;line-height:1.5;color:#1f2937;"
+        "margin:32px 0 16px;padding:2px 0 2px 12px;border-left:4px solid #07c160;"
+    ),
+    "h3": "font-size:17px;font-weight:700;line-height:1.5;color:#2c3e50;margin:24px 0 12px;padding-left:2px;",
+    "h4": "font-size:16px;font-weight:700;line-height:1.5;color:#3f3f3f;margin:20px 0 10px;",
+    "p": "font-size:16px;line-height:1.9;margin:16px 0;color:#3f3f3f;letter-spacing:.5px;text-align:justify;",
+    "pre": (
+        "background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;"
+        "padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;"
+        "font-family:Menlo,Consolas,monospace;margin:18px 0;"
+    ),
+    "code": (
+        "font-family:Menlo,Consolas,monospace;background:#f2f3f5;color:#d6336c;"
+        "padding:2px 5px;border-radius:4px;font-size:14px;"
+    ),
+    "blockquote": (
+        "margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:#f7f7f7;"
+        "color:#666;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;"
+    ),
+    "img": "max-width:100%;height:auto;display:block;margin:0 auto;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.08);",
+    "ul": "margin:16px 0;padding-left:24px;color:#3f3f3f;",
+    "ol": "margin:16px 0;padding-left:24px;color:#3f3f3f;",
+    "li": "font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;",
+    "a": "color:#576b95;text-decoration:none;border-bottom:1px solid rgba(87,107,149,.45);word-break:break-all;",
+    "hr": "border:0;border-top:1px dashed #d1d5db;margin:28px 0;",
+    "table": "border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;",
+    "th": (
+        "border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;"
+        "background:#f7f7f7;color:#1f2937;font-weight:600;"
+    ),
+    "td": "border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;",
+}
+
+_WECHAT_PRE_CODE_STYLE = "font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;"
+
+_ZHIHU_STYLES = {
+    "section": (
+        "font-size:15px;line-height:1.8;color:#121212;word-break:break-word;"
+        "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;"
+    ),
+    "h1": "font-size:24px;font-weight:700;line-height:1.4;color:#121212;margin:0 0 20px;",
+    "h2": (
+        "font-size:20px;font-weight:700;line-height:1.5;color:#121212;"
+        "margin:28px 0 14px;padding-bottom:6px;border-bottom:1px solid #ebebeb;"
+    ),
+    "h3": "font-size:17px;font-weight:700;line-height:1.5;color:#121212;margin:22px 0 10px;",
+    "h4": "font-size:16px;font-weight:700;line-height:1.5;color:#121212;margin:18px 0 8px;",
+    "p": "font-size:15px;line-height:1.8;margin:14px 0;color:#121212;",
+    "pre": (
+        "background:#f6f8fa;border:1px solid #ebebeb;border-radius:6px;"
+        "padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.6;color:#24292e;"
+        "font-family:Menlo,Consolas,monospace;margin:16px 0;"
+    ),
+    "code": (
+        "font-family:Menlo,Consolas,monospace;background:#f6f8fa;color:#d6336c;"
+        "padding:2px 5px;border-radius:4px;font-size:90%;"
+    ),
+    "blockquote": (
+        "margin:16px 0;padding:10px 14px;border-left:3px solid #0066ff;"
+        "background:#f6f6f6;color:#646464;font-size:15px;"
+    ),
     "img": "max-width:100%;height:auto;display:block;margin:16px auto;border-radius:4px;",
     "ul": "margin:12px 0;padding-left:22px;",
     "ol": "margin:12px 0;padding-left:22px;",
-    "li": "font-size:16px;line-height:1.8;margin:6px 0;",
-    "a": "color:#2563eb;text-decoration:none;word-break:break-all;",
-    "hr": "border:0;border-top:1px solid #e5e7eb;margin:24px 0;",
+    "li": "font-size:15px;line-height:1.8;margin:6px 0;color:#121212;",
+    "a": "color:#0066ff;text-decoration:none;word-break:break-all;",
+    "hr": "border:0;border-top:1px solid #ebebeb;margin:24px 0;",
+    "table": "border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;",
+    "th": (
+        "border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;"
+        "background:#f6f8fa;color:#121212;font-weight:600;"
+    ),
+    "td": "border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;color:#121212;",
+}
+
+_ZHIHU_PRE_CODE_STYLE = "font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;"
+
+_INLINE_STYLE_MODES: dict[str, tuple[dict[str, str], str]] = {
+    "wechat": (_WECHAT_STYLES, _WECHAT_PRE_CODE_STYLE),
+    "zhihu": (_ZHIHU_STYLES, _ZHIHU_PRE_CODE_STYLE),
 }
 
 
-def _inline_style(tag: str, extra: str = "") -> str:
-    style = _WECHAT_STYLES.get(tag, "")
+def _inline_style(tag: str, extra: str = "", *, styles: dict[str, str] | None = None) -> str:
+    style = (styles or _WECHAT_STYLES).get(tag, "")
     return f' style="{style}{extra}"' if style else (f' style="{extra}"' if extra else "")
 
 
@@ -360,13 +429,15 @@ def render_blocks_html(
     image_map: dict[str, str] | None = None,
     heading_offset: int = 0,
 ) -> str:
+    inline_mode = mode in _INLINE_STYLE_MODES
     wechat = mode == "wechat"
     wp = mode == "wordpress"
+    styles, pre_code_style = _INLINE_STYLE_MODES.get(mode, (_WECHAT_STYLES, _WECHAT_PRE_CODE_STYLE))
     parts: list[str] = []
 
     def styled(tag: str, attrs_extra: str = "") -> str:
-        if wechat:
-            return _inline_style(tag, attrs_extra)
+        if inline_mode:
+            return _inline_style(tag, attrs_extra, styles=styles)
         return f' class="{tag}"' if wp else ""
 
     for block in blocks:
@@ -375,23 +446,25 @@ def render_blocks_html(
             inner = inline_html(
                 block.text,
                 image_map=image_map,
-                image_style=_WECHAT_STYLES["img"] if wechat else "",
+                image_style=styles["img"] if inline_mode else "",
             )
             parts.append(f"<{tag}{styled(tag)}>{inner}</{tag}>")
         elif block.kind == "paragraph":
             inner = inline_html(
                 block.text,
                 image_map=image_map,
-                image_style=_WECHAT_STYLES["img"] if wechat else "",
+                image_style=styles["img"] if inline_mode else "",
             )
             parts.append(f"<p{styled('p')}>{inner}</p>")
         elif block.kind == "code":
             code = html_lib.escape(block.text)
-            lang_attr = f' class="language-{html_lib.escape(block.lang, quote=True)}"' if (block.lang and not wechat) else ""
-            pre_style = _inline_style("pre") if wechat else ""
-            code_style = _inline_style("code") if wechat else ""
+            lang_attr = f' class="language-{html_lib.escape(block.lang, quote=True)}"' if (block.lang and not inline_mode) else ""
+            if inline_mode:
+                code_style = f' style="{pre_code_style}"'
+            else:
+                code_style = ""
             parts.append(
-                f'<pre{styled("pre") or pre_style}><code{lang_attr}{code_style}>{code}</code></pre>'
+                f'<pre{styled("pre")}><code{lang_attr}{code_style}>{code}</code></pre>'
             )
         elif block.kind == "quote":
             inner_md: ParsedMarkdown | None = block.items[0] if block.items else None
@@ -401,10 +474,7 @@ def render_blocks_html(
                 )
             else:
                 inner_html = inline_html(block.text, image_map=image_map)
-            if wechat:
-                parts.append(f'<blockquote{_inline_style("blockquote")}>{inner_html}</blockquote>')
-            else:
-                parts.append(f"<blockquote{styled('blockquote')}>{inner_html}</blockquote>")
+            parts.append(f"<blockquote{styled('blockquote')}>{inner_html}</blockquote>")
         elif block.kind == "list":
             tag = "ol" if block.ordered else "ul"
             items_html = []
@@ -412,17 +482,21 @@ def render_blocks_html(
                 inner = inline_html(
                     item,
                     image_map=image_map,
-                    image_style=_WECHAT_STYLES["img"] if wechat else "",
+                    image_style=styles["img"] if inline_mode else "",
                 )
-                items_html.append(f"<li{_inline_style('li') if wechat else styled('li')}>{inner}</li>")
-            list_style = _inline_style(tag) if wechat else styled(tag)
-            parts.append(f"<{tag}{list_style}>" + "".join(items_html) + f"</{tag}>")
+                items_html.append(f"<li{styled('li')}>{inner}</li>")
+            parts.append(f"<{tag}{styled(tag)}>" + "".join(items_html) + f"</{tag}>")
         elif block.kind == "image":
             src = _image_src(block.url, image_map)
             alt = html_lib.escape(block.alt, quote=True)
             src_escaped = html_lib.escape(src, quote=True)
-            if wechat:
-                parts.append(f'<p style="text-align:center;"><img src="{src_escaped}" alt="{alt}"{_inline_style("img")}></p>')
+            if inline_mode:
+                img_style = _inline_style("img", styles=styles)
+                margin = "20px 0" if wechat else "16px 0"
+                parts.append(
+                    f'<p style="text-align:center;margin:{margin};">'
+                    f'<img src="{src_escaped}" alt="{alt}"{img_style}></p>'
+                )
             elif wp:
                 parts.append(
                     f'<figure class="wp-block-image"><img src="{src_escaped}" alt="{alt}" class="wp-image"/></figure>'
@@ -430,19 +504,36 @@ def render_blocks_html(
             else:
                 parts.append(f'<p class="image"><img src="{src_escaped}" alt="{alt}"></p>')
         elif block.kind == "hr":
-            parts.append(f"<hr{_inline_style('hr') if wechat else styled('hr')}>")
+            parts.append(f"<hr{styled('hr')}>")
         elif block.kind == "table":
             if not block.rows:
                 continue
-            head_html = "".join(
-                f"<th>{inline_html(cell, image_map=image_map)}</th>" for cell in block.rows[0]
-            )
-            body_rows = []
-            for row in block.rows[1:]:
-                cells = "".join(f"<td>{inline_html(cell, image_map=image_map)}</td>" for cell in row)
-                body_rows.append(f"<tr>{cells}</tr>")
-            table = f"<table><thead><tr>{head_html}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>"
-            if wechat:
+            if inline_mode:
+                head_html = "".join(
+                    f"<th{_inline_style('th', styles=styles)}>{inline_html(cell, image_map=image_map)}</th>"
+                    for cell in block.rows[0]
+                )
+                body_rows = []
+                for row in block.rows[1:]:
+                    cells = "".join(
+                        f"<td{_inline_style('td', styles=styles)}>{inline_html(cell, image_map=image_map)}</td>"
+                        for cell in row
+                    )
+                    body_rows.append(f"<tr>{cells}</tr>")
+                table = (
+                    f"<table{_inline_style('table', styles=styles)}><thead><tr>{head_html}</tr></thead>"
+                    f"<tbody>{''.join(body_rows)}</tbody></table>"
+                )
+            else:
+                head_html = "".join(
+                    f"<th>{inline_html(cell, image_map=image_map)}</th>" for cell in block.rows[0]
+                )
+                body_rows = []
+                for row in block.rows[1:]:
+                    cells = "".join(f"<td>{inline_html(cell, image_map=image_map)}</td>" for cell in row)
+                    body_rows.append(f"<tr>{cells}</tr>")
+                table = f"<table><thead><tr>{head_html}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>"
+            if inline_mode:
                 table = f'<section style="overflow-x:auto;">{table}</section>'
             parts.append(table)
     return "\n".join(parts)
@@ -451,7 +542,13 @@ def render_blocks_html(
 def render_wechat_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
     parsed = parse_markdown(markdown)
     inner = render_blocks_html(parsed.blocks, mode="wechat", image_map=image_map)
-    return f'<section id="mediaflow-wechat-content"{_inline_style("section")}>{inner}</section>'
+    return f'<section id="mediaflow-wechat-content"{_inline_style("section", styles=_WECHAT_STYLES)}>{inner}</section>'
+
+
+def render_zhihu_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+    parsed = parse_markdown(markdown)
+    inner = render_blocks_html(parsed.blocks, mode="zhihu", image_map=image_map)
+    return f'<section id="mediaflow-zhihu-content"{_inline_style("section", styles=_ZHIHU_STYLES)}>{inner}</section>'
 
 
 def render_wordpress_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
@@ -729,7 +826,7 @@ def format_for_platform(
         warnings.append("当前平台未开放直接发布 API，仅支持导出后手动发布")
         if len(parsed.images) > 9:
             warnings.append("图片超过 9 张时部分平台会折叠，请手动筛选")
-        return {
+        result = {
             "platform": platform,
             "format": "manual_text",
             "title": title.strip(),
@@ -743,6 +840,9 @@ def format_for_platform(
             "images": [i["url"] for i in parsed.images],
             "links": parsed.links,
         }
+        if platform == "zhihu":
+            result["html"] = render_zhihu_html(markdown, image_map=html_image_map)
+        return result
 
     raise ValueError(f"未知发布平台: {platform}")
 
