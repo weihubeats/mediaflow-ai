@@ -79,6 +79,12 @@ export const api = {
     );
   },
 
+  // 统一文章渲染（编辑器预览 / 发布中心共用同一 ArticleRenderer）
+  getRenderCatalog: () =>
+    get<import("./types").RenderCatalog>("/api/v1/render/catalog"),
+  renderPreview: (body: import("./types").RenderPreviewRequest) =>
+    post<import("./types").RenderPreviewResult>("/api/v1/render/preview", body),
+
   // 发布中心（Prompt 07）：平台能力、预览、六种本地导出与真实平台发布
   listPublishProviders: () =>
     get<import("./types").PublishProvidersResponse>("/api/v1/publish/providers"),
@@ -428,6 +434,20 @@ export const api = {
   updateSettings: (key: string, patchBody: Record<string, unknown>) =>
     put<Record<string, unknown>>(`/api/v1/settings/${key}`, patchBody),
 
+  // 作者品牌（Author Branding）
+  getBranding: () => get<import("./types").AuthorBrandSettings>("/api/v1/branding"),
+  updateBranding: (patch: Record<string, unknown>) =>
+    put<import("./types").AuthorBrandSettings>("/api/v1/branding", patch),
+  validateBrandTemplate: (template: string) =>
+    post<import("./types").AuthorBrandValidation>("/api/v1/branding/validate", { template }),
+  previewBrandTemplate: (payload: {
+    template: string;
+    article_title?: string;
+    article_category?: string;
+  }) => post<import("./types").AuthorBrandPreview>("/api/v1/branding/preview", payload),
+  applyBranding: (payload: Record<string, unknown>) =>
+    post<import("./types").AuthorBrandApplyResult>("/api/v1/branding/apply", payload),
+
   // sources（多来源采集）
   inspectSource: (url: string) =>
     post<import("./types").SourceInspectResult>("/api/v1/sources/inspect", { url }),
@@ -621,7 +641,61 @@ export const api = {
       draft: import("./types").FinalDraftItem;
       proposals_created: number;
       evolution_id: string | null;
+      brand_proposals_created?: number;
+      brand_learning_run_id?: string | null;
     }>("/api/v1/style/final-drafts", body),
+  // 作者品牌学习（Prompt 05）：建议审核 / 历史版本 / 学习记录
+  brandOverview: () =>
+    get<import("./types").BrandOverview>("/api/v1/style/brand/overview"),
+  brandProposals: (status: string = "PENDING") =>
+    get<import("./types").BrandProposalItem[]>(
+      `/api/v1/style/brand/proposals?status=${status}`,
+    ),
+  updateBrandProposal: (
+    id: string,
+    body: { value?: string; description?: string },
+  ) =>
+    patch<import("./types").BrandProposalItem>(
+      `/api/v1/style/brand/proposals/${id}`,
+      body,
+    ),
+  approveBrandProposal: (id: string) =>
+    post<{
+      approved: boolean;
+      proposal: import("./types").BrandProposalItem;
+      config: import("./types").AuthorBrandSettings;
+      revision: import("./types").BrandRevision | null;
+    }>(`/api/v1/style/brand/proposals/${id}/approve`),
+  rejectBrandProposal: (id: string) =>
+    post<import("./types").BrandProposalItem>(
+      `/api/v1/style/brand/proposals/${id}/reject`,
+    ),
+  disableBrandProposal: (id: string) =>
+    post<import("./types").BrandProposalItem>(
+      `/api/v1/style/brand/proposals/${id}/disable`,
+    ),
+  learnBrand: (body: {
+    platform?: string;
+    article_type?: string;
+    limit?: number;
+    force?: boolean;
+    reanalyze_history?: boolean;
+  } = {}) =>
+    post<import("./types").BrandLearnResult>("/api/v1/style/brand/learn", body),
+  brandRuns: (limit = 30) =>
+    get<import("./types").BrandLearningRun[]>(
+      `/api/v1/style/brand/runs?limit=${limit}`,
+    ),
+  brandRevisions: (limit = 30) =>
+    get<import("./types").BrandRevision[]>(
+      `/api/v1/style/brand/revisions?limit=${limit}`,
+    ),
+  restoreBrandRevision: (id: string) =>
+    post<{
+      restored: boolean;
+      revision: import("./types").BrandRevision;
+      config: import("./types").AuthorBrandSettings;
+    }>(`/api/v1/style/brand/revisions/${id}/restore`),
   listFinalDrafts: () =>
     get<import("./types").FinalDraftItem[]>("/api/v1/style/final-drafts"),
   styleProposals: (status: string = "PENDING") =>

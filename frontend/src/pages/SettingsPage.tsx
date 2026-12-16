@@ -3,6 +3,10 @@ import { DatabaseBackup, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { AISettingsPanel, normalizeAiSettings } from "@/components/settings/AISettingsPanel";
+import {
+  AuthorBrandingPanel,
+  normalizeAuthorBrand,
+} from "@/components/settings/AuthorBrandingPanel";
 import { PricingPanel } from "@/components/settings/PricingPanel";
 import {
   ExternalServicesPanel,
@@ -28,7 +32,12 @@ import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardHeader, CardTitle, Spinner } from "@/components/ui/Card";
 import { Input } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
-import type { AISettings, BackupSettings, TrendingSettings } from "@/lib/types";
+import type {
+  AISettings,
+  AuthorBrandSettings,
+  BackupSettings,
+  TrendingSettings,
+} from "@/lib/types";
 import { formatBytes, formatTime } from "@/lib/utils";
 
 function Section({
@@ -67,6 +76,7 @@ export function SettingsPage() {
   const [message, setMessage] = useState<string | null>(null);
 
   const settings = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
+  const branding = useQuery({ queryKey: ["branding"], queryFn: api.getBranding });
   const providers = useQuery({ queryKey: ["ai", "providers"], queryFn: api.aiProviders });
   const sources = useQuery({ queryKey: ["trending", "sources"], queryFn: api.trendingSources });
   const system = useQuery({ queryKey: ["system", "info"], queryFn: api.systemInfo });
@@ -81,6 +91,14 @@ export function SettingsPage() {
   const [reader, setReader] = useState<ReaderSettingsState | null>(null);
   const [twitter, setTwitter] = useState<TwitterSettingsState | null>(null);
   const [publish, setPublish] = useState<PublishSettingsState | null>(null);
+  const [brand, setBrand] = useState<AuthorBrandSettings | null>(null);
+
+  useEffect(() => {
+    // 独立 API 优先；若未就绪，退回 settings 汇总里的 author_brand（兼容旧后端/测试桩）
+    const partial = branding.data ?? (settings.data?.author_brand as unknown);
+    // 即使两者都缺，也用本地默认填充，保证设置页在旧数据/测试桩下正常渲染
+    setBrand(normalizeAuthorBrand(partial ?? {}));
+  }, [branding.data, settings.data]);
 
   useEffect(() => {
     if (settings.data) {
@@ -130,6 +148,18 @@ export function SettingsPage() {
       setMessage("发布平台凭证已保存");
       queryClient.invalidateQueries({ queryKey: ["settings"] });
       queryClient.invalidateQueries({ queryKey: ["publish", "providers"] });
+    },
+    onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
+  });
+
+  const saveBrand = useMutation({
+    mutationFn: (patch: AuthorBrandSettings) =>
+      api.updateBranding(patch as unknown as Record<string, unknown>),
+    onSuccess: (updated) => {
+      setMessage("作者品牌配置已保存");
+      setBrand(normalizeAuthorBrand(updated));
+      queryClient.invalidateQueries({ queryKey: ["branding"] });
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
     },
     onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
   });
@@ -195,7 +225,8 @@ export function SettingsPage() {
     !publish ||
     !github ||
     !reader ||
-    !twitter
+    !twitter ||
+    !brand
   ) {
     return (
       <div className="flex justify-center py-24">
@@ -225,6 +256,26 @@ export function SettingsPage() {
           onSave={(payload) => saveAi.mutate(payload)}
           saving={saveAi.isPending}
           onReset={() => setAi(normalizeAiSettings(settings.data.ai))}
+        />
+      </Section>
+
+      <Section
+        id="settings-author-brand"
+        title="个人作者品牌"
+        subtitle="作者身份、固定开头/结尾、签名与排版偏好；与写作风格规则完全独立，默认关闭不影响历史文章。"
+      >
+        <AuthorBrandingPanel
+          value={brand}
+          saved={normalizeAuthorBrand(branding.data)}
+          onChange={setBrand}
+          onSave={() =>
+            saveBrand.mutate({
+              ...brand,
+              _meta: undefined,
+            } as unknown as AuthorBrandSettings)
+          }
+          onReset={() => setBrand(normalizeAuthorBrand(branding.data))}
+          saving={saveBrand.isPending}
         />
       </Section>
 

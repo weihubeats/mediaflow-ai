@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mediaflow.branding.service import load_effective_brand
 from mediaflow.core.errors import (
     ExternalServiceError,
     InvalidStateError,
@@ -59,6 +60,8 @@ from mediaflow.publishers.platforms import (
     list_capabilities,
     redact,
 )
+from mediaflow.publishers.renderers import get_renderer
+from mediaflow.publishers.themes import DEFAULT_THEME, is_theme
 from mediaflow.publishers.thread import ThreadComposer, validate_thread_tweets
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.settings_service import SETTING_PUBLISH, SettingsService
@@ -148,6 +151,21 @@ class PublishService:
             raise ValidationError(f"未知发布平台: {platform}")
         return capability(platform, await self._settings.get(SETTING_PUBLISH))
 
+    async def render_theme(self, platform: str, options: dict | None = None) -> str:
+        """解析排版主题：显式 options.theme 优先，其次作者品牌 default_theme，最后 default。
+
+        预览与真实发布都走这里，保证「预览看到的就是发出去的」。
+        """
+        theme = str((options or {}).get("theme") or "").strip()
+        if not theme:
+            brand = await load_effective_brand(self._settings, platform=platform)
+            theme = str(brand.get("default_theme") or DEFAULT_THEME).strip() or DEFAULT_THEME
+        if not is_theme(theme):
+            raise ValidationError(
+                f"未知排版主题: {theme}（在作者品牌设置里选择可用主题后重试）"
+            )
+        return theme
+
     @staticmethod
     def _ensure_capability(platform: str, config: dict) -> dict:
         cap = capability(platform, config)
@@ -167,15 +185,21 @@ class PublishService:
         article = await self._articles.get(article_id)
         cap = await self.provider_capability(platform)
         options = options or {}
+        theme = await self.render_theme(platform, options)
         if platform == "local_markdown":
             fmt = str(options.get("format") or "markdown").lower()
             if fmt not in EXPORT_FORMATS:
                 raise ValidationError(f"不支持的导出格式: {fmt}")
-            preview = format_for_platform("local_markdown", article.title, article.content)
+            preview = format_for_platform(
+                "local_markdown", article.title, article.content, theme=theme
+            )
             preview["format"] = fmt
             preview["export_format_label"] = fmt
             if fmt == "html":
-                preview["html"] = render_standalone_html(article.title, article.content)
+                preview["html"] = render_standalone_html(
+                    article.title, article.content, theme=theme
+                )
+                preview["preview_html"] = preview["html"]
             elif fmt == "txt":
                 preview["content"] = render_plain_text(article.title, article.content)
             elif fmt in ("pdf", "docx", "zip"):
@@ -184,7 +208,40 @@ class PublishService:
             if fmt in ("pdf", "docx"):
                 preview["warnings"].append("导出时图片会读取本地存储并嵌入文档；缺失图片会以文字占位")
         else:
-            preview = format_for_platform(platform, article.title, article.content)
+            # 发布中心与编辑器预览共用同一个 ArticleRenderer（同一主题/同一套块级解析）
+            rendered = get_renderer(platform).render(
+                article.content, title=article.title, theme=theme
+            ).to_dict()
+            html_mode = rendered["capabilities"]["html_mode"]
+            content = rendered["text"] if html_mode == "plain_text" else rendered["platform_html"]
+            preview = {
+                "platform": platform,
+                "format": rendered["format"],
+                "title": article.title,
+                "content": content,
+                "html": rendered["platform_html"],
+                "platform_html": rendered["platform_html"],
+                "preview_html": rendered["preview_html"],
+                "text": rendered["text"],
+                "markdown": rendered["markdown"],
+                "theme": rendered["theme"],
+                "char_count": rendered["char_count"],
+                "max_length": rendered["max_length"],
+                "length_unit": rendered["length_unit"],
+                "warnings": rendered["warnings"],
+                "errors": rendered["errors"],
+                "images": [item["url"] for item in rendered["images"]],
+                "links": rendered["links"],
+                "degradations": rendered["degradations"],
+                "capabilities": rendered["capabilities"],
+            }
+            for optional_key in (
+                "title_max_length",
+                "suggested_mode",
+                "long_form_supported",
+            ):
+                if optional_key in rendered:
+                    preview[optional_key] = rendered[optional_key]
         preview.update({
             "article_id": article.id,
             "article_title": article.title,
@@ -236,6 +293,7 @@ class PublishService:
             raise ValidationError(f"不支持的导出格式: {fmt}（可选 {'/'.join(EXPORT_FORMATS)}）")
         article = await self._articles.get(article_id)
         record_platform = (platform or fmt)[:32]
+        theme = await self.render_theme(platform or "local_markdown")
         try:
             result = await self._local.publish(
                 PublishPayload(
@@ -243,6 +301,7 @@ class PublishService:
                     title=article.title,
                     content_markdown=article.content,
                     format=fmt,
+                    options={"theme": theme},
                 )
             )
         except Exception as exc:
@@ -344,6 +403,8 @@ class PublishService:
         secrets = _secret_values(platform, config)
         section = config.get(platform) if isinstance(config.get(platform), dict) else {}
         publisher = build_publisher(platform, config=config, storage=self._storage)
+        publish_options = dict(options or {})
+        publish_options["theme"] = await self.render_theme(platform, publish_options)
         try:
             result = await publisher.publish(
                 PublishPayload(
@@ -351,7 +412,7 @@ class PublishService:
                     title=article.title,
                     content_markdown=article.content,
                     format=platform,
-                    options=dict(options or {}),
+                    options=publish_options,
                 )
             )
         except Exception as exc:

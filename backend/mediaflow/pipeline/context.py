@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from mediaflow.branding.writing_context import WritingContext
 from mediaflow.core.errors import ValidationError
 from mediaflow.models.pipeline import MODE_CREATIVE, MODES
 
@@ -20,6 +21,7 @@ class GenerationContext:
     - config：生成配置快照（mode/instruction/target_words/style_rules/预算）；
     - outputs：{stage_key: output dict}，断点续跑时从 DB 恢复；
     - material：source_analysis 阶段装载的素材文本与结构化信息；
+    - writing_context：作者身份 / 表达个性 / 文章习惯 / 品牌（Prompt 02，来自运行快照）；
     - context_report：本 run 内所有上下文截断/选取记录（明确告警，不假装完整）。
     """
 
@@ -31,6 +33,9 @@ class GenerationContext:
     target_words: int = 3000
     style_rules: str = ""
     style_context: str = ""   # 风格画像（第九节：规则+语料片段，来自 StyleContextBuilder）
+    writing_context: WritingContext | None = None  # 作者身份与表达习惯（运行快照，改动配置不影响历史）
+    platform: str = "generic"
+    article_type: str = ""
     provider_name: str = ""
     model: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
@@ -45,10 +50,10 @@ class GenerationContext:
         "material_for_understand": 20000,
         "material_for_outline": 12000,
         "material_for_fact_extraction": 12000,
-        "material_for_writing": 4000,
-        "facts_for_writing": 6000,
-        "facts_for_outline": 4000,
-        "facts_for_review": 4000,
+        "material_for_writing": 6000,
+        "facts_for_writing": 20000,
+        "facts_for_outline": 20000,
+        "facts_for_review": 20000,
         "github_analysis_for_understand": 8000,
         "github_analysis_for_writing": 6000,
         "previous_context": 1500,

@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mediaflow.branding.config import AUTHOR_BRAND_DEFAULTS, SETTING_AUTHOR_BRAND
 from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.repositories.settings import SqlAlchemySettingRepository
 
@@ -29,6 +31,7 @@ KNOWN_KEYS = (
     SETTING_TWITTER,
     SETTING_PUBLISH,
     SETTING_PRICING,
+    SETTING_AUTHOR_BRAND,
 )
 
 DEFAULT_SETTINGS: dict[str, dict] = {
@@ -95,6 +98,8 @@ DEFAULT_SETTINGS: dict[str, dict] = {
         "default_currency": "USD",
         "models": {},
     },
+    # 作者品牌：老用户升级默认全部关闭，不自动改动任何旧文章
+    SETTING_AUTHOR_BRAND: deepcopy(AUTHOR_BRAND_DEFAULTS),
 }
 
 # 哪些字段是密钥（API 返回前脱敏）

@@ -1,3 +1,4 @@
+from mediaflow.branding import models as _branding_models  # noqa: F401
 from mediaflow.models.article import (
     ARTICLE_LEGACY_STATUSES,
     ARTICLE_STATUS_ARCHIVED,

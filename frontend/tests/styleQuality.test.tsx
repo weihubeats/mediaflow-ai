@@ -373,6 +373,22 @@ function stubFetch() {
           rule_count: 1,
           context_sources: ["SQLite 缓存实践"],
           style_context: "【个人风格规则】\n- [LANGUAGE] 先说结论，短句为主",
+          author_brand: { author_name: "阿伟", tone: "理性克制" },
+          writing_context: {
+            version: 1,
+            author_profile: { author_name: "阿伟", author_positioning: "一线后端工程师", target_readers: "后端开发者" },
+            writing_personality: { tone: "理性克制，先给结论" },
+            article_preferences: { ending_habit: "给明确判断" },
+            mode: "creative",
+            platform: "generic",
+            article_type: "",
+            allow_colloquial: false,
+          },
+          corpus_samples: [
+            { draft_id: "d-1", title: "SQLite 缓存实践", section: "opening", platform: "generic", article_type: "" },
+          ],
+          prompt_versions: { writing: { template: "article", version: "3" } },
+          mode: "creative",
           created_at: "2026-12-15T10:00:00Z",
           message: "",
         });
@@ -526,9 +542,15 @@ describe("StylePage 风格质量升级", () => {
     await screen.findByRole("option", { name: "SQLite 缓存实践" });
     fireEvent.change(select, { target: { value: "a-1" } });
 
-    expect(await screen.findByText(/《SQLite 缓存实践》/)).toBeInTheDocument();
+    expect(await screen.findByText("《SQLite 缓存实践》")).toBeInTheDocument();
     expect(screen.getByText(/注入规则 1 条/)).toBeInTheDocument();
     expect(screen.getByText("先说结论，短句为主")).toBeInTheDocument();
     expect(screen.getByText(/参考的终稿片段来源：SQLite 缓存实践/)).toBeInTheDocument();
+    // Prompt 02：作者身份快照、示例用途与模板版本都可追溯
+    expect(screen.getByText("生成时的作者身份（快照，不随配置修改变化）")).toBeInTheDocument();
+    expect(screen.getByText("作者：阿伟")).toBeInTheDocument();
+    expect(screen.getByText("语气：理性克制，先给结论")).toBeInTheDocument();
+    expect(screen.getByText(/作者示例用途：开头示例《SQLite 缓存实践》/)).toBeInTheDocument();
+    expect(screen.getByText(/模板版本：writing@3/)).toBeInTheDocument();
   });
 });

@@ -14,6 +14,8 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from mediaflow import __version__
+from mediaflow.branding.learning_service import BrandLearningService
+from mediaflow.branding.service import AuthorBrandingService
 from mediaflow.config import Settings
 from mediaflow.core.logging import setup_logging
 from mediaflow.db.engine import create_db_engine, run_migrations
@@ -95,6 +97,8 @@ class Container:
         self.corpus_service: CorpusService | None = None
         self.style_context_builder: StyleContextBuilder | None = None
         self.ab_test_service: ABTestService | None = None
+        self.author_branding_service: AuthorBrandingService | None = None
+        self.brand_learning_service: BrandLearningService | None = None
 
     async def startup(self) -> None:
         s = self.settings
@@ -108,6 +112,10 @@ class Container:
 
         self.storage = LocalStorageProvider(s.storage_dir)
         self.settings_service = SettingsService(self.session_factory)
+        self.author_branding_service = AuthorBrandingService(self.settings_service)
+        self.brand_learning_service = BrandLearningService(
+            self.session_factory, self.settings_service
+        )
         self.article_service = ArticleService(self.session_factory)
         self.task_service = TaskService(
             self.session_factory,

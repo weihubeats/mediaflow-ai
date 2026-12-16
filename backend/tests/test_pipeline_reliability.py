@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 
 import pytest
@@ -1262,3 +1263,151 @@ async def test_context_selection_truncation_warnings_and_report(client, scripted
     warnings = run["stage_outputs"].get("_warnings", [])
     assert any("上下文截断（understand·素材）" in w for w in warnings)
     assert any("上下文截断（writing·第1章事实清单）" in w for w in warnings)
+
+
+# ---------------------------------------------------------------------------
+# 去 AI 味降级与长文分块（生成质量 / 稳定性）
+# ---------------------------------------------------------------------------
+
+
+async def test_deai_timeout_degrades_without_failing_run(client, scripted_provider):
+    """deai 超时不再让整次生成失败：保留组装原文并给出告警。"""
+    await client.put("/api/v1/settings/ai", json={"timeout_seconds": 0.2})
+
+    async def hang(prompt: str) -> str:
+        await asyncio.sleep(5)
+        return "不应返回"
+
+    scripted_provider.hooks["deai"] = hang
+    run_id, _task_id = await _create_run(client)
+    run = await _wait_run_status(client, run_id)
+
+    assert run["status"] == "SUCCESS", run.get("error_message")
+    deai_output = run["stage_outputs"]["deai"]
+    assert deai_output["skipped"] is True
+    assert deai_output["reason"] == "degraded_all_chunks"
+    assembled = run["stage_outputs"]["article_assembly"]["content"]
+    final_content = run["stage_outputs"]["final_validation"]["content"]
+    # 最终校验会去掉末尾句读标点（如「。」），其余正文原样保留
+    assert assembled.strip().rstrip("。！？；：，、") in final_content
+    assert any("去 AI 味" in w and "降级" in w for w in run["stage_outputs"]["_warnings"])
+    rows = [s for s in run["stage_runs"] if s["stage_key"] == "deai"]
+    assert rows and all(row["status"] == "SUCCESS" for row in rows)
+
+
+async def test_deai_chunks_long_article_and_failed_chunk_keeps_original(
+    client, scripted_provider
+):
+    """长文章按段分块去 AI 味：单块超时只回退该块，其余块正常改写。"""
+    await client.put("/api/v1/settings/ai", json={"timeout_seconds": 0.4})
+    long_section = (
+        "### 章节\n\n" + ("这一段用于验证分块去 AI 味流程，包含足够长的正文内容。" * 12) + "\n\n"
+    )
+
+    def long_writing(prompt: str) -> str:
+        import re as _re
+
+        match = _re.search(r"正在写：第 (\d+)/(\d+) 章 —— (.+)", prompt)
+        title = match.group(3).strip() if match else "章节"
+        return f"### {title}\n\n" + (long_section * 2)
+
+    def deai_hook(prompt: str):
+        if "第 2/2 段" in prompt or "第 2/3 段" in prompt:
+            async def hang():
+                await asyncio.sleep(5)
+                return "不应返回"
+
+            return hang()
+        body = prompt.split("文章全文：", 1)[-1].split("\n规则：", 1)[0].strip()
+        return body
+
+    scripted_provider.hooks["writing"] = long_writing
+    scripted_provider.hooks["deai"] = deai_hook
+    run_id, _task_id = await _create_run(client)
+    run = await _wait_run_status(client, run_id, timeout=25.0)
+
+    assert run["status"] == "SUCCESS", run.get("error_message")
+    deai_prompts = scripted_provider.prompts.get("deai", [])
+    assert len(deai_prompts) >= 2, "长文章应按段分块调用去 AI 味"
+    assert any("段：只改写本段内容" in p for p in deai_prompts)
+    deai_output = run["stage_outputs"]["deai"]
+    assert deai_output["chunks"] >= 2
+    assert deai_output["failed_chunks"] >= 1
+    assert deai_output["skipped"] is False
+    assembled = run["stage_outputs"]["article_assembly"]["content"]
+    final_content = run["stage_outputs"]["final_validation"]["content"]
+    # 失败块回退原文，其余块改写后拼接，正文长度与原文接近（未整篇丢失）
+    assert len(final_content) >= len(assembled) * 0.9
+    assert any("去 AI 味" in w and "降级" in w for w in run["stage_outputs"]["_warnings"])
+
+
+def test_fact_selection_keeps_all_29_facts_within_budget():
+    """事实清单预算足够：29 条事实（含证据摘录）完整注入 outline/writing/review。"""
+    from mediaflow.pipeline.context import GenerationContext
+    from mediaflow.pipeline.stages import _select_compact_facts
+
+    facts = [
+        {
+            "fact_id": f"fact-{i}",
+            "fact_text": f"RSCode 的覆盖度报告显示第 {i} 个功能域有 {i * 10} 个部件已验证。",
+            "fact_type": "numeric",
+            "verification_status": "UNVERIFIED",
+            "evidence_type": "README",
+            "source_title": "rokartur/rscode",
+            "source_location": f"第 {i}-{i + 2} 行（段落 {i}）",
+            "source_file_path": "README.md",
+            "source_line_start": i,
+            "source_line_end": i + 2,
+            "source_url": "https://github.com/rokartur/rscode",
+            "source_excerpt": "x" * 400,
+            "verification_note": "未在来源中找到可靠证据",
+        }
+        for i in range(1, 30)
+    ]
+    ctx = GenerationContext(run_id="run-facts")
+    for stage, budget_name in (
+        ("outline", "facts_for_outline"),
+        ("writing", "facts_for_writing"),
+        ("quality_review", "facts_for_review"),
+    ):
+        selected, total = _select_compact_facts(
+            ctx, stage, facts, ctx.budget(budget_name), "事实清单"
+        )
+        assert total == 29 and len(selected) == 29, f"{stage} 事实清单被截断"
+        assert selected[0]["source_excerpt_truncated"] is True
+    assert not ctx.context_report
+
+
+async def test_provider_timeout_retries_once_then_succeeds(client, scripted_provider):
+    """单次 AI 调用超时自动重试一次；重试成功时任务不失败。"""
+    await client.put("/api/v1/settings/ai", json={"timeout_seconds": 0.15})
+    attempts = {"count": 0}
+
+    async def flaky_understand(prompt: str) -> str:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            await asyncio.sleep(5)
+        return json.dumps(
+            {
+                "summary": "重试后成功的素材理解",
+                "key_points": ["要点一"],
+                "key_data": [{"value": "42% 提升", "context": "顺序写速度提升 42%"}],
+                "key_entities": ["SQLite"],
+                "technical_details": ["WAL 模式"],
+                "architecture": "分层架构",
+                "advantages": ["简单"],
+                "limitations": ["单机"],
+                "recommended_angles": [{"name": "性能解读", "reason": "数据扎实"}],
+                "target_audience": "后端开发者",
+                "category": "tech_share",
+            },
+            ensure_ascii=False,
+        )
+
+    scripted_provider.hooks["understand"] = flaky_understand
+    run_id, _task_id = await _create_run(client)
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+    assert attempts["count"] >= 2
+    rows = [s for s in run["stage_runs"] if s["stage_key"] == "understand"]
+    assert len(rows) == 1 and rows[0]["status"] == "SUCCESS"

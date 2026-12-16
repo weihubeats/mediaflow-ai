@@ -27,6 +27,7 @@ import {
   EmptyState,
   Spinner,
 } from "@/components/ui/Card";
+import { BrandLearningPanel } from "@/components/style/BrandLearningPanel";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/Dialog";
 import { Input, Select, Textarea } from "@/components/ui/Input";
@@ -67,6 +68,14 @@ const PLATFORM_LABELS: Record<string, string> = {
   wechat: "公众号",
   x: "X",
   blog: "博客",
+};
+
+/** Prompt 02：作者示例片段的用途标签（与后端 EXAMPLE_SECTIONS 对齐）。 */
+const AUTHOR_SAMPLE_LABELS: Record<string, string> = {
+  opening: "开头示例",
+  opinion: "观点表达示例",
+  ending: "结尾示例",
+  related: "主题相关示例",
 };
 
 const METRIC_LABELS: Record<string, string> = {
@@ -981,6 +990,18 @@ function ArticleRulesTab() {
   });
 
   const data: StyleArticleRuleUsage | undefined = usage.data;
+  const profile = data?.writing_context?.author_profile ?? {};
+  const personality = data?.writing_context?.writing_personality ?? {};
+  const preferences = data?.writing_context?.article_preferences ?? {};
+  const authorLines = [
+    profile.author_name ? `作者：${profile.author_name}` : "",
+    profile.author_positioning ? `定位：${profile.author_positioning}` : "",
+    profile.target_readers ? `目标读者：${profile.target_readers}` : "",
+    personality.tone ? `语气：${personality.tone}` : "",
+    personality.first_person_style ? `第一人称：${personality.first_person_style}` : "",
+    personality.opinion_style ? `观点表达：${personality.opinion_style}` : "",
+    preferences.ending_habit ? `结尾习惯：${preferences.ending_habit}` : "",
+  ].filter(Boolean);
 
   return (
     <div className="space-y-3">
@@ -1037,11 +1058,37 @@ function ArticleRulesTab() {
                   参考的终稿片段来源：{data.context_sources.join("、")}
                 </div>
               )}
+              {data.corpus_samples?.length > 0 && (
+                <div className="text-[11px] text-muted">
+                  作者示例用途：
+                  {data.corpus_samples
+                    .map((sample) => `${AUTHOR_SAMPLE_LABELS[sample.section] ?? sample.section}《${sample.title}》`)
+                    .join("；")}
+                </div>
+              )}
+              {authorLines.length > 0 && (
+                <div className="rounded-md border border-border px-2.5 py-2 text-[11px]">
+                  <div className="mb-1 font-medium">生成时的作者身份（快照，不随配置修改变化）</div>
+                  {authorLines.map((line) => (
+                    <div key={line} className="text-muted">
+                      {line}
+                    </div>
+                  ))}
+                </div>
+              )}
               {data.style_context && (
                 <details className="rounded-md border border-border px-2.5 py-2 text-[11px]">
                   <summary className="cursor-pointer text-muted">查看当时注入的风格上下文</summary>
                   <pre className="mt-1.5 whitespace-pre-wrap text-[11px]">{data.style_context}</pre>
                 </details>
+              )}
+              {Object.keys(data.prompt_versions ?? {}).length > 0 && (
+                <div className="text-[11px] text-muted">
+                  模板版本：
+                  {Object.entries(data.prompt_versions)
+                    .map(([stage, info]) => `${stage}@${info.version ?? "?"}`)
+                    .join(" · ")}
+                </div>
               )}
             </div>
           )}
@@ -1305,7 +1352,8 @@ type TabKey =
   | "article"
   | "drafts"
   | "evolution"
-  | "import";
+  | "import"
+  | "brand";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "overview", label: "概览" },
@@ -1316,6 +1364,7 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "drafts", label: "历史终稿" },
   { key: "evolution", label: "进化记录" },
   { key: "import", label: "范文导入" },
+  { key: "brand", label: "作者品牌" },
 ];
 
 export function StylePage() {
@@ -1360,6 +1409,7 @@ export function StylePage() {
       {tab === "drafts" && <FinalDraftsTab />}
       {tab === "evolution" && <EvolutionTab />}
       {tab === "import" && <ImportTab />}
+      {tab === "brand" && <BrandLearningPanel />}
     </div>
   );
 }

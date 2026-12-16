@@ -181,12 +181,18 @@ function buildPreview(platform: string, format: string) {
     };
   }
   if (platform === "wechat") {
+    const wxHtml =
+      '<section id="mediaflow-wechat-content" style="font-size:16px"><h2 style="font-size:19px">公众号小标题</h2><p style="line-height:1.9">公众号转换正文</p></section>';
     return {
       ...base,
       format: "wechat_html",
-      content: '<section id="mediaflow-wechat-content"><h2>公众号小标题</h2></section>',
-      html: '<section id="mediaflow-wechat-content"><h2 style="font-size:20px">公众号小标题</h2><p>公众号转换正文</p></section>',
+      content: wxHtml,
+      html: wxHtml,
+      platform_html: wxHtml,
+      preview_html: `<!DOCTYPE html><html><body class="mf-theme-default mf-platform-wechat"><div class="mf-canvas"><h1 class="mf-title">发布中心测试文章</h1>${wxHtml}</div></body></html>`,
       text: "公众号转换正文",
+      theme: "default",
+      degradations: ["公众号会剥离 class 与自定义 CSS，主题统一降级为内联样式（字体回退为系统字体）"],
       char_count: 400,
       max_length: 20000,
       title_max_length: 64,
@@ -207,11 +213,17 @@ function buildPreview(platform: string, format: string) {
     };
   }
   if (platform === "wordpress") {
+    const wpHtml = '<div class="mf-wp mf-theme-default"><figure class="wp-block-image"><img src="https://blog.example.com/x.png" alt="配图"></figure></div>';
     return {
       ...base,
       format: "wordpress_html",
-      html: '<figure class="wp-block-image"><img src="https://blog.example.com/x.png" alt="配图"></figure>',
-      content: "",
+      html: wpHtml,
+      platform_html: wpHtml,
+      preview_html: `<!DOCTYPE html><html><body class="mf-theme-default mf-platform-wordpress"><div class="mf-canvas">${wpHtml}</div></body></html>`,
+      content: wpHtml,
+      text: "WordPress 正文",
+      theme: "default",
+      degradations: ["发布只发送语义化 class，主题样式由站点主题决定"],
       publishable: false,
     };
   }
@@ -219,6 +231,10 @@ function buildPreview(platform: string, format: string) {
     ...base,
     format: "manual_text",
     content: "知乎手动导出文本",
+    text: "知乎手动导出文本",
+    preview_html:
+      '<!DOCTYPE html><html><body class="mf-theme-default mf-platform-zhihu"><div class="mf-canvas">知乎手动导出文本</div></body></html>',
+    theme: "default",
     warnings: ["当前平台未开放直接发布 API，仅支持导出后手动发布"],
   };
 }
@@ -423,12 +439,14 @@ describe("PublishPage（Prompt 07 发布中心）", () => {
       expect(after).toBeGreaterThan(recordsCallsBefore);
     });
 
-    // 微信公众号未授权：展示缺少凭证且发布按钮禁用，预览为转换后的 HTML
+    // 微信公众号未授权：展示缺少凭证且发布按钮禁用，预览为统一 Renderer 的预览文档（iframe）
     fireEvent.click(screen.getByRole("button", { name: /微信公众号/ }));
     await waitFor(() => {
-      expect(screen.getByText("公众号小标题")).toBeInTheDocument();
+      const frame = screen.getByTestId("publish-preview-iframe");
+      expect(frame.getAttribute("srcdoc")).toContain("公众号小标题");
+      expect(frame.getAttribute("srcdoc")).toContain("公众号转换正文");
     });
-    expect(screen.getByText(/公众号转换正文/)).toBeInTheDocument();
+    expect(screen.getByTestId("publish-degradations")).toHaveTextContent("公众号会剥离 class");
     expect(screen.getByText(/存在本地图片/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "需要用户授权" })).toBeDisabled();
     expect(screen.getByRole("link", { name: "前往设置授权" })).toHaveAttribute("href", "/settings");
@@ -440,7 +458,8 @@ describe("PublishPage（Prompt 07 发布中心）", () => {
     // 知乎：API 不支持直接发布
     fireEvent.click(screen.getByRole("button", { name: /知乎/ }));
     await waitFor(() => {
-      expect(screen.getByText("知乎手动导出文本")).toBeInTheDocument();
+      const frame = screen.getByTestId("publish-preview-iframe");
+      expect(frame.getAttribute("srcdoc")).toContain("知乎手动导出文本");
     });
     expect(
       screen.getByRole("button", { name: "当前平台 API 不支持" }),

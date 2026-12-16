@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import DOMPurify from "dompurify";
 import {
   AlertTriangle,
   Copy,
@@ -8,9 +7,10 @@ import {
   FileCheck2,
   Send,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
+import { RenderDocumentFrame } from "@/components/markdown/ArticleRendererPreview";
 import { Button } from "@/components/ui/Button";
 import { PublishRequestsPanel } from "@/components/publish/PublishRequestsPanel";
 import { ThreadComposer } from "@/components/publish/ThreadComposer";
@@ -27,6 +27,7 @@ import {
 import { Checkbox, Select } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
 import { computeTextMetrics } from "@/lib/diffUtils";
+import { useRenderCatalog } from "@/lib/render";
 import { makeRequestId } from "@/lib/twitter";
 import type {
   ExportFormat,
@@ -34,6 +35,7 @@ import type {
   PublishProviderCapability,
 } from "@/lib/types";
 import { formatTime, cn, truncate } from "@/lib/utils";
+import { useRenderStore } from "@/stores/render";
 import { useUiStore } from "@/stores/ui";
 
 const FALLBACK_FORMATS: Array<{ key: ExportFormat; label: string }> = [
@@ -213,9 +215,14 @@ export function PublishPage() {
   const [exportFormat, setExportFormat] = useState<ExportFormat>("markdown");
   const [markPublished, setMarkPublished] = useState(true);
   const [twitterMode, setTwitterMode] = useState<"single" | "thread">("single");
-  const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const themePref = useRenderStore((s) => s.theme);
+  const setThemePref = useRenderStore((s) => s.setTheme);
   const publishRequestRef = useRef<{ key: string; id: string } | null>(null);
   const publishLockRef = useRef(false);
+  const catalog = useRenderCatalog();
+  const themeOptions = catalog.data?.themes?.length
+    ? catalog.data.themes
+    : [{ key: "default", label: "默认", description: "" }];
 
   const articles = useQuery({
     queryKey: ["articles", { publishPicker: true }],
@@ -247,12 +254,13 @@ export function PublishPage() {
   });
 
   const preview = useQuery({
-    queryKey: ["publish", "preview", selectedId, platform, exportFormat],
+    queryKey: ["publish", "preview", selectedId, platform, exportFormat, themePref ?? "__default__"],
     queryFn: () =>
       api.previewPublish({
         article_id: selectedId,
         platform,
         format: platform === "local_markdown" ? exportFormat : undefined,
+        ...(themePref ? { options: { theme: themePref } } : {}),
       }),
     enabled: Boolean(selectedId),
     retry: false,
@@ -293,12 +301,6 @@ export function PublishPage() {
     publishRequestRef.current = { key, id };
     return id;
   };
-
-  const sanitizedPreviewHtml = useMemo(() => {
-    const raw = preview.data?.html;
-    if (!raw) return "";
-    return DOMPurify.sanitize(raw, { ADD_ATTR: ["target"] });
-  }, [preview.data]);
 
   const afterPublishSuccess = (title: string, description: string) => {
     queryClient.invalidateQueries({ queryKey: ["publish", "records"] });
@@ -398,8 +400,9 @@ export function PublishPage() {
       return;
     }
 
-    const html = previewContainerRef.current?.innerHTML || detailData.html || "";
-    const plain = previewContainerRef.current?.innerText || detailData.text || detailData.content || "";
+    // 复制内容直接取统一 Renderer 产出的平台 HTML / 纯文本，不从展示 DOM 反序列化
+    const html = detailData.html || detailData.platform_html || "";
+    const plain = detailData.text || detailData.content || "";
     if (!html) {
       const ok = await writeTextClipboard(plain);
       pushToast(
@@ -431,7 +434,11 @@ export function PublishPage() {
 
   const metrics = computeTextMetrics(articleDetail.data?.content ?? "");
   const detail = preview.data;
-  const htmlPreviewMode = Boolean(detail?.html) && platform !== "local_markdown";
+  const htmlPreviewMode =
+    Boolean(detail?.preview_html || detail?.html) &&
+    platform !== "local_markdown" &&
+    platform !== "twitter" &&
+    platform !== "xiaohongshu";
   const previewTitle = detail?.title || articleDetail.data?.title || "";
 
   const renderPreviewBody = () => {
@@ -453,52 +460,16 @@ export function PublishPage() {
         </pre>
       );
     }
-    if (htmlPreviewMode) {
-      const frameLabel =
-        platform === "wechat"
-          ? "微信公众号预览"
-          : platform === "zhihu"
-            ? "知乎文章预览"
-            : platform === "wordpress"
-              ? "WordPress 文章预览"
-              : "平台预览";
-      const frameHint =
-        platform === "wechat"
-          ? "内联样式 · 可直接粘贴"
-          : platform === "wordpress"
-            ? "语义化 HTML"
-            : "富文本 · 可直接粘贴";
-      const widthClass =
-        platform === "wechat"
-          ? "max-w-[420px] rounded-2xl"
-          : platform === "zhihu"
-            ? "max-w-2xl rounded-xl"
-            : "max-w-3xl rounded-xl";
+    if (htmlPreviewMode && detail) {
+      const frameHtml = detail.preview_html || detail.html || "";
       return (
-        <div className={cn("mx-auto w-full overflow-hidden border border-border bg-white shadow-sm", widthClass)}>
-          <div className="flex items-center justify-between gap-2 border-b border-border bg-slate-50 px-4 py-2 text-[11px] text-slate-500">
-            <span className="font-medium text-slate-600">{frameLabel}</span>
-            <span>{frameHint}</span>
-          </div>
-          <div className={platform === "wechat" ? "px-5 py-6" : "px-7 py-7"}>
-            {platform === "wechat" || platform === "zhihu" || platform === "wordpress" ? (
-              <h1
-                className={cn(
-                  "mb-5 font-bold leading-snug text-slate-900",
-                  platform === "wechat" ? "text-center text-[21px]" : "text-2xl",
-                )}
-              >
-                {previewTitle}
-              </h1>
-            ) : null}
-            <div
-              ref={previewContainerRef}
-              className={platform === "wordpress" ? "wp-preview" : undefined}
-              // 内容来自后端平台转换结果，并经 DOMPurify 消毒
-              dangerouslySetInnerHTML={{ __html: sanitizedPreviewHtml }}
-            />
-          </div>
-        </div>
+        <RenderDocumentFrame
+          html={frameHtml}
+          platform={platform}
+          viewport="desktop"
+          title={`${detail.provider} · ${detail.theme ?? "default"} 预览`}
+          testId="publish-preview"
+        />
       );
     }
     if (platform === "twitter") {
@@ -940,7 +911,23 @@ export function PublishPage() {
                 </>
               )}
             </div>
-            <div className="flex shrink-0 gap-1.5">
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+              <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                排版主题
+                <Select
+                  aria-label="排版主题"
+                  className="!h-7 !w-auto !text-xs"
+                  value={themePref ?? ""}
+                  onChange={(e) => setThemePref(e.target.value || null)}
+                >
+                  <option value="">跟随默认主题</option>
+                  {themeOptions.map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
               {platform !== "local_markdown" && (
                 <Button size="sm" variant="outline" onClick={copyMarkdown} disabled={!articleDetail.data}>
                   <Copy size={12} /> 复制 Markdown
@@ -1070,6 +1057,15 @@ export function PublishPage() {
                       <li key={warn}>提示：{warn}</li>
                     ))}
                   </ul>
+                )}
+
+                {detail.degradations && detail.degradations.length > 0 && (
+                  <div
+                    data-testid="publish-degradations"
+                    className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-800"
+                  >
+                    降级说明：{detail.degradations.join("；")}
+                  </div>
                 )}
 
                 {renderPreviewBody()}

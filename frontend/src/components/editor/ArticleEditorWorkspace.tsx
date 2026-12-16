@@ -4,8 +4,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
-  Columns2,
-  Eye,
   FileCheck2,
   Heading,
   History,
@@ -35,7 +33,7 @@ import {
 } from "@/components/editor/ParagraphAssistPanel";
 import { TitleCandidatesPanel } from "@/components/editor/TitleCandidatesPanel";
 import { VersionHistoryPanel } from "@/components/editor/VersionHistoryPanel";
-import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
+import { EditorRenderPreviewPanel } from "@/components/editor/RenderPreviewPanel";
 import { Button } from "@/components/ui/Button";
 import { Card, Spinner } from "@/components/ui/Card";
 import { DiffViewer } from "@/components/ui/DiffViewer";
@@ -686,21 +684,7 @@ export const ArticleEditorWorkspace = forwardRef<
 
         {viewMode !== "edit" && (
           <div className="flex min-h-72 flex-col overflow-hidden bg-background/40">
-            <div className="flex items-center justify-between border-b border-border bg-white px-3.5 py-1 text-[11px] text-muted">
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                {viewMode === "split" ? <Columns2 size={12} /> : <Eye size={12} />}
-                实时预览
-              </span>
-              <span>{metrics.headings} 个章节</span>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-              {title.trim() && (
-                <h1 className="mb-4 border-b border-border pb-2 text-xl font-bold text-foreground">
-                  {title}
-                </h1>
-              )}
-              <MarkdownPreview content={content} />
-            </div>
+            <EditorRenderPreviewPanel title={title} markdown={content} />
           </div>
         )}
       </div>

@@ -250,8 +250,12 @@ class MockProvider(AIProvider):
         }, ensure_ascii=False)
 
     def _deai(self, prompt: str) -> str:
-        # 回显文章（去掉 Prompt 头部），并象征性压缩部分套话
+        # 回显文章（去掉 Prompt 头部与尾部规则），并象征性压缩部分套话
         tail = prompt.split("文章全文：", 1)[-1].strip()
+        if "\n规则：" in tail:
+            tail = tail.split("\n规则：", 1)[0].strip()
+        if tail.endswith("直接输出改写后的全文。"):
+            tail = tail[: -len("直接输出改写后的全文。")].strip()
         return tail if tail else "### 兜底\n\n去 AI 味输出异常"
 
     def _deai_analyze(self, prompt: str) -> str:

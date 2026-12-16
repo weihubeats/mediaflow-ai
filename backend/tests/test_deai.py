@@ -322,3 +322,24 @@ async def test_passes_listing(client):
     passes = (await client.get(f"/api/v1/deai/articles/{article['id']}/passes")).json()
     assert len(passes) == 2
     assert {p["intensity"] for p in passes} == {"standard", "deep"}
+
+
+def test_soften_ai_cliches_rewrites_phrases_and_preserves_facts():
+    """确定性去 AI 味兜底：改写万能句式但不改数字、代码、行内代码与链接。"""
+    from mediaflow.pipeline.validators import soften_ai_cliches
+
+    sample = (
+        "### 不是分叉，而是移植仓\n\n"
+        "这不是一个模糊的声明，而是清晰的边界，速度提升 42%。值得注意的是，真正决定质量的是 411 个匹配。\n\n"
+        "```python\n"
+        'x = "不是A，而是B"\n'
+        "```\n\n"
+        "行内 `不是A，而是B` 与链接 https://example.com/a 不受影响。\n"
+    )
+    out = soften_ai_cliches(sample)
+    assert out.startswith("### 与其说分叉，不如说移植仓")
+    assert "并非一个模糊的声明" in out
+    assert "42%" in out and "411" in out
+    assert "值得注意的是" not in out
+    assert 'x = "不是A，而是B"' in out
+    assert "行内 `不是A，而是B` 与链接 https://example.com/a 不受影响。" in out

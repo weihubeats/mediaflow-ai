@@ -27,12 +27,22 @@ from mediaflow.pipeline.fact_evidence import (
     normalize_sources,
     verify_facts,
 )
+from mediaflow.pipeline.images import (
+    allowed_image_urls,
+    filter_unknown_images,
+    inject_images_into_sections,
+)
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.validators import (
+    detect_experience_fabrication,
     filter_fabricated_data,
     final_checks,
     load_json_from_llm,
+    normalize_article_punctuation,
+    repeated_self_intro_warning,
     section_overlap_warning,
+    soften_ai_cliches,
+    strip_trailing_punctuation,
     validate_facts,
     validate_outline,
     validate_understanding,
@@ -174,41 +184,52 @@ class StageDeps:
         )
 
     async def call_provider(self, stage_run_id: str, request: GenerateRequest) -> GenerateResult:
-        """带超时的 Provider 调用；失败/取消时把 StageRun 标为对应终态并抛出分类异常。"""
-        try:
-            if self.call_timeout_seconds:
-                return await asyncio.wait_for(
-                    self.provider.generate(request), timeout=self.call_timeout_seconds
+        """带超时的 Provider 调用；超时类错误自动重试一次，仍失败再把 StageRun 标为终态并抛出。"""
+        attempts = 2
+        for attempt in range(1, attempts + 1):
+            try:
+                if self.call_timeout_seconds:
+                    return await asyncio.wait_for(
+                        self.provider.generate(request), timeout=self.call_timeout_seconds
+                    )
+                return await self.provider.generate(request)
+            except asyncio.CancelledError:
+                await self.end_ai(
+                    stage_run_id,
+                    status=STAGE_CANCELLED,
+                    error="任务被取消（AI 调用中断）",
+                    error_code="cancelled",
                 )
-            return await self.provider.generate(request)
-        except asyncio.CancelledError:
-            await self.end_ai(
-                stage_run_id,
-                status=STAGE_CANCELLED,
-                error="任务被取消（AI 调用中断）",
-                error_code="cancelled",
-            )
-            raise
-        except TimeoutError as exc:
-            error = StageTimeoutError(
-                f"AI 调用超时（超过 {self.call_timeout_seconds:g}s）"
-                if self.call_timeout_seconds
-                else "AI 调用超时"
-            )
-            await self.end_ai(
-                stage_run_id, status=STAGE_FAILED, error=str(error), error_code="timeout"
-            )
-            raise error from exc
-        except Exception as exc:
-            message = str(exc) or exc.__class__.__name__
-            error_code = "timeout" if ("timed out" in message.lower() or "timeout" in message.lower()) else "provider_error"
-            await self.end_ai(
-                stage_run_id,
-                status=STAGE_FAILED,
-                error=f"Provider 调用失败：{message}",
-                error_code=error_code,
-            )
-            raise
+                raise
+            except TimeoutError as exc:
+                error = StageTimeoutError(
+                    f"AI 调用超时（超过 {self.call_timeout_seconds:g}s）"
+                    if self.call_timeout_seconds
+                    else "AI 调用超时"
+                )
+                if attempt < attempts:
+                    logger.warning("AI 调用超时，重试第 %s 次（stage_run=%s）", attempt, stage_run_id)
+                    await asyncio.sleep(0.5)
+                    continue
+                await self.end_ai(
+                    stage_run_id, status=STAGE_FAILED, error=str(error), error_code="timeout"
+                )
+                raise error from exc
+            except Exception as exc:
+                message = str(exc) or exc.__class__.__name__
+                is_timeout = "timed out" in message.lower() or "timeout" in message.lower()
+                if is_timeout and attempt < attempts:
+                    logger.warning("Provider 超时，重试第 %s 次（stage_run=%s）：%s", attempt, stage_run_id, message)
+                    await asyncio.sleep(0.5)
+                    continue
+                error_code = "timeout" if is_timeout else "provider_error"
+                await self.end_ai(
+                    stage_run_id,
+                    status=STAGE_FAILED,
+                    error=f"Provider 调用失败：{message}",
+                    error_code=error_code,
+                )
+                raise
 
     async def end_ai(
         self,
@@ -326,6 +347,25 @@ def _material_kwargs(ctx: GenerationContext) -> dict:
     }
 
 
+def _writing_identity(
+    ctx: GenerationContext,
+    *,
+    section_index: int = 1,
+    section_total: int = 1,
+    include_brand: bool = True,
+) -> str:
+    """作者身份/表达习惯（Prompt 02）；无配置或未生成快照时返回空字符串。"""
+    if ctx.writing_context is None:
+        return ""
+    return ctx.writing_context.render(
+        article_title=str(ctx.material.get("title") or ""),
+        article_category=ctx.article_type or ctx.mode,
+        section_index=section_index,
+        section_total=section_total,
+        include_brand=include_brand,
+    )
+
+
 def _sources_summary(ctx: GenerationContext) -> list[dict]:
     normalized = normalize_sources(_ctx_sources(ctx), **_material_kwargs(ctx))
     return [
@@ -405,7 +445,7 @@ def _select_compact_facts(
     label: str,
 ) -> tuple[list[dict], int]:
     """按预算选择完整事实条目（绝不切半条事实/证据），超出时明确告警。"""
-    compact = compact_facts_for_prompt(facts or [])
+    compact = compact_facts_for_prompt(facts or [], limit=60, excerpt_chars=160)
     if not compact:
         return [], 0
     selected: list[dict] = []
@@ -782,6 +822,7 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
         "source_meta_preview": {k: source_meta.get(k) for k in ("branch", "target_kind") if k in source_meta},
         "sources": _sources_summary(ctx),
         "sources_count": len(_sources_summary(ctx)),
+        "source_images_count": len(ctx.material.get("source_images") or []),
     }
     # 素材本体放入 ctx（不落 stage_outputs 全文，run.stage_outputs 只存结构化摘要）
     ctx.material["material_text"] = material_text
@@ -867,7 +908,7 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
-        deps, "fact_extraction", prompt, "fact_extraction", version
+        deps, "fact_extraction", prompt, "fact_extraction", version, max_tokens=8192
     )
     facts = validate_facts(data)
     # 确定性证据核验：语义单位匹配 + 路径/行号校验 + 多来源/冲突识别
@@ -950,6 +991,7 @@ async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "素材",
             ),
             "user_requirements": ctx.instruction or "无特殊要求",
+            "writing_context": _writing_identity(ctx, include_brand=False) or None,
         },
         style_rules=ctx.style_rules,
     )
@@ -1054,6 +1096,10 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
             await deps.progress(
                 "writing", f"写作 {index}/{total}：{section['title']}（模板 {template_key}）"
             )
+            # 作者身份按章节定位：开头只在第一章、结尾/签名只在最后一章（Prompt 02）
+            section_writing_context = _writing_identity(
+                ctx, section_index=index, section_total=total
+            )
 
             # 前文摘要：只取前一章结尾 + 之前章节标题（不含当前章节与后续章节）
             previous_sections = [
@@ -1084,11 +1130,12 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                             f"原文片段（第{index}章）",
                         ),
                         "style_context": ctx.style_context or None,
+                        "writing_context": section_writing_context or None,
                     },
                 )
             else:
                 section_facts, requested_fact_ids = _select_section_facts(all_facts, section)
-                all_compact = compact_facts_for_prompt(section_facts)
+                all_compact = compact_facts_for_prompt(section_facts, limit=60, excerpt_chars=160)
                 compact_section_facts, _ = _select_compact_facts(
                     ctx,
                     "writing",
@@ -1132,6 +1179,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     "previous_tail": previous_tail,
                     "written_titles": written_titles,
                     "style_context": ctx.style_context or None,
+                    "writing_context": section_writing_context or None,
                     "user_requirements": ctx.instruction or "无特殊要求",
                     "github_analysis": github_analysis or {},
                     "summary": understanding.get("summary", ""),
@@ -1175,6 +1223,15 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
             overlap = section_overlap_warning(content, previous_contents)
             if overlap:
                 ctx.warnings.append(f"章节 {section_id}：{overlap}")
+            if index > 1:
+                author_name = (
+                    str(ctx.writing_context.author_profile.get("author_name") or "")
+                    if ctx.writing_context
+                    else ""
+                )
+                intro_warning = repeated_self_intro_warning(content, author_name)
+                if intro_warning:
+                    ctx.warnings.append(f"章节 {section_id}：{intro_warning}")
 
             written[str(section_id)] = {
                 "section_id": section_id,
@@ -1248,13 +1305,22 @@ def _split_chunks(text: str, max_chars: int) -> list[str]:
 async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dict:
     await deps.progress("article_assembly", "组装全文")
     writing = ctx.output("writing")
-    parts = []
-    for section in writing["sections"]:
-        content = (section["content"] or "").strip()
-        parts.append(content)
-    assembled = "\n\n".join(p for p in parts if p)
+    raw_sections = [str(section.get("content") or "").strip() for section in writing["sections"]]
+    # 配图只用来源原图（优先已下载 Asset）；模型自行写入的未知图片地址一律移除
+    source_images = list(ctx.material.get("source_images") or [])
+    allowed = allowed_image_urls(source_images)
+    sections = [filter_unknown_images(section, allowed) for section in raw_sections]
+    sections, used_images, skipped_images = inject_images_into_sections(sections, source_images)
+    parts = [section for section in sections if section]
+    assembled = "\n\n".join(parts)
     word_count = len(assembled.replace(" ", "").replace("\n", ""))
-    return {"content": assembled, "word_count": word_count, "sections_count": len(writing["sections"])}
+    return {
+        "content": assembled,
+        "word_count": word_count,
+        "sections_count": len(writing["sections"]),
+        "images": used_images,
+        "images_skipped": skipped_images,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1298,6 +1364,7 @@ async def stage_title_generation(ctx: GenerationContext, deps: StageDeps) -> dic
             "angle": angle.get("angle", ""),
             "key_data": understanding.get("key_data", []),
             "user_requirements": ctx.instruction or "无特殊要求",
+            "writing_context": _writing_identity(ctx, include_brand=False) or None,
         },
         style_rules=ctx.style_rules,
     )
@@ -1365,6 +1432,72 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
 # 11. deai：去 AI 味（faithful 模式跳过，保持忠实性——InkFlow 实证规则）
 # ---------------------------------------------------------------------------
 
+DEAI_CHUNK_CHARS = 1800
+
+
+def _split_deai_chunks(content: str, max_chars: int = DEAI_CHUNK_CHARS) -> list[str]:
+    """按 Markdown 块切分去 AI 味输入：优先段落边界，代码块/引用块保持完整。"""
+    blocks = split_markdown_blocks(content)
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for block in blocks:
+        block_size = len(block) + 2
+        if current and size + block_size > max_chars:
+            chunks.append("\n\n".join(current))
+            current = []
+            size = 0
+        current.append(block)
+        size += block_size
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks or [content]
+
+
+async def _call_deai_provider(
+    deps: StageDeps, stage_run_id: str, request: GenerateRequest
+) -> tuple[GenerateResult | None, str]:
+    """去 AI 味单段调用：超时/失败降级为保留原文，不让整个生成任务失败。"""
+    try:
+        if deps.call_timeout_seconds:
+            result = await asyncio.wait_for(
+                deps.provider.generate(request), timeout=deps.call_timeout_seconds
+            )
+        else:
+            result = await deps.provider.generate(request)
+        return result, ""
+    except asyncio.CancelledError:
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_CANCELLED,
+            error="任务被取消（AI 调用中断）",
+            error_code="cancelled",
+        )
+        raise
+    except TimeoutError:
+        message = (
+            f"AI 调用超时（超过 {deps.call_timeout_seconds:g}s）"
+            if deps.call_timeout_seconds
+            else "AI 调用超时"
+        )
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_SUCCESS,
+            output={"kept_original": True, "degraded": "timeout"},
+            error_code="timeout_degraded",
+        )
+        return None, message
+    except Exception as exc:  # noqa: BLE001 去 AI 味失败不阻断落稿
+        message = f"Provider 调用失败：{str(exc) or exc.__class__.__name__}"
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_SUCCESS,
+            output={"kept_original": True, "degraded": "provider_error"},
+            error_code="provider_degraded",
+        )
+        return None, message
+
+
 async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     if ctx.mode == "faithful":
         await deps.progress("deai", "忠实模式跳过去 AI 味（保持忠实性）")
@@ -1375,52 +1508,97 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         assembled = ctx.output("article_assembly")
         return {"content": assembled["content"], "skipped": True, "reason": "disabled_by_user"}
 
-    await deps.progress("deai", "对照清单去 AI 味")
     assembled = ctx.output("article_assembly")
+    original = str(assembled["content"])
     budget = ctx.budget("article_for_deai")
-    prompt, version = await deps.prompts.render(
+    clipped = _ctx_truncate(ctx, "deai", original, budget, "文章")
+    chunks = _split_deai_chunks(clipped)
+    total_chunks = len(chunks)
+    await deps.progress(
         "deai",
-        {
-            "article": _ctx_truncate(
-                ctx, "deai", str(assembled["content"]), budget, "文章"
+        "对照清单去 AI 味" if total_chunks == 1 else f"对照清单分 {total_chunks} 段去 AI 味",
+    )
+
+    outputs: list[str] = []
+    failed_chunks = 0
+    tokens_in = tokens_out = 0
+    version = ""
+    for index, chunk in enumerate(chunks, start=1):
+        prompt, version = await deps.prompts.render(
+            "deai",
+            {
+                "article": chunk,
+                "chunk_index": index,
+                "chunk_total": total_chunks,
+            },
+        )
+        stage_run_id = await deps.begin_ai(
+            "deai",
+            "deai",
+            version,
+            prompt,
+            item_key=f"chunk-{index}" if total_chunks > 1 else "",
+        )
+        result, error = await _call_deai_provider(
+            deps,
+            stage_run_id,
+            GenerateRequest(prompt=prompt, max_tokens=4000, temperature=0.5),
+        )
+        if result is None:
+            failed_chunks += 1
+            outputs.append(soften_ai_cliches(chunk))
+            ctx.warnings.append(
+                f"去 AI 味第 {index}/{total_chunks} 段降级为保留原文（{error}）"
             )
-        },
-    )
-    stage_run_id = await deps.begin_ai("deai", "deai", version, prompt)
-    result = await deps.call_provider(
-        stage_run_id,
-        GenerateRequest(prompt=prompt, max_tokens=8000, temperature=0.5),
-    )
-    inp = int(result.input_tokens or 0)
-    outp = int(result.output_tokens or 0)
-    revised = (result.text or "").strip()
-    # 输出不可用时保底原文（InkFlow 实证规则），但仍记录真实 Token 与告警
-    if not revised or len(revised) < len(assembled["content"]) * 0.5:
+            continue
+        inp = int(result.input_tokens or 0)
+        outp = int(result.output_tokens or 0)
+        tokens_in += inp
+        tokens_out += outp
+        revised = (result.text or "").strip()
+        # 输出不可用时保底该段原文（InkFlow 实证规则），但仍记录真实 Token 与告警
+        if not revised or len(revised) < len(chunk) * 0.5:
+            failed_chunks += 1
+            outputs.append(soften_ai_cliches(chunk))
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_SUCCESS,
+                output={"kept_original": True, "empty_response": not bool(revised)},
+                input_tokens=inp,
+                output_tokens=outp,
+            )
+            ctx.warnings.append(
+                f"去 AI 味第 {index}/{total_chunks} 段输出异常（空内容或明显过短），保留原文"
+            )
+            continue
+        outputs.append(soften_ai_cliches(revised))
         await deps.end_ai(
             stage_run_id,
             status=STAGE_SUCCESS,
-            output={"kept_original": True, "empty_response": not bool(revised)},
+            output={"chunk_index": index, "chars": len(revised)},
             input_tokens=inp,
             output_tokens=outp,
         )
-        ctx.warnings.append("去 AI 味输出异常（空内容或明显过短），保留原文")
+
+    revised_content = "\n\n".join(outputs)
+    all_failed = failed_chunks == total_chunks
+    if all_failed:
         return {
-            "content": assembled["content"],
+            "content": soften_ai_cliches(original),
             "skipped": True,
+            "reason": "degraded_all_chunks",
             "template_version": version,
-            "tokens": {"input": inp, "output": outp},
+            "chunks": total_chunks,
+            "failed_chunks": failed_chunks,
+            "tokens": {"input": tokens_in, "output": tokens_out},
         }
-    await deps.end_ai(
-        stage_run_id,
-        status=STAGE_SUCCESS,
-        input_tokens=inp,
-        output_tokens=outp,
-    )
     return {
-        "content": revised,
+        "content": revised_content,
         "skipped": False,
         "template_version": version,
-        "tokens": {"input": inp, "output": outp},
+        "chunks": total_chunks,
+        "failed_chunks": failed_chunks,
+        "tokens": {"input": tokens_in, "output": tokens_out},
     }
 
 
@@ -1437,6 +1615,12 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     review = ctx.outputs.get("quality_review", {})
 
     content = deai["content"]
+    experience_hits = detect_experience_fabrication(content)
+    if experience_hits:
+        ctx.warnings.append(
+            "最终校验：检测到疑似虚构个人经历表述（请确认有真实依据，或改为客观表述）："
+            + "；".join(experience_hits)
+        )
     sources = _ctx_sources(ctx)
     mat_kwargs = _material_kwargs(ctx)
     all_facts = facts.get("facts", [])
@@ -1455,6 +1639,8 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
             ref_lines.append(format_reference_line(ref))
         if "## 参考来源" not in content:
             content = content.rstrip() + "\n\n" + "\n".join(ref_lines)
+    # 文章末尾不要残留句读标点（包括参考来源之前的正文末句），标题行同步去尾标点
+    content = normalize_article_punctuation(content)
     report = final_checks(content, all_facts, target_words=ctx.target_words)
     report["fact_coverage"] = {
         "facts_total": coverage["facts_total"],
@@ -1469,6 +1655,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     candidates = titles.get("titles", [])
     best_title = max(candidates, key=lambda t: t.get("score", 0), default=None)
     final_title = ctx.extra.get("selected_title") or (best_title or {}).get("title") or ctx.material.get("title", "")
+    final_title = strip_trailing_punctuation(str(final_title))
 
     return {
         "content": content,

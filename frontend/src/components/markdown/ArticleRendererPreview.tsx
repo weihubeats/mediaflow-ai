@@ -1,0 +1,186 @@
+import { useMemo } from "react";
+
+import { ErrorState, Spinner } from "@/components/ui/Card";
+import { useRenderPreview } from "@/lib/render";
+import type { RenderPreviewResult } from "@/lib/types";
+import { cn } from "@/lib/utils";
+import type { PreviewViewport } from "@/stores/render";
+
+/**
+ * 统一的渲染文档框：编辑器实时预览与发布中心预览共用。
+ * iframe 以 sandbox="" 隔离脚本，只展示 Renderer 产出的 preview_html。
+ */
+export function RenderDocumentFrame({
+  html,
+  platform,
+  viewport = "desktop",
+  title,
+  testId = "render-preview",
+  fill = false,
+  className,
+}: {
+  html: string;
+  platform: string;
+  viewport?: PreviewViewport;
+  title?: string;
+  testId?: string;
+  fill?: boolean;
+  className?: string;
+}) {
+  if (viewport === "mobile") {
+    return (
+      <div
+        data-testid={testId}
+        data-platform={platform}
+        data-viewport="mobile"
+        className={cn("mx-auto flex w-full min-h-0 justify-center", className)}
+      >
+        <div
+          data-testid={`${testId}-device`}
+          className="flex h-[680px] w-[375px] max-w-full flex-col overflow-hidden rounded-[2rem] border-[7px] border-slate-900 bg-white shadow-xl"
+        >
+          <div className="flex shrink-0 items-center justify-center bg-slate-900 py-1 text-[10px] font-medium text-white/80">
+            公众号阅读效果预览 · 375px 窄屏
+          </div>
+          <iframe
+            data-testid={`${testId}-iframe`}
+            title={title ?? "公众号阅读效果预览"}
+            srcDoc={html}
+            sandbox=""
+            className="min-h-0 w-full flex-1 bg-white"
+          />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div
+      data-testid={testId}
+      data-platform={platform}
+      data-viewport="desktop"
+      className={cn(
+        "mx-auto flex min-h-0 w-full max-w-[860px] flex-col overflow-hidden rounded-lg border border-border bg-white shadow-sm",
+        fill && "h-full flex-1",
+        className,
+      )}
+    >
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-slate-50 px-3 py-1 text-[10.5px] text-slate-500">
+        <span className="font-medium text-slate-600">{title ?? "文章预览"}</span>
+        <span>桌面阅读预览</span>
+      </div>
+      <iframe
+        data-testid={`${testId}-iframe`}
+        title={title ?? "文章预览"}
+        srcDoc={html}
+        sandbox=""
+        className={cn("w-full bg-white", fill ? "min-h-0 flex-1" : "h-[34rem]")}
+      />
+    </div>
+  );
+}
+
+export interface ArticleRendererPreviewProps {
+  markdown: string;
+  title?: string;
+  platform: string;
+  /** null 表示跟随默认主题（作者品牌 / 目录默认） */
+  theme?: string | null;
+  authorBrand?: Record<string, unknown> | null;
+  imageMap?: Record<string, string> | null;
+  viewport?: PreviewViewport;
+  debounceMs?: number;
+  enabled?: boolean;
+  fill?: boolean;
+  className?: string;
+  testId?: string;
+  /** 已有渲染结果时直接复用（发布中心用 /publish/preview 的同一份渲染产物） */
+  result?: RenderPreviewResult | null;
+}
+
+/**
+ * 文章渲染预览：只消费统一 ArticleRenderer 的 preview_html（iframe srcDoc），
+ * 不重新解释 Markdown，因此与发布中心/平台最终排版保持同一份渲染结果。
+ */
+export function ArticleRendererPreview({
+  markdown,
+  title = "",
+  platform,
+  theme = null,
+  authorBrand = null,
+  imageMap = null,
+  viewport = "desktop",
+  debounceMs = 0,
+  enabled = true,
+  fill = false,
+  className,
+  testId = "render-preview",
+  result,
+}: ArticleRendererPreviewProps) {
+  const query = useRenderPreview({
+    markdown,
+    title,
+    platform,
+    theme,
+    authorBrand,
+    imageMap,
+    debounceMs,
+    enabled: enabled && !result,
+  });
+  const data = result ?? query.data;
+  const isLoading = !result && query.isPending;
+  const isError = !result && query.isError;
+
+  const degradations = useMemo(() => data?.degradations ?? [], [data]);
+
+  return (
+    <div
+      data-testid={`${testId}-root`}
+      data-theme={data?.theme ?? ""}
+      data-platform={platform}
+      className={cn("flex min-h-0 flex-col", fill && "h-full flex-1", className)}
+    >
+      {data && (
+        <div
+          data-testid={`${testId}-meta`}
+          className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-border bg-white px-3 py-1 text-[10.5px] text-slate-500"
+        >
+          <span className="font-medium text-slate-700">{data.capabilities?.label ?? platform}</span>
+          <span>主题：{data.theme}</span>
+          <span>
+            输出：{data.capabilities?.html_mode ?? "document"} · {data.format}
+          </span>
+          {data.theme_source ? <span>来源：{data.theme_source}</span> : null}
+        </div>
+      )}
+      {degradations.length > 0 && (
+        <div
+          data-testid={`${testId}-degradations`}
+          className="shrink-0 border-b border-amber-200 bg-amber-50 px-3 py-1 text-[10.5px] leading-snug text-amber-800"
+          title={degradations.join("；")}
+        >
+          降级说明：{degradations.join("；")}
+        </div>
+      )}
+      {isLoading ? (
+        <div className="flex flex-1 items-center justify-center gap-2 py-10 text-xs text-muted">
+          <Spinner /> 正在按目标平台渲染预览…
+        </div>
+      ) : isError ? (
+        <ErrorState
+          message={`渲染预览失败：${(query.error as Error | null)?.message ?? "未知错误"}`}
+        />
+      ) : data ? (
+        <div className="min-h-0 flex-1 overflow-auto bg-slate-100/60 p-3">
+          <RenderDocumentFrame
+            html={data.preview_html}
+            platform={platform}
+            viewport={viewport}
+            title={title || data.title || "文章预览"}
+            testId={testId}
+            fill={fill}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}

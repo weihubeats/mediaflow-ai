@@ -13,6 +13,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from mediaflow.publishers.themes import (
+    DEFAULT_THEME,
+    resolve_theme,
+    theme_doc_css,
+    themed_styles,
+)
+
 _IMAGE_ONLY_RE = re.compile(r"^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)\s*$")
 _IMAGE_INLINE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)")
 _LINK_INLINE_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)")
@@ -428,11 +435,15 @@ def render_blocks_html(
     mode: str = "document",
     image_map: dict[str, str] | None = None,
     heading_offset: int = 0,
+    theme: str = DEFAULT_THEME,
 ) -> str:
     inline_mode = mode in _INLINE_STYLE_MODES
     wechat = mode == "wechat"
     wp = mode == "wordpress"
-    styles, pre_code_style = _INLINE_STYLE_MODES.get(mode, (_WECHAT_STYLES, _WECHAT_PRE_CODE_STYLE))
+    base_styles, pre_code_style = _INLINE_STYLE_MODES.get(
+        mode, (_WECHAT_STYLES, _WECHAT_PRE_CODE_STYLE)
+    )
+    styles = themed_styles(base_styles, mode, theme) if inline_mode else base_styles
     parts: list[str] = []
 
     def styled(tag: str, attrs_extra: str = "") -> str:
@@ -470,7 +481,11 @@ def render_blocks_html(
             inner_md: ParsedMarkdown | None = block.items[0] if block.items else None
             if isinstance(inner_md, ParsedMarkdown):
                 inner_html = render_blocks_html(
-                    inner_md.blocks, mode=mode, image_map=image_map, heading_offset=heading_offset
+                    inner_md.blocks,
+                    mode=mode,
+                    image_map=image_map,
+                    heading_offset=heading_offset,
+                    theme=theme,
                 )
             else:
                 inner_html = inline_html(block.text, image_map=image_map)
@@ -539,33 +554,115 @@ def render_blocks_html(
     return "\n".join(parts)
 
 
-def render_wechat_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+def render_wechat_html(
+    markdown: str, *, image_map: dict[str, str] | None = None, theme: str = DEFAULT_THEME
+) -> str:
     parsed = parse_markdown(markdown)
-    inner = render_blocks_html(parsed.blocks, mode="wechat", image_map=image_map)
-    return f'<section id="mediaflow-wechat-content"{_inline_style("section", styles=_WECHAT_STYLES)}>{inner}</section>'
+    inner = render_blocks_html(parsed.blocks, mode="wechat", image_map=image_map, theme=theme)
+    styles = themed_styles(_WECHAT_STYLES, "wechat", theme)
+    return (
+        f'<section id="mediaflow-wechat-content"'
+        f"{_inline_style('section', styles=styles)}>{inner}</section>"
+    )
 
 
-def render_zhihu_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+def render_zhihu_html(
+    markdown: str, *, image_map: dict[str, str] | None = None, theme: str = DEFAULT_THEME
+) -> str:
     parsed = parse_markdown(markdown)
-    inner = render_blocks_html(parsed.blocks, mode="zhihu", image_map=image_map)
-    return f'<section id="mediaflow-zhihu-content"{_inline_style("section", styles=_ZHIHU_STYLES)}>{inner}</section>'
+    inner = render_blocks_html(parsed.blocks, mode="zhihu", image_map=image_map, theme=theme)
+    styles = themed_styles(_ZHIHU_STYLES, "zhihu", theme)
+    return (
+        f'<section id="mediaflow-zhihu-content"'
+        f"{_inline_style('section', styles=styles)}>{inner}</section>"
+    )
 
 
-def render_wordpress_html(markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+def render_wordpress_html(
+    markdown: str, *, image_map: dict[str, str] | None = None, theme: str = DEFAULT_THEME
+) -> str:
     parsed = parse_markdown(markdown)
-    return render_blocks_html(parsed.blocks, mode="wordpress", image_map=image_map)
+    body = render_blocks_html(parsed.blocks, mode="wordpress", image_map=image_map)
+    return f'<div class="mf-wp mf-theme-{theme}">{body}</div>'
 
 
-def render_standalone_html(title: str, markdown: str, *, image_map: dict[str, str] | None = None) -> str:
+def render_standalone_html(
+    title: str,
+    markdown: str,
+    *,
+    image_map: dict[str, str] | None = None,
+    theme: str = DEFAULT_THEME,
+) -> str:
     parsed = parse_markdown(markdown)
     body = render_blocks_html(parsed.blocks, mode="document", image_map=image_map)
     safe_title = html_lib.escape(title or "未命名文章")
+    extra_css = theme_doc_css(theme)
+    theme_css = f"<style>\n{extra_css}\n</style>\n" if extra_css else ""
     return (
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        f"<title>{safe_title}</title>\n<style>\n{_DOC_CSS}\n</style>\n</head>\n<body>\n<article>\n"
+        f"<title>{safe_title}</title>\n<style>\n{_DOC_CSS}\n</style>\n{theme_css}</head>\n"
+        '<body class="mf-theme-' + theme + '">\n<article>\n'
         f"<h1>{safe_title}</h1>\n{body}\n</article>\n</body>\n</html>\n"
+    )
+
+
+def render_preview_document(
+    title: str,
+    platform: str,
+    platform_html: str,
+    *,
+    theme: str = DEFAULT_THEME,
+    text: str = "",
+) -> str:
+    """编辑器/发布中心共用的预览文档：iframe srcDoc 直接加载，样式不外泄。
+
+    预览只消费平台渲染结果（platform_html / text），不重新解释 Markdown，
+    因此「预览看到的」与「复制/发布出去的」是同一份渲染产物。
+    """
+    t = resolve_theme(theme)
+    safe_title = html_lib.escape(title or "")
+    plain = html_lib.escape(text or "")
+    show_title = bool(safe_title) and platform not in ("twitter", "xiaohongshu")
+    title_html = f'<h1 class="mf-title">{safe_title}</h1>' if show_title else ""
+    body_html = platform_html if platform_html else f'<pre class="mf-plain">{plain}</pre>'
+    wp_css = """
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+""".strip()
+    css = f"""
+*{{box-sizing:border-box}}
+html,body{{margin:0;padding:0;background:{t.page_bg};}}
+body{{font-family:{t.font_family};-webkit-font-smoothing:antialiased;}}
+.mf-canvas{{width:100%;max-width:{t.max_width};margin:0 auto;padding:26px 22px 40px;
+background:{t.canvas_bg};min-height:100vh;}}
+.mf-title{{font-family:{t.heading_font};font-size:22px;font-weight:700;line-height:1.4;
+color:{t.heading_color};margin:0 0 20px;text-align:center;}}
+.mf-plain{{white-space:pre-wrap;word-break:break-word;font-family:{t.font_family};
+font-size:15px;line-height:1.9;color:{t.text_color};margin:0;}}
+{wp_css}
+""".strip()
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{safe_title or '文章预览'}</title>\n<style>\n{css}\n</style>\n</head>\n"
+        f'<body class="mf-theme-{t.key} mf-platform-{html_lib.escape(platform, quote=True)}">\n'
+        f'<div class="mf-canvas">{title_html}{body_html}</div>\n</body>\n</html>\n'
     )
 
 
@@ -798,6 +895,7 @@ def format_for_platform(
     *,
     image_map: dict[str, str] | None = None,
     options: dict | None = None,
+    theme: str = DEFAULT_THEME,
 ) -> dict[str, Any]:
     """按平台约束转换标题与正文，返回统一预览结构。
 
@@ -807,6 +905,7 @@ def format_for_platform(
     - format, char_count, max_length, length_unit
     - warnings: 非阻断提示（图片、本地链接等）
     - errors: 阻断发布的超限/缺失问题
+    - theme / preview_html: 主题与 iframe 预览文档（与发布 HTML 同源）
     """
     options = options or {}
     warnings: list[str] = []
@@ -821,6 +920,7 @@ def format_for_platform(
             "format": "markdown",
             "title": title.strip(),
             "content": content,
+            "theme": theme,
             "char_count": len(content),
             "max_length": None,
             "length_unit": "chars",
@@ -832,7 +932,7 @@ def format_for_platform(
         return result
 
     if platform == "wechat":
-        html = render_wechat_html(markdown, image_map=html_image_map)
+        html = render_wechat_html(markdown, image_map=html_image_map, theme=theme)
         text_len = len(render_plain_text(title, markdown))
         title_max = 64
         content_max = 20000
@@ -850,6 +950,8 @@ def format_for_platform(
             "title": title.strip(),
             "content": html,
             "html": html,
+            "preview_html": render_preview_document(title, "wechat", html, theme=theme),
+            "theme": theme,
             "text": render_plain_text(title, markdown),
             "char_count": text_len,
             "max_length": content_max,
@@ -862,7 +964,7 @@ def format_for_platform(
         }
 
     if platform == "wordpress":
-        html = render_wordpress_html(markdown, image_map=html_image_map)
+        html = render_wordpress_html(markdown, image_map=html_image_map, theme=theme)
         text_len = len(markdown or "")
         content_max = 100000
         if len(title) > 200:
@@ -878,6 +980,8 @@ def format_for_platform(
             "title": title.strip(),
             "content": html,
             "html": html,
+            "preview_html": render_preview_document(title, "wordpress", html, theme=theme),
+            "theme": theme,
             "text": render_plain_text(title, markdown),
             "char_count": len(html),
             "max_length": content_max,
@@ -907,6 +1011,10 @@ def format_for_platform(
             "format": "plain_text",
             "title": "",
             "content": text,
+            "preview_html": render_preview_document(
+                title, platform, "", theme=theme, text=text
+            ),
+            "theme": theme,
             "char_count": weighted,
             "max_length": max_len,
             "length_unit": "weighted",
@@ -930,6 +1038,7 @@ def format_for_platform(
             "title": title.strip(),
             "content": text,
             "text": text,
+            "theme": theme,
             "char_count": len(text),
             "max_length": None,
             "length_unit": "chars",
@@ -938,8 +1047,13 @@ def format_for_platform(
             "images": [i["url"] for i in parsed.images],
             "links": parsed.links,
         }
+        html = ""
         if platform == "zhihu":
-            result["html"] = render_zhihu_html(markdown, image_map=html_image_map)
+            html = render_zhihu_html(markdown, image_map=html_image_map, theme=theme)
+            result["html"] = html
+        result["preview_html"] = render_preview_document(
+            title, platform, html, theme=theme, text=text
+        )
         return result
 
     raise ValueError(f"未知发布平台: {platform}")

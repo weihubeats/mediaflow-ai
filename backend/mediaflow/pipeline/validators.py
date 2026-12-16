@@ -159,6 +159,49 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) ->
     return {"sections": normalized, "estimated_total": total, "drift_warning": drift}
 
 
+_EXPERIENCE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"我最近(?:在|用|使用|试|测试|折腾|踩过?坑|遇到)"),
+    re.compile(r"我(?:亲自)?(?:测试|试|用|跑)了"),
+    re.compile(r"我在(?:项目|团队|公司|生产环境|线上)(?:中|里|上)?"),
+    re.compile(r"我们(?:团队|项目|公司)(?:使用|用|上线|踩过?坑|遇到)"),
+    re.compile(r"我的项目(?:里|中)"),
+    re.compile(r"上次我(?:用|试|测试|写)"),
+    re.compile(r"我(?:在|用).{0,12}(?:踩坑|翻车|实测)"),
+)
+
+
+def detect_experience_fabrication(content: str) -> list[str]:
+    """检测疑似「虚构个人经历/使用体验」的第一人称表述（只告警，不改写正文）。
+
+    提示词禁止虚构「我最近使用了」「我测试了」；模型仍可能输出，这里给出可核对的线索，
+    让作者在发布前确认是否真有依据。
+    """
+    text = content or ""
+    hits: list[str] = []
+    for pattern in _EXPERIENCE_PATTERNS:
+        for match in pattern.finditer(text):
+            start = max(0, match.start() - 10)
+            snippet = re.sub(r"\s+", "", text[start : match.end() + 24]).strip()
+            if snippet and snippet not in hits:
+                hits.append(snippet)
+            if len(hits) >= 5:
+                return hits
+    return hits
+
+
+def repeated_self_intro_warning(content: str, author_name: str = "") -> str | None:
+    """中间章节重复自我介绍检测（Prompt 02：不在每一章重复介绍作者）。"""
+    text = content or ""
+    markers = ["大家好，我是", "大家好,我是", "我是本文作者"]
+    if author_name:
+        markers.append(f"我是{author_name}")
+        markers.append(f"我是 {author_name}")
+    for marker in markers:
+        if marker in text:
+            return f"检测到章节内自我介绍（“{marker}”）：作者介绍只应出现在第一章"
+    return None
+
+
 def section_overlap_warning(new_content: str, previous_contents: list[str], threshold: float = 0.6) -> str | None:
     """章节重复检测：新章节与前文的最长公共片段比例过高时告警（不阻断）。"""
     new_norm = re.sub(r"\s+", "", new_content)
@@ -209,3 +252,125 @@ def final_checks(
         "facts_total": len(facts),
         "facts_referenced": facts_referenced,
     }
+
+
+# ---------------------------------------------------------------------------
+# 确定性去 AI 味兜底：小模型（flash-lite）常原样返回全文，这里只做保守的
+# 句式替换（不改数字/专有名词/代码/链接），保证常见 AI 套话至少被降调。
+# ---------------------------------------------------------------------------
+
+_AI_CLICHE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(^|[^，。；\n]*)并非([^，。；\n]{1,30}?)，?\s*而是([^。；\n]{1,60})"), r"\1是\3，并非\2"),
+    (re.compile(r"(^|[^，。；\n]*)不是([^，。；\n]{1,30}?)，?\s*而是([^。；\n]{1,60})"), r"\1是\3，并非\2"),
+    (re.compile(r"(^|[^，。；\n]*)不是([^，。；\n]{1,20}?)，\s*是([^。；\n]{1,50})"), r"\1是\3，并非\2"),
+    (re.compile(r"不仅仅是([^，。；\n]{1,20}?)，?\s*更是([^。；\n]{1,40})"), r"\1，也\2"),
+    (re.compile(r"不仅([^，。；\n]{1,20}?)，?\s*而且([^。；\n]{1,40})"), r"\1，也\2"),
+    (re.compile(r"真正的([^，。；\n]{1,10}?)(在于|是)"), r"\1\2"),
+    (re.compile(r"真正([^，。；\n]{1,14}?)(在于|的是|是)"), r"\1\2"),
+    (re.compile(r"值得注意的是[，,]?\s*"), ""),
+    (re.compile(r"综上所述[，,]?\s*"), "总的来说，"),
+    (re.compile(r"总而言之[，,]?\s*"), "总的来说，"),
+    (re.compile(r"核心逻辑在于[：:]?\s*"), "关键在于："),
+    (re.compile(r"换句话说[，,]?\s*"), "也就是说，"),
+    (re.compile(r"本质上[，,]?\s*"), ""),
+]
+
+_PROTECTED_INLINE_RE = re.compile(r"(`[^`\n]*`|https?://\S+|\$[^$\n]+\$)")
+
+
+_HEADING_CLICHE_RE = re.compile(
+    r"^(\s*#{1,6}\s*)不是([^，。；\n]{1,30}?)，?\s*而是([^。；\n]{1,60})$"
+)
+
+
+def _soften_line(line: str) -> str:
+    heading = _HEADING_CLICHE_RE.match(line)
+    if heading:
+        line = f"{heading.group(1)}与其说{heading.group(2)}，不如说{heading.group(3)}"
+    parts = _PROTECTED_INLINE_RE.split(line)
+    for index in range(0, len(parts), 2):
+        segment = parts[index]
+        for pattern, replacement in _AI_CLICHE_PATTERNS:
+            segment = pattern.sub(replacement, segment)
+        parts[index] = segment
+    return "".join(parts)
+
+
+_TRAILING_PUNCT_RE = re.compile(r"[ \t]*[。！？!?；;，,、：:.]+$")
+_HEADING_PUNCT_RE = re.compile(r"^(\s*#{1,6}\s+.*?)[。！？!?；;，,、：:.]+[ \t]*$")
+
+REFERENCE_HEADING = "## 参考来源"
+
+
+def strip_trailing_punctuation(text: str) -> str:
+    """去掉文本末尾的句读标点（如「。」），只影响结尾，不改正文中间与数字。"""
+    cleaned = (text or "").rstrip()
+    while True:
+        updated = _TRAILING_PUNCT_RE.sub("", cleaned)
+        updated = updated.rstrip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def strip_heading_trailing_punctuation(text: str) -> str:
+    """去掉 Markdown 标题行末尾的句读标点（代码块内不处理）。"""
+    output: list[str] = []
+    in_fence = False
+    fence_marker = ""
+    for line in (text or "").splitlines():
+        stripped = line.lstrip()
+        if in_fence:
+            output.append(line)
+            if stripped.startswith(fence_marker) and set(stripped.strip()) == {fence_marker[0]}:
+                in_fence = False
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = True
+            fence_marker = stripped[:3]
+            output.append(line)
+            continue
+        output.append(_HEADING_PUNCT_RE.sub(r"\1", line))
+    return "\n".join(output)
+
+
+def normalize_article_punctuation(content: str) -> str:
+    """收尾规范化：标题行去尾标点；正文末尾（含参考来源之前）去尾标点。"""
+    text = strip_heading_trailing_punctuation((content or "").rstrip())
+    if not text:
+        return text
+    marker = f"\n{REFERENCE_HEADING}"
+    index = text.rfind(marker)
+    if index != -1:
+        body = strip_trailing_punctuation(text[:index].rstrip())
+        tail = strip_trailing_punctuation(text[index:].rstrip())
+        return f"{body}\n{tail}" if body else tail
+    return strip_trailing_punctuation(text)
+
+
+def soften_ai_cliches(content: str) -> str:
+    """保守去除 AI 味万能句式：跳过代码块/行内代码/链接，保留全部数字与事实。"""
+    text = content or ""
+    if not text:
+        return text
+    output: list[str] = []
+    in_fence = False
+    fence_marker = ""
+    for line in text.splitlines(keepends=False):
+        stripped = line.lstrip()
+        if in_fence:
+            output.append(line)
+            if stripped.startswith(fence_marker) and set(stripped.strip()) == {fence_marker[0]}:
+                in_fence = False
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = True
+            fence_marker = stripped[:3]
+            output.append(line)
+            continue
+        output.append(_soften_line(line))
+    result = "\n".join(output)
+    if text.endswith("\n"):
+        result += "\n"
+    return result

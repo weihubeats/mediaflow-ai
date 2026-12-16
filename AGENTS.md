@@ -93,6 +93,17 @@ cd frontend && npm run test && npx tsc -b && npm run build
   回填的——改 Mock 时保持这个性质；
 - **MockProvider 是阶段感知的**：未配置 Key 时管线可离线全流程跑通（对齐
   「不配置也能跑」理念），新阶段记得在 mock._compose 里补对应 handler。
+- **配图只用来源原图**（`pipeline/images.py`）：`runner._load_source` 合并
+  `Source.document.images` 与已下载 `Asset`（本地 Asset 优先 `/files/<relative_path>`，
+  未下载的原图退回原始 http URL）写入 `ctx.material["source_images"]`；
+  `stage_article_assembly` 先 `filter_unknown_images` 清掉不在原图清单内的图片
+  Markdown（禁止模型自己生成/编造图片），再按章节均摊确定性插入（章节标题+首段之后，
+  最多 6 张，已存在不重复）。写作/去 AI 味 Prompt 明确禁止模型自行输出图片、要求原样保留图片行；
+  未下载的原图不会自动抓取，也不允许 AI 生成。
+- **文章末尾不留句读标点**（`validators.normalize_article_punctuation`）：
+  `final_validation` 去掉标题行与正文末尾（含 `## 参考来源` 之前的正文末句）的
+  `。！？；：，、` 等尾标点；`_persist_article` 在应用作者品牌结尾/签名后再 strip 一次 EOF。
+  只改每行末尾与全文结尾，不动句子中间标点、代码块、参考链接。
 
 ## 去 AI 味引擎（deai/，Prompt 03）
 
@@ -121,8 +132,8 @@ cd frontend && npm run test && npx tsc -b && npm run build
   normalize_category 严格校验；extractor 输出越权类别直接丢弃；
 - **平台/文章类型隔离**：StyleContextBuilder 只取 platform IN ('', target) 的规则，
   规则 platform 为空表示全平台；不同平台可以有不同规则；
-- **上下文预算**：规则最多 12 条 / 1200 字，语料片段最多 3 条 / 1500 字
-  ——绝不把历史文章整篇塞进 Prompt；
+- **上下文预算**：规则最多 12 条 / 1200 字，语料片段最多 4 条 / 1500 字（开头/观点/结尾代表片段
+  + 主题相关 1 条）——绝不把历史文章整篇塞进 Prompt；
 - **进化可撤销不可删历史**：StyleEvolution.changes 记录每步 before；
   undo 恢复 confidence/evidence_count，删除本次创建的提案，历史终稿永远保留；
 - **范文导入不进原创语料**：ImportedArticle 标记 usage=style_reference，
@@ -132,6 +143,31 @@ cd frontend && npm run test && npx tsc -b && npm run build
   风格化文本对照；
 - 管线集成：create_run 时自动构建风格画像 → config_snapshot["style_context"]
   → runner 传给 ctx → writing/understand 模板通过 `{% if style_context %}` 注入。
+
+## 作者身份与表达风格注入（branding/ + writing_context）
+
+- **三层配置**：`AUTHOR_BRAND_DEFAULTS`（身份/个性/文章习惯字段全部空字符串与 False，升级兼容）
+  → `clean_author_brand` 规范化 → `resolve_author_brand` 按「单篇 > 文章类型 > 平台 > 全局」合并，
+  新增字段必须同时加进 `_TEXT_FIELDS`/`_BOOL_FIELDS`（覆盖字段范围由它们推导）；
+- **WritingContext 复用 GenerationContext，不另起上下文体系**：`branding/writing_context.py` 把有效配置
+  渲染成「作者身份 / 写作个性 / 文章习惯 / 作者品牌 / 模式边界 / 本章定位」六块，
+  runner 从 `config_snapshot["writing_context"]` 反序列化后挂到 `ctx.writing_context`；
+- **未配置零影响**：所有字段为空时 `render()` 返回空字符串，Prompt 与旧版本完全一致——不要给
+  空配置补「通用作者」默认话术；
+- **章节定位在渲染层硬保证**：固定开头只在第一章、固定结尾与签名只在最后一章，中间章节显式禁止
+  重复自我介绍；`include_brand=False` 用于大纲/标题阶段（只给身份与偏好，不暗示插入品牌）；
+- **faithful 模式红线**：只输出 tone/technical_depth/opinion_style 等表达偏好，绝不注入身份、开头、
+  结尾、签名；`runner._persist_article` 的自动应用也跳过 faithful，忠实原文优先；
+- **快照不可变**：`create_run` 固化 `author_brand_snapshot` + `writing_context`，`_persist_article`
+  只用快照应用开头/结尾（读不到快照才回退当前设置）——改配置不得反向改写历史文章的正文与记录；
+- **生成记录可追溯**：`/api/v1/style/articles/{id}/rules` 返回 `author_brand`、`writing_context`、
+  `corpus_samples`（开头/观点/结尾用途）与 `prompt_versions`；
+- **示例不靠堆数量**：`StyleContextBuilder` 优先同平台 + 同文章类型的代表片段（开头/观点/结尾各 1 条，
+  主题相关最多 1 条），上下文分「作者规则 / 作者示例」两块，禁止把历史终稿整篇塞 Prompt；
+- **确定性检测只告警不改稿**：`detect_experience_fabrication`（疑似虚构个人经历）、
+  `repeated_self_intro_warning`（中间章节重复自我介绍）写入 run warnings，供作者发布前确认；
+- **Prompt 红线**：不虚构「我最近用了/我测试了」等经历、不每章自我介绍、不把「大家好，我是……」
+  当默认开头；提高技术判断/方案比较/优缺点/适用性权重，压低「首先/其次/最后」、空洞背景与机械小结。
 
 ## 热点探索与智能选题（trending/，Prompt 06）
 
@@ -208,3 +244,105 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - **本地独立验收**：`backend/.venv/bin/python scripts/acceptance.py`（自动创建/清理临时
   `MEDIAFLOW_DATA_HOME`，离线跑完整管线+发布中心+风格+备份+重启，不污染 `~/.mediaflow`；
   `--keep` 保留目录）。手工验收仍可用 `MEDIAFLOW_DATA_HOME=/tmp/mf-e2e scripts/restart.sh`。
+
+## 统一文章渲染链路（Publishers Renderer，Prompt 04 排版一致性）
+
+- **单一渲染入口**：`publishers/renderers.py` 的 `ArticleRenderer` 子类（Generic / WeChat /
+  Zhihu / WordPress / X）统一接收 Markdown + 标题 + 平台 + 主题 + 图片映射，输出
+  `preview_html` / `platform_html` / `text` / `markdown`；底层仍走 `formatting.format_for_platform`
+  与 `parse_markdown`，不要在前端或另起函数里重新解释 Markdown；
+- **编辑预览与发布中心同源**：编辑器经 `POST /api/v1/render/preview` 取 `preview_html` 放
+  iframe srcDoc；`PublishService.preview` 也必须经 `get_renderer(...).render(...)` 生成
+  `html/preview_html/text/degradations`，发布中心复制直接用后端 `html`/`platform_html`
+  （禁止从展示 DOM 的 innerHTML 反序列化复制）；
+- **主题只改样式不改正文**：`themes.py` 的 `themed_styles/theme_doc_css` 只覆盖样式声明，
+  切换主题时 `text` / `markdown` 与去标签后的正文必须完全一致；`default` 主题保持历史输出；
+- **作者品牌默认主题**：`/render/preview` 未传 `theme` 时按「请求 author_brand.default_theme >
+  settings author_brand.default_theme > default」解析并回传 `theme_source`；
+- **平台降级显式化**：`capabilities.supports` 为 False 的能力必须配 `degradations` 文案
+  （X/小红书纯文本 `platform_html` 为空，知乎/微信内联样式，WordPress 语义化 class），禁止
+  伪装支持；前端预览面板展示降级说明；
+- **预览配置隔离**：主题/平台/桌面或窄屏/公众号阅读效果存在 `stores/render.ts`（localStorage
+  持久化），只影响渲染请求，绝不触发文章保存或修改正文；`/render/*` 接口不写文章；
+- **前端组件**：`ArticleRendererPreview`（统一 iframe 渲染）、`RenderDocumentFrame`（桌面/375px
+  窄屏框，发布中心复用）、`EditorRenderPreviewPanel`（编辑器工具栏 + 实时预览）；`PublishPage`
+  预览同样使用 `RenderDocumentFrame` 消费 `preview_html`；
+- **回归样本**（`tests/test_render_consistency.py`）：标题/引用/代码/表格/图片/列表/分隔线统一
+  Markdown；断言编辑器预览与发布中心 HTML/预览/纯文本一致、主题切换不改正文、平台降级与
+  图片映射生效。
+
+## 作者品牌与写作习惯持续进化（Branding Learning，Prompt 05）
+
+- **确定性学习引擎**：`branding/learning.py` 的 `analyze_brand_signals()` 只做规则/结构统计：
+  跨终稿重复表达识别固定开头/自我介绍/结尾/签名、标题/小标题风格；
+  `visual_metrics()` 只统计结构变化（小标题/引用/提示块/加粗/代码/短段落/签名），
+  禁止把内容事实或主题词学成风格规则；
+- **作用域与置信度**：重复出现按 `occurrences` 计算置信度（2 篇 0.64、3 篇更高，封顶 0.92）；
+  只在单平台/单文章类型出现时记录 `platform` / `article_type` 作用域；单篇、活动日期
+  或 TEMP_WORDS 标记为 `temporary` 且置信度 ≤0.35（只作建议）；低于 0.6 一律
+  `suggestion_only=true`；
+- **自动学习只提案不改配置**：`FeedbackService.confirm_final_draft` 末尾调用
+  `BrandLearningService.analyze_history(trigger="final_draft")`，只写 `author_brand_proposals`，
+  绝不更新 settings 里的 author_brand；采纳前配置保持原样；
+- **审核与作用域写入**：`POST /api/v1/style/brand/proposals/{id}/approve` 才写配置：
+  平台作用域写 `platform_overrides[platform]`、文章类型作用域写
+  `article_type_overrides[type]`，全平台/全类型才写全局；开头/结尾/签名采纳同时打开对应
+  enabled 开关；视觉习惯采纳合并追加到 `author_brand.visual_habits`（分号分隔，已写入
+  WritingContext 的 `article_preferences`）；
+- **手动配置优先**：`PUT /api/v1/branding` 后调用 `record_manual_update`，把有变化的字段
+  写入 `author_brand_field_meta(source="manual")` 并记一条 revision；再次学习不覆盖配置，
+  列表返回 `manual_override`/`manual_conflict` 提示；`brand_learning_runs` 记录每次分析；
+- **拒绝/禁用不重复**：同指纹提案状态为 REJECTED/DISABLED 时后续自动学习跳过（除非显式
+  force）；手动编辑过的提案 `edited=true`，重学仅更新置信度/证据，不覆盖用户改过的 value；
+- **历史版本可恢复**：每次手动保存/采纳/恢复前确保存在 baseline 快照，revision 记录
+  `snapshot + fields + action`，`POST /style/brand/revisions/{id}/restore` 恢复快照并新增
+  restore 记录，不删除任何历史；
+- **数据表**（迁移 0015_brand_learning）：`author_brand_proposals`、`author_brand_revisions`、
+  `author_brand_field_meta`、`brand_learning_runs`；新字段 `author_brand.visual_habits`
+  已同步进后端 `config.py` / `writing_context.py` 与前端 `authorBrand.ts` / `types.ts`；
+- **前端**：风格工场新增「作者品牌」标签页 `components/style/BrandLearningPanel.tsx`：
+  身份/模板/主题偏好/排版习惯编辑保存、待审核建议（置信度/出现次数/适用平台与类型/
+  临时与低置信度标记/样本文章/冲突提示）、采纳/拒绝/手动修改/禁用、历史学习记录与
+  重新分析历史终稿、历史版本恢复；接口 `api.brandOverview / brandProposals /
+  approveBrandProposal / rejectBrandProposal / disableBrandProposal / updateBrandProposal /
+  learnBrand / brandRuns / brandRevisions / restoreBrandRevision`；
+- **回归测试**：`tests/test_brand_learning.py`（14 项）+ `frontend/tests/brandLearning.test.tsx`（5 项）。
+
+## 生成质量与去 AI 味降级（Prompt 04 后补优化）
+
+- **deai 阶段禁止整篇单次调用**：`stage_deai` 按 Markdown 块切分为 ≤1800 字符的分块逐段调用
+  （`_split_deai_chunks`），单块超时/Provider 错误/输出过短只回退该块原文并记 warning，
+  绝不让整次生成 FAILED；全部块失败时 `deai.skipped=True, reason=degraded_all_chunks`；
+  分块调用在 Prompt 中带 `chunk_index/chunk_total`，模板仍保留「文章全文：」「规则：」标记
+  （MockProvider / ScriptedProvider 依赖）；
+- **事实清单不得在 outline/writing/quality_review 被截断**：`context.py` 默认预算
+  facts_for_outline/writing/review 均为 20000，`compact_facts_for_prompt(excerpt_chars=160)`
+  省略空字段控制体积（`_select_compact_facts` 用 limit=60）；否则质检会误判正文数字为编造；
+- **写作/质检/标题 Prompt 反 AI 味约束**：`article.j2` / `technical.j2` 禁用
+  「不是…而是…」「不仅…更是…」「真正的…是…」「核心逻辑在于」「边界不在…而在…」
+  「这为…提供了可复用的模板」等句式，禁止每节结尾强行升华；`deai.j2` 同步强化清单与
+  分块说明；`quality_review.j2` 区分「事实清单中 UNVERIFIED」与「编造」；
+  `titles.j2` 禁止数字/斜杠堆砌（如 411/442部分实现1:1匹配）；
+- **Prompt 模板改了文件还要同步 DB**：`prompt_templates` 表里已 seed 的 key 会覆盖 .j2 文件，
+  修改文件后必须 `PUT /api/v1/prompts/{key}` 刷入数据库（版本自增并留历史），否则线上继续用旧模板；
+- **自定义固定开头**：`PUT /api/v1/branding` 同时设置 `opening_enabled=true`、
+  `auto_apply_opening=true` 与 `opening_template`，才既注入写作上下文又在落稿时确定性补齐首段。
+
+## 生成失败与质量修复（2026-12-16 实测补充）
+
+- **AI 调用超时自动重试一次**：`StageDeps.call_provider` 对 `TimeoutError` / 含 timeout 的 Provider 异常
+  重试 1 次（同一 StageRun，仍失败才标 FAILED timeout）；取消（CancelledError）不重试；
+- **deai 失败不再让 run FAILED**：分块内单块失败降级保留该块原文，StageRun 记 SUCCESS +
+  `degraded` 输出；`deai.skipped=True, reason=degraded_all_chunks` 仅在全部块失败时出现；
+- **DB prompt_templates 会覆盖 .j2 文件**：历史 seed 的旧模板（fact_extraction/outline/understand 等）
+  曾长期覆盖代码最新模板，导致事实无 evidence 全部 UNVERIFIED、质检误判编造。升级模板文件后
+  必须同步 PUT /api/v1/prompts/{key}；生产排查先对比 `prompt_templates` 与 `.j2` 文件内容；
+- **事实提取 max_tokens=8192 且最多 20 条**：新 evidence schema 输出较长，4096 会截断成非法 JSON；
+- **确定性去 AI 味兜底**：`validators.soften_ai_cliches` 在 stage_deai 每块输出后调用（含降级块），
+  只做保守句式替换（不是…而是…→是…并非…、标题→与其说…不如说…、删值得注意的是等），
+  保护代码块/行内代码/链接，不改数字与事实；deai Prompt 明确要求“命中清单必须重写、禁止照抄”；
+- **角度/大纲 Prompt 禁止虚构规模数字**：angle 的 hook 与 outline 标题不得出现素材/事实清单之外的
+  数字（如「亿行级」）；生成后仍需人工/确定性校验标题，必要时通过 PATCH /articles/{id} 修正并留版本；
+- **自定义固定开头**：已为用户配置 opening_template=「大家好，这里是小奏技术，觉得文章不错可以点个赞和关注」，
+  opening_enabled + auto_apply_opening = true；落点在正文首节标题之后、正文之前。
+

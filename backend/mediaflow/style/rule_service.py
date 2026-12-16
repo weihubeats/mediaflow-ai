@@ -411,6 +411,11 @@ class RuleService:
                 "rule_count": 0,
                 "context_sources": [],
                 "style_context": "",
+                "author_brand": {},
+                "writing_context": {},
+                "corpus_samples": [],
+                "prompt_versions": {},
+                "mode": "",
                 "created_at": None,
                 "message": "该文章没有生成记录，无法追溯风格规则使用情况",
             }
@@ -447,6 +452,12 @@ class RuleService:
             "rule_count": len(rules_out),
             "context_sources": list(snap.get("style_context_sources") or []),
             "style_context": str(snap.get("style_context") or ""),
+            # Prompt 02：作者品牌与写作上下文使用快照（改动配置不反向影响历史记录）
+            "author_brand": dict(snap.get("author_brand_snapshot") or {}),
+            "writing_context": dict(snap.get("writing_context") or {}),
+            "corpus_samples": list(snap.get("style_corpus_samples") or []),
+            "prompt_versions": dict(run.prompt_versions or {}),
+            "mode": run.mode,
             "created_at": run.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if run.created_at else None,
             "message": "" if rules_out else (
                 "本次生成未使用个人风格规则" if used_style else "本次生成关闭了个人风格注入"

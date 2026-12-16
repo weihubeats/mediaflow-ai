@@ -1,11 +1,11 @@
-"""context_builder（第九节 / Prompt 04 第三节）：风格上下文构建，注入 AI Prompt。
+"""context_builder（第九节 / Prompt 04 第三节 / Prompt 02 第六节）：风格上下文构建。
 
 - 按文章类型与平台筛选规则（全平台规则 + 当前平台规则，避免跨平台污染）；
 - 低置信度规则不自动注入（confidence < MIN_INJECT_CONFIDENCE）；
 - 按权重 × 置信度排序；
-- 检索相关历史终稿片段；
+- 示例片段优先选择「与当前文章类型/平台一致」的终稿，并区分开头 / 观点表达 / 结尾用途；
 - 严格控制上下文长度——绝不把历史文章整篇塞进模型上下文；
-- 记录本次注入的规则快照（供「某篇文章使用了哪些风格规则」追溯）。
+- 记录本次注入的规则与语料快照（供「某篇文章使用了哪些风格规则」追溯）。
 """
 
 from __future__ import annotations
@@ -14,13 +14,21 @@ import re
 from dataclasses import dataclass, field
 
 from mediaflow.style.common import MIN_INJECT_CONFIDENCE, is_injectable
-from mediaflow.style.corpus_service import CorpusService
+from mediaflow.style.corpus_service import CorpusHit, CorpusService
 from mediaflow.style.rule_service import RuleService
 
 MAX_RULES = 12
 MAX_RULE_CHARS = 1200
-MAX_CORPUS_EXCERPTS = 3
+# 3 段代表性示例（开头/观点/结尾）+ 最多 1 段主题相关示例；不靠堆数量。
+MAX_CORPUS_EXCERPTS = 4
 MAX_CORPUS_CHARS = 1500
+MAX_SNIPPET_CHARS = 320
+EXAMPLE_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("opening", "开头示例"),
+    ("opinion", "观点表达示例"),
+    ("ending", "结尾示例"),
+    ("related", "主题相关示例"),
+)
 
 
 @dataclass
@@ -34,6 +42,9 @@ class StyleContext:
     rule_ids: list[str] = field(default_factory=list)
     rule_snapshots: list[dict] = field(default_factory=list)
     skipped_low_confidence: int = 0
+    # Prompt 02：按用途分组的作者示例与可追溯的语料样本
+    examples: dict[str, list[dict]] = field(default_factory=dict)
+    corpus_samples: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -46,14 +57,30 @@ class StyleContext:
             "rule_ids": self.rule_ids,
             "rule_snapshots": self.rule_snapshots,
             "skipped_low_confidence": self.skipped_low_confidence,
+            "examples": self.examples,
+            "corpus_samples": self.corpus_samples,
         }
 
     def render(self) -> str:
-        """渲染为注入 Prompt 的文本块。"""
+        """渲染为注入 Prompt 的文本块：作者规则与作者示例分区，避免混淆。"""
         parts = []
         if self.rules_text:
-            parts.append("【个人风格规则（按置信度与权重排序）】\n" + self.rules_text)
-        if self.corpus_text:
+            parts.append(
+                "【作者规则（从历史终稿提炼，需遵守；事实与大纲优先级更高）】\n" + self.rules_text
+            )
+        example_lines: list[str] = []
+        for key, label in EXAMPLE_SECTIONS:
+            for item in self.examples.get(key) or []:
+                snippet = str(item.get("snippet") or "").strip()
+                if not snippet:
+                    continue
+                example_lines.append(f"- {label}（《{item.get('title') or '历史终稿'}》）：{snippet}")
+        if example_lines:
+            parts.append(
+                "【作者示例（只模仿表达方式与语气，禁止抄袭内容、事实与个人经历）】\n"
+                + "\n".join(example_lines)
+            )
+        elif self.corpus_text:
             parts.append("【你的历史终稿片段（模仿其表达方式，不要抄袭内容）】\n" + self.corpus_text)
         return "\n\n".join(parts)
 
@@ -114,31 +141,93 @@ class StyleContextBuilder:
                 "injectable": True,
             })
 
-        # 4. 相关历史终稿片段
-        excerpts = []
-        sources: list[str] = []
+        # 4. 作者示例：优先「同平台 + 同文章类型」的开头/观点/结尾代表片段。
+        representative = await self._corpus.representative_examples(
+            platform=platform, article_type=article_type, per_section=1
+        )
+        hits: list[CorpusHit] = []
+        for key in ("opening", "opinion", "ending"):
+            hits.extend(representative.get(key) or [])
+
+        # 5. 主题相关示例只补 1 条，且不与代表片段重复（不靠增加数量）。
+        keyword_hits: list[CorpusHit] = []
         if keywords.strip():
             from mediaflow.db.fts import match_query
 
             if match_query(keywords):
-                excerpts = await self._corpus.search(
-                    keywords, platform=platform, article_type=article_type, limit=MAX_CORPUS_EXCERPTS
+                keyword_hits = await self._corpus.search(
+                    keywords,
+                    platform=platform,
+                    article_type=article_type,
+                    limit=MAX_CORPUS_EXCERPTS,
                 )
-        if not excerpts:
-            excerpts = await self._corpus.latest_excerpts(
-                platform=platform, article_type=article_type, limit=MAX_CORPUS_EXCERPTS
+        seen_drafts = {hit.draft_id for hit in hits}
+        for hit in keyword_hits:
+            if hit.draft_id in seen_drafts:
+                continue
+            hits.append(
+                CorpusHit(
+                    draft_id=hit.draft_id,
+                    article_id=hit.article_id,
+                    title=hit.title,
+                    platform=hit.platform,
+                    article_type=hit.article_type,
+                    snippet=hit.snippet,
+                    score=hit.score,
+                    section="related",
+                )
             )
+            seen_drafts.add(hit.draft_id)
+            break
+        if not hits:
+            # 完全没有代表片段时的兜底：最近终稿开头，明确标记为 related。
+            for hit in await self._corpus.latest_excerpts(
+                platform=platform, article_type=article_type, limit=1
+            ):
+                hits.append(
+                    CorpusHit(
+                        draft_id=hit.draft_id,
+                        article_id=hit.article_id,
+                        title=hit.title,
+                        platform=hit.platform,
+                        article_type=hit.article_type,
+                        snippet=hit.snippet,
+                        score=hit.score,
+                        section="related",
+                    )
+                )
 
+        examples: dict[str, list[dict]] = {}
         corpus_lines: list[str] = []
         corpus_chars = 0
-        for hit in excerpts:
-            snippet = re.sub(r"\s+", " ", hit.snippet)[:400]
-            line = f"-《{hit.title}》：{snippet}"
+        sources: list[str] = []
+        corpus_samples: list[dict] = []
+        for hit in hits:
+            if len(corpus_samples) >= MAX_CORPUS_EXCERPTS:
+                break
+            snippet = re.sub(r"\s+", " ", hit.snippet or "").strip()[:MAX_SNIPPET_CHARS]
+            if not snippet:
+                continue
+            section = hit.section or "related"
+            line = f"- {dict(EXAMPLE_SECTIONS).get(section, '示例')}（《{hit.title}》）：{snippet}"
             if corpus_chars + len(line) > max_corpus_chars:
                 break
             corpus_lines.append(line)
             corpus_chars += len(line)
-            sources.append(hit.title)
+            examples.setdefault(section, []).append({
+                "title": hit.title,
+                "snippet": snippet,
+                "draft_id": hit.draft_id,
+            })
+            corpus_samples.append({
+                "draft_id": hit.draft_id,
+                "title": hit.title,
+                "section": section,
+                "platform": hit.platform,
+                "article_type": hit.article_type,
+            })
+            if hit.title not in sources:
+                sources.append(hit.title)
 
         context = StyleContext(
             rules_text="\n".join(rules_lines),
@@ -149,6 +238,8 @@ class StyleContextBuilder:
             rule_ids=rule_ids,
             rule_snapshots=rule_snapshots,
             skipped_low_confidence=len(low_confidence),
+            examples=examples,
+            corpus_samples=corpus_samples,
         )
         context.total_chars = rules_chars + corpus_chars
         return context

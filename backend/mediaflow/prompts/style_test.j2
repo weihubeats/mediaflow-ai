@@ -6,11 +6,19 @@
 {% if platform != "generic" %}
 目标平台：{{ platform }}
 {% endif %}
+{% if writing_context %}
+【作者身份与表达习惯（遵循其视角与语气，但不得虚构个人经历）】
+{{ writing_context }}
+{% endif %}
 {% if style_context %}
 【个人写作风格画像（必须遵循）】
 {{ style_context }}
 {% else %}
 （未应用个人风格：按通用技术写作标准写）
 {% endif %}
+
+要求：
+- 未配置固定开头时，自然开场，不要把「大家好，我是……」当作强制开头
+- 不虚构「我最近使用了」「我测试了」等没有依据的个人经历
 
 直接输出开头正文，不要解释。

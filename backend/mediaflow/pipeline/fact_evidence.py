@@ -1042,31 +1042,39 @@ def format_reference_line(ref: dict) -> str:
     return f"- {title}{suffix}"
 
 
-def compact_facts_for_prompt(facts: list[dict], limit: int = 30) -> list[dict]:
+def compact_facts_for_prompt(
+    facts: list[dict], limit: int = 30, excerpt_chars: int = 400
+) -> list[dict]:
     """给 Prompt 的事实证据精简视图（保留 fact_id/状态/证据定位，控制长度）。
 
-    证据摘录超过 400 字符时截断并显式标记 source_excerpt_truncated，
+    证据摘录超过 excerpt_chars 字符时截断并显式标记 source_excerpt_truncated，
     不假装证据完整（Prompt 03）。
     """
     compact: list[dict] = []
     for fact in (facts or [])[:limit]:
         excerpt = str(fact.get("source_excerpt") or "")
+        item = {
+            "fact_id": fact.get("fact_id"),
+            "fact_text": fact.get("fact_text") or fact.get("fact"),
+            "fact_type": fact.get("fact_type"),
+            "verification_status": fact.get("verification_status"),
+            "evidence_type": fact.get("evidence_type"),
+            "source_title": fact.get("source_title"),
+            "source_location": fact.get("source_location"),
+            "source_file_path": fact.get("source_file_path"),
+            "source_line_start": fact.get("source_line_start"),
+            "source_line_end": fact.get("source_line_end"),
+            "source_url": fact.get("source_url"),
+            "source_excerpt": excerpt[:excerpt_chars],
+            "source_excerpt_truncated": len(excerpt) > excerpt_chars,
+            "verification_note": fact.get("verification_note") or "",
+        }
+        # 省略空字段，避免 30 条事实时 Prompt 被键名/空串撑爆
         compact.append(
             {
-                "fact_id": fact.get("fact_id"),
-                "fact_text": fact.get("fact_text") or fact.get("fact"),
-                "fact_type": fact.get("fact_type"),
-                "verification_status": fact.get("verification_status"),
-                "evidence_type": fact.get("evidence_type"),
-                "source_title": fact.get("source_title"),
-                "source_location": fact.get("source_location"),
-                "source_file_path": fact.get("source_file_path"),
-                "source_line_start": fact.get("source_line_start"),
-                "source_line_end": fact.get("source_line_end"),
-                "source_url": fact.get("source_url"),
-                "source_excerpt": excerpt[:400],
-                "source_excerpt_truncated": len(excerpt) > 400,
-                "verification_note": fact.get("verification_note") or "",
+                key: value
+                for key, value in item.items()
+                if value not in (None, "") or key in ("fact_id", "fact_text")
             }
         )
     return compact

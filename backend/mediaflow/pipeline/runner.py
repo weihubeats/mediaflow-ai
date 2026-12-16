@@ -19,6 +19,7 @@ from datetime import UTC
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.ai.factory import build_provider
+from mediaflow.branding.writing_context import WritingContext
 from mediaflow.models.pipeline import (
     RUN_CANCELLED,
     RUN_FAILED,
@@ -38,7 +39,12 @@ from mediaflow.pipeline.stages import (
     PipelineCancelled,
     StageDeps,
 )
-from mediaflow.services.settings_service import SETTING_AI, SETTING_PRICING, SettingsService
+from mediaflow.services.settings_service import (
+    SETTING_AI,
+    SETTING_AUTHOR_BRAND,
+    SETTING_PRICING,
+    SettingsService,
+)
 from mediaflow.tasks.context import TaskCancelledError
 
 logger = logging.getLogger(__name__)
@@ -357,6 +363,9 @@ class PipelineRunner:
             target_words=run.target_words,
             style_rules=str(config.get("style_rules") or ""),
             style_context=str(config.get("style_context") or ""),
+            writing_context=WritingContext.from_dict(config.get("writing_context")),
+            platform=str(config.get("platform") or "generic"),
+            article_type=str(config.get("article_type") or ""),
             provider_name=str(config.get("provider_name") or ""),
             model=str(config.get("model") or ""),
             extra=extra_dict,
@@ -367,6 +376,34 @@ class PipelineRunner:
         ctx.material["source_row"] = source_data
         # 证据链核验所需的完整来源列表（多来源时保留每个来源的独立元数据/分析报告）
         ctx.material["sources"] = loaded_sources
+        # 来源原图清单：正文配图只允许使用这些图片（已下载 Asset 优先，原图兜底）
+        source_images: list[dict] = []
+        seen_image_urls: set[str] = set()
+        for loaded in loaded_sources:
+            for ref in loaded.get("images") or []:
+                if not isinstance(ref, dict):
+                    continue
+                url = str(ref.get("url") or "").strip()
+                if url and url not in seen_image_urls:
+                    seen_image_urls.add(url)
+                    source_images.append(ref)
+        manual_text = str(extra_dict.get("manual_text") or "")
+        if manual_text:
+            from mediaflow.pipeline.images import IMAGE_MD_RE, is_allowed_image_url
+
+            for match in IMAGE_MD_RE.finditer(manual_text):
+                url = match.group(2).strip()
+                if is_allowed_image_url(url) and url not in seen_image_urls:
+                    seen_image_urls.add(url)
+                    source_images.append({
+                        "url": url,
+                        "source_url": url,
+                        "alt": (match.group(1).strip() or "素材配图")[:80],
+                        "source_path": "manual_text",
+                        "source_id": "",
+                        "source_title": str(extra_dict.get("manual_title") or "手动素材"),
+                    })
+        ctx.material["source_images"] = source_images[:15]
         ctx.material["manual_title"] = str(extra_dict.get("manual_title") or "")
         # 手动粘贴素材：source_analysis 阶段直接从 material 读取
         if extra_dict.get("manual_text") and not extra_sids:
@@ -452,12 +489,29 @@ class PipelineRunner:
             return {"content": article.content, "title": article.title}
 
     async def _load_source(self, source_id: str) -> dict | None:
+        from sqlalchemy import select
+
+        from mediaflow.models.asset import Asset
+        from mediaflow.pipeline.images import build_image_refs
         from mediaflow.repositories.sources import SqlAlchemySourceRepository
 
         async with self._factory() as session:
             source = await SqlAlchemySourceRepository(session).get(source_id)
             if source is None:
                 return None
+            document = source.document if isinstance(source.document, dict) else {}
+            assets = (
+                await session.execute(select(Asset).where(Asset.source_id == source.id))
+            ).scalars().all()
+            image_refs = build_image_refs(
+                list(document.get("images") or []),
+                [
+                    {"url": a.url, "relative_path": a.relative_path, "filename": a.filename}
+                    for a in assets
+                ],
+                source_id=source.id,
+                source_title=source.title or "",
+            )
             return {
                 "id": source.id,
                 "url": source.url,
@@ -468,6 +522,8 @@ class PipelineRunner:
                 "source_type": source.source_type,
                 "metadata": source.metadata_json or {},
                 "analysis": source.analysis,
+                "document": document,
+                "images": image_refs,
             }
 
     async def _build_provider(self, ctx: GenerationContext):
@@ -514,10 +570,61 @@ class PipelineRunner:
                     source_ids.insert(0, str(row.source_id))
         if ctx.source_id and str(ctx.source_id) not in source_ids:
             source_ids.insert(0, str(ctx.source_id))
+
+        # 作者品牌自动应用（仅在显式开关打开时；默认关闭，老数据零影响）
+        # 读取配置是短事务，应用是纯字符串处理，不持有事务跨 await。
+        # faithful 模式红线：忠实原文优先，绝不追加作者开头/结尾/签名。
+        body = str(final.get("content") or "")
+        brand_config: dict = {}
+        try:
+            from mediaflow.branding.config import resolve_author_brand
+            from mediaflow.branding.service import AuthorBrandingService
+
+            # 优先使用运行快照：生成期间修改作者配置不得反向影响这篇历史文章
+            snapshot_brand: dict = {}
+            async with self._factory() as session:
+                row = await session.get(GenerationRun, ctx.run_id)
+                if row is not None:
+                    candidate = (row.config_snapshot or {}).get("author_brand_snapshot")
+                    if isinstance(candidate, dict) and candidate:
+                        snapshot_brand = dict(candidate)
+            if snapshot_brand:
+                brand_config = snapshot_brand
+            else:
+                brand_cfg = await self._settings.get(SETTING_AUTHOR_BRAND)
+                brand_config = resolve_author_brand(
+                    brand_cfg, platform=publish_platform or None, article_type=article_type or None
+                )
+        except Exception as exc:  # noqa: BLE001 品牌配置读取失败不得阻断文章落库
+            logger.warning("作者品牌配置读取失败，沿用原文（run=%s）：%s", ctx.run_id, exc)
+            brand_config = {}
+
+        if ctx.mode != "faithful" and (
+            brand_config.get("auto_apply_opening") or brand_config.get("auto_apply_ending")
+        ):
+            try:
+                from mediaflow.branding.service import AuthorBrandingService
+
+                applied, warnings = AuthorBrandingService(self._settings).apply_to_content(
+                    body,
+                    brand_config,
+                    article_title=str(final.get("title") or ""),
+                )
+                body = applied
+                for warning in warnings:
+                    logger.warning("作者品牌应用跳过（run=%s）：%s", ctx.run_id, warning)
+            except Exception as exc:  # noqa: BLE001 品牌应用失败不得阻断文章落库
+                logger.warning("作者品牌自动应用失败，沿用原文（run=%s）：%s", ctx.run_id, exc)
+
+        # 品牌模板可能以句号收尾：落库前统一去掉文章最末尾的句读标点
+        from mediaflow.pipeline.validators import strip_trailing_punctuation
+
+        body = strip_trailing_punctuation(body)
+
         result = await service.persist_ai_result(
             article_id=ctx.article_id,
             title=str(final.get("title") or ""),
-            content=str(final.get("content") or ""),
+            content=body,
             note=f"管线生成（{ctx.mode}）",
             bind_run_id=ctx.run_id,
             source_ids=source_ids,

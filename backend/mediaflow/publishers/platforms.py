@@ -34,11 +34,17 @@ from mediaflow.publishers.formatting import (
     replace_local_images,
     twitter_weighted_length,
 )
+from mediaflow.publishers.themes import DEFAULT_THEME
 from mediaflow.sources.ssrf import SafeHttpClient
 from mediaflow.storage.base import StorageProvider
 
 WECHAT_API_BASE = "https://api.weixin.qq.com"
 TWITTER_API_URL = "https://api.twitter.com/2/tweets"
+
+
+def _payload_theme(payload: PublishPayload) -> str:
+    """发布/预览共用同一主题：请求 options.theme 由 PublishService 解析后注入。"""
+    return str(payload.options.get("theme") or DEFAULT_THEME)
 
 PLATFORM_LIMITS: dict[str, dict[str, Any]] = {
     "wechat": {"title_max": 64, "content_max": 20000, "image_max_bytes": 1_048_576},
@@ -361,7 +367,9 @@ class WeChatPublisher(PublisherProvider):
         if not app_id or not app_secret:
             raise ValidationError("微信公众号需要先配置 app_id 与 app_secret")
 
-        preview = format_for_platform("wechat", payload.title, payload.content_markdown)
+        preview = format_for_platform(
+            "wechat", payload.title, payload.content_markdown, theme=_payload_theme(payload)
+        )
         if preview["errors"]:
             raise ValidationError("；".join(preview["errors"]))
 
@@ -404,7 +412,9 @@ class WeChatPublisher(PublisherProvider):
                     return url
 
                 markdown, _ = await _upload_local_images(markdown, self._storage, upload_content_image)
-                html = format_for_platform("wechat", payload.title, markdown)["content"]
+                html = format_for_platform(
+                    "wechat", payload.title, markdown, theme=_payload_theme(payload)
+                )["content"]
 
                 thumb_media_id = str(self._config.get("thumb_media_id") or "").strip()
                 if not thumb_media_id and uploaded_images:
@@ -589,7 +599,9 @@ class TwitterPublisher(PublisherProvider):
         missing = [k for k in PLATFORM_REQUIRED_FIELDS["twitter"] if not str(self._config.get(k) or "").strip()]
         if missing:
             raise ValidationError("X/Twitter 发布需要配置：" + "、".join(missing))
-        preview = format_for_platform("twitter", payload.title, payload.content_markdown)
+        preview = format_for_platform(
+            "twitter", payload.title, payload.content_markdown, theme=DEFAULT_THEME
+        )
         if preview["errors"]:
             raise ValidationError("；".join(preview["errors"]))
         return await self.publish_tweet(preview["content"])
@@ -624,7 +636,9 @@ class WordPressPublisher(PublisherProvider):
             raise ValidationError("WordPress 发布需要配置 base_url、username 与 application_password")
         if not base_url.startswith(("http://", "https://")):
             raise ValidationError("WordPress base_url 必须以 http:// 或 https:// 开头")
-        preview = format_for_platform("wordpress", payload.title, payload.content_markdown)
+        preview = format_for_platform(
+            "wordpress", payload.title, payload.content_markdown, theme=_payload_theme(payload)
+        )
         if preview["errors"]:
             raise ValidationError("；".join(preview["errors"]))
 
@@ -657,7 +671,9 @@ class WordPressPublisher(PublisherProvider):
                 markdown, uploaded = await _upload_local_images(
                     payload.content_markdown, self._storage, upload_media
                 )
-                html = format_for_platform("wordpress", payload.title, markdown)["content"]
+                html = format_for_platform(
+                    "wordpress", payload.title, markdown, theme=_payload_theme(payload)
+                )["content"]
                 post_status = str(payload.options.get("status") or self._config.get("default_status") or "publish")
                 resp = await client.post_raw(
                     f"{base_url}/wp-json/wp/v2/posts",

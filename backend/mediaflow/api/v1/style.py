@@ -316,3 +316,87 @@ async def style_test(request: Request, body: dict) -> dict:
         article_type=str(body.get("article_type") or ""),
     )
     return result
+
+# ---- 作者品牌与写作习惯学习（Prompt 05） ----
+
+
+@router.get("/brand/overview")
+async def brand_overview(request: Request) -> dict:
+    """作者品牌总览：当前配置、字段来源（手动/建议）、视觉排版习惯、待审核数量。"""
+    container = get_container(request)
+    return await container.brand_learning_service.get_overview()
+
+
+@router.get("/brand/proposals")
+async def brand_proposals(
+    request: Request,
+    status: str | None = Query(default="PENDING"),
+    limit: int = Query(default=100, ge=1, le=200),
+) -> list[dict]:
+    container = get_container(request)
+    return await container.brand_learning_service.list_proposals(status=status, limit=limit)
+
+
+@router.patch("/brand/proposals/{proposal_id}")
+async def update_brand_proposal(proposal_id: str, request: Request, body: dict) -> dict:
+    """采纳前手动修改建议内容（值/说明）。"""
+    container = get_container(request)
+    body = body or {}
+    return await container.brand_learning_service.update_proposal(
+        proposal_id,
+        value=body.get("value") if "value" in body else None,
+        description=body.get("description") if "description" in body else None,
+    )
+
+
+@router.post("/brand/proposals/{proposal_id}/approve")
+async def approve_brand_proposal(proposal_id: str, request: Request) -> dict:
+    """采纳建议：按平台/文章类型作用域写入配置并记录历史版本。"""
+    container = get_container(request)
+    return await container.brand_learning_service.approve_proposal(proposal_id)
+
+
+@router.post("/brand/proposals/{proposal_id}/reject")
+async def reject_brand_proposal(proposal_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.brand_learning_service.reject_proposal(proposal_id)
+
+
+@router.post("/brand/proposals/{proposal_id}/disable")
+async def disable_brand_proposal(proposal_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.brand_learning_service.disable_proposal(proposal_id)
+
+
+@router.post("/brand/learn")
+async def learn_brand(request: Request, body: dict | None = None) -> dict:
+    """重新分析历史终稿（可指定平台/文章类型；只生成建议，不改全局配置）。"""
+    container = get_container(request)
+    body = body or {}
+    return await container.brand_learning_service.analyze_history(
+        trigger="manual",
+        platform=body.get("platform") or None,
+        article_type=body.get("article_type") or None,
+        limit=int(body.get("limit") or 200),
+        force=bool(body.get("force", False)),
+    )
+
+
+@router.get("/brand/runs")
+async def brand_runs(request: Request, limit: int = Query(default=30, ge=1, le=100)) -> list[dict]:
+    container = get_container(request)
+    return await container.brand_learning_service.list_runs(limit=limit)
+
+
+@router.get("/brand/revisions")
+async def brand_revisions(request: Request, limit: int = Query(default=30, ge=1, le=100)) -> list[dict]:
+    container = get_container(request)
+    return await container.brand_learning_service.list_revisions(limit=limit)
+
+
+@router.post("/brand/revisions/{revision_id}/restore")
+async def restore_brand_revision(revision_id: str, request: Request) -> dict:
+    """恢复历史作者品牌配置版本（保留全部历史记录）。"""
+    container = get_container(request)
+    return await container.brand_learning_service.restore_revision(revision_id)
+

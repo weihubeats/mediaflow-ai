@@ -315,12 +315,33 @@ class ABTestService:
         rules = list(context.rule_snapshots)
 
         prompts = PromptManager(self._factory)
+        # 作者身份与表达习惯也参与 B 版本试写（A 版本保持无个人化基线）
+        writing_context_text = ""
+        try:
+            from mediaflow.branding.service import load_effective_brand
+            from mediaflow.branding.writing_context import build_writing_context
+            from mediaflow.services.settings_service import SettingsService
+
+            effective_brand = await load_effective_brand(
+                SettingsService(self._factory), platform=platform, article_type=article_type
+            )
+            writing_context_text = build_writing_context(
+                effective_brand, mode="creative", platform=platform, article_type=article_type
+            ).render(article_title=topic, article_category=article_type)
+        except Exception:  # noqa: BLE001 作者上下文缺失不影响 A/B 主体
+            writing_context_text = ""
+
         plain_prompt, prompt_version = await prompts.render(
             "style_test", {"topic": topic, "platform": platform, "style_context": None}
         )
         styled_prompt, _ = await prompts.render(
             "style_test",
-            {"topic": topic, "platform": platform, "style_context": rendered_context or None},
+            {
+                "topic": topic,
+                "platform": platform,
+                "style_context": rendered_context or None,
+                "writing_context": writing_context_text or None,
+            },
             style_rules="",
         )
 

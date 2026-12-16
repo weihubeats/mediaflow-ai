@@ -23,6 +23,28 @@ class CorpusHit:
     article_type: str
     snippet: str
     score: float
+    section: str = ""  # opening | opinion | ending | related（Prompt 02：示例用途）
+
+
+_HEADING_RE = re.compile(r"^#{1,6}\s+")
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_JUDGMENT_MARKERS = (
+    "我认为", "我的判断", "在我看来", "更准确地说", "本质上", "实际上", "我更倾向",
+    "关键在于", "问题在于", "优势", "缺点", "局限", "适合", "不适合", "不一定",
+    "可能", "据称", "尚未证实",
+)
+
+
+def _body_paragraphs(content: str) -> list[str]:
+    """正文段落（去掉代码块与标题行，保持原文顺序）。"""
+    body = _CODE_FENCE_RE.sub("\n\n", content or "")
+    paragraphs: list[str] = []
+    for part in re.split(r"\n\s*\n", body):
+        text = part.strip()
+        if not text or _HEADING_RE.match(text):
+            continue
+        paragraphs.append(text)
+    return paragraphs
 
 
 def _cjk_normalize(value: str) -> str:
@@ -174,3 +196,76 @@ class CorpusService:
             if len(hits) >= limit:
                 break
         return hits
+
+    async def representative_examples(
+        self,
+        *,
+        platform: str | None = None,
+        article_type: str | None = None,
+        per_section: int = 1,
+        max_drafts: int = 12,
+    ) -> dict[str, list[CorpusHit]]:
+        """按「开头 / 观点表达 / 结尾」抽取代表性终稿片段（Prompt 02）。
+
+        优先选择与当前平台、文章类型一致的终稿；每个用途默认只取 1 段，
+        避免靠堆数量替代质量。返回 {section: [CorpusHit]}。
+        """
+        from mediaflow.style.models import FinalDraft
+
+        conditions = []
+        target_platform = normalize_platform(platform) if platform else ""
+        if target_platform:
+            allowed = ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
+            conditions.append(FinalDraft.platform.in_(allowed))
+        if article_type:
+            conditions.append(FinalDraft.article_type.in_(("", article_type)))
+        stmt = (
+            select(FinalDraft)
+            .where(*conditions)
+            .order_by(FinalDraft.confirmed_at.desc())
+            .limit(max(1, max_drafts * 3))
+        )
+        async with self._factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+
+        buckets: dict[str, list[CorpusHit]] = {"opening": [], "opinion": [], "ending": []}
+        used: set[str] = set()
+
+        def _hit(row, snippet: str, section: str) -> CorpusHit:
+            return CorpusHit(
+                draft_id=row.id,
+                article_id=row.article_id,
+                title=row.title,
+                platform=row.platform,
+                article_type=row.article_type,
+                snippet=re.sub(r"\s+", " ", snippet).strip()[:300],
+                score=0.0,
+                section=section,
+            )
+
+        for row in rows[:max_drafts]:
+            if row.id in used:
+                continue
+            paragraphs = _body_paragraphs(row.content)
+            if not paragraphs:
+                continue
+            picked = False
+            if len(buckets["opening"]) < per_section:
+                buckets["opening"].append(_hit(row, paragraphs[0], "opening"))
+                picked = True
+            if len(buckets["opinion"]) < per_section and len(paragraphs) > 2:
+                opinion = next(
+                    (p for p in paragraphs[1:-1] if any(m in p for m in _JUDGMENT_MARKERS)),
+                    "",
+                )
+                if opinion:
+                    buckets["opinion"].append(_hit(row, opinion, "opinion"))
+                    picked = True
+            if len(buckets["ending"]) < per_section and len(paragraphs) > 1:
+                buckets["ending"].append(_hit(row, paragraphs[-1], "ending"))
+                picked = True
+            if picked:
+                used.add(row.id)
+            if all(len(items) >= per_section for items in buckets.values()):
+                break
+        return buckets

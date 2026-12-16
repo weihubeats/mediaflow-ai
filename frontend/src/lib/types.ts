@@ -319,6 +319,95 @@ export interface BackupSettings {
   interval_hours: number;
 }
 
+/** 作者品牌：与写作风格系统分离的作者身份 + 固定开头/结尾/签名 + 排版偏好。 */
+export type AuthorBrandField =
+  | "author_name"
+  | "author_bio"
+  | "author_signature"
+  | "avatar_url"
+  | "default_platform"
+  | "default_article_type"
+  | "opening_enabled"
+  | "opening_template"
+  | "ending_enabled"
+  | "ending_template"
+  | "signature_enabled"
+  | "signature_template"
+  | "default_theme"
+  | "auto_apply_opening"
+  | "auto_apply_ending";
+
+export interface AuthorBrandOverride {
+  [field: string]: string | boolean;
+}
+
+export interface AuthorBrandMeta {
+  variables: string[];
+  platforms: string[];
+  article_types: string[];
+  themes: string[];
+  opening_presets: { key: string; label: string; template: string }[];
+  ending_presets: { key: string; label: string; template: string }[];
+}
+
+export interface AuthorBrandSettings {
+  author_name: string;
+  author_bio: string;
+  author_positioning: string;
+  author_domains: string;
+  target_readers: string;
+  author_signature: string;
+  avatar_url: string;
+  tone: string;
+  first_person_style: string;
+  opinion_style: string;
+  technical_depth: string;
+  judgment_tendency: string;
+  allow_colloquial: boolean;
+  opening_habit: string;
+  body_organization: string;
+  ending_habit: string;
+  title_preference: string;
+  paragraph_length: string;
+  heading_style: string;
+  emphasis_style: string;
+  visual_habits?: string;
+  default_platform: string;
+  default_article_type: string;
+  opening_enabled: boolean;
+  opening_template: string;
+  ending_enabled: boolean;
+  ending_template: string;
+  signature_enabled: boolean;
+  signature_template: string;
+  default_theme: string;
+  auto_apply_opening: boolean;
+  auto_apply_ending: boolean;
+  platform_overrides: Record<string, AuthorBrandOverride>;
+  article_type_overrides: Record<string, AuthorBrandOverride>;
+  article_overrides: Record<string, AuthorBrandOverride>;
+  _meta?: AuthorBrandMeta;
+}
+
+export interface AuthorBrandValidation {
+  valid: boolean;
+  errors: string[];
+  variables: string[];
+}
+
+export interface AuthorBrandPreview {
+  valid: boolean;
+  errors: string[];
+  text: string;
+}
+
+export interface AuthorBrandApplyResult {
+  content: string;
+  changed: boolean;
+  warnings: string[];
+  effective: Record<string, unknown>;
+}
+
 export interface SourceInfo {
   name: string;
   label: string;
@@ -425,6 +514,82 @@ export interface PublishProvidersResponse {
   export_formats: ExportFormatOption[];
 }
 
+// ---- 统一文章渲染（Prompt 04：编辑器预览与平台最终排版一致性） ----
+
+export type RenderPlatformKey =
+  | "generic"
+  | "wechat"
+  | "zhihu"
+  | "wordpress"
+  | "x"
+  | "xiaohongshu"
+  | string;
+
+export interface RenderThemeOption {
+  key: string;
+  label: string;
+  description: string;
+}
+
+export interface RenderPlatformCapability {
+  platform: RenderPlatformKey;
+  label: string;
+  html_mode: "document" | "inline_html" | "semantic_html" | "plain_text" | string;
+  supports: Record<string, boolean>;
+  degradations: string[];
+}
+
+export interface RenderCatalog {
+  themes: RenderThemeOption[];
+  default_theme: string;
+  platforms: RenderPlatformCapability[];
+}
+
+export interface RenderPreviewRequest {
+  markdown: string;
+  title?: string;
+  platform?: RenderPlatformKey;
+  theme?: string;
+  author_brand?: Record<string, unknown>;
+  image_map?: Record<string, string>;
+}
+
+export interface RenderPreviewImage {
+  alt: string;
+  url: string;
+  src: string;
+}
+
+export interface RenderPreviewResult {
+  platform: RenderPlatformKey;
+  theme: string;
+  title: string;
+  format: string;
+  preview_html: string;
+  platform_html: string;
+  text: string;
+  markdown: string;
+  capabilities: RenderPlatformCapability;
+  degradations: string[];
+  warnings: string[];
+  errors: string[];
+  images: RenderPreviewImage[];
+  links: Array<{ text?: string; label?: string; url: string }>;
+  char_count: number;
+  max_length: number | null;
+  length_unit: string;
+  title_max_length?: number;
+  suggested_mode?: "single" | "thread";
+  long_form_supported?: boolean;
+  theme_source?: "explicit" | "author_brand" | "settings" | "default" | string;
+  author_brand?: {
+    author_name?: string;
+    author_signature?: string;
+    default_platform?: string;
+    default_theme?: string;
+  } | null;
+}
+
 export interface PublishPreviewResponse {
   article_id: string;
   article_title: string;
@@ -434,7 +599,13 @@ export interface PublishPreviewResponse {
   title: string;
   content: string;
   html?: string;
+  platform_html?: string;
+  preview_html?: string;
   text?: string;
+  markdown?: string;
+  theme?: string;
+  degradations?: string[];
+  capabilities?: RenderPlatformCapability;
   char_count: number;
   max_length: number | null;
   title_max_length?: number;
@@ -1156,6 +1327,122 @@ export interface FinalDraftItem {
   confirmed_at: string | null;
 }
 
+export interface BrandSampleArticle {
+  draft_id?: string;
+  article_id?: string;
+  article_title: string;
+  platform: string;
+  article_type: string;
+  excerpt: string;
+  confirmed_at?: string | null;
+}
+
+export interface BrandProposalItem {
+  id: string;
+  kind: string;
+  field: string;
+  value: string;
+  description: string;
+  rule: string;
+  excerpt: string;
+  fingerprint: string;
+  status: "PENDING" | "APPROVED" | "REJECTED" | "DISABLED";
+  status_label: string;
+  confidence: number;
+  low_confidence: boolean;
+  suggestion_only: boolean;
+  occurrences: number;
+  platform: string;
+  platform_label: string;
+  article_type: string;
+  article_type_label: string;
+  temporary: boolean;
+  edited: boolean;
+  evidence: Array<Record<string, unknown>>;
+  sample_articles: BrandSampleArticle[];
+  sample_count: number;
+  suggested_action: string;
+  source: string;
+  article_id?: string | null;
+  run_id?: string | null;
+  manual_override: boolean;
+  manual_conflict: boolean;
+  current_value?: unknown;
+  created_at: string | null;
+  updated_at: string | null;
+  decided_at: string | null;
+}
+
+export interface BrandFieldMeta {
+  key: string;
+  field: string;
+  scope: string;
+  source: string;
+  proposal_id?: string | null;
+  updated_at?: string | null;
+}
+
+export interface BrandOverview {
+  config: AuthorBrandSettings;
+  field_meta: BrandFieldMeta[];
+  manual_fields: string[];
+  visual_habits: string[];
+  pending_proposals: number;
+  has_revisions: boolean;
+}
+
+export interface BrandLearningHighlight {
+  kind: string;
+  field: string;
+  value: string;
+  description: string;
+  confidence: number;
+  occurrences: number;
+  platform: string;
+  article_type: string;
+  temporary: boolean;
+  low_confidence: boolean;
+  sample_titles: string[];
+  excerpt: string;
+}
+
+export interface BrandLearningRun {
+  id: string;
+  trigger: string;
+  platform: string;
+  article_type: string;
+  articles_analyzed: number;
+  proposals_created: number;
+  proposals_updated: number;
+  proposals_skipped: number;
+  article_ids: string[];
+  highlights: BrandLearningHighlight[];
+  created_at: string | null;
+}
+
+export interface BrandRevision {
+  id: string;
+  action: string;
+  summary: string;
+  fields: string[];
+  snapshot: Record<string, unknown>;
+  restore_of: string | null;
+  created_at: string | null;
+}
+
+export interface BrandLearnResult {
+  run_id: string;
+  trigger: string;
+  articles_analyzed: number;
+  proposals_created: number;
+  proposals_updated: number;
+  proposals_skipped: number;
+  low_confidence_count: number;
+  highlights: BrandLearningHighlight[];
+  proposals: BrandProposalItem[];
+  config_changed: boolean;
+}
+
 export interface FinalDraftPreview {
   article_id: string;
   title: string;
@@ -1320,6 +1607,27 @@ export interface StyleArticleRuleUsage {
   rule_count: number;
   context_sources: string[];
   style_context: string;
+  /** Prompt 02：本次生成时固化的作者品牌与写作上下文快照（改配置不回溯） */
+  author_brand: Record<string, unknown>;
+  writing_context: {
+    version?: number;
+    author_profile?: Record<string, string>;
+    writing_personality?: Record<string, string>;
+    article_preferences?: Record<string, string>;
+    mode?: string;
+    platform?: string;
+    article_type?: string;
+    allow_colloquial?: boolean;
+  };
+  corpus_samples: {
+    draft_id: string;
+    title: string;
+    section: string;
+    platform: string;
+    article_type: string;
+  }[];
+  prompt_versions: Record<string, { template?: string; version?: string }>;
+  mode: string;
   created_at: string | null;
   message: string;
 }

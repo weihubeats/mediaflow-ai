@@ -138,6 +138,7 @@ class PipelineService:
         style_rule_ids: list[str] = []
         style_rule_snapshots: list[dict] = []
         style_context_sources: list[str] = []
+        style_corpus_samples: list[dict] = []
         if enable_style:
             try:
                 from mediaflow.style.context_builder import StyleContextBuilder
@@ -150,8 +151,30 @@ class PipelineService:
                 style_rule_ids = list(context.rule_ids)
                 style_rule_snapshots = list(context.rule_snapshots)
                 style_context_sources = list(context.sources)
+                style_corpus_samples = list(context.corpus_samples)
             except Exception as exc:  # noqa: BLE001 风格画像构建失败不阻断生成
                 logger.warning("风格画像构建失败（继续无风格上下文生成）：%s", exc)
+
+        # 作者身份与表达习惯（Prompt 02）：在创建运行时固化快照，
+        # 之后修改作者品牌配置不会反向改变这篇历史文章的生成记录。
+        author_brand_snapshot: dict = {}
+        writing_context_snapshot: dict = {}
+        try:
+            from mediaflow.branding.service import load_effective_brand
+            from mediaflow.branding.writing_context import build_writing_context
+
+            effective_brand = await load_effective_brand(
+                SettingsService(self._factory),
+                platform=platform,
+                article_type=article_type,
+                article_id=article_id,
+            )
+            author_brand_snapshot = effective_brand
+            writing_context_snapshot = build_writing_context(
+                effective_brand, mode=mode, platform=platform, article_type=article_type
+            ).to_dict()
+        except Exception as exc:  # noqa: BLE001 作者配置失败不阻断生成（沿用无作者上下文）
+            logger.warning("作者写作上下文构建失败（继续无作者上下文生成）：%s", exc)
 
         # 生成配置快照（第八节：记录本次生成的完整配置）
         ai_settings = await self._ai_config()
@@ -170,6 +193,9 @@ class PipelineService:
             "style_rule_ids": style_rule_ids,
             "style_rule_snapshots": style_rule_snapshots,
             "style_context_sources": style_context_sources,
+            "style_corpus_samples": style_corpus_samples,
+            "author_brand_snapshot": author_brand_snapshot,
+            "writing_context": writing_context_snapshot,
             "budgets": budgets or {},
             "provider_name": ai_settings.get("provider_name", ""),
             "model": ai_settings.get("model", ""),

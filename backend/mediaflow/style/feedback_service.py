@@ -268,10 +268,30 @@ class FeedbackService:
                 reason=f"终稿确认自动分析：{article.title}",
             )
 
+        # 10. 作者品牌与写作习惯学习（Prompt 05）：只生成建议提案，不修改全局配置
+        brand_proposals_created = 0
+        brand_run_id = None
+        if auto_evolve:
+            try:
+                from mediaflow.branding.learning_service import BrandLearningService
+                from mediaflow.services.settings_service import SettingsService
+
+                brand_result = await BrandLearningService(
+                    self._factory, SettingsService(self._factory)
+                ).analyze_history(trigger="final_draft")
+                brand_proposals_created = brand_result["proposals_created"]
+                brand_run_id = brand_result["run_id"]
+            except InvalidStateError:
+                pass
+            except Exception as exc:  # noqa: BLE001 品牌学习失败不影响终稿确认
+                logger.warning("作者品牌学习失败：%s", exc)
+
         return {
             "draft": await self.get_final_draft(draft_id),
             "proposals_created": proposals_created,
             "evolution_id": evolution_id,
+            "brand_proposals_created": brand_proposals_created,
+            "brand_learning_run_id": brand_run_id,
         }
 
     async def _provider(self):

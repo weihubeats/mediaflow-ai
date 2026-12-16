@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>统一渲染视觉验收</title>
+<style>
+body{margin:0;padding:20px;background:#f1f5f9;font-family:-apple-system,"PingFang SC",sans-serif;color:#0f172a}
+h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:20px 0 8px}
+p.lead{margin:0;color:#64748b;font-size:12px}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));align-items:start}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:10px;box-shadow:0 2px 8px rgba(15,23,42,.05)}
+.cap{font-size:12px;font-weight:700;margin-bottom:6px}
+.tags{font-size:10px;color:#64748b;margin-bottom:6px}
+iframe{width:100%;height:520px;border:1px solid #e2e8f0;border-radius:8px;background:#fff}
+</style></head><body>
+<h1>统一渲染视觉验收（同一 Markdown → 同一 ArticleRenderer）</h1>
+<p class="lead">样本含标题 / 段落 / 强调 / 行内码 / 链接 / 引用 / 代码块 / 表格 / 列表 / 图片 / 分隔线；预览 HTML 由 /api/v1/render/preview 同源产物生成。</p>
+<h2>一、公众号主题切换（只变样式，可见正文完全一致）</h2>
+<div class="grid"><div class="card"><div class="cap">微信公众号 · 主题 default</div>
+<iframe title="wechat-default" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f2f3f5;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:720px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#1f2937;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#3f3f3f;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-default mf-platform-wechat&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;section id=&quot;mediaflow-wechat-content&quot; style=&quot;font-size:16px;line-height:1.9;color:#3f3f3f;letter-spacing:.5px;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;&quot;&gt;&lt;h2 style=&quot;font-size:19px;font-weight:700;line-height:1.5;color:#1f2937;margin:32px 0 16px;padding:2px 0 2px 12px;border-left:4px solid #07c160;&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#3f3f3f;letter-spacing:.5px;text-align:justify;&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote style=&quot;margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:#f7f7f7;color:#666;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;&quot;&gt;&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#3f3f3f;letter-spacing:.5px;text-align:justify;&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre style=&quot;background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;font-family:Menlo,Consolas,monospace;margin:18px 0;&quot;&gt;&lt;code style=&quot;font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;section style=&quot;overflow-x:auto;&quot;&gt;&lt;table style=&quot;border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#f7f7f7;color:#1f2937;font-weight:600;&quot;&gt;模块&lt;/th&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#f7f7f7;color:#1f2937;font-weight:600;&quot;&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;渲染器&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;主题&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/section&gt;
+&lt;ul style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;无序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;有序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p style=&quot;text-align:center;margin:20px 0;&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; style=&quot;max-width:100%;height:auto;display:block;margin:0 auto;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.08);&quot;&gt;&lt;/p&gt;
+&lt;hr style=&quot;border:0;border-top:1px dashed #d1d5db;margin:28px 0;&quot;&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#3f3f3f;letter-spacing:.5px;text-align:justify;&quot;&gt;收尾段落。&lt;/p&gt;&lt;/section&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">微信公众号 · 主题 clean</div>
+<iframe title="wechat-clean" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f8fafc;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:760px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#0f172a;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#1f2937;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-clean mf-platform-wechat&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;section id=&quot;mediaflow-wechat-content&quot; style=&quot;font-size:16px;line-height:1.85;color:#1f2937;letter-spacing:0px;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;&quot;&gt;&lt;h2 style=&quot;font-size:19px;font-weight:700;line-height:1.5;color:#0f172a;margin:32px 0 16px;padding:0 0 6px 0;border-left:none;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;border-bottom:1px solid #334155;&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.85;margin:16px 0;color:#1f2937;letter-spacing:0px;text-align:left;&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote style=&quot;margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:#f8fafc;color:#475569;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;border-left-color:#334155;&quot;&gt;&lt;p style=&quot;font-size:16px;line-height:1.85;margin:16px 0;color:#1f2937;letter-spacing:0px;text-align:left;&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre style=&quot;background:#f1f5f9;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;font-family:Menlo,Consolas,monospace;margin:18px 0;&quot;&gt;&lt;code style=&quot;font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;section style=&quot;overflow-x:auto;&quot;&gt;&lt;table style=&quot;border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#f8fafc;color:#0f172a;font-weight:600;&quot;&gt;模块&lt;/th&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#f8fafc;color:#0f172a;font-weight:600;&quot;&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#1f2937;&quot;&gt;渲染器&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#1f2937;&quot;&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#1f2937;&quot;&gt;主题&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#1f2937;&quot;&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/section&gt;
+&lt;ul style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.85;margin:8px 0;color:#1f2937;letter-spacing:0px;text-align:left;&quot;&gt;无序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.85;margin:8px 0;color:#1f2937;letter-spacing:0px;text-align:left;&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.85;margin:8px 0;color:#1f2937;letter-spacing:0px;text-align:left;&quot;&gt;有序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.85;margin:8px 0;color:#1f2937;letter-spacing:0px;text-align:left;&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p style=&quot;text-align:center;margin:20px 0;&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; style=&quot;max-width:100%;height:auto;display:block;margin:0 auto;border-radius:0px;box-shadow:none;&quot;&gt;&lt;/p&gt;
+&lt;hr style=&quot;border:0;border-top:1px dashed #d1d5db;margin:28px 0;border-top-color:#334155;&quot;&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.85;margin:16px 0;color:#1f2937;letter-spacing:0px;text-align:left;&quot;&gt;收尾段落。&lt;/p&gt;&lt;/section&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">微信公众号 · 主题 serif</div>
+<iframe title="wechat-serif" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f7f4ee;}
+body{font-family:Georgia,&#x27;Songti SC&#x27;,&#x27;Noto Serif SC&#x27;,&#x27;Source Han Serif SC&#x27;,serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:700px;margin:0 auto;padding:26px 22px 40px;
+background:#fffdf9;min-height:100vh;}
+.mf-title{font-family:Georgia,&#x27;Songti SC&#x27;,&#x27;Noto Serif SC&#x27;,&#x27;Source Han Serif SC&#x27;,serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#1a1a1a;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:Georgia,&#x27;Songti SC&#x27;,&#x27;Noto Serif SC&#x27;,&#x27;Source Han Serif SC&#x27;,serif;
+font-size:15px;line-height:1.9;color:#2b2b2b;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-serif mf-platform-wechat&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;section id=&quot;mediaflow-wechat-content&quot; style=&quot;font-size:16px;line-height:2.0;color:#2b2b2b;letter-spacing:0.3px;word-break:break-word;font-family:Georgia,&#x27;Songti SC&#x27;,&#x27;Noto Serif SC&#x27;,&#x27;Source Han Serif SC&#x27;,serif;&quot;&gt;&lt;h2 style=&quot;font-size:19px;font-weight:700;line-height:1.5;color:#1a1a1a;margin:32px 0 16px;padding:0;border-left:none;font-family:Georgia,&#x27;Songti SC&#x27;,&#x27;Noto Serif SC&#x27;,&#x27;Source Han Serif SC&#x27;,serif;&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p style=&quot;font-size:16px;line-height:2.0;margin:16px 0;color:#2b2b2b;letter-spacing:0.3px;text-align:left;&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote style=&quot;margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:#faf7f2;color:#5b5347;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;border-left-color:#8b5a2b;&quot;&gt;&lt;p style=&quot;font-size:16px;line-height:2.0;margin:16px 0;color:#2b2b2b;letter-spacing:0.3px;text-align:left;&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre style=&quot;background:#f5f2ec;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;font-family:Menlo,Consolas,monospace;margin:18px 0;&quot;&gt;&lt;code style=&quot;font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;section style=&quot;overflow-x:auto;&quot;&gt;&lt;table style=&quot;border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#faf7f2;color:#1a1a1a;font-weight:600;&quot;&gt;模块&lt;/th&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#faf7f2;color:#1a1a1a;font-weight:600;&quot;&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#2b2b2b;&quot;&gt;渲染器&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#2b2b2b;&quot;&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#2b2b2b;&quot;&gt;主题&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#2b2b2b;&quot;&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/section&gt;
+&lt;ul style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:2.0;margin:8px 0;color:#2b2b2b;letter-spacing:0.3px;text-align:left;&quot;&gt;无序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:2.0;margin:8px 0;color:#2b2b2b;letter-spacing:0.3px;text-align:left;&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:2.0;margin:8px 0;color:#2b2b2b;letter-spacing:0.3px;text-align:left;&quot;&gt;有序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:2.0;margin:8px 0;color:#2b2b2b;letter-spacing:0.3px;text-align:left;&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p style=&quot;text-align:center;margin:20px 0;&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; style=&quot;max-width:100%;height:auto;display:block;margin:0 auto;border-radius:4px;box-shadow:none;&quot;&gt;&lt;/p&gt;
+&lt;hr style=&quot;border:0;border-top:1px dashed #d1d5db;margin:28px 0;border-top-color:#8b5a2b;&quot;&gt;
+&lt;p style=&quot;font-size:16px;line-height:2.0;margin:16px 0;color:#2b2b2b;letter-spacing:0.3px;text-align:left;&quot;&gt;收尾段落。&lt;/p&gt;&lt;/section&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">微信公众号 · 主题 magazine</div>
+<iframe title="wechat-magazine" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f4f4f4;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:740px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:Georgia,&#x27;Songti SC&#x27;,&#x27;Noto Serif SC&#x27;,&#x27;Source Han Serif SC&#x27;,serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#111111;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#333333;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-magazine mf-platform-wechat&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;section id=&quot;mediaflow-wechat-content&quot; style=&quot;font-size:16px;line-height:1.9;color:#333333;letter-spacing:1px;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;&quot;&gt;&lt;h2 style=&quot;font-size:19px;font-weight:700;line-height:1.5;color:#111111;margin:32px 0 16px;padding:2px 0 2px 12px;border-left:4px solid #d92b2b;font-family:Georgia,&#x27;Songti SC&#x27;,&#x27;Noto Serif SC&#x27;,&#x27;Source Han Serif SC&#x27;,serif;&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#333333;letter-spacing:1px;text-align:justify;&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote style=&quot;margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:#faf3f3;color:#5c4a4a;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;border-left-color:#d92b2b;&quot;&gt;&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#333333;letter-spacing:1px;text-align:justify;&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre style=&quot;background:#f6f6f6;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;font-family:Menlo,Consolas,monospace;margin:18px 0;&quot;&gt;&lt;code style=&quot;font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;section style=&quot;overflow-x:auto;&quot;&gt;&lt;table style=&quot;border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#faf3f3;color:#111111;font-weight:600;&quot;&gt;模块&lt;/th&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#faf3f3;color:#111111;font-weight:600;&quot;&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#333333;&quot;&gt;渲染器&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#333333;&quot;&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#333333;&quot;&gt;主题&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#333333;&quot;&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/section&gt;
+&lt;ul style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#333333;letter-spacing:1px;text-align:justify;&quot;&gt;无序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#333333;letter-spacing:1px;text-align:justify;&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#333333;letter-spacing:1px;text-align:justify;&quot;&gt;有序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#333333;letter-spacing:1px;text-align:justify;&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p style=&quot;text-align:center;margin:20px 0;&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; style=&quot;max-width:100%;height:auto;display:block;margin:0 auto;border-radius:0px;box-shadow:none;&quot;&gt;&lt;/p&gt;
+&lt;hr style=&quot;border:0;border-top:1px dashed #d1d5db;margin:28px 0;border-top-color:#d92b2b;&quot;&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#333333;letter-spacing:1px;text-align:justify;&quot;&gt;收尾段落。&lt;/p&gt;&lt;/section&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">微信公众号 · 主题 minimal</div>
+<iframe title="wechat-minimal" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#ffffff;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:680px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#000000;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#111111;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-minimal mf-platform-wechat&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;section id=&quot;mediaflow-wechat-content&quot; style=&quot;font-size:16px;line-height:1.8;color:#111111;letter-spacing:0.2px;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;&quot;&gt;&lt;h2 style=&quot;font-size:19px;font-weight:700;line-height:1.5;color:#000000;margin:32px 0 16px;padding:0;border-left:none;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.8;margin:16px 0;color:#111111;letter-spacing:0.2px;text-align:left;&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote style=&quot;margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:transparent;color:#555555;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;border-left-color:#111111;&quot;&gt;&lt;p style=&quot;font-size:16px;line-height:1.8;margin:16px 0;color:#111111;letter-spacing:0.2px;text-align:left;&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre style=&quot;background:#f5f5f5;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;font-family:Menlo,Consolas,monospace;margin:18px 0;&quot;&gt;&lt;code style=&quot;font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;section style=&quot;overflow-x:auto;&quot;&gt;&lt;table style=&quot;border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:transparent;color:#000000;font-weight:600;&quot;&gt;模块&lt;/th&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:transparent;color:#000000;font-weight:600;&quot;&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#111111;&quot;&gt;渲染器&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#111111;&quot;&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#111111;&quot;&gt;主题&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#111111;&quot;&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/section&gt;
+&lt;ul style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.8;margin:8px 0;color:#111111;letter-spacing:0.2px;text-align:left;&quot;&gt;无序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.8;margin:8px 0;color:#111111;letter-spacing:0.2px;text-align:left;&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.8;margin:8px 0;color:#111111;letter-spacing:0.2px;text-align:left;&quot;&gt;有序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.8;margin:8px 0;color:#111111;letter-spacing:0.2px;text-align:left;&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p style=&quot;text-align:center;margin:20px 0;&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; style=&quot;max-width:100%;height:auto;display:block;margin:0 auto;border-radius:0px;box-shadow:none;&quot;&gt;&lt;/p&gt;
+&lt;hr style=&quot;border:0;border-top:1px dashed #d1d5db;margin:28px 0;border-top-color:#111111;&quot;&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.8;margin:16px 0;color:#111111;letter-spacing:0.2px;text-align:left;&quot;&gt;收尾段落。&lt;/p&gt;&lt;/section&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div></div>
+<h2>二、平台差异与降级（Generic / WeChat / Zhihu / WordPress / X）</h2>
+<div class="grid"><div class="card"><div class="cap">通用文档</div><div class="tags">mode=document · text=258 字 · degradations=0</div>
+<iframe title="platform-generic" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}body{margin:0;background:#f6f8fa;color:#24292f;
+font-family:-apple-system,BlinkMacSystemFont,&quot;PingFang SC&quot;,&quot;Hiragino Sans GB&quot;,&quot;Microsoft YaHei&quot;,sans-serif;}
+article{max-width:820px;margin:32px auto;padding:40px 48px;background:#fff;border-radius:12px;
+box-shadow:0 2px 12px rgba(15,23,42,.06);line-height:1.85;font-size:16px;}
+h1,h2,h3,h4{line-height:1.4;margin:1.4em 0 .7em;font-weight:700}
+h1{font-size:1.8em;border-bottom:1px solid #e5e7eb;padding-bottom:.35em}
+h2{font-size:1.4em;border-bottom:1px solid #eef1f4;padding-bottom:.25em}
+h3{font-size:1.18em}
+p{margin:.85em 0}
+a{color:#2563eb;text-decoration:none;word-break:break-all}
+a:hover{text-decoration:underline}
+pre{background:#0f172a;color:#e2e8f0;padding:16px 18px;border-radius:8px;overflow-x:auto;font-size:13.5px;line-height:1.6}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#f1f5f9;
+padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre code{background:transparent;padding:0;color:inherit}
+blockquote{margin:1em 0;padding:.4em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+img{max-width:100%;height:auto;border-radius:6px;display:block;margin:1em auto}
+ul,ol{padding-left:1.7em;margin:.8em 0}
+li{margin:.35em 0}
+hr{border:0;border-top:1px solid #e5e7eb;margin:2em 0}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+th,td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top}
+th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-default&quot;&gt;
+&lt;article&gt;
+&lt;h1&gt;统一排版样本&lt;/h1&gt;
+&lt;h2&gt;二级标题&lt;/h2&gt;
+&lt;p&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote&gt;&lt;p&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre&gt;&lt;code class=&quot;language-python&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;模块&lt;/th&gt;&lt;th&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td&gt;渲染器&lt;/td&gt;&lt;td&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td&gt;主题&lt;/td&gt;&lt;td&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;
+&lt;ul&gt;&lt;li&gt;无序列表一&lt;/li&gt;&lt;li&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol&gt;&lt;li&gt;有序列表一&lt;/li&gt;&lt;li&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p class=&quot;image&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot;&gt;&lt;/p&gt;
+&lt;hr&gt;
+&lt;p&gt;收尾段落。&lt;/p&gt;
+&lt;/article&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">微信公众号</div><div class="tags">mode=inline_html · text=258 字 · degradations=3</div>
+<iframe title="platform-wechat" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f2f3f5;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:720px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#1f2937;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#3f3f3f;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-default mf-platform-wechat&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;section id=&quot;mediaflow-wechat-content&quot; style=&quot;font-size:16px;line-height:1.9;color:#3f3f3f;letter-spacing:.5px;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;&quot;&gt;&lt;h2 style=&quot;font-size:19px;font-weight:700;line-height:1.5;color:#1f2937;margin:32px 0 16px;padding:2px 0 2px 12px;border-left:4px solid #07c160;&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#3f3f3f;letter-spacing:.5px;text-align:justify;&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote style=&quot;margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:#f7f7f7;color:#666;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;&quot;&gt;&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#3f3f3f;letter-spacing:.5px;text-align:justify;&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre style=&quot;background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;font-family:Menlo,Consolas,monospace;margin:18px 0;&quot;&gt;&lt;code style=&quot;font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;section style=&quot;overflow-x:auto;&quot;&gt;&lt;table style=&quot;border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#f7f7f7;color:#1f2937;font-weight:600;&quot;&gt;模块&lt;/th&gt;&lt;th style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;background:#f7f7f7;color:#1f2937;font-weight:600;&quot;&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;渲染器&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;主题&lt;/td&gt;&lt;td style=&quot;border:1px solid #e5e7eb;padding:8px 10px;text-align:left;vertical-align:top;color:#3f3f3f;&quot;&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/section&gt;
+&lt;ul style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;无序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol style=&quot;margin:16px 0;padding-left:24px;color:#3f3f3f;&quot;&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;有序列表一&lt;/li&gt;&lt;li style=&quot;font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p style=&quot;text-align:center;margin:20px 0;&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; style=&quot;max-width:100%;height:auto;display:block;margin:0 auto;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.08);&quot;&gt;&lt;/p&gt;
+&lt;hr style=&quot;border:0;border-top:1px dashed #d1d5db;margin:28px 0;&quot;&gt;
+&lt;p style=&quot;font-size:16px;line-height:1.9;margin:16px 0;color:#3f3f3f;letter-spacing:.5px;text-align:justify;&quot;&gt;收尾段落。&lt;/p&gt;&lt;/section&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">知乎</div><div class="tags">mode=inline_html · text=258 字 · degradations=3</div>
+<iframe title="platform-zhihu" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f2f3f5;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:720px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#1f2937;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#3f3f3f;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-default mf-platform-zhihu&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;section id=&quot;mediaflow-zhihu-content&quot; style=&quot;font-size:15px;line-height:1.8;color:#121212;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;&quot;&gt;&lt;h2 style=&quot;font-size:20px;font-weight:700;line-height:1.5;color:#121212;margin:28px 0 14px;padding-bottom:6px;border-bottom:1px solid #ebebeb;&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p style=&quot;font-size:15px;line-height:1.8;margin:14px 0;color:#121212;&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote style=&quot;margin:16px 0;padding:10px 14px;border-left:3px solid #0066ff;background:#f6f6f6;color:#646464;font-size:15px;&quot;&gt;&lt;p style=&quot;font-size:15px;line-height:1.8;margin:14px 0;color:#121212;&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre style=&quot;background:#f6f8fa;border:1px solid #ebebeb;border-radius:6px;padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.6;color:#24292e;font-family:Menlo,Consolas,monospace;margin:16px 0;&quot;&gt;&lt;code style=&quot;font-family:Menlo,Consolas,monospace;background:transparent;padding:0;color:inherit;font-size:13px;&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;section style=&quot;overflow-x:auto;&quot;&gt;&lt;table style=&quot;border-collapse:collapse;width:100%;margin:16px 0;font-size:14px;&quot;&gt;&lt;thead&gt;&lt;tr&gt;&lt;th style=&quot;border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;background:#f6f8fa;color:#121212;font-weight:600;&quot;&gt;模块&lt;/th&gt;&lt;th style=&quot;border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;background:#f6f8fa;color:#121212;font-weight:600;&quot;&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;color:#121212;&quot;&gt;渲染器&lt;/td&gt;&lt;td style=&quot;border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;color:#121212;&quot;&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td style=&quot;border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;color:#121212;&quot;&gt;主题&lt;/td&gt;&lt;td style=&quot;border:1px solid #ebebeb;padding:8px 10px;text-align:left;vertical-align:top;color:#121212;&quot;&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/section&gt;
+&lt;ul style=&quot;margin:12px 0;padding-left:22px;&quot;&gt;&lt;li style=&quot;font-size:15px;line-height:1.8;margin:6px 0;color:#121212;&quot;&gt;无序列表一&lt;/li&gt;&lt;li style=&quot;font-size:15px;line-height:1.8;margin:6px 0;color:#121212;&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol style=&quot;margin:12px 0;padding-left:22px;&quot;&gt;&lt;li style=&quot;font-size:15px;line-height:1.8;margin:6px 0;color:#121212;&quot;&gt;有序列表一&lt;/li&gt;&lt;li style=&quot;font-size:15px;line-height:1.8;margin:6px 0;color:#121212;&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;p style=&quot;text-align:center;margin:16px 0;&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; style=&quot;max-width:100%;height:auto;display:block;margin:16px auto;border-radius:4px;&quot;&gt;&lt;/p&gt;
+&lt;hr style=&quot;border:0;border-top:1px solid #ebebeb;margin:24px 0;&quot;&gt;
+&lt;p style=&quot;font-size:15px;line-height:1.8;margin:14px 0;color:#121212;&quot;&gt;收尾段落。&lt;/p&gt;&lt;/section&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">WordPress</div><div class="tags">mode=semantic_html · text=258 字 · degradations=2</div>
+<iframe title="platform-wordpress" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f2f3f5;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:720px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#1f2937;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#3f3f3f;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-default mf-platform-wordpress&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;h1 class=&quot;mf-title&quot;&gt;统一排版样本&lt;/h1&gt;&lt;div class=&quot;mf-wp mf-theme-default&quot;&gt;&lt;h2 class=&quot;h2&quot;&gt;二级标题&lt;/h2&gt;
+&lt;p class=&quot;p&quot;&gt;正文含 &lt;strong&gt;加粗重点&lt;/strong&gt;、&lt;em&gt;斜体&lt;/em&gt;、&lt;del&gt;删除线&lt;/del&gt;、&lt;code&gt;inline code&lt;/code&gt; 与&lt;a href=&quot;https://example.com&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;参考链接&lt;/a&gt;。&lt;/p&gt;
+&lt;blockquote class=&quot;blockquote&quot;&gt;&lt;p class=&quot;p&quot;&gt;引用块里的&lt;strong&gt;重点&lt;/strong&gt;内容，检查引用样式一致性。&lt;/p&gt;&lt;/blockquote&gt;
+&lt;pre class=&quot;pre&quot;&gt;&lt;code class=&quot;language-python&quot;&gt;def hello(name: str) -&amp;gt; str:
+    return f&amp;quot;hi {name}&amp;quot;&lt;/code&gt;&lt;/pre&gt;
+&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;模块&lt;/th&gt;&lt;th&gt;结果&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td&gt;渲染器&lt;/td&gt;&lt;td&gt;统一&lt;/td&gt;&lt;/tr&gt;&lt;tr&gt;&lt;td&gt;主题&lt;/td&gt;&lt;td&gt;可切换&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;
+&lt;ul class=&quot;ul&quot;&gt;&lt;li class=&quot;li&quot;&gt;无序列表一&lt;/li&gt;&lt;li class=&quot;li&quot;&gt;无序列表二&lt;/li&gt;&lt;/ul&gt;
+&lt;ol class=&quot;ol&quot;&gt;&lt;li class=&quot;li&quot;&gt;有序列表一&lt;/li&gt;&lt;li class=&quot;li&quot;&gt;有序列表二&lt;/li&gt;&lt;/ol&gt;
+&lt;figure class=&quot;wp-block-image&quot;&gt;&lt;img src=&quot;data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==&quot; alt=&quot;配图&quot; class=&quot;wp-image&quot;/&gt;&lt;/figure&gt;
+&lt;hr class=&quot;hr&quot;&gt;
+&lt;p class=&quot;p&quot;&gt;收尾段落。&lt;/p&gt;&lt;/div&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div><div class="card"><div class="cap">X / Twitter</div><div class="tags">mode=plain_text · text=206 字 · degradations=3</div>
+<iframe title="platform-x" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;统一排版样本&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f2f3f5;}
+body{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:720px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#1f2937;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,&#x27;PingFang SC&#x27;,&#x27;Hiragino Sans GB&#x27;,&#x27;Microsoft YaHei&#x27;,sans-serif;
+font-size:15px;line-height:1.9;color:#3f3f3f;margin:0;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body class=&quot;mf-theme-default mf-platform-twitter&quot;&gt;
+&lt;div class=&quot;mf-canvas&quot;&gt;&lt;pre class=&quot;mf-plain&quot;&gt;统一排版样本
+
+二级标题
+正文含 加粗重点、斜体、删除线、inline code 与参考链接（https://example.com）。
+“引用块里的重点内容，检查引用样式一致性。”
+def hello(name: str) -&amp;gt; str: return f&amp;quot;hi {name}&amp;quot;
+模块 | 结果
+渲染器 | 统一
+主题 | 可切换
+• 无序列表一
+• 无序列表二
+1. 有序列表一
+2. 有序列表二
+收尾段落。&lt;/pre&gt;&lt;/div&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+"></iframe></div></div>
+</body></html>
