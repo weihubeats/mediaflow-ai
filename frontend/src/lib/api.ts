@@ -12,6 +12,11 @@ export class ApiError extends Error {
   }
 }
 
+export interface ApiRequestOptions {
+  /** 取消信号：请求中取消会让浏览器中止连接，后端可通过断开检测停止无用工作。 */
+  signal?: AbortSignal;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const resp = await fetch(path, {
     headers: { "Content-Type": "application/json", ...options.headers },
@@ -36,9 +41,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return body as T;
 }
 
-const get = <T>(path: string) => request<T>(path);
-const post = <T>(path: string, body?: unknown) =>
-  request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
+const get = <T>(path: string, options: ApiRequestOptions = {}) =>
+  request<T>(path, options.signal ? { signal: options.signal } : {});
+const post = <T>(path: string, body?: unknown, options: ApiRequestOptions = {}) =>
+  request<T>(path, {
+    method: "POST",
+    body: body === undefined ? undefined : JSON.stringify(body),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
 const patch = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: "PATCH", body: body === undefined ? undefined : JSON.stringify(body) });
 const put = <T>(path: string, body: unknown) =>
@@ -82,18 +92,82 @@ export const api = {
   // 统一文章渲染（编辑器预览 / 发布中心共用同一 ArticleRenderer）
   getRenderCatalog: () =>
     get<import("./types").RenderCatalog>("/api/v1/render/catalog"),
-  renderPreview: (body: import("./types").RenderPreviewRequest) =>
-    post<import("./types").RenderPreviewResult>("/api/v1/render/preview", body),
+  renderPreview: (
+    body: import("./types").RenderPreviewRequest,
+    options: ApiRequestOptions = {},
+  ) =>
+    post<import("./types").RenderPreviewResult>(
+      "/api/v1/render/preview",
+      body,
+      options,
+    ),
+
+  // 自定义排版主题（Prompt 04：安全 JSON Token，内置主题只读）
+  getThemes: () => get<import("./types").ThemeListResponse>("/api/v1/themes"),
+  getTheme: (key: string) =>
+    get<import("./types").RenderThemeDetail>(`/api/v1/themes/${encodeURIComponent(key)}`),
+  createTheme: (body: Record<string, unknown>) =>
+    post<import("./types").RenderThemeDetail>("/api/v1/themes", body),
+  updateTheme: (key: string, body: Record<string, unknown>) =>
+    put<import("./types").RenderThemeDetail>(
+      `/api/v1/themes/${encodeURIComponent(key)}`,
+      body,
+    ),
+  duplicateTheme: (key: string, body: Record<string, unknown> = {}) =>
+    post<import("./types").RenderThemeDetail>(
+      `/api/v1/themes/${encodeURIComponent(key)}/duplicate`,
+      body,
+    ),
+  deleteTheme: (key: string) =>
+    del<{
+      deleted: string;
+      fallback_theme: string;
+      reset_scopes: string[];
+      assignments: import("./types").ThemeAssignments;
+    }>(`/api/v1/themes/${encodeURIComponent(key)}`),
+  restoreTheme: (key: string) =>
+    post<import("./types").RenderThemeDetail & { restored?: boolean; builtin_protected?: boolean }>(
+      `/api/v1/themes/${encodeURIComponent(key)}/restore`,
+    ),
+  setDefaultTheme: (key: string) =>
+    post<{
+      default_theme: string;
+      theme: import("./types").RenderThemeDetail;
+      assignments: import("./types").ThemeAssignments;
+    }>(`/api/v1/themes/${encodeURIComponent(key)}/default`),
+  setThemeScope: (body: {
+    scope: "global" | "platform" | "article_type" | "article" | string;
+    target?: string | null;
+    theme?: string | null;
+  }) =>
+    post<{
+      scope: string;
+      target: string;
+      theme: string | null;
+      assignments: import("./types").ThemeAssignments;
+    }>("/api/v1/themes/scope", body),
+  previewThemeDraft: (
+    body: import("./types").ThemeDraftPreviewRequest,
+    options: ApiRequestOptions = {},
+  ) =>
+    post<import("./types").RenderPreviewResult>(
+      "/api/v1/themes/preview",
+      body,
+      options,
+    ),
 
   // 发布中心（Prompt 07）：平台能力、预览、六种本地导出与真实平台发布
   listPublishProviders: () =>
     get<import("./types").PublishProvidersResponse>("/api/v1/publish/providers"),
-  previewPublish: (body: {
-    article_id: string;
-    platform?: string;
-    format?: string;
-    options?: Record<string, unknown>;
-  }) => post<import("./types").PublishPreviewResponse>("/api/v1/publish/preview", body),
+  previewPublish: (
+    body: {
+      article_id: string;
+      platform?: string;
+      format?: string;
+      options?: Record<string, unknown>;
+    },
+    options: ApiRequestOptions = {},
+  ) => post<import("./types").PublishPreviewResponse>("/api/v1/publish/preview", body, options),
   exportArticle: (
     articleId: string,
     format: import("./types").ExportFormat | string,
@@ -757,4 +831,32 @@ export const api = {
       test: import("./types").StyleABTestItem;
       updated_rules: import("./types").StyleRuleItem[];
     }>(`/api/v1/style/ab/${id}/choose`, { choice }),
+
+  // ---- 作者风格生成效果对比 A/B/C（Prompt 05） ----
+  styleCompareMeta: () =>
+    get<import("./types").StyleCompareOptions>("/api/v1/style/compare/meta"),
+  styleCompareEstimate: (body: import("./types").StyleComparePayload) =>
+    post<import("./types").StyleCompareEstimate>("/api/v1/style/compare/estimate", body),
+  styleCompareCreate: (body: import("./types").StyleComparePayload) =>
+    post<import("./types").StyleCompareRunItem>("/api/v1/style/compare/runs", body),
+  styleCompareList: (limit = 30) =>
+    get<import("./types").StyleCompareRunItem[]>(`/api/v1/style/compare/runs?limit=${limit}`),
+  styleCompareGet: (id: string) =>
+    get<import("./types").StyleCompareRunItem>(`/api/v1/style/compare/runs/${id}`),
+  styleCompareCancel: (id: string) =>
+    post<import("./types").StyleCompareRunItem>(`/api/v1/style/compare/runs/${id}/cancel`),
+  styleCompareResume: (id: string) =>
+    post<import("./types").StyleCompareRunItem>(`/api/v1/style/compare/runs/${id}/resume`),
+  styleCompareFeedback: (
+    id: string,
+    body: import("./types").StyleCompareFeedbackPayload,
+  ) =>
+    post<import("./types").StyleCompareFeedbackResponse>(
+      `/api/v1/style/compare/runs/${id}/feedback`,
+      body,
+    ),
+  styleCompareFeedbackToLearning: (id: string) =>
+    post<import("./types").StyleCompareLearningResult>(
+      `/api/v1/style/compare/runs/${id}/feedback/to-learning`,
+    ),
 };

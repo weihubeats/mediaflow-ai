@@ -15,6 +15,11 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from mediaflow.ai.base import GenerateRequest, GenerateResult
+from mediaflow.branding.service import (
+    apply_brand_to_content_detailed,
+    detach_brand_segments,
+    validate_brand_application,
+)
 from mediaflow.core.errors import ValidationError
 from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCESS
 from mediaflow.pipeline.context import GenerationContext, safe_truncate, split_markdown_blocks
@@ -364,6 +369,71 @@ def _writing_identity(
         section_total=section_total,
         include_brand=include_brand,
     )
+
+
+# ---------------------------------------------------------------------------
+# 作者品牌确定性应用辅助（Program-controlled opening / ending / signature）
+# ---------------------------------------------------------------------------
+
+
+def _brand_config_for_ctx(ctx: GenerationContext) -> dict:
+    """取本次运行固化的有效品牌配置；faithful 模式固定返回空（不注入品牌）。"""
+    if ctx.mode == "faithful":
+        return {}
+    config = ctx.author_brand or {}
+    if not config and ctx.writing_context is not None:
+        config = dict(ctx.writing_context.author_brand or {})
+    return dict(config) if isinstance(config, dict) else {}
+
+
+def _brand_article_title(ctx: GenerationContext) -> str:
+    return str(
+        ctx.extra.get("selected_title")
+        or ctx.material.get("manual_title")
+        or ctx.material.get("title")
+        or ""
+    )
+
+
+def _brand_article_category(ctx: GenerationContext) -> str:
+    return str(ctx.article_type or ctx.mode or "")
+
+
+def _add_warning_once(ctx: GenerationContext, message: str) -> None:
+    if message and message not in ctx.warnings:
+        ctx.warnings.append(message)
+
+
+def _brand_report_summary(report: dict) -> dict:
+    return {
+        "enabled": report.get("enabled", {}),
+        "applied": report.get("applied", {}),
+        "present": report.get("present", {}),
+        "duplicate_warnings": report.get("duplicate_warnings", []),
+        "warnings": report.get("warnings", []),
+        "template_errors": report.get("template_errors", {}),
+    }
+
+
+def _apply_author_brand(
+    ctx: GenerationContext,
+    content: str,
+    *,
+    article_title: str | None = None,
+    article_category: str | None = None,
+) -> dict:
+    config = _brand_config_for_ctx(ctx)
+    report = apply_brand_to_content_detailed(
+        content,
+        config,
+        article_title=_brand_article_title(ctx) if article_title is None else article_title,
+        article_category=(
+            _brand_article_category(ctx) if article_category is None else article_category
+        ),
+    )
+    for warning in report["warnings"]:
+        _add_warning_once(ctx, f"作者品牌：{warning}")
+    return report
 
 
 def _sources_summary(ctx: GenerationContext) -> list[dict]:
@@ -1313,6 +1383,9 @@ async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dic
     sections, used_images, skipped_images = inject_images_into_sections(sections, source_images)
     parts = [section for section in sections if section]
     assembled = "\n\n".join(parts)
+    # 组装后由程序确定性应用固定开头/结尾/签名（不依赖 AI 遵守 Prompt；faithful 跳过）
+    brand_report = _apply_author_brand(ctx, assembled)
+    assembled = brand_report["content"]
     word_count = len(assembled.replace(" ", "").replace("\n", ""))
     return {
         "content": assembled,
@@ -1320,6 +1393,7 @@ async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dic
         "sections_count": len(writing["sections"]),
         "images": used_images,
         "images_skipped": skipped_images,
+        "brand": _brand_report_summary(brand_report),
     }
 
 
@@ -1502,7 +1576,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     if ctx.mode == "faithful":
         await deps.progress("deai", "忠实模式跳过去 AI 味（保持忠实性）")
         assembled = ctx.output("article_assembly")
-        return {"content": assembled["content"], "skipped": True}
+        return {"content": assembled["content"], "skipped": True, "reason": "faithful"}
     if ctx.extra.get("auto_deai") is False:
         await deps.progress("deai", "按创作配置跳过自动去 AI 味（可在编辑器手动执行）")
         assembled = ctx.output("article_assembly")
@@ -1510,8 +1584,32 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
 
     assembled = ctx.output("article_assembly")
     original = str(assembled["content"])
+    brand_config = _brand_config_for_ctx(ctx)
+    brand_title = _brand_article_title(ctx)
+    brand_category = _brand_article_category(ctx)
+
+    # 去 AI 味不得改写/删除程序注入的固定开头、结尾、签名：
+    # 先从正文剥离这些品牌块，只让模型处理剩余正文，结束后再由程序原样装回。
+    detached = detach_brand_segments(
+        original,
+        brand_config,
+        article_title=brand_title,
+        article_category=brand_category,
+    )
+    for warning in detached["warnings"]:
+        _add_warning_once(ctx, f"作者品牌：{warning}")
+    body_for_deai = detached["content"]
+    if not body_for_deai.strip():
+        brand_report = _apply_author_brand(ctx, original)
+        return {
+            "content": brand_report["content"],
+            "skipped": True,
+            "reason": "brand_only",
+            "brand": _brand_report_summary(brand_report),
+        }
+
     budget = ctx.budget("article_for_deai")
-    clipped = _ctx_truncate(ctx, "deai", original, budget, "文章")
+    clipped = _ctx_truncate(ctx, "deai", body_for_deai, budget, "文章")
     chunks = _split_deai_chunks(clipped)
     total_chunks = len(chunks)
     await deps.progress(
@@ -1580,25 +1678,35 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             output_tokens=outp,
         )
 
-    revised_content = "\n\n".join(outputs)
     all_failed = failed_chunks == total_chunks
+    base_content = (
+        soften_ai_cliches(body_for_deai)
+        if all_failed
+        else "\n\n".join(outputs)
+    )
+    # 再次由程序确定性装回固定开头/结尾/签名（幂等，避免模型遗漏或改写）
+    brand_report = _apply_author_brand(ctx, base_content)
+    final_content = brand_report["content"]
+    brand_summary = _brand_report_summary(brand_report)
     if all_failed:
         return {
-            "content": soften_ai_cliches(original),
+            "content": final_content,
             "skipped": True,
             "reason": "degraded_all_chunks",
             "template_version": version,
             "chunks": total_chunks,
             "failed_chunks": failed_chunks,
             "tokens": {"input": tokens_in, "output": tokens_out},
+            "brand": brand_summary,
         }
     return {
-        "content": revised_content,
+        "content": final_content,
         "skipped": False,
         "template_version": version,
         "chunks": total_chunks,
         "failed_chunks": failed_chunks,
         "tokens": {"input": tokens_in, "output": tokens_out},
+        "brand": brand_summary,
     }
 
 
@@ -1614,7 +1722,21 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     titles = ctx.output("title_generation")
     review = ctx.outputs.get("quality_review", {})
 
-    content = deai["content"]
+    brand_config = _brand_config_for_ctx(ctx)
+    brand_title = _brand_article_title(ctx)
+    brand_category = _brand_article_category(ctx)
+    content = str(deai["content"])
+    # 先剥离已应用的品牌块：参考来源与标点规范化只处理正文，末尾统一重排品牌块，
+    # 保证签名/结尾位于全文最后且不因参考来源追加而错位。
+    detached = detach_brand_segments(
+        content,
+        brand_config,
+        article_title=brand_title,
+        article_category=brand_category,
+    )
+    for warning in detached["warnings"]:
+        _add_warning_once(ctx, f"作者品牌：{warning}")
+    content = detached["content"]
     experience_hits = detect_experience_fabrication(content)
     if experience_hits:
         ctx.warnings.append(
@@ -1641,7 +1763,36 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
             content = content.rstrip() + "\n\n" + "\n".join(ref_lines)
     # 文章末尾不要残留句读标点（包括参考来源之前的正文末句），标题行同步去尾标点
     content = normalize_article_punctuation(content)
+    # 标题默认取评分最高者（用户选择可在前端改）；品牌模板里的 {{article_title}} 使用最终标题
+    candidates = titles.get("titles", [])
+    best_title = max(candidates, key=lambda t: t.get("score", 0), default=None)
+    final_title = (
+        ctx.extra.get("selected_title")
+        or (best_title or {}).get("title")
+        or ctx.material.get("title", "")
+    )
+    final_title = strip_trailing_punctuation(str(final_title))
+    # 再次检查作者品牌：确定性补回固定开头/结尾/签名（幂等，不重复添加）
+    brand_report = _apply_author_brand(
+        ctx, content, article_title=final_title, article_category=brand_category
+    )
+    content = strip_trailing_punctuation(brand_report["content"])
+    brand_validation = validate_brand_application(
+        content,
+        brand_config,
+        article_title=final_title,
+        article_category=brand_category,
+    )
+    if ctx.mode == "faithful":
+        brand_validation["skipped"] = "faithful"
+    for warning in brand_validation["warnings"]:
+        _add_warning_once(ctx, f"作者品牌：{warning}")
+    for issue in brand_validation["issues"]:
+        message = f"作者品牌校验失败：{issue}"
+        if message not in ctx.warnings:
+            ctx.warnings.append(message)
     report = final_checks(content, all_facts, target_words=ctx.target_words)
+    report["brand_ok"] = brand_validation["ok"]
     report["fact_coverage"] = {
         "facts_total": coverage["facts_total"],
         "facts_referenced": coverage["facts_referenced"],
@@ -1650,12 +1801,6 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "uncertain_claims_count": len(coverage["uncertain_claims"]),
         "unverified_facts_count": len(coverage["unverified_facts"]),
     }
-
-    # 标题默认取评分最高者（用户选择可在前端改）
-    candidates = titles.get("titles", [])
-    best_title = max(candidates, key=lambda t: t.get("score", 0), default=None)
-    final_title = ctx.extra.get("selected_title") or (best_title or {}).get("title") or ctx.material.get("title", "")
-    final_title = strip_trailing_punctuation(str(final_title))
 
     return {
         "content": content,
@@ -1675,6 +1820,10 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
             "source_id": ctx.source_id,
             "source_type": ctx.material.get("source_type", ""),
             "material_chars": len(ctx.material.get("material_text", "")),
+        },
+        "brand": {
+            **_brand_report_summary(brand_report),
+            "validation": brand_validation,
         },
     }
 

@@ -8,6 +8,7 @@ import {
   normalizeAuthorBrand,
 } from "@/components/settings/AuthorBrandingPanel";
 import { PricingPanel } from "@/components/settings/PricingPanel";
+import { ThemeStudioPanel } from "@/components/settings/ThemeStudioPanel";
 import {
   ExternalServicesPanel,
   normalizeGithubSettings,
@@ -277,6 +278,14 @@ export function SettingsPage() {
           onReset={() => setBrand(normalizeAuthorBrand(branding.data))}
           saving={saveBrand.isPending}
         />
+      </Section>
+
+      <Section
+        id="settings-theme-studio"
+        title="自定义排版主题"
+        subtitle="基于内置主题创建副本，用安全 JSON Token 调整颜色/字号/行距/标题/引用/代码/提示块；支持实时预览、作用域与默认主题，内置主题不可覆盖。"
+      >
+        <ThemeStudioPanel />
       </Section>
 
       <Section

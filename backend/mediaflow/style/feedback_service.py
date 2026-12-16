@@ -416,7 +416,8 @@ class FeedbackService:
             rule=proposal.rule,
             source=(
                 proposal.source
-                if proposal.source in ("final_draft", "evolution", "imported_article", "manual")
+                if proposal.source
+                in ("final_draft", "evolution", "imported_article", "manual", "compare_feedback")
                 else "final_draft"
             ),
             confidence=max(0.65, min(0.9, proposal.confidence + 0.05)),  # 用户确认是额外正证据

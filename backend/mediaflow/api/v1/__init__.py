@@ -21,6 +21,7 @@ from mediaflow.api.v1 import (
     style,
     system,
     tasks,
+    themes,
     trending,
 )
 
@@ -40,6 +41,7 @@ api_router.include_router(quality.router)
 api_router.include_router(style.router)
 api_router.include_router(publish.router)
 api_router.include_router(render.router)
+api_router.include_router(themes.router)
 api_router.include_router(settings.router)
 api_router.include_router(branding.router)
 api_router.include_router(system.router)

@@ -20,7 +20,7 @@ from mediaflow.publishers.formatting import (
     render_plain_text,
     render_standalone_html,
 )
-from mediaflow.publishers.themes import DEFAULT_THEME
+from mediaflow.publishers.themes import DEFAULT_THEME, Theme
 from mediaflow.storage.base import StorageProvider
 
 EXPORT_FORMATS: tuple[str, ...] = ("markdown", "zip", "html", "txt", "pdf", "docx")
@@ -581,7 +581,7 @@ async def export_article(
     content_markdown: str,
     fmt: str,
     provider_name: str = "local_markdown",
-    theme: str = DEFAULT_THEME,
+    theme: Theme | str = DEFAULT_THEME,
 ) -> PublishResult:
     """把文章导出为指定本地格式，写入 exports 目录并返回结果。"""
     fmt = (fmt or "markdown").lower()

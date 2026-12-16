@@ -2,72 +2,73 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from fastapi import APIRouter, Request
+from starlette.concurrency import run_in_threadpool
 
 from mediaflow.api.deps import get_container
 from mediaflow.branding.service import load_effective_brand
 from mediaflow.core.errors import ValidationError
 from mediaflow.publishers.renderers import get_renderer, render_catalog
-from mediaflow.publishers.themes import DEFAULT_THEME, THEME_KEYS
+from mediaflow.publishers.themes import DEFAULT_THEME, theme_from_snapshot
 
 router = APIRouter(prefix="/render", tags=["render"])
 
 
 @router.get("/catalog")
-async def catalog() -> dict:
-    """主题清单 + 各平台渲染能力/降级说明。"""
-    return render_catalog()
-
-
-def _resolve_theme_choice(
-    *,
-    explicit_theme: str,
-    author_brand_input: dict[str, Any] | None,
-    effective_brand: dict[str, Any],
-) -> tuple[str, str]:
-    """返回 (theme_key, theme_source)：显式 > 请求作者品牌 > 设置里的作者品牌 > default。"""
-    if explicit_theme:
-        if explicit_theme not in THEME_KEYS:
-            raise ValidationError(f"未知排版主题: {explicit_theme}（可选 {'/'.join(THEME_KEYS)}）")
-        return explicit_theme, "explicit"
-
-    override_theme = ""
-    if isinstance(author_brand_input, dict):
-        override_theme = str(author_brand_input.get("default_theme") or "").strip()
-    if override_theme:
-        if override_theme not in THEME_KEYS:
-            raise ValidationError(
-                f"作者品牌默认主题无效: {override_theme}（可选 {'/'.join(THEME_KEYS)}）"
-            )
-        return override_theme, "author_brand"
-
-    brand_theme = str(effective_brand.get("default_theme") or "").strip()
-    if brand_theme:
-        if brand_theme not in THEME_KEYS:
-            raise ValidationError(
-                f"作者品牌默认主题无效: {brand_theme}（可选 {'/'.join(THEME_KEYS)}）"
-            )
-        return brand_theme, "settings"
-
-    return DEFAULT_THEME, "default"
+async def catalog(request: Request) -> dict:
+    """主题清单（内置 + 自定义）+ 各平台渲染能力/降级说明。"""
+    container = get_container(request)
+    themes_data = await container.themes_service.list_themes()
+    extra = [
+        {
+            "key": item["key"],
+            "label": item["label"],
+            "description": item.get("description") or "",
+            "base_theme": item.get("base_theme") or DEFAULT_THEME,
+        }
+        for item in themes_data["themes"]
+        if not item.get("builtin")
+    ]
+    data = render_catalog(extra)
+    data["default_theme"] = themes_data.get("default_theme", DEFAULT_THEME)
+    data["custom_themes"] = [
+        {
+            "key": item["key"],
+            "label": item["label"],
+            "description": item.get("description") or "",
+            "builtin": False,
+            "base_theme": item.get("base_theme") or DEFAULT_THEME,
+            "tokens": item.get("tokens") or {},
+            "updated_at": item.get("updated_at") or "",
+        }
+        for item in themes_data["themes"]
+        if not item.get("builtin")
+    ]
+    return data
 
 
 @router.post("/preview")
 async def preview(request: Request, body: dict) -> dict:
     """把 Markdown 渲染为统一产物：预览 HTML / 平台 HTML / 纯文本 / 原文。
 
-    输入：Markdown、标题、目标平台、主题（可省略 → 作者品牌默认/设置默认）、
-    作者品牌配置（可选覆盖）、图片资源映射（image_map）。
+    输入：Markdown、标题、目标平台、主题（可省略 → 作者品牌作用域解析）、
+    作者品牌配置（可选覆盖）、文章类型/文章 ID（作用域解析）、历史主题快照
+    （theme_snapshot，用于复现历史文章主题）、图片资源映射（image_map）。
     预览只接收 Markdown 与渲染参数，不写入文章，因此切换主题/平台不会改动正文。
+
+    客户端可通过 AbortSignal 取消请求：入口先检查连接是否已断开，避免为已放弃的
+    预览继续解析 Markdown；CPU 渲染放到线程池执行，避免阻塞事件循环影响取消与其他请求。
     """
+    if await request.is_disconnected():
+        return {}
     container = get_container(request)
     body = body or {}
     markdown = str(body.get("markdown") or "")
     title = str(body.get("title") or "")
     platform = str(body.get("platform") or "generic").strip() or "generic"
     explicit_theme = str(body.get("theme") or "").strip()
+    article_type = str(body.get("article_type") or "").strip()
+    article_id = str(body.get("article_id") or "").strip()
 
     try:
         renderer = get_renderer(platform)
@@ -83,25 +84,46 @@ async def preview(request: Request, body: dict) -> dict:
         raise ValidationError("author_brand 必须是配置对象")
 
     effective_brand = await load_effective_brand(
-        container.settings_service, platform=renderer.platform
+        container.settings_service,
+        platform=renderer.platform,
+        article_type=article_type or None,
+        article_id=article_id or None,
     )
     merged_brand = dict(effective_brand)
     if isinstance(author_brand_input, dict):
         merged_brand.update(author_brand_input)
 
-    theme, theme_source = _resolve_theme_choice(
-        explicit_theme=explicit_theme,
-        author_brand_input=author_brand_input if isinstance(author_brand_input, dict) else None,
-        effective_brand=effective_brand,
-    )
+    snapshot_theme = None
+    if body.get("theme_snapshot") is not None:
+        snapshot_theme = theme_from_snapshot(body.get("theme_snapshot"))
+        if snapshot_theme is None:
+            raise ValidationError("theme_snapshot 不是合法的主题快照")
 
-    result = renderer.render(
+    if snapshot_theme is not None:
+        theme_obj, theme_source = snapshot_theme, "snapshot"
+    else:
+        theme_obj, theme_source = await container.themes_service.resolve_for_context(
+            explicit_theme=explicit_theme,
+            author_brand_input=author_brand_input if isinstance(author_brand_input, dict) else None,
+            platform=renderer.platform,
+            article_type=article_type or None,
+            article_id=article_id or None,
+        )
+
+    if await request.is_disconnected():
+        return {}
+
+    image_map_values = {str(k): str(v) for k, v in (image_map or {}).items()} or None
+    result = await run_in_threadpool(
+        renderer.render,
         markdown,
         title=title,
-        theme=theme,
-        image_map={str(k): str(v) for k, v in (image_map or {}).items()} or None,
+        theme=theme_obj,
+        image_map=image_map_values,
         author_brand=merged_brand,
     )
+    if await request.is_disconnected():
+        return {}
     payload = result.to_dict()
     payload["theme_source"] = theme_source
     payload["author_brand"] = {
@@ -114,3 +136,4 @@ async def preview(request: Request, body: dict) -> dict:
         )
     }
     return payload
+

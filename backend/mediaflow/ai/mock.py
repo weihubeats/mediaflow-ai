@@ -100,6 +100,7 @@ class MockProvider(AIProvider):
             "style_extract": self._style_extract,
             "style_import": self._style_import,
             "style_test": self._style_test,
+            "style_compare": self._style_compare,
             "paragraph_assist": self._paragraph_assist,
             "trending_analyze": self._trending_analyze,
             "quality_evaluate": self._quality_evaluate,
@@ -389,6 +390,182 @@ class MockProvider(AIProvider):
                 body += f"（遵循风格画像：{style_echo[:40]}…）"
             return body
         return f"在当今技术快速发展的时代，{topic}成为备受关注的话题。首先，让我们一起来了解一下它的背景与意义。"
+
+
+    # ---- 风格 A/B/C 对比（Prompt 05）：确定性区分三种注入模式 ----
+
+    @staticmethod
+    def _compare_snippet(material: str, limit: int = 70) -> str:
+        """从素材中提取纯文本片段（只使用素材已有内容，不编造事实）。"""
+        pieces: list[str] = []
+        in_fence = False
+        for raw in (material or "").splitlines():
+            line = raw.strip()
+            if line.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence or not line:
+                continue
+            line = re.sub(r"^#{1,6}\s*", "", line)
+            line = re.sub(r"^[-*+]\s+", "", line)
+            line = re.sub(r"^\d+[.)、]\s*", "", line)
+            line = re.sub(r"`([^`]*)`", r"\1", line)
+            pieces.append(line)
+            if len("".join(pieces)) >= limit:
+                break
+        text = "".join(pieces).strip().rstrip("。；;")
+        if len(text) > limit:
+            window = text[:limit]
+            # 优先在标点处截断，避免把「27%」截成「2」这类假数值（事实核对会误判编造）
+            boundary = max(window.rfind("。"), window.rfind("；"), window.rfind("，"))
+            if boundary >= max(10, limit // 2):
+                text = window[:boundary]
+            elif (
+                limit < len(text)
+                and (text[limit - 1].isdigit() or text[limit - 1] == ".")
+                and (text[limit].isdigit() or text[limit] in ".%")
+            ):
+                text = re.sub(r"\d+(?:\.\d*)?%?$", "", window).rstrip("，,、：:（(")
+            else:
+                text = window
+        return text.strip() or "素材提供了核心信息"
+
+    @staticmethod
+    def _compare_line(pattern: str, prompt: str) -> str:
+        match = re.search(pattern, prompt)
+        return match.group(1).strip() if match else ""
+
+    def _style_compare(self, prompt: str) -> str:
+        variant_match = re.search(r"本次生成模式：([ABC])", prompt)
+        variant = variant_match.group(1) if variant_match else "A"
+        material_match = re.search(r"【素材正文】\n([\s\S]*?)(?:\n\n【|\Z)", prompt)
+        material = material_match.group(1).strip() if material_match else prompt
+        title_src = self._compare_line(r"素材标题：(.+)", prompt)
+        instr = self._compare_line(r"创作要求：(.+)", prompt)
+        topic = (instr or title_src or material.strip().splitlines()[0] if material.strip() else "素材主题")[:28]
+        numbers = _extract_numbers(material, limit=4)
+        nums_text = "、".join(numbers)
+        snippet = self._compare_snippet(material)
+        plain = self._compare_plain(topic, nums_text, snippet)
+
+        has_writing = any(
+            marker in prompt
+            for marker in ("【作者身份", "【作者品牌", "【写作个性", "【文章习惯", "【表达偏好")
+        )
+        has_rules = "【作者规则" in prompt
+        has_corpus = "【作者示例" in prompt or "你的历史终稿片段" in prompt
+        has_visual = "结构化视觉习惯" in prompt
+        faithful = "忠实模式约束" in prompt or "忠实模式红线" in prompt
+        if variant == "A" or (variant == "B" and not has_writing) or (
+            variant == "C" and not (has_writing or has_rules or has_corpus or has_visual)
+        ):
+            return plain
+
+        opening = self._compare_line(r"- 固定开头[^：]*：(.+)", prompt)
+        ending = self._compare_line(r"- 固定结尾[^：]*：(.+)", prompt)
+        signature = self._compare_line(r"- 作者签名[^：]*：(.+)", prompt)
+
+        if faithful:
+            lines = [f"# {topic}", ""]
+            if opening:
+                lines += [opening, ""]
+            lines += [
+                f"素材原文的要点是：{snippet}。",
+                "",
+                f"其中可核验的数据包括：{nums_text}。",
+                "",
+                "以上内容均来自素材，不额外引申。",
+            ]
+            if ending:
+                lines += ["", ending]
+            return "\n".join(lines).strip()
+
+        if variant == "B":
+            lines = [f"# {topic}：我的实战判断", ""]
+            if opening:
+                lines += [opening, ""]
+            lines += [
+                f"素材给出的关键信息是：{snippet}。",
+                "",
+                f"我认为，理解 {topic} 不能只看概念，关键是这些可核验的细节：{nums_text}。",
+                "",
+                "## 先说结论",
+                "",
+                f"我的判断是：{topic} 的价值来自素材里已经出现的证据（{nums_text}），其余延伸结论都需要更多验证。",
+                "",
+                "## 关键细节",
+                "",
+                f"- 素材提到的数据：{nums_text}",
+                f"- 需要结合原文语境理解：{snippet}",
+                "",
+                "## 写在最后",
+                "",
+            ]
+            if ending:
+                lines += [ending]
+            else:
+                lines += ["本文基于素材中的公开信息整理，结论仅代表个人判断。"]
+            if signature:
+                lines += ["", signature]
+            return "\n".join(lines).strip()
+
+        # C：品牌 + 作者规则 + 历史片段 + 结构化视觉习惯（确定性区别于 B）
+        rules_match = re.search(r"【作者规则[^\n]*】\n([\s\S]*?)(?:\n\n【|\Z)", prompt)
+        rules_text = rules_match.group(1) if rules_match else ""
+        prefer_question = bool(
+            has_rules and ("问句" in rules_text or "？" in rules_text or "问题" in rules_text)
+        )
+        if prefer_question:
+            headings = [
+                f"## 为什么 {topic} 值得重新看？",
+                "## 哪些细节最关键？",
+                "## 我的判断是什么？",
+            ]
+        else:
+            headings = ["## 直接说结论", "## 关键证据", "## 我的判断"]
+        lines = [f"# {topic}：先给结论", ""]
+        if opening:
+            lines += [opening, ""]
+        lines += [f"先说结论：{snippet}。", ""]
+        lines += [f"我的判断是，{topic} 的核心在于素材给出的几个事实。", ""]
+        lines += [headings[0], "", f"关键是 {nums_text}。", ""]
+        lines += [
+            f"> {snippet}",
+            "",
+            headings[1],
+            "",
+            f"- **数据点**：{nums_text}",
+            "- **适用前提**：以素材原文为准，不额外引申",
+            "",
+        ]
+        if has_visual:
+            lines += ["", "**视觉提示**：先看数据，再看结论。", ""]
+        lines += [headings[2], "", "我更倾向于把结论建立在可核验的事实上，而不是堆砌形容词。", ""]
+        lines += ["本质上，风格服务于信息表达；素材里的事实始终优先。", ""]
+        if ending:
+            lines += [ending, ""]
+        if signature:
+            lines += [signature]
+        return "\n".join(lines).strip()
+
+    def _compare_plain(self, topic: str, nums_text: str, snippet: str) -> str:
+        return "\n".join([
+            f"# {topic}",
+            "",
+            f"在当今技术快速发展的时代，{topic}成为备受关注的话题。{snippet}。相关数据包括 {nums_text}。",
+            "",
+            "## 背景",
+            "",
+            f"首先，从素材可以看到，{topic}涉及多个方面。素材中提到的关键信息包括：{snippet}。",
+            "",
+            "## 核心要点",
+            "",
+            f"其次，素材给出的数据（{nums_text}）说明了它的基本表现。综合来看，这些信息仍然需要结合具体场景判断。",
+            "",
+            "## 总结",
+            "",
+            f"综上所述，{topic}值得关注。未来可期，让我们一起持续观察。",
+        ])
 
     def _deai_validate(self, prompt: str) -> str:
         return json.dumps({

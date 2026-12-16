@@ -6,9 +6,14 @@ import {
   Heading2,
   Heading3,
   ImagePlus,
+  Info,
   Italic,
   Link2,
+  MessageSquare,
   Quote,
+  ShieldAlert,
+  TrendingUp,
+  TriangleAlert,
   Upload,
 } from "lucide-react";
 import { useState } from "react";
@@ -18,9 +23,22 @@ import { Button } from "@/components/ui/Button";
 import { Input, Select } from "@/components/ui/Input";
 import type { EditorCommands } from "@/editor/codemirror";
 import { api, ApiError } from "@/lib/api";
+import { BLOCK_TYPES, type BlockVariant } from "@/lib/blocks";
 import { useUiStore } from "@/stores/ui";
 
 const CODE_LANGS = ["python", "typescript", "bash", "sql", "json", "go", "rust", "markdown"];
+
+const BLOCK_ICONS: Record<BlockVariant, React.ReactNode> = {
+  important: <TriangleAlert size={14} />,
+  opinion: <MessageSquare size={14} />,
+  info: <Info size={14} />,
+  warning: <ShieldAlert size={14} />,
+  takeaway: <TrendingUp size={14} />,
+};
+
+function BlockIcon({ variant }: { variant: BlockVariant }) {
+  return BLOCK_ICONS[variant];
+}
 
 export function EditorToolbar({
   articleId,
@@ -105,6 +123,17 @@ export function EditorToolbar({
         <IconBtn title="引用块" onClick={() => getCommands()?.insertQuote()}>
           <Quote size={14} />
         </IconBtn>
+        <span className="mx-1 h-4 w-px bg-border" />
+        {BLOCK_TYPES.map((def) => (
+          <IconBtn
+            key={def.variant}
+            title={def.label}
+            testId={`insert-block-${def.variant}`}
+            onClick={() => getCommands()?.insertBlock(def.variant)}
+          >
+            <BlockIcon variant={def.variant} />
+          </IconBtn>
+        ))}
         <span className="mx-1 h-4 w-px bg-border" />
         <IconBtn title="插入代码块" active={activePopover === "code"} onClick={() => toggle("code")}>
           <Code2 size={14} />
@@ -271,11 +300,13 @@ export function EditorToolbar({
 function IconBtn({
   title,
   active,
+  testId,
   onClick,
   children,
 }: {
   title: string;
   active?: boolean;
+  testId?: string;
   onClick: () => void;
   children: React.ReactNode;
 }) {
@@ -284,6 +315,7 @@ function IconBtn({
       type="button"
       title={title}
       aria-label={title}
+      data-testid={testId}
       aria-pressed={active}
       onClick={onClick}
       className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded transition-colors ${

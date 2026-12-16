@@ -7,9 +7,11 @@ import {
   Sparkles,
   UserRound,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { Badge } from "@/components/ui/Card";
+import { api } from "@/lib/api";
 import { Button } from "@/components/ui/Button";
 import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
 import {
@@ -163,7 +165,22 @@ export function AuthorBrandingPanel({
   const meta = value._meta;
   const platforms = meta?.platforms?.length ? meta.platforms : AUTHOR_BRAND_PLATFORMS;
   const articleTypes = meta?.article_types?.length ? meta.article_types : AUTHOR_BRAND_ARTICLE_TYPES;
-  const themes = meta?.themes?.length ? meta.themes : AUTHOR_BRAND_THEMES;
+  const themesQuery = useQuery({
+    queryKey: ["themes"],
+    queryFn: api.getThemes,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const themeDetails = themesQuery.data?.themes ?? [];
+  const themes = themeDetails.length
+    ? themeDetails.map((item) => item.key)
+    : meta?.themes?.length
+      ? meta.themes
+      : AUTHOR_BRAND_THEMES;
+  const themeLabel = (key: string) =>
+    themeDetails.find((item) => item.key === key)?.label ??
+    THEME_LABELS[key] ??
+    key;
   const openingPresets = meta?.opening_presets?.length ? meta.opening_presets : OPENING_PRESETS;
   const endingPresets = meta?.ending_presets?.length ? meta.ending_presets : ENDING_PRESETS;
 
@@ -544,7 +561,7 @@ export function AuthorBrandingPanel({
               variant={value.default_theme === t ? "default" : "outline"}
               onClick={() => set("default_theme", t)}
             >
-              {THEME_LABELS[t] ?? t}
+              {themeLabel(t)}
             </Button>
           ))}
         </div>
@@ -616,12 +633,27 @@ export function AuthorBrandingPanel({
                 ) : (
                   <label className="block">
                     <span className="mb-1 block text-[12px] font-medium">{field.label}</span>
-                    <Input
-                      aria-label={`覆盖-${field.label}`}
-                      value={String(currentOverride[field.key] ?? "")}
-                      placeholder="留空表示不覆盖"
-                      onChange={(e) => setOverride(field.key, e.target.value)}
-                    />
+                    {field.key === "default_theme" ? (
+                      <Select
+                        aria-label={`覆盖-${field.label}`}
+                        value={String(currentOverride[field.key] ?? "")}
+                        onChange={(e) => setOverride(field.key, e.target.value)}
+                      >
+                        <option value="">不覆盖（继承上层）</option>
+                        {themes.map((t) => (
+                          <option key={t} value={t}>
+                            {themeLabel(t)}
+                          </option>
+                        ))}
+                      </Select>
+                    ) : (
+                      <Input
+                        aria-label={`覆盖-${field.label}`}
+                        value={String(currentOverride[field.key] ?? "")}
+                        placeholder="留空表示不覆盖"
+                        onChange={(e) => setOverride(field.key, e.target.value)}
+                      />
+                    )}
                     {field.key.includes("template") && <VariableHint compact />}
                   </label>
                 )}

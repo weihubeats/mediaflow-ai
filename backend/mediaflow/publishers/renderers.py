@@ -20,7 +20,15 @@ from mediaflow.publishers.formatting import (
     render_preview_document,
     render_standalone_html,
 )
-from mediaflow.publishers.themes import DEFAULT_THEME, resolve_theme
+from mediaflow.publishers.themes import (
+    BLOCK_LABELS,
+    BLOCK_SYNTAX,
+    BLOCK_VARIANTS,
+    DEFAULT_THEME,
+    Theme,
+    resolve_theme,
+    theme_snapshot,
+)
 
 _SUPPORT_KEYS = (
     "headings",
@@ -29,6 +37,7 @@ _SUPPORT_KEYS = (
     "images",
     "links",
     "inline_styles",
+    "structured_blocks",
 )
 
 
@@ -72,11 +81,13 @@ class RenderResult:
     suggested_mode: str | None = None
     long_form_supported: bool | None = None
     author_brand: dict[str, Any] | None = None
+    theme_snapshot: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "platform": self.platform,
             "theme": self.theme,
+            "theme_snapshot": self.theme_snapshot,
             "title": self.title,
             "format": self.format,
             "preview_html": self.preview_html,
@@ -147,18 +158,23 @@ class ArticleRenderer:
             degradations=self.degradations,
         )
 
-    def _resolve_theme(self, theme: str | None, author_brand: dict[str, Any] | None) -> str:
+    def _resolve_theme(
+        self, theme: Theme | str | None, author_brand: dict[str, Any] | None
+    ) -> Theme:
+        if isinstance(theme, Theme):
+            return theme
         candidate = (theme or "").strip()
         if not candidate and isinstance(author_brand, dict):
             candidate = str(author_brand.get("default_theme") or "").strip()
-        return resolve_theme(candidate or DEFAULT_THEME).key
+        # 未知主题 key（例如历史引用已删除的自定义主题）统一回退 default，不阻断预览
+        return resolve_theme(candidate or DEFAULT_THEME)
 
     def platform_html(
         self,
         markdown: str,
         *,
         title: str = "",
-        theme: str = DEFAULT_THEME,
+        theme: Theme | str = DEFAULT_THEME,
         image_map: dict[str, str] | None = None,
     ) -> str:
         data = format_for_platform(
@@ -171,7 +187,7 @@ class ArticleRenderer:
         markdown: str,
         *,
         title: str = "",
-        theme: str | None = None,
+        theme: Theme | str | None = None,
         image_map: dict[str, str] | None = None,
         author_brand: dict[str, Any] | None = None,
     ) -> RenderResult:
@@ -189,7 +205,8 @@ class ArticleRenderer:
         images, links = _collect_assets(markdown, image_map)
         return RenderResult(
             platform=self.platform,
-            theme=resolved,
+            theme=resolved.key,
+            theme_snapshot=theme_snapshot(resolved),
             title=title,
             format=str(data.get("format") or ""),
             preview_html=preview_html,
@@ -212,7 +229,7 @@ class ArticleRenderer:
 
 
 def render_preview_fallback(
-    platform: str, title: str, html: str, theme: str, data: dict[str, Any]
+    platform: str, title: str, html: str, theme: Theme | str, data: dict[str, Any]
 ) -> str:
     return render_preview_document(
         title,
@@ -236,7 +253,7 @@ class GenericRenderer(ArticleRenderer):
         markdown: str,
         *,
         title: str = "",
-        theme: str | None = None,
+        theme: Theme | str | None = None,
         image_map: dict[str, str] | None = None,
         author_brand: dict[str, Any] | None = None,
     ) -> RenderResult:
@@ -249,7 +266,8 @@ class GenericRenderer(ArticleRenderer):
         text = render_plain_text(title, markdown)
         return RenderResult(
             platform=self.platform,
-            theme=resolved,
+            theme=resolved.key,
+            theme_snapshot=theme_snapshot(resolved),
             title=title,
             format="document_html",
             preview_html=html,
@@ -318,9 +336,11 @@ class XRenderer(ArticleRenderer):
         "images": False,
         "links": True,
         "inline_styles": False,
+        "structured_blocks": False,
     }
     degradations = (
         "标题层级、表格、代码块、引用样式降级为纯文本，仅保留顺序阅读结构",
+        "结构化提示块降级为【重点提示】等纯文本标签 + 内容",
         "图片不会随文本发送，需在客户端补充",
         "单条推文按加权长度 280 限制，超限只能拆分推文串",
     )
@@ -338,9 +358,11 @@ class XiaohongshuRenderer(ArticleRenderer):
         "images": False,
         "links": True,
         "inline_styles": False,
+        "structured_blocks": False,
     }
     degradations = (
         "仅提供纯文本，标题/表格/代码块降级为文本行",
+        "结构化提示块降级为【重点提示】等纯文本标签 + 内容",
         "图片需要手动上传，文本中保留图片位说明",
         "当前未开放发布 API，只能手动发布",
     )
@@ -370,11 +392,19 @@ def get_renderer(platform: str | None) -> ArticleRenderer:
     return RENDERERS[key]
 
 
-def render_catalog() -> dict[str, Any]:
+def render_catalog(extra_themes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     from mediaflow.publishers.themes import theme_catalog
 
     return {
-        "themes": theme_catalog(),
+        "themes": theme_catalog(extra_themes),
         "default_theme": DEFAULT_THEME,
         "platforms": [r.capabilities().to_dict() for r in RENDERERS.values()],
+        "blocks": [
+            {
+                "variant": variant,
+                "label": BLOCK_LABELS[variant],
+                "syntax": BLOCK_SYNTAX[variant],
+            }
+            for variant in BLOCK_VARIANTS
+        ],
     }

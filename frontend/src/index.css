@@ -244,3 +244,59 @@ body {
 .cm-editor.cm-focused {
   outline: none !important;
 }
+
+/* 结构化文章排版块（媒体预览/纯 Markdown 预览共用） */
+.md-preview .mf-block {
+  margin: 1em 0;
+  padding: 0.75em 1em;
+  border-left: 4px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-muted-bg);
+}
+.md-preview .mf-block-title {
+  margin: 0 0 0.4em;
+  font-size: 0.9em;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.md-preview .mf-block-body > :first-child {
+  margin-top: 0;
+}
+.md-preview .mf-block-body > :last-child {
+  margin-bottom: 0;
+}
+.md-preview .mf-block-important {
+  border-left-color: #f59e0b;
+  background: #fffbeb;
+}
+.md-preview .mf-block-important > .mf-block-title {
+  color: #b45309;
+}
+.md-preview .mf-block-opinion {
+  border-left-color: #8b5cf6;
+  background: #f5f3ff;
+}
+.md-preview .mf-block-opinion > .mf-block-title {
+  color: #6d28d9;
+}
+.md-preview .mf-block-info {
+  border-left-color: #38bdf8;
+  background: #f0f9ff;
+}
+.md-preview .mf-block-info > .mf-block-title {
+  color: #0369a1;
+}
+.md-preview .mf-block-warning {
+  border-left-color: #f87171;
+  background: #fef2f2;
+}
+.md-preview .mf-block-warning > .mf-block-title {
+  color: #b91c1c;
+}
+.md-preview .mf-block-takeaway {
+  border-left-color: #34d399;
+  background: #ecfdf5;
+}
+.md-preview .mf-block-takeaway > .mf-block-title {
+  color: #047857;
+}

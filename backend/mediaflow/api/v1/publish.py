@@ -38,6 +38,8 @@ async def preview(request: Request, body: dict) -> dict:
     options = body.get("options") if isinstance(body.get("options"), dict) else {}
     if body.get("format"):
         options = {**options, "format": str(body["format"])}
+    if await request.is_disconnected():
+        return {}
     return await container.publish_service.preview(article_id, platform, options=options)
 
 

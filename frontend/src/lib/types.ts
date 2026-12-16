@@ -529,6 +529,88 @@ export interface RenderThemeOption {
   key: string;
   label: string;
   description: string;
+  /** 内置主题不可被覆盖/删除；自定义主题追加在内置之后 */
+  builtin?: boolean;
+  base_theme?: string;
+  updated_at?: string;
+}
+
+export type ThemeTokens = Record<string, string>;
+
+export interface RenderThemeSnapshot {
+  key: string;
+  label: string;
+  builtin?: boolean;
+  base_theme?: string;
+  tokens: ThemeTokens;
+}
+
+export interface RenderThemeDetail extends RenderThemeOption {
+  builtin: boolean;
+  base_theme: string;
+  tokens: ThemeTokens;
+  snapshot?: RenderThemeSnapshot;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ThemeTokenOption {
+  value: string;
+  label: string;
+}
+
+export interface ThemeTokenPreset {
+  key: string;
+  label: string;
+  value: string;
+}
+
+export interface ThemeTokenSpec {
+  key: string;
+  label: string;
+  group: string;
+  type: "color" | "size" | "number" | "weight" | "enum" | "font" | string;
+  unit?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  default?: string;
+  allow_transparent?: boolean;
+  options?: ThemeTokenOption[];
+  presets?: ThemeTokenPreset[];
+}
+
+export interface ThemeDesignSpec {
+  groups: { key: string; label: string }[];
+  tokens: ThemeTokenSpec[];
+}
+
+export interface ThemeAssignments {
+  default_theme: string;
+  platform_overrides: Record<string, string>;
+  article_type_overrides: Record<string, string>;
+  article_overrides: Record<string, string>;
+}
+
+export interface ThemeListResponse {
+  themes: RenderThemeDetail[];
+  builtin_keys: string[];
+  custom_keys: string[];
+  spec: ThemeDesignSpec;
+  default_theme: string;
+  assignments: ThemeAssignments;
+}
+
+export interface ThemeDraftPreviewRequest {
+  markdown: string;
+  title?: string;
+  platform?: string;
+  theme?: string;
+  theme_key?: string;
+  base_theme?: string;
+  label?: string;
+  tokens?: ThemeTokens;
+  image_map?: Record<string, string>;
 }
 
 export interface RenderPlatformCapability {
@@ -539,10 +621,18 @@ export interface RenderPlatformCapability {
   degradations: string[];
 }
 
+export interface RenderBlockOption {
+  variant: "important" | "opinion" | "info" | "warning" | "takeaway";
+  label: string;
+  syntax: string;
+}
+
 export interface RenderCatalog {
   themes: RenderThemeOption[];
   default_theme: string;
   platforms: RenderPlatformCapability[];
+  blocks?: RenderBlockOption[];
+  custom_themes?: RenderThemeDetail[];
 }
 
 export interface RenderPreviewRequest {
@@ -550,6 +640,11 @@ export interface RenderPreviewRequest {
   title?: string;
   platform?: RenderPlatformKey;
   theme?: string;
+  /** 文章类型/文章 ID：后端按「单篇 > 文章类型 > 平台 > 全局」解析主题 */
+  article_type?: string;
+  article_id?: string;
+  /** 历史主题快照：原样复现历史文章的样式，不随主题编辑/删除变化 */
+  theme_snapshot?: RenderThemeSnapshot;
   author_brand?: Record<string, unknown>;
   image_map?: Record<string, string>;
 }
@@ -581,7 +676,18 @@ export interface RenderPreviewResult {
   title_max_length?: number;
   suggested_mode?: "single" | "thread";
   long_form_supported?: boolean;
-  theme_source?: "explicit" | "author_brand" | "settings" | "default" | string;
+  theme_source?:
+    | "explicit"
+    | "author_brand"
+    | "settings"
+    | "scoped"
+    | "article_override"
+    | "default"
+    | "fallback"
+    | "snapshot"
+    | "draft"
+    | string;
+  theme_snapshot?: RenderThemeSnapshot | null;
   author_brand?: {
     author_name?: string;
     author_signature?: string;
@@ -593,6 +699,9 @@ export interface RenderPreviewResult {
 export interface PublishPreviewResponse {
   article_id: string;
   article_title: string;
+  /** 预览对应的文章版本/更新时间：复制前用于确认预览与当前正文一致 */
+  article_version_no?: number;
+  article_updated_at?: string | null;
   platform: string;
   provider: string;
   format: string;
@@ -1783,4 +1892,320 @@ export interface QualityReport {
   can_revise: boolean;
   can_accept: boolean;
   max_revision_rounds: number;
+}
+
+// ---- 作者风格生成效果对比 A/B/C（Prompt 05） ----
+
+export type StyleCompareVariantKey = "A" | "B" | "C";
+
+export interface StyleCompareInjection {
+  brand: boolean;
+  rules: boolean;
+  corpus: boolean;
+  visual_habits: boolean;
+  facts: boolean;
+  faithful_guarded?: boolean;
+}
+
+export interface StyleCompareEstimateVariant {
+  variant: StyleCompareVariantKey;
+  label: string;
+  estimated_input_tokens: number;
+  estimated_output_tokens: number;
+  estimated_cost: number | null;
+  currency: string;
+  injections: StyleCompareInjection;
+  context_chars: number;
+}
+
+export interface StyleCompareEstimate {
+  expected_calls: number;
+  calls: number;
+  variants: StyleCompareEstimateVariant[];
+  total_estimated_input_tokens: number;
+  total_estimated_output_tokens: number;
+  total_estimated_tokens: number;
+  estimated_cost: number | null;
+  currency: string;
+  priced: boolean;
+  pricing_configured: boolean;
+  provider_name: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  target_words: number;
+  tokens_note: string;
+  cost_note: string;
+  topic?: string;
+  platform?: string;
+  article_type?: string;
+  mode?: string;
+  warnings?: string[];
+  disclaimer?: string;
+}
+
+export interface StyleCompareVariantItem {
+  id: string;
+  run_id: string;
+  variant: StyleCompareVariantKey;
+  label: string;
+  status: "PENDING" | "RUNNING" | "SUCCESS" | "FAILED" | "CANCELLED" | string;
+  title: string;
+  content: string;
+  injections: StyleCompareInjection;
+  prompt_snapshot: string;
+  prompt_version: string;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost: number | null;
+  currency: string;
+  duration_ms: number;
+  finish_reason: string;
+  model: string;
+  provider_name: string;
+  attempt: number;
+  error_message: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+}
+
+export interface StyleCompareDimension {
+  key: string;
+  label: string;
+  values: Record<string, Record<string, unknown>>;
+}
+
+export interface StyleCompareCloseness {
+  score: number;
+  style_distance: number;
+  style_similarity: number;
+  structure_similarity: number;
+  opening_similarity: number;
+  ending_similarity: number;
+  title_similarity: number;
+  signature_consistency: number;
+  rule_hits: number;
+}
+
+export interface StyleCompareReference {
+  provided: boolean;
+  title: string;
+  closeness: Record<string, StyleCompareCloseness>;
+  ranking: string[];
+  closer: string;
+  deltas: Record<string, number>;
+  reference_metrics?: Record<string, unknown>;
+}
+
+export interface StyleComparePairwise {
+  text_similarity: number;
+  different: boolean;
+  identical: boolean;
+  metric_gaps: Record<string, number>;
+  signature_gap: number;
+  opening_gap: number;
+}
+
+export interface StyleCompareComparison {
+  method_note: string;
+  variants: Record<string, Record<string, unknown>>;
+  dimensions: StyleCompareDimension[];
+  feature_deltas: Record<string, Record<string, number>>;
+  pairwise: Record<string, StyleComparePairwise>;
+  reference: StyleCompareReference | null;
+  rule_hits: Record<string, StyleRuleHit[]>;
+  highlights: string[];
+  warnings: string[];
+  fact_accuracy: Record<
+    string,
+    {
+      material_number_count: number;
+      variant_number_count: number;
+      fabricated_numbers: string[];
+      fabricated_count: number;
+      coverage_ratio: number;
+      passed: boolean;
+    }
+  >;
+}
+
+export interface StyleCompareVisualHabits {
+  configured: Record<string, string>;
+  draft_count: number;
+  stats: Record<string, number>;
+  scope: { platform: string; article_type: string };
+}
+
+export interface StyleCompareContextSnapshot {
+  platform: string;
+  article_type: string;
+  mode: string;
+  faithful_guarded: boolean;
+  injections: Record<string, StyleCompareInjection>;
+  writing_context: Record<string, unknown>;
+  writing_context_text: string;
+  style_context: Record<string, unknown>;
+  style_context_text: string;
+  style_rule_snapshots: StyleRuleItem[];
+  style_rule_ids: string[];
+  corpus_sources: string[];
+  corpus_samples: Array<{
+    draft_id: string;
+    title: string;
+    section: string;
+    platform: string;
+    article_type: string;
+  }>;
+  visual_habits: StyleCompareVisualHabits;
+  visual_habits_text: string;
+  brand_segments: Record<string, string>;
+  effective_brand: Record<string, unknown>;
+  facts: string[];
+  warnings: string[];
+}
+
+export interface StyleCompareFeedbackItem {
+  id: string;
+  run_id: string;
+  favorite_variant: string;
+  most_like_me: string[];
+  disliked_sentences: Array<{ variant: string; text: string; reason: string }>;
+  disliked_structures: Array<{ variant: string; aspect: string; note: string }>;
+  notes: string;
+  learning_status: string;
+  proposal_ids: string[];
+  submitted_at: string | null;
+  updated_at: string | null;
+}
+
+export interface StyleCompareLearningResult {
+  run_id: string;
+  created: number;
+  skipped: Array<{ rule: string; reason: string; proposal_id?: string }>;
+  proposals: Array<{
+    id: string;
+    category: string;
+    rule: string;
+    fingerprint: string;
+    status: string;
+    confidence: number;
+    source: string;
+    platform: string;
+    article_type: string;
+    suggested_action: string;
+  }>;
+  learning_status: string;
+  message: string;
+  rules_modified: boolean;
+}
+
+export interface StyleCompareFeedbackResponse {
+  feedback: StyleCompareFeedbackItem | null;
+  proposals: StyleCompareLearningResult["proposals"];
+  learning: StyleCompareLearningResult | null;
+}
+
+export interface StyleCompareRunItem {
+  id: string;
+  run_id: string;
+  topic: string;
+  platform: string;
+  article_type: string;
+  mode: string;
+  source_type: string;
+  source_id: string | null;
+  article_id: string | null;
+  material_title: string;
+  instruction: string;
+  target_words: number;
+  reference_source: string;
+  reference_draft_id: string | null;
+  reference_title: string;
+  has_reference: boolean;
+  provider_name: string;
+  provider: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  params: Record<string, unknown>;
+  status: "PENDING" | "RUNNING" | "PARTIAL" | "SUCCESS" | "FAILED" | "CANCELLED" | string;
+  task_id: string | null;
+  estimated_calls: number;
+  expected_calls: number;
+  estimate: StyleCompareEstimate;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+  total_calls: number;
+  successful_calls?: number | null;
+  estimated_cost: number | null;
+  currency: string;
+  priced: boolean;
+  error_message: string;
+  prompt_versions: Record<string, string>;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+  reference_closer: string | null;
+  favorite_variant?: string;
+  has_feedback?: boolean;
+  disclaimer?: string;
+  method_note?: string;
+  learning_hint?: string;
+  deduped?: boolean;
+  resumed?: boolean;
+  skipped_variants?: string[];
+  // detail
+  material_text?: string;
+  material_hash?: string;
+  material_truncated?: boolean;
+  reference_text?: string;
+  context_snapshot?: StyleCompareContextSnapshot;
+  comparison?: StyleCompareComparison;
+  variants?: StyleCompareVariantItem[];
+  feedback?: StyleCompareFeedbackItem | null;
+}
+
+export interface StyleCompareOptions {
+  variants: Array<{ key: StyleCompareVariantKey; label: string; description: string }>;
+  modes: Array<{ key: string; label: string }>;
+  platforms: Array<{ key: string; label: string }>;
+  article_types: Array<{ key: string; label: string }>;
+  defaults: {
+    temperature: number;
+    target_words: number;
+    provider_name: string;
+    model: string;
+    expected_calls: number;
+  };
+  structure_aspects: Array<{ key: string; label: string }>;
+  disclaimer: string;
+  method_note: string;
+}
+
+export interface StyleComparePayload {
+  material_text?: string;
+  material_title?: string;
+  source_id?: string;
+  article_id?: string;
+  platform?: string;
+  article_type?: string;
+  mode?: string;
+  instruction?: string;
+  target_words?: number;
+  temperature?: number;
+  reference_text?: string;
+  reference_title?: string;
+  final_draft_id?: string;
+}
+
+export interface StyleCompareFeedbackPayload {
+  favorite_variant?: string;
+  most_like_me?: string[];
+  disliked_sentences?: Array<{ variant?: string; text: string; reason?: string }>;
+  disliked_structures?: Array<{ variant?: string; aspect?: string; note?: string }>;
+  notes?: string;
+  add_to_learning?: boolean;
 }

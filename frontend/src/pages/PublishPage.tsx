@@ -7,7 +7,7 @@ import {
   FileCheck2,
   Send,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { RenderDocumentFrame } from "@/components/markdown/ArticleRendererPreview";
@@ -30,8 +30,10 @@ import { computeTextMetrics } from "@/lib/diffUtils";
 import { useRenderCatalog } from "@/lib/render";
 import { makeRequestId } from "@/lib/twitter";
 import type {
+  ArticleDetail,
   ExportFormat,
   PublishCapabilityMode,
+  PublishPreviewResponse,
   PublishProviderCapability,
 } from "@/lib/types";
 import { formatTime, cn, truncate } from "@/lib/utils";
@@ -222,7 +224,17 @@ export function PublishPage() {
   const catalog = useRenderCatalog();
   const themeOptions = catalog.data?.themes?.length
     ? catalog.data.themes
-    : [{ key: "default", label: "默认", description: "" }];
+    : [{ key: "default", label: "默认", description: "", builtin: true }];
+  const selectedThemeFingerprint =
+    themeOptions.find((item) => item.key === themePref)?.updated_at ?? "";
+
+  // 自定义主题被删除后，发布页的本地主题偏好回退为“跟随默认”
+  useEffect(() => {
+    if (!themePref || !catalog.data?.themes?.length) return;
+    if (!catalog.data.themes.some((item) => item.key === themePref)) {
+      setThemePref(null);
+    }
+  }, [themePref, catalog.data, setThemePref]);
 
   const articles = useQuery({
     queryKey: ["articles", { publishPicker: true }],
@@ -253,18 +265,101 @@ export function PublishPage() {
     queryFn: () => api.listPublishRecords({ limit: 50 }),
   });
 
-  const preview = useQuery({
-    queryKey: ["publish", "preview", selectedId, platform, exportFormat, themePref ?? "__default__"],
-    queryFn: () =>
-      api.previewPublish({
-        article_id: selectedId,
+  const previewQueryKey = useMemo(
+    () =>
+      [
+        "publish",
+        "preview",
+        selectedId,
         platform,
-        format: platform === "local_markdown" ? exportFormat : undefined,
-        ...(themePref ? { options: { theme: themePref } } : {}),
-      }),
+        exportFormat,
+        themePref ? `${themePref}@${selectedThemeFingerprint}` : "__default__",
+      ] as const,
+    [selectedId, platform, exportFormat, themePref, selectedThemeFingerprint],
+  );
+
+  // 发布预览不做防抖：打开、切换平台/主题立即请求；切换后旧请求通过 AbortSignal 取消。
+  const preview = useQuery({
+    queryKey: previewQueryKey,
+    queryFn: ({ signal }) =>
+      api.previewPublish(
+        {
+          article_id: selectedId,
+          platform,
+          format: platform === "local_markdown" ? exportFormat : undefined,
+          ...(themePref ? { options: { theme: themePref } } : {}),
+        },
+        { signal },
+      ),
     enabled: Boolean(selectedId),
     retry: false,
+    staleTime: 30_000,
+    gcTime: 60_000,
+    refetchOnWindowFocus: false,
   });
+
+  const isPreviewForArticle = (
+    data: PublishPreviewResponse | null | undefined,
+    article: ArticleDetail | null | undefined,
+    expectedPlatform: string,
+  ): data is PublishPreviewResponse => {
+    if (!data || !article) return false;
+    if (data.article_id !== article.id) return false;
+    if (data.platform && data.platform !== expectedPlatform) return false;
+    if (
+      typeof data.article_version_no === "number" &&
+      data.article_version_no !== article.current_version_no
+    ) {
+      return false;
+    }
+    if (
+      typeof data.article_updated_at === "string" &&
+      data.article_updated_at !== article.updated_at
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  /**
+   * 复制前确认渲染结果对应当前正文版本：
+   * 先拉取服务端最新文章版本，再核对当前 Query Key 下的预览是否同版本；
+   * 不一致/仍在请求时强制刷新预览，刷新后仍不一致则阻止复制，绝不复制旧版本 HTML。
+   */
+  const ensureCurrentPreview = async (): Promise<{
+    article: ArticleDetail;
+    data: PublishPreviewResponse;
+  } | null> => {
+    if (!selectedId) return null;
+    let article = articleDetail.data;
+    try {
+      const fresh = await articleDetail.refetch();
+      if (fresh.data) article = fresh.data;
+    } catch {
+      // 网络失败时保留现有文章数据，后续版本校验仍会拦截过期预览
+    }
+    if (!article) return null;
+    const cached = queryClient.getQueryData<PublishPreviewResponse>(previewQueryKey);
+    if (isPreviewForArticle(cached, article, platform) && !preview.isFetching) {
+      return { article, data: cached };
+    }
+    let refreshedData: PublishPreviewResponse | undefined;
+    try {
+      const refreshed = await preview.refetch();
+      refreshedData = refreshed.data;
+    } catch {
+      refreshedData = undefined;
+    }
+    if (!isPreviewForArticle(refreshedData, article, platform)) {
+      pushToast({
+        tone: "danger",
+        title: "预览尚未对应当前正文，已阻止复制",
+        description: "正文刚刚发生变化，请等待预览刷新完成后重试。",
+      });
+      return null;
+    }
+    return { article, data: refreshedData };
+  };
 
   const formatOptions = providers.data?.export_formats?.length
     ? providers.data.export_formats
@@ -368,10 +463,15 @@ export function PublishPage() {
   });
 
   const copyMarkdown = async () => {
-    if (!articleDetail.data) return;
-    const ok = await writeTextClipboard(
-      `# ${articleDetail.data.title}\n\n${articleDetail.data.content}`,
-    );
+    let article = articleDetail.data;
+    try {
+      const fresh = await articleDetail.refetch();
+      if (fresh.data) article = fresh.data;
+    } catch {
+      // 保留已加载的文章内容
+    }
+    if (!article) return;
+    const ok = await writeTextClipboard(`# ${article.title}\n\n${article.content}`);
     pushToast(
       ok
         ? { tone: "success", title: "Markdown 全文已复制到剪贴板" }
@@ -380,14 +480,15 @@ export function PublishPage() {
   };
 
   const copyForPlatform = async () => {
-    if (!articleDetail.data) return;
+    if (!selectedId) return;
     if (platform === "local_markdown") {
       await copyMarkdown();
       return;
     }
     const target = COPY_TARGETS[platform] ?? { label: "复制内容", hint: "内容已复制到剪贴板" };
-    const detailData = preview.data;
-    if (!detailData) return;
+    const current = await ensureCurrentPreview();
+    if (!current) return;
+    const detailData = current.data;
 
     if (platform === "twitter" || platform === "xiaohongshu") {
       const text = detailData.content ?? detailData.text ?? "";
@@ -434,6 +535,11 @@ export function PublishPage() {
 
   const metrics = computeTextMetrics(articleDetail.data?.content ?? "");
   const detail = preview.data;
+  const previewMatchesArticle = isPreviewForArticle(
+    detail,
+    articleDetail.data,
+    platform,
+  );
   const htmlPreviewMode =
     Boolean(detail?.preview_html || detail?.html) &&
     platform !== "local_markdown" &&
@@ -921,11 +1027,26 @@ export function PublishPage() {
                   onChange={(e) => setThemePref(e.target.value || null)}
                 >
                   <option value="">跟随默认主题</option>
-                  {themeOptions.map((item) => (
-                    <option key={item.key} value={item.key}>
-                      {item.label}
-                    </option>
-                  ))}
+                  <optgroup label="内置主题">
+                    {themeOptions
+                      .filter((item) => item.builtin !== false)
+                      .map((item) => (
+                        <option key={item.key} value={item.key}>
+                          {item.label}
+                        </option>
+                      ))}
+                  </optgroup>
+                  {themeOptions.some((item) => item.builtin === false) && (
+                    <optgroup label="自定义主题">
+                      {themeOptions
+                        .filter((item) => item.builtin === false)
+                        .map((item) => (
+                          <option key={item.key} value={item.key}>
+                            {item.label}
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
                 </Select>
               </label>
               {platform !== "local_markdown" && (
@@ -936,7 +1057,11 @@ export function PublishPage() {
               <Button
                 size="sm"
                 onClick={copyForPlatform}
-                disabled={!articleDetail.data || (platform !== "local_markdown" && !preview.data)}
+                disabled={
+                  !articleDetail.data ||
+                  (platform !== "local_markdown" &&
+                    (!preview.data || preview.isFetching || !previewMatchesArticle))
+                }
               >
                 <Copy size={12} /> {(COPY_TARGETS[platform] ?? COPY_TARGETS.local_markdown).label}
               </Button>

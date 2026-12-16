@@ -30,7 +30,8 @@ SOURCE_MANUAL = "manual"
 SOURCE_FINAL_DRAFT = "final_draft"
 SOURCE_EVOLUTION = "evolution"
 SOURCE_IMPORTED = "imported_article"
-SOURCES = (SOURCE_MANUAL, SOURCE_FINAL_DRAFT, SOURCE_EVOLUTION, SOURCE_IMPORTED)
+SOURCE_COMPARE_FEEDBACK = "compare_feedback"
+SOURCES = (SOURCE_MANUAL, SOURCE_FINAL_DRAFT, SOURCE_EVOLUTION, SOURCE_IMPORTED, SOURCE_COMPARE_FEEDBACK)
 
 # 提案状态
 PROPOSAL_PENDING = "PENDING"
@@ -143,3 +144,134 @@ class StyleABTest(Base, UUIDPkMixin, TimestampMixin):
     provider_name: Mapped[str] = mapped_column(String(32), default="")
     chosen: Mapped[str] = mapped_column(String(4), default="")  # "" | "A" | "B"
     chosen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+# ---- Prompt 05：A/B/C 作者风格生成效果对比 ----
+
+COMPARE_PENDING = "PENDING"
+COMPARE_RUNNING = "RUNNING"
+COMPARE_PARTIAL = "PARTIAL"
+COMPARE_SUCCESS = "SUCCESS"
+COMPARE_FAILED = "FAILED"
+COMPARE_CANCELLED = "CANCELLED"
+COMPARE_STATUSES = (
+    COMPARE_PENDING,
+    COMPARE_RUNNING,
+    COMPARE_PARTIAL,
+    COMPARE_SUCCESS,
+    COMPARE_FAILED,
+    COMPARE_CANCELLED,
+)
+
+VARIANT_A = "A"
+VARIANT_B = "B"
+VARIANT_C = "C"
+COMPARE_VARIANTS = (VARIANT_A, VARIANT_B, VARIANT_C)
+
+VARIANT_PENDING = "PENDING"
+VARIANT_RUNNING = "RUNNING"
+VARIANT_SUCCESS = "SUCCESS"
+VARIANT_FAILED = "FAILED"
+VARIANT_CANCELLED = "CANCELLED"
+VARIANT_STATUSES = (
+    VARIANT_PENDING,
+    VARIANT_RUNNING,
+    VARIANT_SUCCESS,
+    VARIANT_FAILED,
+    VARIANT_CANCELLED,
+)
+
+
+class StyleCompareRun(Base, UUIDPkMixin, TimestampMixin):
+    """A/B/C 风格对比运行：同一素材、同一模型、同一参数，A/B/C 仅注入内容不同。"""
+
+    __tablename__ = "style_compare_runs"
+
+    topic: Mapped[str] = mapped_column(String(255), default="")
+    platform: Mapped[str] = mapped_column(String(20), default="generic")
+    article_type: Mapped[str] = mapped_column(String(32), default="")
+    mode: Mapped[str] = mapped_column(String(20), default="creative")
+    source_type: Mapped[str] = mapped_column(String(20), default="manual")  # manual|source|article
+    source_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    article_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    material_title: Mapped[str] = mapped_column(String(255), default="")
+    material_text: Mapped[str] = mapped_column(Text, default="")  # 素材快照，保证可复现
+    material_hash: Mapped[str] = mapped_column(String(64), default="")
+    instruction: Mapped[str] = mapped_column(Text, default="")
+    target_words: Mapped[int] = mapped_column(Integer, default=1200)
+    reference_source: Mapped[str] = mapped_column(String(20), default="")  # final_draft|manual
+    reference_draft_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    reference_title: Mapped[str] = mapped_column(String(255), default="")
+    reference_text: Mapped[str] = mapped_column(Text, default="")  # 人工终稿参照快照
+    provider_name: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    temperature: Mapped[float] = mapped_column(Float, default=0.7)
+    max_tokens: Mapped[int] = mapped_column(Integer, default=2048)
+    params: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default=COMPARE_PENDING, index=True)
+    task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    context_snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    comparison: Mapped[dict] = mapped_column(JSON, default=dict)
+    prompt_versions: Mapped[dict] = mapped_column(JSON, default=dict)
+    estimate: Mapped[dict] = mapped_column(JSON, default=dict)
+    estimated_calls: Mapped[int] = mapped_column(Integer, default=3)
+    total_input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_calls: Mapped[int] = mapped_column(Integer, default=0)
+    estimated_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="")
+    priced: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    dedupe_key: Mapped[str] = mapped_column(String(64), default="", index=True)
+    extra: Mapped[dict] = mapped_column(JSON, default=dict)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class StyleCompareVariant(Base, UUIDPkMixin, TimestampMixin):
+    """单个版本（A/B/C）的生成记录：逐版本持久化，恢复时跳过已成功调用。"""
+
+    __tablename__ = "style_compare_variants"
+    __table_args__ = (UniqueConstraint("run_id", "variant", name="uq_compare_variant"),)
+
+    run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("style_compare_runs.id", ondelete="CASCADE"), index=True
+    )
+    variant: Mapped[str] = mapped_column(String(2))
+    label: Mapped[str] = mapped_column(String(64), default="")
+    injections: Mapped[dict] = mapped_column(JSON, default=dict)
+    prompt_snapshot: Mapped[str] = mapped_column(Text, default="")
+    prompt_version: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default=VARIANT_PENDING)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    content: Mapped[str] = mapped_column(Text, default="")
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    estimated_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    finish_reason: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(100), default="")
+    provider_name: Mapped[str] = mapped_column(String(32), default="")
+    attempt: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class StyleCompareFeedback(Base, UUIDPkMixin, TimestampMixin):
+    """人工反馈：只作为学习证据；转学习建议只能生成 PENDING 提案，不直接覆盖规则。"""
+
+    __tablename__ = "style_compare_feedback"
+
+    run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("style_compare_runs.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    favorite_variant: Mapped[str] = mapped_column(String(8), default="")  # ""|A|B|C|equal
+    most_like_me: Mapped[list] = mapped_column(JSON, default=list)
+    disliked_sentences: Mapped[list] = mapped_column(JSON, default=list)
+    disliked_structures: Mapped[list] = mapped_column(JSON, default=list)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    learning_status: Mapped[str] = mapped_column(String(20), default="NONE")
+    proposal_ids: Mapped[list] = mapped_column(JSON, default=list)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

@@ -151,6 +151,14 @@
 | GET | `/style/corpus/search` | 语料检索 |
 | GET | `/style/context-preview?platform=&article_type=` | 预览注入 Prompt 的风格上下文 |
 | POST | `/style/test` | 风格化对照测试 |
+| GET | `/style/compare/meta` | A/B/C 对比模式说明、默认参数、结构反馈维度与免责声明 |
+| POST | `/style/compare/estimate` | 估算调用次数（3 次）/预计 Token/费用（仅配置价格时；不调用模型） |
+| POST/GET | `/style/compare/runs` | 创建 A/B/C 对比任务（同配置进行中返回 409）/历史记录 |
+| GET | `/style/compare/runs/{run_id}` | 对比详情（Prompt 快照、上下文、三版本、确定性对比、反馈） |
+| POST | `/style/compare/runs/{run_id}/cancel` | 取消进行中的对比任务 |
+| POST | `/style/compare/runs/{run_id}/resume` | 恢复失败/部分成功/已取消任务（跳过已成功版本） |
+| GET/POST | `/style/compare/runs/{run_id}/feedback` | 读取/保存人工反馈（可 add_to_learning 生成 PENDING 提案） |
+| POST | `/style/compare/runs/{run_id}/feedback/to-learning` | 反馈转为待学习建议（只生成 PENDING 提案） |
 
 ## 发布中心（Prompt 07）
 

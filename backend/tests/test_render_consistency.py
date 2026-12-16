@@ -294,6 +294,12 @@ async def test_editor_preview_and_publish_center_use_same_renderer(client):
             # 未指定主题时两边都解析到作者品牌默认主题 magazine
             assert published["theme"] == "magazine"
 
+    # 发布预览携带文章版本/更新时间，供前端在复制 HTML 前确认预览对应当前正文
+    latest = (await client.get(f"/api/v1/articles/{article_id}")).json()
+    assert published["article_id"] == article_id
+    assert published["article_version_no"] == latest["current_version_no"]
+    assert published["article_updated_at"] == latest["updated_at"]
+
     # 编辑器实时预览支持未保存正文与图片资源映射（不改写 Markdown 原文）
     mapped = await _render(
         client,

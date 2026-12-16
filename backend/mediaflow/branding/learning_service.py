@@ -395,6 +395,16 @@ class BrandLearningService:
         config = await self._clean_config()
         return self._serialize_proposal(row, meta_map=meta_map, config=config)
 
+    async def _theme_allowed(self, value: str) -> bool:
+        if value in THEMES:
+            return True
+        stored = await self._settings.get("custom_themes")
+        raw = stored.get("themes") if isinstance(stored, dict) else []
+        return any(
+            isinstance(item, dict) and str(item.get("key") or "") == value
+            for item in (raw if isinstance(raw, list) else [])
+        )
+
     async def approve_proposal(self, proposal_id: str) -> dict:
         """采纳建议：按作用域（全局 / 平台 / 文章类型）写入配置并记录历史版本。"""
         proposal = await self._load_proposal(proposal_id)
@@ -406,8 +416,8 @@ class BrandLearningService:
         value = (proposal.value or "").strip()
         if not value:
             raise ValidationError("建议内容为空，无法采纳")
-        if field == "default_theme" and value not in THEMES:
-            raise ValidationError(f"主题必须是 {'/'.join(THEMES)} 之一")
+        if field == "default_theme" and not await self._theme_allowed(value):
+            raise ValidationError(f"主题必须是 {'/'.join(THEMES)} 或已保存的自定义主题之一")
 
         config_with_meta = await self._branding.get_config()
         before_config = {k: v for k, v in config_with_meta.items() if k != "_meta"}

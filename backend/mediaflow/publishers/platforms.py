@@ -34,7 +34,7 @@ from mediaflow.publishers.formatting import (
     replace_local_images,
     twitter_weighted_length,
 )
-from mediaflow.publishers.themes import DEFAULT_THEME
+from mediaflow.publishers.themes import DEFAULT_THEME, Theme, theme_from_snapshot
 from mediaflow.sources.ssrf import SafeHttpClient
 from mediaflow.storage.base import StorageProvider
 
@@ -42,8 +42,11 @@ WECHAT_API_BASE = "https://api.weixin.qq.com"
 TWITTER_API_URL = "https://api.twitter.com/2/tweets"
 
 
-def _payload_theme(payload: PublishPayload) -> str:
-    """发布/预览共用同一主题：请求 options.theme 由 PublishService 解析后注入。"""
+def _payload_theme(payload: PublishPayload) -> Theme | str:
+    """发布/预览共用同一主题：优先使用主题快照，其次请求 options.theme。"""
+    snapshot = theme_from_snapshot(payload.options.get("theme_snapshot"))
+    if snapshot is not None:
+        return snapshot
     return str(payload.options.get("theme") or DEFAULT_THEME)
 
 PLATFORM_LIMITS: dict[str, dict[str, Any]] = {

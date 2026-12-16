@@ -37,6 +37,23 @@ describe("api client", () => {
     await expect(api.health()).rejects.toMatchObject({ code: "http_error", status: 422 });
   });
 
+  it("renderPreview 透传 AbortSignal，取消时中止请求", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn((_input: unknown, init?: RequestInit) => {
+      expect(init?.signal).toBe(controller.signal);
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("The operation was aborted.", "AbortError")),
+        );
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = api.renderPreview({ markdown: "正文", platform: "generic" }, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("waitTask resolves when task reaches terminal state", async () => {
     const states = [
       { status: "RUNNING", progress: 10 },

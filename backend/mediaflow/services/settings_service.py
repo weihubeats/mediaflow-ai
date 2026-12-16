@@ -22,6 +22,7 @@ SETTING_READER = "reader"
 SETTING_TWITTER = "twitter"
 SETTING_PUBLISH = "publish"
 SETTING_PRICING = "pricing"
+SETTING_THEMES = "custom_themes"
 KNOWN_KEYS = (
     SETTING_AI,
     SETTING_TRENDING,
@@ -32,6 +33,7 @@ KNOWN_KEYS = (
     SETTING_PUBLISH,
     SETTING_PRICING,
     SETTING_AUTHOR_BRAND,
+    SETTING_THEMES,
 )
 
 DEFAULT_SETTINGS: dict[str, dict] = {
@@ -100,6 +102,8 @@ DEFAULT_SETTINGS: dict[str, dict] = {
     },
     # 作者品牌：老用户升级默认全部关闭，不自动改动任何旧文章
     SETTING_AUTHOR_BRAND: deepcopy(AUTHOR_BRAND_DEFAULTS),
+    # 自定义排版主题（安全 JSON token，内置主题不在此存储、不可覆盖）
+    SETTING_THEMES: {"themes": []},
 }
 
 # 哪些字段是密钥（API 返回前脱敏）
@@ -223,16 +227,39 @@ class SettingsService:
     def _repo(self, session: AsyncSession) -> SqlAlchemySettingRepository:
         return SqlAlchemySettingRepository(session)
 
+    async def _get_unlocked(self, key: str) -> dict:
+        async with self._factory() as session:
+            stored = await self._repo(session).get_value(key)
+        merged = deepcopy(DEFAULT_SETTINGS[key])
+        if stored:
+            merged = _deep_merge(merged, stored)
+        return merged
+
     async def get(self, key: str) -> dict:
         """读取设置（合并默认值，原始值含明文密钥）。"""
         if key not in KNOWN_KEYS:
             raise NotFoundError(f"未知设置项: {key}")
-        async with self._factory() as session:
-            stored = await self._repo(session).get_value(key)
-        merged = dict(DEFAULT_SETTINGS[key])
-        if stored:
-            merged = _deep_merge(merged, stored)
-        return merged
+        return await self._get_unlocked(key)
+
+    async def mutate(self, key: str, mutator) -> dict:
+        """在按 key 串行的锁内「读 → 交给 mutator 修改 → 整份写回」。
+
+        用于列表型/需要删除键的设置（深合并 update 无法删除嵌套键）；
+        mutator 接收当前值的深拷贝，返回完整的新值。
+        """
+        if key not in KNOWN_KEYS:
+            raise NotFoundError(f"未知设置项: {key}")
+        from copy import deepcopy as _deepcopy
+
+        async with _update_lock(key):
+            current = await self._get_unlocked(key)
+            updated = mutator(_deepcopy(current))
+            if not isinstance(updated, dict):
+                raise ValidationError("设置修改结果必须是对象")
+            async with self._factory() as session:
+                await self._repo(session).put_value(key, updated)
+                await session.commit()
+            return updated
 
     async def update(self, key: str, patch: dict) -> dict:
         """增量更新（深合并）。api_key 字段：None 表示清除，缺省表示保留。"""

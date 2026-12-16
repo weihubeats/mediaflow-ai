@@ -25,6 +25,7 @@ from mediaflow.deai.service import DeAIService
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
 from mediaflow.publishers.service import PublishService
+from mediaflow.publishers.theme_service import ThemeService
 from mediaflow.quality.service import QualityService
 from mediaflow.scheduler import MediaflowScheduler
 from mediaflow.services.ai_service import AIService
@@ -37,6 +38,7 @@ from mediaflow.services.source_service import SourceService
 from mediaflow.services.trending_service import TrendingService
 from mediaflow.storage.local import LocalStorageProvider
 from mediaflow.style.ab_service import ABTestService
+from mediaflow.style.compare_service import StyleCompareService
 from mediaflow.style.context_builder import StyleContextBuilder
 from mediaflow.style.corpus_service import CorpusService
 from mediaflow.style.evolution_service import EvolutionService
@@ -97,7 +99,9 @@ class Container:
         self.corpus_service: CorpusService | None = None
         self.style_context_builder: StyleContextBuilder | None = None
         self.ab_test_service: ABTestService | None = None
+        self.style_compare_service: StyleCompareService | None = None
         self.author_branding_service: AuthorBrandingService | None = None
+        self.themes_service: ThemeService | None = None
         self.brand_learning_service: BrandLearningService | None = None
 
     async def startup(self) -> None:
@@ -112,6 +116,7 @@ class Container:
 
         self.storage = LocalStorageProvider(s.storage_dir)
         self.settings_service = SettingsService(self.session_factory)
+        self.themes_service = ThemeService(self.settings_service)
         self.author_branding_service = AuthorBrandingService(self.settings_service)
         self.brand_learning_service = BrandLearningService(
             self.session_factory, self.settings_service
@@ -142,6 +147,7 @@ class Container:
             storage=self.storage,
             settings_service=self.settings_service,
             article_service=self.article_service,
+            themes_service=self.themes_service,
         )
         recovered = await self.publish_service.recover_interrupted_requests()
         if recovered:
@@ -166,6 +172,11 @@ class Container:
         self.corpus_service = CorpusService(self.session_factory)
         self.style_context_builder = StyleContextBuilder(self.session_factory)
         self.ab_test_service = ABTestService(self.session_factory)
+        self.style_compare_service = StyleCompareService(
+            self.session_factory,
+            task_service=self.task_service,
+            settings_service=self.settings_service,
+        )
 
         # 注册 handler 并注入依赖定位器
         import mediaflow.services.ai_service  # noqa: F401

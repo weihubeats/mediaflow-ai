@@ -29,3 +29,7 @@ data/
 .env
 .env.*
 !.env.example
+
+# 本地智能体工作区记录
+.workbuddy/
+.workbuddy-ai/

@@ -277,6 +277,14 @@ function RevisionRow({ revision }: { revision: BrandRevision }) {
 
 export function BrandLearningPanel() {
   const queryClient = useQueryClient();
+  const themesQuery = useQuery({
+    queryKey: ["themes"],
+    queryFn: api.getThemes,
+    retry: false,
+  });
+  const themeOptions = themesQuery.data?.themes?.length
+    ? themesQuery.data.themes.map((item) => ({ key: item.key, label: item.label }))
+    : AUTHOR_BRAND_THEMES.map((key) => ({ key, label: THEME_LABELS[key] ?? key }));
   const overview = useQuery({
     queryKey: ["style", "brand", "overview"],
     queryFn: api.brandOverview,
@@ -517,9 +525,9 @@ export function BrandLearningPanel() {
                   value={value.default_theme}
                   onChange={(event) => set("default_theme", event.target.value)}
                 >
-                  {AUTHOR_BRAND_THEMES.map((theme) => (
-                    <option key={theme} value={theme}>
-                      {THEME_LABELS[theme] ?? theme}
+                  {themeOptions.map((theme) => (
+                    <option key={theme.key} value={theme.key}>
+                      {theme.label}
                     </option>
                   ))}
                 </Select>

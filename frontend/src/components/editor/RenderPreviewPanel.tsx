@@ -1,12 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
 import { Eye, RotateCcw, Smartphone } from "lucide-react";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 
 import { ArticleRendererPreview } from "@/components/markdown/ArticleRendererPreview";
 import { Button } from "@/components/ui/Button";
 import { Select } from "@/components/ui/Input";
 import { api } from "@/lib/api";
-import { FALLBACK_PLATFORMS, FALLBACK_THEMES, useRenderCatalog } from "@/lib/render";
+import {
+  DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS,
+  FALLBACK_PLATFORMS,
+  FALLBACK_THEMES,
+  useRenderCatalog,
+} from "@/lib/render";
 import { cn } from "@/lib/utils";
 import { useRenderStore } from "@/stores/render";
 
@@ -19,10 +24,18 @@ import { useRenderStore } from "@/stores/render";
 export function EditorRenderPreviewPanel({
   title,
   markdown,
+  articleType = null,
+  articleId = null,
+  debounceMs = DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS,
   className,
 }: {
   title: string;
   markdown: string;
+  /** 文章类型/文章 ID：供后端解析文章类型专属与单篇主题作用域 */
+  articleType?: string | null;
+  articleId?: string | null;
+  /** 实时预览防抖毫秒数，默认 400ms；测试或宿主可显式覆盖。 */
+  debounceMs?: number;
   className?: string;
 }) {
   const theme = useRenderStore((s) => s.theme);
@@ -49,6 +62,13 @@ export function EditorRenderPreviewPanel({
     branding.data?.default_theme || catalog.data?.default_theme || "default";
   const defaultThemeLabel =
     themes.find((item) => item.key === defaultThemeKey)?.label ?? defaultThemeKey;
+  const selectedThemeOption = theme ? themes.find((item) => item.key === theme) : undefined;
+
+  // 主题被删除后本地偏好回退默认，避免下拉框停留在不存在的主题上
+  useEffect(() => {
+    if (!theme || !catalog.data?.themes?.length) return;
+    if (!catalog.data.themes.some((item) => item.key === theme)) setTheme(null);
+  }, [theme, catalog.data, setTheme]);
 
   const authorBrand = useMemo(() => {
     if (!branding.data) return null;
@@ -97,11 +117,26 @@ export function EditorRenderPreviewPanel({
             onChange={(e) => setTheme(e.target.value || null)}
           >
             <option value="">跟随默认（{defaultThemeLabel}）</option>
-            {themes.map((item) => (
-              <option key={item.key} value={item.key}>
-                {item.label}
-              </option>
-            ))}
+            <optgroup label="内置主题">
+              {themes
+                .filter((item) => item.builtin !== false)
+                .map((item) => (
+                  <option key={item.key} value={item.key}>
+                    {item.label}
+                  </option>
+                ))}
+            </optgroup>
+            {themes.some((item) => item.builtin === false) && (
+              <optgroup label="自定义主题">
+                {themes
+                  .filter((item) => item.builtin === false)
+                  .map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.label}
+                    </option>
+                  ))}
+              </optgroup>
+            )}
           </Select>
         </label>
 
@@ -170,9 +205,12 @@ export function EditorRenderPreviewPanel({
         title={title}
         platform={platform}
         theme={theme}
+        themeFingerprint={selectedThemeOption?.updated_at ?? null}
+        articleType={articleType}
+        articleId={articleId}
         authorBrand={authorBrand}
         viewport={viewport}
-        debounceMs={180}
+        debounceMs={debounceMs}
         fill
         testId="render-preview"
         className="min-h-0 flex-1"

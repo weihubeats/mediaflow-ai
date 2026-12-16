@@ -684,7 +684,12 @@ export const ArticleEditorWorkspace = forwardRef<
 
         {viewMode !== "edit" && (
           <div className="flex min-h-72 flex-col overflow-hidden bg-background/40">
-            <EditorRenderPreviewPanel title={title} markdown={content} />
+            <EditorRenderPreviewPanel
+              title={title}
+              markdown={content}
+              articleType={articleQuery.data?.article_type ?? null}
+              articleId={articleId}
+            />
           </div>
         )}
       </div>

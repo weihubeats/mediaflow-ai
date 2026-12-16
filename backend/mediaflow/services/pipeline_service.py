@@ -622,6 +622,29 @@ class PipelineService:
 
     # ---- 操作 ----
 
+    async def _refresh_brand_snapshot(self, snapshot: dict, *, mode: str, platform: str,
+                                      article_type: str, article_id: str | None) -> dict:
+        """重跑/从中间阶段继续时刷新作者品牌快照（手动配置优先于旧快照）。"""
+        try:
+            from mediaflow.branding.service import load_effective_brand
+            from mediaflow.branding.writing_context import build_writing_context
+
+            effective = await load_effective_brand(
+                SettingsService(self._factory),
+                platform=platform or None,
+                article_type=article_type or None,
+                article_id=article_id,
+            )
+            updated = dict(snapshot or {})
+            updated["author_brand_snapshot"] = effective
+            updated["writing_context"] = build_writing_context(
+                effective, mode=mode, platform=platform or "generic", article_type=article_type or ""
+            ).to_dict()
+            return updated
+        except Exception as exc:  # noqa: BLE001 刷新失败沿用旧快照
+            logger.warning("刷新作者品牌快照失败（沿用旧快照）：%s", exc)
+            return dict(snapshot or {})
+
     async def cancel_run(self, run_id: str) -> dict:
         run = await self._load(run_id)
         if run.task_id:
@@ -676,6 +699,13 @@ class PipelineService:
                 if key in keep or key == "_warnings"
             }
             row.stage_outputs = outputs
+            row.config_snapshot = await self._refresh_brand_snapshot(
+                dict(row.config_snapshot or {}),
+                mode=row.mode,
+                platform=str((row.config_snapshot or {}).get("platform") or ""),
+                article_type=str((row.config_snapshot or {}).get("article_type") or ""),
+                article_id=row.article_id,
+            )
             next_extra = {k: v for k, v in dict(row.extra or {}).items() if k != "regen_section"}
             next_extra["start_stage"] = "writing"
             row.extra = next_extra
@@ -698,6 +728,14 @@ class PipelineService:
             row = await session.get(GenerationRun, run_id)
             if row is None:
                 raise NotFoundError(f"生成运行不存在: {run_id}")
+            snapshot = dict(row.config_snapshot or {})
+            row.config_snapshot = await self._refresh_brand_snapshot(
+                snapshot,
+                mode=row.mode,
+                platform=str(snapshot.get("platform") or ""),
+                article_type=str(snapshot.get("article_type") or ""),
+                article_id=row.article_id,
+            )
             row.extra = {**dict(row.extra or {}),
                          "start_stage": "writing", "regen_section": section_id}
             row.status = RUN_PENDING

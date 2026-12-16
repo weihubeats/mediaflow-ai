@@ -41,7 +41,6 @@ from mediaflow.pipeline.stages import (
 )
 from mediaflow.services.settings_service import (
     SETTING_AI,
-    SETTING_AUTHOR_BRAND,
     SETTING_PRICING,
     SettingsService,
 )
@@ -364,6 +363,7 @@ class PipelineRunner:
             style_rules=str(config.get("style_rules") or ""),
             style_context=str(config.get("style_context") or ""),
             writing_context=WritingContext.from_dict(config.get("writing_context")),
+            author_brand=dict(config.get("author_brand_snapshot") or {}),
             platform=str(config.get("platform") or "generic"),
             article_type=str(config.get("article_type") or ""),
             provider_name=str(config.get("provider_name") or ""),
@@ -571,50 +571,28 @@ class PipelineRunner:
         if ctx.source_id and str(ctx.source_id) not in source_ids:
             source_ids.insert(0, str(ctx.source_id))
 
-        # 作者品牌自动应用（仅在显式开关打开时；默认关闭，老数据零影响）
-        # 读取配置是短事务，应用是纯字符串处理，不持有事务跨 await。
-        # faithful 模式红线：忠实原文优先，绝不追加作者开头/结尾/签名。
+        # 作者品牌已由阶段流程确定性应用（assembly → deai → final_validation）。
+        # 这里只读取运行快照，不再重复应用；仅在旧运行缺少品牌报告时兜底补齐。
         body = str(final.get("content") or "")
-        brand_config: dict = {}
-        try:
-            from mediaflow.branding.config import resolve_author_brand
-            from mediaflow.branding.service import AuthorBrandingService
+        if ctx.mode != "faithful" and not isinstance(final.get("brand"), dict):
+            brand_config = dict(ctx.author_brand or {})
+            if not brand_config and ctx.writing_context is not None:
+                brand_config = dict(ctx.writing_context.author_brand or {})
+            if brand_config:
+                try:
+                    from mediaflow.branding.service import apply_brand_to_content_detailed
 
-            # 优先使用运行快照：生成期间修改作者配置不得反向影响这篇历史文章
-            snapshot_brand: dict = {}
-            async with self._factory() as session:
-                row = await session.get(GenerationRun, ctx.run_id)
-                if row is not None:
-                    candidate = (row.config_snapshot or {}).get("author_brand_snapshot")
-                    if isinstance(candidate, dict) and candidate:
-                        snapshot_brand = dict(candidate)
-            if snapshot_brand:
-                brand_config = snapshot_brand
-            else:
-                brand_cfg = await self._settings.get(SETTING_AUTHOR_BRAND)
-                brand_config = resolve_author_brand(
-                    brand_cfg, platform=publish_platform or None, article_type=article_type or None
-                )
-        except Exception as exc:  # noqa: BLE001 品牌配置读取失败不得阻断文章落库
-            logger.warning("作者品牌配置读取失败，沿用原文（run=%s）：%s", ctx.run_id, exc)
-            brand_config = {}
-
-        if ctx.mode != "faithful" and (
-            brand_config.get("auto_apply_opening") or brand_config.get("auto_apply_ending")
-        ):
-            try:
-                from mediaflow.branding.service import AuthorBrandingService
-
-                applied, warnings = AuthorBrandingService(self._settings).apply_to_content(
-                    body,
-                    brand_config,
-                    article_title=str(final.get("title") or ""),
-                )
-                body = applied
-                for warning in warnings:
-                    logger.warning("作者品牌应用跳过（run=%s）：%s", ctx.run_id, warning)
-            except Exception as exc:  # noqa: BLE001 品牌应用失败不得阻断文章落库
-                logger.warning("作者品牌自动应用失败，沿用原文（run=%s）：%s", ctx.run_id, exc)
+                    report = apply_brand_to_content_detailed(
+                        body,
+                        brand_config,
+                        article_title=str(final.get("title") or ""),
+                        article_category=str(ctx.article_type or ctx.mode or ""),
+                    )
+                    body = report["content"]
+                    for warning in report["warnings"]:
+                        logger.warning("作者品牌应用跳过（run=%s）：%s", ctx.run_id, warning)
+                except Exception as exc:  # noqa: BLE001 品牌应用失败不得阻断文章落库
+                    logger.warning("作者品牌自动应用失败，沿用原文（run=%s）：%s", ctx.run_id, exc)
 
         # 品牌模板可能以句号收尾：落库前统一去掉文章最末尾的句读标点
         from mediaflow.pipeline.validators import strip_trailing_punctuation
@@ -684,6 +662,29 @@ class PipelineRunner:
                 raise NotFoundError(f"生成运行不存在: {run_id}")
             outputs = dict(run.stage_outputs or {})
             extra = dict(run.extra or {})
+            # 恢复/重跑时刷新作者品牌快照：用户手动修改固定开头/关闭开关后，
+            # 不会被旧快照覆盖；历史文章版本与旧运行记录仍各自保留。
+            try:
+                from mediaflow.branding.service import load_effective_brand
+                from mediaflow.branding.writing_context import build_writing_context
+
+                snapshot = dict(run.config_snapshot or {})
+                effective = await load_effective_brand(
+                    self._settings,
+                    platform=snapshot.get("platform"),
+                    article_type=snapshot.get("article_type"),
+                    article_id=run.article_id,
+                )
+                snapshot["author_brand_snapshot"] = effective
+                snapshot["writing_context"] = build_writing_context(
+                    effective,
+                    mode=run.mode,
+                    platform=str(snapshot.get("platform") or "generic"),
+                    article_type=str(snapshot.get("article_type") or ""),
+                ).to_dict()
+                run.config_snapshot = snapshot
+            except Exception as exc:  # noqa: BLE001 快照刷新失败沿用旧快照，不阻断恢复
+                logger.warning("恢复时刷新作者品牌快照失败（run=%s）：%s", run_id, exc)
 
             if from_stage:
                 if from_stage not in STAGE_SEQUENCE:

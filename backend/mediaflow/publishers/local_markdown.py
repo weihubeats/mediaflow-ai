@@ -9,7 +9,7 @@ from __future__ import annotations
 from mediaflow.core.errors import ValidationError
 from mediaflow.publishers.base import PublisherProvider, PublishPayload, PublishResult
 from mediaflow.publishers.exporters import EXPORT_FORMATS, export_article, slugify_title
-from mediaflow.publishers.themes import DEFAULT_THEME
+from mediaflow.publishers.themes import DEFAULT_THEME, theme_from_snapshot
 from mediaflow.storage.base import StorageProvider
 
 __all__ = [
@@ -43,5 +43,6 @@ class LocalMarkdownPublisher(PublisherProvider):
             content_markdown=payload.content_markdown,
             fmt=payload.format or "markdown",
             provider_name=self.name,
-            theme=str(payload.options.get("theme") or DEFAULT_THEME),
+            theme=theme_from_snapshot(payload.options.get("theme_snapshot"))
+            or str(payload.options.get("theme") or DEFAULT_THEME),
         )

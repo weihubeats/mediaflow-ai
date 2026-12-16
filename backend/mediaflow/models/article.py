@@ -270,4 +270,6 @@ class ExportRecord(Base, UUIDPkMixin):
     images_copied: Mapped[int] = mapped_column(Integer, default=0)
     word_count: Mapped[int] = mapped_column(Integer, default=0)
     publish_request_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # 发布/导出时的主题快照 JSON：后续编辑/删除自定义主题不反写历史记录
+    theme_snapshot: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

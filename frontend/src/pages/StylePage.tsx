@@ -28,6 +28,7 @@ import {
   Spinner,
 } from "@/components/ui/Card";
 import { BrandLearningPanel } from "@/components/style/BrandLearningPanel";
+import { StyleComparePanel } from "@/components/style/StyleComparePanel";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/Dialog";
 import { Input, Select, Textarea } from "@/components/ui/Input";
@@ -58,6 +59,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 const SOURCE_LABELS: Record<string, string> = {
   manual: "手动",
   final_draft: "终稿学习",
+  compare_feedback: "对比反馈",
   evolution: "自动进化",
   imported_article: "范文导入",
 };
@@ -1349,6 +1351,7 @@ type TabKey =
   | "rules"
   | "proposals"
   | "ab"
+  | "compare"
   | "article"
   | "drafts"
   | "evolution"
@@ -1360,6 +1363,7 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "rules", label: "规则" },
   { key: "proposals", label: "待审核" },
   { key: "ab", label: "A/B 试写" },
+  { key: "compare", label: "A/B/C 对比" },
   { key: "article", label: "文章规则" },
   { key: "drafts", label: "历史终稿" },
   { key: "evolution", label: "进化记录" },
@@ -1405,6 +1409,7 @@ export function StylePage() {
       {tab === "rules" && <RulesTab />}
       {tab === "proposals" && <ProposalsTab />}
       {tab === "ab" && <ABTestTab />}
+      {tab === "compare" && <StyleComparePanel />}
       {tab === "article" && <ArticleRulesTab />}
       {tab === "drafts" && <FinalDraftsTab />}
       {tab === "evolution" && <EvolutionTab />}

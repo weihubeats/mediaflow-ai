@@ -34,6 +34,7 @@ class GenerationContext:
     style_rules: str = ""
     style_context: str = ""   # 风格画像（第九节：规则+语料片段，来自 StyleContextBuilder）
     writing_context: WritingContext | None = None  # 作者身份与表达习惯（运行快照，改动配置不影响历史）
+    author_brand: dict[str, Any] = field(default_factory=dict)  # 作者品牌有效配置快照（确定性注入用）
     platform: str = "generic"
     article_type: str = ""
     provider_name: str = ""

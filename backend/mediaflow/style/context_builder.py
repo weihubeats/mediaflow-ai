@@ -100,10 +100,16 @@ class StyleContextBuilder:
         max_rule_chars: int = MAX_RULE_CHARS,
         max_corpus_chars: int = MAX_CORPUS_CHARS,
         min_confidence: float = MIN_INJECT_CONFIDENCE,
+        categories: tuple[str, ...] | None = None,
+        include_corpus: bool = True,
     ) -> StyleContext:
         # 1-2. 按类型与平台筛选（规则 platform 为空表示全平台）
         rules = await self._rules.list_rules(platform=platform, article_type=article_type)
         rules = [rule for rule in rules if rule.enabled]
+        # Prompt 05：faithful 等受限模式只注入指定类别（如仅 LANGUAGE 表达规则）
+        if categories is not None:
+            allowed = {str(item).strip().upper() for item in categories if str(item).strip()}
+            rules = [rule for rule in rules if rule.category in allowed]
         low_confidence = [
             rule for rule in rules if not is_injectable(enabled=rule.enabled, confidence=rule.confidence)
         ]
@@ -142,48 +148,31 @@ class StyleContextBuilder:
             })
 
         # 4. 作者示例：优先「同平台 + 同文章类型」的开头/观点/结尾代表片段。
-        representative = await self._corpus.representative_examples(
-            platform=platform, article_type=article_type, per_section=1
-        )
+        # Prompt 05：B 模式（仅作者品牌）或 faithful 模式可通过 include_corpus=False 关闭语料注入。
         hits: list[CorpusHit] = []
-        for key in ("opening", "opinion", "ending"):
-            hits.extend(representative.get(key) or [])
-
-        # 5. 主题相关示例只补 1 条，且不与代表片段重复（不靠增加数量）。
-        keyword_hits: list[CorpusHit] = []
-        if keywords.strip():
-            from mediaflow.db.fts import match_query
-
-            if match_query(keywords):
-                keyword_hits = await self._corpus.search(
-                    keywords,
-                    platform=platform,
-                    article_type=article_type,
-                    limit=MAX_CORPUS_EXCERPTS,
-                )
-        seen_drafts = {hit.draft_id for hit in hits}
-        for hit in keyword_hits:
-            if hit.draft_id in seen_drafts:
-                continue
-            hits.append(
-                CorpusHit(
-                    draft_id=hit.draft_id,
-                    article_id=hit.article_id,
-                    title=hit.title,
-                    platform=hit.platform,
-                    article_type=hit.article_type,
-                    snippet=hit.snippet,
-                    score=hit.score,
-                    section="related",
-                )
+        if include_corpus:
+            representative = await self._corpus.representative_examples(
+                platform=platform, article_type=article_type, per_section=1
             )
-            seen_drafts.add(hit.draft_id)
-            break
-        if not hits:
-            # 完全没有代表片段时的兜底：最近终稿开头，明确标记为 related。
-            for hit in await self._corpus.latest_excerpts(
-                platform=platform, article_type=article_type, limit=1
-            ):
+            for key in ("opening", "opinion", "ending"):
+                hits.extend(representative.get(key) or [])
+
+            # 5. 主题相关示例只补 1 条，且不与代表片段重复（不靠增加数量）。
+            keyword_hits: list[CorpusHit] = []
+            if keywords.strip():
+                from mediaflow.db.fts import match_query
+
+                if match_query(keywords):
+                    keyword_hits = await self._corpus.search(
+                        keywords,
+                        platform=platform,
+                        article_type=article_type,
+                        limit=MAX_CORPUS_EXCERPTS,
+                    )
+            seen_drafts = {hit.draft_id for hit in hits}
+            for hit in keyword_hits:
+                if hit.draft_id in seen_drafts:
+                    continue
                 hits.append(
                     CorpusHit(
                         draft_id=hit.draft_id,
@@ -196,6 +185,25 @@ class StyleContextBuilder:
                         section="related",
                     )
                 )
+                seen_drafts.add(hit.draft_id)
+                break
+            if not hits:
+                # 完全没有代表片段时的兜底：最近终稿开头，明确标记为 related。
+                for hit in await self._corpus.latest_excerpts(
+                    platform=platform, article_type=article_type, limit=1
+                ):
+                    hits.append(
+                        CorpusHit(
+                            draft_id=hit.draft_id,
+                            article_id=hit.article_id,
+                            title=hit.title,
+                            platform=hit.platform,
+                            article_type=hit.article_type,
+                            snippet=hit.snippet,
+                            score=hit.score,
+                            section="related",
+                        )
+                    )
 
         examples: dict[str, list[dict]] = {}
         corpus_lines: list[str] = []

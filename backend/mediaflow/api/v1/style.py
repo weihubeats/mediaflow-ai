@@ -400,3 +400,79 @@ async def restore_brand_revision(revision_id: str, request: Request) -> dict:
     container = get_container(request)
     return await container.brand_learning_service.restore_revision(revision_id)
 
+# ---- 作者风格生成效果对比 A/B/C（Prompt 05） ----
+
+
+@router.get("/compare/meta")
+async def compare_meta(request: Request) -> dict:
+    """三种生成模式说明、默认参数、结构反馈维度与对比声明。"""
+    container = get_container(request)
+    return await container.style_compare_service.options()
+
+
+@router.post("/compare/estimate")
+async def compare_estimate(request: Request, body: dict) -> dict:
+    """估算调用次数（A/B/C 各一次）、预计 Token 与费用（仅配置价格时计算）；不调用模型。"""
+    container = get_container(request)
+    return await container.style_compare_service.estimate(body or {})
+
+
+@router.post("/compare/runs")
+async def compare_create(request: Request, body: dict) -> dict:
+    """创建 A/B/C 对比任务：同一素材、同一模型、相同生成参数。"""
+    container = get_container(request)
+    return await container.style_compare_service.create_run(body or {})
+
+
+@router.get("/compare/runs")
+async def compare_list(request: Request, limit: int = Query(default=30, ge=1, le=100)) -> list[dict]:
+    container = get_container(request)
+    return await container.style_compare_service.list_runs(limit=limit)
+
+
+@router.get("/compare/runs/{run_id}")
+async def compare_get(run_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return await container.style_compare_service.get_run(run_id)
+
+
+@router.post("/compare/runs/{run_id}/cancel")
+async def compare_cancel(run_id: str, request: Request) -> dict:
+    """取消进行中的对比任务（不会伪造已成功版本的结果）。"""
+    container = get_container(request)
+    return await container.style_compare_service.cancel(run_id)
+
+
+@router.post("/compare/runs/{run_id}/resume")
+async def compare_resume(run_id: str, request: Request) -> dict:
+    """恢复失败/部分成功/已取消的对比任务；已成功的模型调用不会重复执行。"""
+    container = get_container(request)
+    return await container.style_compare_service.resume(run_id)
+
+
+@router.get("/compare/runs/{run_id}/feedback")
+async def compare_feedback_get(run_id: str, request: Request) -> dict | None:
+    container = get_container(request)
+    detail = await container.style_compare_service.get_run(run_id)
+    return detail.get("feedback")
+
+
+@router.post("/compare/runs/{run_id}/feedback")
+async def compare_feedback(run_id: str, request: Request, body: dict) -> dict:
+    """保存人工反馈（最喜欢版本、更像自己的版本、不喜欢的句子/结构等）。
+
+    add_to_learning=true 时同步生成待审核建议（PENDING），不会直接修改规则或全局配置。
+    """
+    container = get_container(request)
+    body = body or {}
+    return await container.style_compare_service.save_feedback(
+        run_id, body, add_to_learning=bool(body.get("add_to_learning"))
+    )
+
+
+@router.post("/compare/runs/{run_id}/feedback/to-learning")
+async def compare_feedback_to_learning(run_id: str, request: Request) -> dict:
+    """把已保存的人工反馈转为待学习建议（只生成 PENDING 提案，需人工审核确认）。"""
+    container = get_container(request)
+    return await container.style_compare_service.feedback_to_learning(run_id)
+

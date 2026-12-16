@@ -21,7 +21,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from mediaflow.branding.service import load_effective_brand
 from mediaflow.core.errors import (
     ExternalServiceError,
     InvalidStateError,
@@ -61,7 +60,8 @@ from mediaflow.publishers.platforms import (
     redact,
 )
 from mediaflow.publishers.renderers import get_renderer
-from mediaflow.publishers.themes import DEFAULT_THEME, is_theme
+from mediaflow.publishers.theme_service import ThemeService
+from mediaflow.publishers.themes import Theme, theme_snapshot
 from mediaflow.publishers.thread import ThreadComposer, validate_thread_tweets
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.settings_service import SETTING_PUBLISH, SettingsService
@@ -133,11 +133,13 @@ class PublishService:
         storage: StorageProvider,
         settings_service: SettingsService,
         article_service: ArticleService,
+        themes_service: ThemeService | None = None,
     ):
         self._factory = session_factory
         self._storage = storage
         self._settings = settings_service
         self._articles = article_service
+        self._themes = themes_service or ThemeService(settings_service)
         self._local = LocalMarkdownPublisher(storage)
 
     # ---- 能力目录 ----
@@ -151,19 +153,33 @@ class PublishService:
             raise ValidationError(f"未知发布平台: {platform}")
         return capability(platform, await self._settings.get(SETTING_PUBLISH))
 
-    async def render_theme(self, platform: str, options: dict | None = None) -> str:
-        """解析排版主题：显式 options.theme 优先，其次作者品牌 default_theme，最后 default。
+    async def render_theme(
+        self,
+        platform: str,
+        options: dict | None = None,
+        *,
+        article_type: str | None = None,
+        article_id: str | None = None,
+        article_brand: dict | None = None,
+    ) -> Theme:
+        """解析排版主题（含自定义主题与作用域）：显式 options.theme > 单篇临时 >
+        文章类型 > 平台 > 全局作者品牌 > default。
 
         预览与真实发布都走这里，保证「预览看到的就是发出去的」。
         """
-        theme = str((options or {}).get("theme") or "").strip()
-        if not theme:
-            brand = await load_effective_brand(self._settings, platform=platform)
-            theme = str(brand.get("default_theme") or DEFAULT_THEME).strip() or DEFAULT_THEME
-        if not is_theme(theme):
-            raise ValidationError(
-                f"未知排版主题: {theme}（在作者品牌设置里选择可用主题后重试）"
-            )
+        payload = options or {}
+        brand_platform = "x" if platform in ("twitter", "x") else platform
+        explicit = str(payload.get("theme") or "").strip()
+        brand_input = article_brand if isinstance(article_brand, dict) else None
+        if brand_input is None and isinstance(payload.get("author_brand"), dict):
+            brand_input = payload["author_brand"]
+        theme, _source = await self._themes.resolve_for_context(
+            explicit_theme=explicit,
+            author_brand_input=brand_input,
+            platform=brand_platform,
+            article_type=article_type or None,
+            article_id=article_id or None,
+        )
         return theme
 
     @staticmethod
@@ -185,7 +201,13 @@ class PublishService:
         article = await self._articles.get(article_id)
         cap = await self.provider_capability(platform)
         options = options or {}
-        theme = await self.render_theme(platform, options)
+        theme = await self.render_theme(
+            platform,
+            options,
+            article_type=getattr(article, "article_type", None) or None,
+            article_id=article.id,
+        )
+        theme_snap = theme_snapshot(theme)
         if platform == "local_markdown":
             fmt = str(options.get("format") or "markdown").lower()
             if fmt not in EXPORT_FORMATS:
@@ -193,6 +215,8 @@ class PublishService:
             preview = format_for_platform(
                 "local_markdown", article.title, article.content, theme=theme
             )
+            preview["theme"] = theme.key
+            preview["theme_snapshot"] = theme_snap
             preview["format"] = fmt
             preview["export_format_label"] = fmt
             if fmt == "html":
@@ -225,6 +249,7 @@ class PublishService:
                 "text": rendered["text"],
                 "markdown": rendered["markdown"],
                 "theme": rendered["theme"],
+                "theme_snapshot": rendered.get("theme_snapshot") or theme_snap,
                 "char_count": rendered["char_count"],
                 "max_length": rendered["max_length"],
                 "length_unit": rendered["length_unit"],
@@ -245,6 +270,8 @@ class PublishService:
         preview.update({
             "article_id": article.id,
             "article_title": article.title,
+            "article_version_no": article.current_version_no,
+            "article_updated_at": _iso(article.updated_at),
             "platform": platform,
             "provider": cap["label"],
             "capability": cap,
@@ -293,7 +320,12 @@ class PublishService:
             raise ValidationError(f"不支持的导出格式: {fmt}（可选 {'/'.join(EXPORT_FORMATS)}）")
         article = await self._articles.get(article_id)
         record_platform = (platform or fmt)[:32]
-        theme = await self.render_theme(platform or "local_markdown")
+        theme = await self.render_theme(
+            platform or "local_markdown",
+            article_type=getattr(article, "article_type", None) or None,
+            article_id=article.id,
+        )
+        theme_snap = theme_snapshot(theme)
         try:
             result = await self._local.publish(
                 PublishPayload(
@@ -301,7 +333,7 @@ class PublishService:
                     title=article.title,
                     content_markdown=article.content,
                     format=fmt,
-                    options={"theme": theme},
+                    options={"theme": theme.key, "theme_snapshot": theme_snap},
                 )
             )
         except Exception as exc:
@@ -319,6 +351,7 @@ class PublishService:
                 images_copied=0,
                 word_count=word_count_of(article.content),
                 error_message=str(exc)[:2000],
+                theme_snapshot=theme_snap,
             )
             await self._articles.record_export_publication(
                 article.id,
@@ -342,6 +375,7 @@ class PublishService:
             target_url="",
             images_copied=result.images_copied,
             word_count=word_count_of(article.content),
+            theme_snapshot=theme_snap,
         )
         await self._articles.record_export_publication(
             article.id,
@@ -404,7 +438,15 @@ class PublishService:
         section = config.get(platform) if isinstance(config.get(platform), dict) else {}
         publisher = build_publisher(platform, config=config, storage=self._storage)
         publish_options = dict(options or {})
-        publish_options["theme"] = await self.render_theme(platform, publish_options)
+        theme = await self.render_theme(
+            platform,
+            publish_options,
+            article_type=getattr(article, "article_type", None) or None,
+            article_id=article.id,
+        )
+        theme_snap = theme_snapshot(theme)
+        publish_options["theme"] = theme.key
+        publish_options["theme_snapshot"] = theme_snap
         try:
             result = await publisher.publish(
                 PublishPayload(
@@ -431,6 +473,7 @@ class PublishService:
                 images_copied=0,
                 word_count=word_count_of(article.content),
                 error_message=message[:2000],
+                theme_snapshot=theme_snap,
             )
             await self._articles.record_export_publication(
                 article.id,
@@ -458,6 +501,7 @@ class PublishService:
             target_url=result.url,
             images_copied=result.images_copied,
             word_count=word_count_of(article.content),
+            theme_snapshot=theme_snap,
         )
         await self._articles.record_export_publication(
             article.id,
@@ -645,6 +689,8 @@ class PublishService:
             "version_no": article.current_version_no,
             "snapshot_at": utcnow().isoformat() + "Z",
         }
+        if isinstance(options.get("theme_snapshot"), dict):
+            snapshot["theme_snapshot"] = options["theme_snapshot"]
         async with self._factory() as session:
             existing = (
                 await session.execute(
@@ -843,6 +889,7 @@ class PublishService:
                     images_copied=0,
                     word_count=word_count_of(snapshot.get("content", "")),
                     publish_request_id=request.id,
+                    theme_snapshot=_dumps(snapshot.get("theme_snapshot") or {}),
                 )
                 session.add(record)
             await session.commit()
@@ -1144,6 +1191,7 @@ class PublishService:
         word_count: int,
         error_message: str | None = None,
         publish_request_id: str | None = None,
+        theme_snapshot: dict | None = None,
     ) -> dict:
         async with self._factory() as session:
             record = ExportRecord(
@@ -1161,6 +1209,7 @@ class PublishService:
                 images_copied=images_copied,
                 word_count=word_count,
                 publish_request_id=publish_request_id,
+                theme_snapshot=_dumps(theme_snapshot or {}),
             )
             session.add(record)
             await session.commit()
@@ -1250,5 +1299,6 @@ def serialize_record(r: ExportRecord) -> dict:
         "images_copied": r.images_copied,
         "word_count": r.word_count,
         "publish_request_id": r.publish_request_id,
+        "theme_snapshot": _json_obj(getattr(r, "theme_snapshot", "{}") or "{}"),
         "created_at": r.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if r.created_at else None,
     }

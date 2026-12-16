@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 
 import { ErrorState, Spinner } from "@/components/ui/Card";
-import { useRenderPreview } from "@/lib/render";
+import { DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS, useRenderPreview } from "@/lib/render";
 import type { RenderPreviewResult } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import type { PreviewViewport } from "@/stores/render";
@@ -85,9 +85,13 @@ export interface ArticleRendererPreviewProps {
   platform: string;
   /** null 表示跟随默认主题（作者品牌 / 目录默认） */
   theme?: string | null;
+  themeFingerprint?: string | null;
+  articleType?: string | null;
+  articleId?: string | null;
   authorBrand?: Record<string, unknown> | null;
   imageMap?: Record<string, string> | null;
   viewport?: PreviewViewport;
+  /** 停止输入后的渲染防抖，默认 400ms；传 0 可立即请求（如发布中心主动预览）。 */
   debounceMs?: number;
   enabled?: boolean;
   fill?: boolean;
@@ -106,10 +110,13 @@ export function ArticleRendererPreview({
   title = "",
   platform,
   theme = null,
+  themeFingerprint = null,
+  articleType = null,
+  articleId = null,
   authorBrand = null,
   imageMap = null,
   viewport = "desktop",
-  debounceMs = 0,
+  debounceMs = DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS,
   enabled = true,
   fill = false,
   className,
@@ -121,6 +128,9 @@ export function ArticleRendererPreview({
     title,
     platform,
     theme,
+    themeFingerprint,
+    articleType,
+    articleId,
     authorBrand,
     imageMap,
     debounceMs,
@@ -129,6 +139,8 @@ export function ArticleRendererPreview({
   const data = result ?? query.data;
   const isLoading = !result && query.isPending;
   const isError = !result && query.isError;
+  // 占位数据来自上一份正文/平台/主题：明确提示“正在更新”，避免把旧预览当成最终结果。
+  const isUpdating = !result && query.isFetching && Boolean(query.data);
 
   const degradations = useMemo(() => data?.degradations ?? [], [data]);
 
@@ -137,6 +149,8 @@ export function ArticleRendererPreview({
       data-testid={`${testId}-root`}
       data-theme={data?.theme ?? ""}
       data-platform={platform}
+      data-render-updating={isUpdating ? "true" : "false"}
+      aria-busy={isUpdating}
       className={cn("flex min-h-0 flex-col", fill && "h-full flex-1", className)}
     >
       {data && (
@@ -159,6 +173,14 @@ export function ArticleRendererPreview({
           title={degradations.join("；")}
         >
           降级说明：{degradations.join("；")}
+        </div>
+      )}
+      {isUpdating && (
+        <div
+          data-testid={`${testId}-updating`}
+          className="shrink-0 border-b border-sky-200 bg-sky-50 px-3 py-1 text-[10.5px] leading-snug text-sky-800"
+        >
+          正在更新预览…
         </div>
       )}
       {isLoading ? (

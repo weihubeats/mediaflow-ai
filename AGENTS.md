@@ -44,6 +44,16 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - UI 基元在 `components/ui/`（Button/Input/Card/Dialog），不要引第三方组件库。
 - Markdown 渲染必须过 `MarkdownPreview`（DOMPurify 消毒），不要直接 dangerouslySetInnerHTML。
 - 测试跑 `npm run test`（vitest + jsdom），类型检查 `npx tsc -b`，两者都要绿。
+- **实时预览防抖与请求取消**：`useRenderPreview` 默认防抖 400ms（`debounceMs` 可配），正文/标题/平台/主题/
+  作者品牌/图片映射统一快照防抖；列表/详情等普通接口无需防抖，发布预览（`PublishPage`）保持立即请求。
+  所有预览请求必须把 TanStack Query 的 `signal` 透传到 `api.renderPreview(body, { signal })` /
+  `api.previewPublish(body, { signal })`，禁止只 `() => api.xxx(body)` 丢弃 signal（否则卸载/切换不会中止后端）。
+- **预览 Query Key 禁止包含完整正文**：用 `renderPreviewQueryKey` 的定长指纹（平台/主题/标题/正文/作者品牌/
+  图片映射指纹），`gcTime=30s`、上限 `RENDER_PREVIEW_MAX_CACHE_ENTRIES=12` 由 `pruneRenderPreviewCache` 回收；
+  平台/主题/作者品牌不同必须产生不同 Key，不得错误复用。
+- **发布中心复制 HTML 前必须校验版本**：`/api/v1/publish/preview` 返回 `article_version_no` / `article_updated_at`；
+  复制前先 `/article/{id}` 取最新版本，版本不一致或预览仍在请求时 `refetch` 预览，仍不一致要阻止复制并提示，
+  绝不把旧版本 HTML 写入剪贴板（缓存命中也必须通过版本核对才可直接复制）。
 
 ## 验收红线
 
@@ -71,6 +81,20 @@ cd frontend && npm run test && npx tsc -b && npm run build
   每级失败原因记录在 document.metadata.attempts；
 - 测试离线隔离：respx mock HTTP + conftest 的 fake_dns 替换 `_resolve_hosts`
   （respx 拦不了我们自己的 getaddrinfo）。
+
+## 结构化文章排版块（:::callout / opinion / info / warning / takeaway）
+
+- **语法与解析单一来源**：`publishers/formatting.py` 的 `parse_markdown` 解析 `:::` 围栏块
+  （`Block(kind="block", variant=...)`）；前端 `lib/blocks.ts` 的 `splitMarkdownBlocks` 与其同构。
+  块类型只接受白名单五种，`callout` 的 `type` 缺失/非法、未知块名 → 降级为普通内容并写 warning；
+  未闭合块按普通文本保留、绝不吞掉后续标题/列表；代码围栏内的 `:::` 不算边界；支持嵌套计数。
+- **渲染**：`themes.block_style(theme_key, variant)` 生成主题+变体样式（5 主题 × 5 变体），
+  `block_doc_css` 给通用文档独立 `<style>`，`wp_block_css` 给 WordPress 预览；
+  公众号/知乎输出内联 style 的 `<section data-mf-block=...>`，WordPress/通用输出语义化
+  `<aside class="mf-block mf-block-*" role="note">`，X/小红书纯文本降级为 `【重点提示】` 标签 + 内容。
+- **安全**：`inline_html` 拒绝 `javascript:`/`data:`/`file:` 等危险协议链接与图片；块内 HTML 一律转义，
+  只有 `article.j2`/`technical.j2` 可要求 AI 使用块（最多 2-4 处），`deai.j2`/`faithful.j2` 强制保留块标记原样。
+- 改 `.j2` 后仍要 PUT `/api/v1/prompts/{key}` 同步 DB 覆盖层。
 
 ## 多阶段生成管线（pipeline/，Prompt 02）
 
@@ -168,6 +192,13 @@ cd frontend && npm run test && npx tsc -b && npm run build
   `repeated_self_intro_warning`（中间章节重复自我介绍）写入 run warnings，供作者发布前确认；
 - **Prompt 红线**：不虚构「我最近用了/我测试了」等经历、不每章自我介绍、不把「大家好，我是……」
   当默认开头；提高技术判断/方案比较/优缺点/适用性权重，压低「首先/其次/最后」、空洞背景与机械小结。
+- **固定开头/结尾/签名由程序确定性控制**（`branding/service.py` 的
+  `apply_brand_to_content_detailed` / `detach_brand_segments` / `validate_brand_application`）：
+  `article_assembly` 组装后插入（开头落在首个标题块之后），`deai` 前剥离品牌块、完成后原样装回，
+  `final_validation` 在参考来源与标点规范化之后再统一重排（签名位于全文最后）并做确定性校验；
+  段落级精确匹配 + 幂等，正文中间同文字不视作已应用，相似段落保留原文只告警；
+  faithful 模式一律不注入；config 开关以 `*_enabled` 为准；
+  重跑/恢复/单章重生成会刷新运行品牌快照（手动修改配置优先于旧快照），历史文章版本不受影响。
 
 ## 热点探索与智能选题（trending/，Prompt 06）
 
@@ -346,3 +377,58 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - **自定义固定开头**：已为用户配置 opening_template=「大家好，这里是小奏技术，觉得文章不错可以点个赞和关注」，
   opening_enabled + auto_apply_opening = true；落点在正文首节标题之后、正文之前。
 
+
+## 自定义个人排版主题（Prompt 04，themes_service）
+
+- **安全 JSON Token，禁止任意 CSS/JS**：`themes.py` 的 `THEME_TOKEN_SPECS` 是唯一白名单（26 个 token），
+  所有写入必须走 `clean_theme_tokens`（十六进制颜色、px 范围、行高 1.2–2.4、字重 100 倍数、
+  H1>H2>H3、字体预设或安全字体栈且必须通用字体结尾、拒绝 url()/expression()/javascript:/;{}<>）；
+  渲染层只消费 `custom_theme_from_tokens` 生成的 `Theme` 对象，禁止拼接原始 CSS；
+- **内置主题只读**：`THEMES` 五个内置主题不可更新/删除（422），只能 `POST /themes/{key}/duplicate`
+  或 `POST /themes` 基于内置创建副本；`restore` 对内置幂等、对自定义重置回 base_theme；
+- **持久化**：自定义主题存 settings key `custom_themes`（`{"themes": [...]}`），不建新表；
+  `SettingsService.mutate` 在按 key 串行锁内读-改-整份写回，用于列表与需要删除嵌套键的作用域清理；
+- **作用域复用 author_brand**：优先级保持 显式(单篇临时) > 请求 author_brand > article_overrides >
+  article_type_overrides > platform_overrides（twitter 归一为 x） > 全局 default_theme > default；
+  `ThemeService.resolve_for_context` 统一解析；已保存引用失效时回退 default，显式非法 key 422；
+- **删除必须清理引用**：`delete_theme` 同时清理全局/平台/文章类型/单篇里指向它的 default_theme，
+  回退 default 并返回 reset_scopes；
+- **历史快照不可变**：发布/导出记录保存 `theme_snapshot`（`export_records.theme_snapshot`，迁移
+  0016_theme_snapshot；PublishRequest.article_snapshot 也内嵌 theme_snapshot），历史渲染可用
+  `/render/preview` 的 `theme_snapshot` 或 `theme_from_snapshot` 复现，不随主题编辑/删除变化；
+- **发布链路**：`PublishService.render_theme` 返回 Theme 对象；options 注入 `theme`（key）与
+  `theme_snapshot`，`platforms._payload_theme` / `local_markdown` 优先用快照还原 Theme，
+  保证「预览看到的就是发出去的」；
+- **前端**：设置页 `ThemeStudioPanel`（复制/编辑/实时草稿预览 `/themes/preview`/保存/重命名/复制/
+  删除/恢复/设为默认/作用域）；`RenderPreviewPanel`/`PublishPage` 主题下拉按内置/自定义分组，
+  主题删除自动回退；预览 Query Key 纳入 `themeFingerprint/articleType/articleId`；
+- **测试**：`backend/tests/test_custom_themes.py`（8 项）、`frontend/tests/customThemes.test.tsx`（2 项），
+  报告 `docs/custom-themes-report.md`。
+
+## 作者风格生成效果对比（Prompt 05，style/compare_*）
+
+- **三模式注入矩阵固定**：A 只注入素材+事实清单；B 只注入作者品牌/表达偏好/固定开头结尾签名；
+  C 注入品牌+高置信度规则（`StyleContextBuilder` ≥0.6、最多 12 条/1200 字）+ 同平台同类型终稿片段
+  （最多 4 段/1500 字）+ 结构化视觉习惯。`context_snapshot.injections` 记录逐版本布尔注入状态，
+  `prompt_snapshot`/`prompt_version` 可追溯；
+- **对比不用模型自评分**：`compare_metrics.py` 只做确定性分析（11 维指标/Dice 文本相似度/数值核对/
+  与人工终稿 13 维风格距离）；`METHOD_NOTE` 与界面必须保留「不采用模型自评分」声明；
+- **事实准确性是硬核对**：`check_fact_accuracy` 比较素材/事实清单与生成文本的数值 token（忽略 Markdown
+  列表序号与标题编号）；C 编造数 > A 时 warnings 必须出现「作者表达注入可能损害技术准确性」；
+  Mock `_compare_snippet` 截断必须避开数字边界（曾把「27%」截成「2」被事实核对判成编造）；
+- **faithful 守卫**：`build_compare_contexts` 在 faithful 时清空 `brand_segments`/`visual_habits_text`、
+  `include_corpus=False`、`categories=("LANGUAGE",)`，且 `injections["B/C"]["brand"]=False`；
+  B/C 模板都必须写「忠实模式守卫/忠实模式约束」；C 内新增/修改结构、标题、视觉类规则不得在 faithful 注入；
+- **平台/文章类型隔离**：规则/终稿/视觉统计沿用 `StyleContextBuilder`/`CorpusService` 的
+  `platform IN ('','generic',当前平台)` 与 `article_type IN ('',当前类型)` 过滤，禁止为对比另写一套查询；
+- **任务与成本铁律**：`StyleCompareService.create_run` 同 `dedupe_key` 且 PENDING/RUNNING → 409；
+  任务 `max_attempts=1`，`execute` 跳过 SUCCESS 版本；`resume` 只允许 FAILED/PARTIAL/CANCELLED 并重置
+  非成功版本；`cancel` 保留已成功版本结果；费用只经 `pipeline/cost.py` 的 `compute_cost`，未配置价格返回
+  None + `priced=False`，禁止虚构费用；
+- **反馈只作学习证据**：`feedback_to_learning` 只创建 `StyleProposal(source="compare_feedback",
+  status=PENDING, confidence=0.45)`，绝不直接改规则/品牌；`approve_proposal` 来源白名单已加入
+  `compare_feedback`（批准后 confidence≥0.65 才注入）；同指纹 PENDING 已存在时跳过；
+- **前端**：`components/style/StyleComparePanel.tsx` 挂在 `StylePage` 的「A/B/C 对比」标签；轮询仅
+  GET 详情、不会重复触发模型；估算/运行展示预计与实际调用、Token、费用（未配置价格明确提示）；
+- **测试**：`backend/tests/test_style_compare.py`（18 项，含 10 主题多终稿验收）、
+  `frontend/tests/styleCompare.test.tsx`（3 项）；报告 `docs/style-compare-report.md`。
