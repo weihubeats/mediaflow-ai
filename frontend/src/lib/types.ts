@@ -285,18 +285,43 @@ export interface TopicItem {
   collected_at: string | null;
 }
 
+export type ProviderKind = "openai" | "anthropic" | "openai_compatible";
+
+export interface AIProviderEntry {
+  /** 稳定 id：前端新建时生成，后端按 id 匹配已保存的脱敏密钥 */
+  id: string;
+  /** 用户自定义的显示名称（如「DeepSeek 官方」「硅基流动」） */
+  name: string;
+  kind: ProviderKind;
+  api_key: string;
+  base_url: string;
+  /** 当前选中模型（必须是 models 中的一项） */
+  model: string;
+  /** 该供应商下可用的模型列表 */
+  models: string[];
+}
+
 export interface AISettings {
+  /** 当前生效供应商："mock" 或 providers 中某条的 id */
+  active_provider_id: string;
+  /** 兼容旧后端：当前生效供应商类型（mock/openai/anthropic/openai_compatible） */
   provider: string;
   timeout_seconds: number;
-  openai: ProviderConfig;
-  anthropic: ProviderConfig;
-  openai_compatible: ProviderConfig;
+  /** 可配置任意多个供应商，随时切换当前生效项 */
+  providers: AIProviderEntry[];
+  /** 旧结构兼容字段（后端仍返回镜像，前端不再依赖） */
+  openai?: ProviderConfig;
+  anthropic?: ProviderConfig;
+  openai_compatible?: ProviderConfig;
 }
 
 export interface ProviderConfig {
   api_key: string;
+  /** 当前用于生成的模型（必须是 models 中的一项，或留空使用默认模型） */
   model: string;
   base_url: string;
+  /** 同一 API 凭证下可用的模型列表（一个 API 可配置多个模型，model 为当前选中项） */
+  models: string[];
 }
 
 export type TrendingFeed = string | { name?: string; url: string };

@@ -5,7 +5,7 @@
 项目：{{ title }}
 写作角度：{{ angle }}
 全文大纲：{{ outline | tojson }}
-正在写：第 {{ section_index }}/{{ section_total }} 章 —— {{ section_title }}（目标 {{ section_length }} 字）
+正在写：第 {{ section_index }}/{{ section_total }} 章 —— {{ section_title }}（本章目标 {{ section_length }} 字 / 全文目标 {{ target_words }} 字左右，不要明显超出）
 本章要点：{{ section_key_points | tojson }}
 {% if previous_tail %}
 前文结尾（衔接用，禁止重复）：{{ previous_tail }}

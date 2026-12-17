@@ -40,9 +40,14 @@ DEFAULT_SETTINGS: dict[str, dict] = {
     SETTING_AI: {
         "provider": "mock",
         "timeout_seconds": 120,
-        "openai": {"api_key": "", "model": "gpt-4o-mini", "base_url": ""},
-        "anthropic": {"api_key": "", "model": "claude-sonnet-4-20250514", "base_url": ""},
-        "openai_compatible": {"api_key": "", "model": "", "base_url": ""},
+        "openai": {"api_key": "", "model": "gpt-4o-mini", "base_url": "", "models": []},
+        "anthropic": {
+            "api_key": "",
+            "model": "claude-sonnet-4-20250514",
+            "base_url": "",
+            "models": [],
+        },
+        "openai_compatible": {"api_key": "", "model": "", "base_url": "", "models": []},
     },
     SETTING_TRENDING: {
         "enabled": True,
@@ -233,6 +238,10 @@ class SettingsService:
         merged = deepcopy(DEFAULT_SETTINGS[key])
         if stored:
             merged = _deep_merge(merged, stored)
+        if key == SETTING_AI:
+            from mediaflow.ai.config import normalize_ai_config
+
+            return normalize_ai_config(merged)
         return merged
 
     async def get(self, key: str) -> dict:
@@ -276,6 +285,15 @@ class SettingsService:
                     await self._repo(session).put_value(key, merged)
                     await session.commit()
                 return merged
+            if key == SETTING_AI:
+                # AI 配置含 providers 列表（增删供应商/脱敏密钥按 id 还原），需专用合并逻辑
+                from mediaflow.ai.config import apply_ai_update
+
+                merged = apply_ai_update(current, patch)
+                async with self._factory() as session:
+                    await self._repo(session).put_value(key, merged)
+                    await session.commit()
+                return merged
             secret_fields = SECRET_FIELDS.get(key, ())
             patch = _clear_secret_nones(patch, secret_fields)
             patch = _drop_masked_secrets(patch, current, secret_fields)
@@ -311,6 +329,10 @@ class SettingsService:
             for k, v in node.items():
                 if isinstance(v, dict):
                     _walk(v)
+                elif isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, dict):
+                            _walk(item)
                 elif k in SECRET_FIELDS.get(key, ()) and isinstance(v, str):
                     node[k] = _mask_secret(v)
 

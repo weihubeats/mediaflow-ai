@@ -41,6 +41,7 @@ export const STAGE_LABELS: Record<string, string> = {
   article_assembly: "组装文章",
   title_generation: "生成标题候选",
   quality_review: "质量检查",
+  quality_revise: "按问题清单修订",
   deai: "去 AI 味",
   final_validation: "最终校验",
 };

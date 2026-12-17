@@ -295,3 +295,132 @@ async def test_json_mode_sets_response_format_for_compatible_provider():
     assert result.text == '{"ok": true}'
     assert captured["response_format"] == {"type": "json_object"}
     assert captured["thinking"] == {"type": "disabled"}
+
+
+async def test_ai_models_endpoint_returns_mock_model(client):
+    """Mock Provider 拉取模型列表返回内置模型。"""
+    resp = await client.post("/api/v1/ai/models", json={"provider": "mock"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["provider"] == "mock"
+    assert body["models"] == ["mock-1"]
+
+
+@respx.mock
+async def test_ai_models_endpoint_resolves_masked_key_and_parses_ids(client):
+    """OpenAI 兼容接口拉取模型列表：脱敏密钥还原为真实 Key，解析 data[].id。"""
+    captured: dict[str, str | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["auth"] = request.headers.get("authorization")
+        captured["path"] = request.url.path
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "sensenova-6.8-flash-lite", "object": "model"},
+                    {"id": "deepseek-chat", "object": "model"},
+                    {"id": "sensenova-6.8-flash-lite", "object": "model"},
+                ],
+            },
+        )
+
+    respx.get("https://token.sensenova.cn/v1/models").mock(side_effect=handler)
+    await client.put(
+        "/api/v1/settings/ai",
+        json={
+            "provider": "openai_compatible",
+            "openai_compatible": {
+                "api_key": "sk-real-secret-abcd",
+                "base_url": "https://token.sensenova.cn/v1",
+                "model": "sensenova-6.8-flash-lite",
+                "models": ["sensenova-6.8-flash-lite", "deepseek-chat"],
+            },
+        },
+    )
+    saved = (await client.get("/api/v1/settings/ai")).json()
+    assert saved["openai_compatible"]["models"] == [
+        "sensenova-6.8-flash-lite",
+        "deepseek-chat",
+    ]
+    masked = saved["openai_compatible"]["api_key"]
+    assert masked == "sk-r****abcd"
+
+    resp = await client.post(
+        "/api/v1/ai/models",
+        json={
+            "provider": "openai_compatible",
+            "timeout_seconds": 30,
+            "openai_compatible": {
+                "api_key": masked,
+                "base_url": "https://token.sensenova.cn/v1",
+                "model": "sensenova-6.8-flash-lite",
+                "models": ["sensenova-6.8-flash-lite"],
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["provider"] == "openai_compatible"
+    assert body["models"] == ["sensenova-6.8-flash-lite", "deepseek-chat"]
+    assert captured["auth"] == "Bearer sk-real-secret-abcd"
+    assert captured["path"] == "/v1/models"
+
+
+@respx.mock
+async def test_ai_models_endpoint_surfaces_upstream_error(client):
+    """上游返回 401 时给出 502 + 可读错误，而不是空列表。"""
+    respx.get("https://token.sensenova.cn/v1/models").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "invalid api key"}})
+    )
+    resp = await client.post(
+        "/api/v1/ai/models",
+        json={
+            "provider": "openai_compatible",
+            "openai_compatible": {
+                "api_key": "sk-bad",
+                "base_url": "https://token.sensenova.cn/v1",
+                "model": "",
+                "models": [],
+            },
+        },
+    )
+    assert resp.status_code == 502
+    assert "401" in resp.json()["message"]
+
+
+@respx.mock
+async def test_anthropic_list_models_parses_data_and_pagination():
+    from mediaflow.ai.anthropic_provider import AnthropicProvider
+
+    respx.get("https://api.anthropic.com/v1/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [{"id": "claude-sonnet-4-20250514"}, {"id": "claude-3-5-haiku-20241022"}],
+                "has_more": False,
+            },
+        )
+    )
+    provider = AnthropicProvider(api_key="sk-ant-test", model="claude-sonnet-4-20250514")
+    models = await provider.list_models()
+    assert models == ["claude-sonnet-4-20250514", "claude-3-5-haiku-20241022"]
+
+
+def test_build_provider_falls_back_to_first_configured_model():
+    """旧配置/未显式指定 model 时，从 models 列表取第一个作为当前模型。"""
+    from mediaflow.ai.factory import build_provider
+
+    provider = build_provider(
+        {
+            "provider": "openai_compatible",
+            "openai_compatible": {
+                "api_key": "sk-test",
+                "base_url": "https://example.com/v1",
+                "model": "",
+                "models": ["deepseek-chat", "qwen2.5:14b"],
+            },
+        }
+    )
+    assert provider.model == "deepseek-chat"

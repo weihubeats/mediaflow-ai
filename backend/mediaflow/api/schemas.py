@@ -149,6 +149,7 @@ class AssetItem(BaseModel):
 class AssetDownloadRequest(BaseModel):
     url: str
     article_id: str | None = None
+    referer: str | None = None
 
 
 class TaskItem(BaseModel):

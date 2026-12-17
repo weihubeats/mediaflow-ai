@@ -247,7 +247,7 @@ export function SettingsPage() {
 
       <Section
         title="AI 服务"
-        subtitle="选择模型提供方并管理凭证；保存后立即生效，之后发起的生成任务都会使用新的配置。"
+        subtitle="配置任意多个模型供应商（官方 API、第三方兼容服务、本地模型）并随时切换当前生效项；每个供应商可配置多个模型，保存后立即生效。"
       >
         <AISettingsPanel
           ai={ai}

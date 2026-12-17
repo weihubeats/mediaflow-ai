@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SettingsPage } from "@/pages/SettingsPage";
@@ -103,6 +103,7 @@ function makeSettings(ai: Record<string, unknown>) {
 function stubFetch(options: {
   ai: Record<string, unknown>;
   testResponse?: Record<string, unknown>;
+  modelsResponse?: Record<string, unknown>;
 }) {
   const calls: Call[] = [];
   let savedAi = structuredClone(options.ai);
@@ -124,7 +125,31 @@ function stubFetch(options: {
       if (url.pathname === "/api/v1/settings/ai" && method === "PUT") {
         const patch = body ?? {};
         const next = structuredClone(savedAi) as Record<string, unknown>;
+        const prevProviders = Array.isArray(next.providers)
+          ? (next.providers as Array<Record<string, unknown>>)
+          : [];
         const sections = ["openai", "anthropic", "openai_compatible"] as const;
+
+        if (Array.isArray(patch.providers)) {
+          next.providers = (patch.providers as Array<Record<string, unknown>>).map(
+            (item) => {
+              const prev = prevProviders.find((p) => p.id === item.id) ?? {};
+              const rawKey = item.api_key;
+              let apiKey: string;
+              if (rawKey === undefined) {
+                apiKey = String(prev.api_key ?? "");
+              } else if (typeof rawKey === "string" && rawKey.includes("****")) {
+                apiKey = String(prev.api_key ?? rawKey);
+              } else {
+                apiKey = maskKey(String(rawKey ?? ""));
+              }
+              return { ...item, api_key: apiKey };
+            },
+          );
+        }
+        if (typeof patch.active_provider_id === "string") {
+          next.active_provider_id = patch.active_provider_id;
+        }
         if (typeof patch.provider === "string") next.provider = patch.provider;
         if (typeof patch.timeout_seconds === "number") {
           next.timeout_seconds = patch.timeout_seconds;
@@ -154,8 +179,18 @@ function stubFetch(options: {
             ok: true,
             message: "连通正常，模型 gpt-4o",
             provider: "openai",
+            provider_id: "openai",
+            provider_name: "OpenAI",
             model: "gpt-4o",
             latency_ms: 321,
+          },
+        );
+      }
+      if (url.pathname === "/api/v1/ai/models" && method === "POST") {
+        return jsonResponse(
+          options.modelsResponse ?? {
+            provider: "openai_compatible",
+            models: ["sensenova-6.8-flash-lite", "sensenova-6.8-pro"],
           },
         );
       }
@@ -193,8 +228,12 @@ function renderPage(ui: React.ReactNode) {
   return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
 }
 
-describe("SettingsPage AI 服务优化", () => {
-  it("展示 Provider 卡片，切换并测试/保存未保存的 AI 配置", async () => {
+function putCalls(calls: Call[]) {
+  return calls.filter((c) => c.method === "PUT" && c.path === "/api/v1/settings/ai");
+}
+
+describe("SettingsPage 多供应商 AI 配置", () => {
+  it("添加多个供应商、保存配置并「设为当前」立即切换生效项", async () => {
     const calls = stubFetch({
       ai: {
         provider: "mock",
@@ -206,102 +245,268 @@ describe("SettingsPage AI 服务优化", () => {
     });
     renderPage(<SettingsPage />);
 
-    expect(await screen.findByText("当前生效：Mock 离线演示")).toBeInTheDocument();
+    expect(await screen.findByText(/当前生效：Mock 离线演示/)).toBeInTheDocument();
     expect(screen.getByText("配置已保存")).toBeInTheDocument();
-    expect(screen.getAllByRole("radio")).toHaveLength(4);
-    expect(screen.queryByLabelText("API Key")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("radio", { name: /OpenAI 兼容接口/ }));
-    expect(await screen.findByText("待切换为 OpenAI 兼容接口")).toBeInTheDocument();
-    expect(screen.getByLabelText("Base URL")).toBeInTheDocument();
-    expect(screen.getByText("必填")).toBeInTheDocument();
-
-    // 切换到 OpenAI 并填写未保存的配置
-    fireEvent.click(screen.getByRole("radio", { name: /^OpenAI 未配置/ }));
-    expect(await screen.findByText("待切换为 OpenAI")).toBeInTheDocument();
+    // 新增供应商：默认 openai_compatible，自动分配 id custom-1
+    fireEvent.click(screen.getByRole("button", { name: "添加供应商" }));
+    expect(screen.getByText("id: custom-1")).toBeInTheDocument();
+    const nameInput = screen.getByLabelText("供应商名称") as HTMLInputElement;
+    expect(nameInput.value).toBe("新供应商");
+    fireEvent.change(nameInput, { target: { value: "DeepSeek 官方" } });
 
     const keyInput = screen.getByLabelText("API Key") as HTMLInputElement;
     expect(keyInput.type).toBe("password");
-    fireEvent.change(keyInput, { target: { value: "sk-test-12345678" } });
-    expect(screen.getByText("待切换为 OpenAI")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "gpt-4o" }));
-
-    // 显示/隐藏密钥切换
-    fireEvent.click(screen.getByRole("button", { name: "显示 API Key" }));
-    expect((screen.getByLabelText("API Key") as HTMLInputElement).type).toBe("text");
-
-    // 测试连通使用当前表单（未保存）的配置
-    fireEvent.click(screen.getByRole("button", { name: /测试连通/ }));
-    expect(await screen.findByText("连通测试通过 · OpenAI / gpt-4o")).toBeInTheDocument();
-    expect(screen.getByText(/延迟 321 ms/)).toBeInTheDocument();
-    const testCall = calls.find((c) => c.path === "/api/v1/ai/test");
-    expect(testCall?.body).toMatchObject({
-      provider: "openai",
-      timeout_seconds: 120,
-      openai: { api_key: "sk-test-12345678", model: "gpt-4o" },
+    fireEvent.change(keyInput, { target: { value: "sk-deepseek-12345678" } });
+    fireEvent.change(screen.getByLabelText("Base URL"), {
+      target: { value: "https://api.deepseek.com/v1" },
     });
+    // 常用模型快捷添加
+    fireEvent.click(screen.getByRole("button", { name: "+ deepseek-chat" }));
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe(
+      "deepseek-chat",
+    );
 
-    // 保存后回填脱敏密钥并回到已保存状态
+    // 保存：生效项仍是 Mock，新供应商只入库不切换
     fireEvent.click(screen.getByRole("button", { name: /保存 AI 设置/ }));
-    await waitFor(() => {
-      expect(
-        calls.some((c) => c.method === "PUT" && c.path === "/api/v1/settings/ai"),
-      ).toBe(true);
+    await waitFor(() => expect(putCalls(calls)).toHaveLength(1));
+    expect(putCalls(calls)[0].body).toMatchObject({
+      active_provider_id: "mock",
+      provider: "mock",
+      providers: expect.arrayContaining([
+        expect.objectContaining({
+          id: "custom-1",
+          name: "DeepSeek 官方",
+          kind: "openai_compatible",
+          api_key: "sk-deepseek-12345678",
+          base_url: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+          models: ["deepseek-chat"],
+        }),
+      ]),
     });
-    const saveCall = calls.find(
-      (c) => c.method === "PUT" && c.path === "/api/v1/settings/ai",
-    );
-    expect(saveCall?.body).toMatchObject({
-      provider: "openai",
-      openai: { api_key: "sk-test-12345678", model: "gpt-4o" },
-    });
-
-    expect(await screen.findByText("当前生效：OpenAI")).toBeInTheDocument();
-    expect(await screen.findByText("已保存密钥（脱敏显示）。保持不动即可；输入新值将覆盖旧密钥，保存后接口仅返回脱敏值。")).toBeInTheDocument();
-    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe(
-      "sk-t****5678",
-    );
+    expect(await screen.findByText(/当前生效：Mock 离线演示/)).toBeInTheDocument();
     expect(await screen.findByText("配置已保存")).toBeInTheDocument();
+
+    // 「设为当前」立即保存并切换生效项
+    const row = screen.getByText("DeepSeek 官方").closest("div.cursor-pointer");
+    expect(row).not.toBeNull();
+    fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "设为当前" }));
+    await waitFor(() => expect(putCalls(calls)).toHaveLength(2));
+    expect(putCalls(calls)[1].body).toMatchObject({
+      active_provider_id: "custom-1",
+      provider: "openai_compatible",
+    });
+    expect(
+      await screen.findByText(/当前生效：DeepSeek 官方（OpenAI 兼容接口）/),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("配置已保存")).toBeInTheDocument();
+    // 保存后回填脱敏密钥
+    expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe(
+      "sk-d****5678",
+    );
+    expect(
+      screen.getByText(
+        "已保存密钥（脱敏显示）。保持不动即可；输入新值将覆盖旧密钥，保存后接口仅返回脱敏值。",
+      ),
+    ).toBeInTheDocument();
   });
 
-  it("已保存的脱敏密钥可显示、清除，并展示连通失败结果", async () => {
+  it("同一供应商可配置多个模型：下拉切换、拉取、手动添加与移除", async () => {
     const calls = stubFetch({
       ai: {
+        active_provider_id: "openai_compatible",
+        provider: "openai_compatible",
+        timeout_seconds: 120,
+        providers: [
+          {
+            id: "openai",
+            name: "OpenAI",
+            kind: "openai",
+            api_key: "",
+            base_url: "",
+            model: "gpt-4o-mini",
+            models: ["gpt-4o-mini"],
+          },
+          {
+            id: "openai_compatible",
+            name: "SenseNova",
+            kind: "openai_compatible",
+            api_key: "sk-s****cdef",
+            base_url: "https://token.sensenova.cn/v1",
+            model: "sensenova-6.8-flash-lite",
+            models: ["sensenova-6.8-flash-lite"],
+          },
+        ],
+      },
+      modelsResponse: {
+        provider: "openai_compatible",
+        models: ["sensenova-6.8-flash-lite", "sensenova-6.8-pro", "sensenova-6.8-max"],
+      },
+    });
+    renderPage(<SettingsPage />);
+
+    expect(
+      await screen.findByText(/当前生效：SenseNova（OpenAI 兼容接口）/),
+    ).toBeInTheDocument();
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe(
+      "sensenova-6.8-flash-lite",
+    );
+
+    // 从接口拉取模型
+    fireEvent.click(screen.getByRole("button", { name: /从接口拉取模型/ }));
+    expect(await screen.findByText(/接口返回 3 个模型/)).toBeInTheDocument();
+    const modelsCall = calls.find((c) => c.path === "/api/v1/ai/models");
+    expect(modelsCall?.body).toMatchObject({
+      active_provider_id: "openai_compatible",
+      provider: "openai_compatible",
+      providers: expect.arrayContaining([
+        expect.objectContaining({
+          id: "openai_compatible",
+          base_url: "https://token.sensenova.cn/v1",
+          model: "sensenova-6.8-flash-lite",
+        }),
+      ]),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "+ sensenova-6.8-pro" }));
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe(
+      "sensenova-6.8-pro",
+    );
+    expect(screen.getByText("已配置 2 个模型，可随时切换")).toBeInTheDocument();
+
+    // 手动输入模型 ID 添加并设为当前模型
+    fireEvent.change(screen.getByLabelText("添加模型"), {
+      target: { value: "custom-model-v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe(
+      "custom-model-v1",
+    );
+    expect(screen.getByText("已配置 3 个模型，可随时切换")).toBeInTheDocument();
+
+    // 移除当前模型后回退到剩余列表第一个
+    fireEvent.click(screen.getByRole("button", { name: "移除当前模型" }));
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe(
+      "sensenova-6.8-flash-lite",
+    );
+    expect(screen.getByText("已配置 2 个模型，可随时切换")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /保存 AI 设置/ }));
+    await waitFor(() => expect(putCalls(calls)).toHaveLength(1));
+    const body = putCalls(calls)[0].body as {
+      providers: Array<Record<string, unknown>>;
+    };
+    const target = body.providers.find((p) => p.id === "openai_compatible");
+    expect(target).toMatchObject({
+      api_key: "sk-s****cdef",
+      model: "sensenova-6.8-flash-lite",
+      models: ["sensenova-6.8-flash-lite", "sensenova-6.8-pro"],
+    });
+  });
+
+  it("已保存的脱敏密钥可测试失败、清除并删除其他供应商", async () => {
+    const calls = stubFetch({
+      ai: {
+        active_provider_id: "openai",
         provider: "openai",
         timeout_seconds: 60,
-        openai: { api_key: "sk-r****abcd", model: "gpt-4o-mini", base_url: "" },
-        anthropic: { api_key: "", model: "claude-sonnet-4-20250514", base_url: "" },
-        openai_compatible: { api_key: "", model: "", base_url: "" },
+        providers: [
+          {
+            id: "openai",
+            name: "OpenAI 官方",
+            kind: "openai",
+            api_key: "sk-r****abcd",
+            base_url: "",
+            model: "gpt-4o-mini",
+            models: ["gpt-4o-mini"],
+          },
+          {
+            id: "custom-1",
+            name: "硅基流动",
+            kind: "openai_compatible",
+            api_key: "sk-s****9999",
+            base_url: "https://api.siliconflow.cn/v1",
+            model: "deepseek-ai/DeepSeek-V3",
+            models: ["deepseek-ai/DeepSeek-V3"],
+          },
+        ],
       },
       testResponse: {
         ok: false,
         message: "openai 返回 401: invalid api key",
         provider: "openai",
+        provider_id: "openai",
+        provider_name: "OpenAI 官方",
         model: "gpt-4o-mini",
         latency_ms: 12,
       },
     });
     renderPage(<SettingsPage />);
 
-    expect(await screen.findByText("当前生效：OpenAI")).toBeInTheDocument();
+    expect(await screen.findByText(/当前生效：OpenAI 官方（OpenAI）/)).toBeInTheDocument();
     const keyInput = (await screen.findByLabelText("API Key")) as HTMLInputElement;
     expect(keyInput.value).toBe("sk-r****abcd");
 
+    // 连通测试使用当前查看的供应商配置
     fireEvent.click(screen.getByRole("button", { name: /测试连通/ }));
-    expect(await screen.findByText("连通测试失败 · OpenAI / gpt-4o-mini")).toBeInTheDocument();
+    expect(
+      await screen.findByText("连通测试失败 · OpenAI 官方 / gpt-4o-mini"),
+    ).toBeInTheDocument();
     expect(screen.getByText(/openai 返回 401: invalid api key/)).toBeInTheDocument();
+    const testCall = calls.find((c) => c.path === "/api/v1/ai/test");
+    expect(testCall?.body).toMatchObject({
+      active_provider_id: "openai",
+      provider: "openai",
+    });
 
+    // 清除密钥 + 删除另一个供应商后保存
     fireEvent.click(screen.getByRole("button", { name: "清除已保存密钥" }));
     expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "删除供应商 硅基流动" }));
+    expect(screen.queryByText("硅基流动")).not.toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: /保存 AI 设置/ }));
-    await waitFor(() => {
-      expect(
-        calls.some((c) => c.method === "PUT" && c.path === "/api/v1/settings/ai"),
-      ).toBe(true);
+    await waitFor(() => expect(putCalls(calls)).toHaveLength(1));
+    const body = putCalls(calls)[0].body as {
+      active_provider_id: string;
+      providers: Array<Record<string, unknown>>;
+    };
+    expect(body.active_provider_id).toBe("openai");
+    expect(body.providers).toHaveLength(1);
+    expect(body.providers[0]).toMatchObject({ id: "openai", api_key: "" });
+  });
+
+  it("缺少 Base URL 的兼容接口不能保存，也不能设为当前", async () => {
+    const calls = stubFetch({
+      ai: {
+        provider: "mock",
+        timeout_seconds: 120,
+        openai: { api_key: "", model: "gpt-4o-mini", base_url: "" },
+        anthropic: { api_key: "", model: "claude-sonnet-4-20250514", base_url: "" },
+        openai_compatible: { api_key: "", model: "", base_url: "" },
+      },
     });
-    const saveCall = calls.find(
-      (c) => c.method === "PUT" && c.path === "/api/v1/settings/ai",
+    renderPage(<SettingsPage />);
+
+    expect(await screen.findByText(/当前生效：Mock 离线演示/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "添加供应商" }));
+    const nameInput = screen.getByLabelText("供应商名称") as HTMLInputElement;
+    fireEvent.change(nameInput, {
+      target: { value: "缺地址服务" },
+    });
+    expect(nameInput.value).toBe("缺地址服务");
+
+    fireEvent.click(screen.getByRole("button", { name: /保存 AI 设置/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "「缺地址服务」是 OpenAI 兼容接口，必须填写 Base URL",
     );
-    expect(saveCall?.body).toMatchObject({ openai: { api_key: "" } });
+    expect(putCalls(calls)).toHaveLength(0);
+
+    // 「设为当前」同样被校验拦住
+    const row = screen.getByText("缺地址服务").closest("div.cursor-pointer");
+    expect(row).not.toBeNull();
+    fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "设为当前" }));
+    expect(putCalls(calls)).toHaveLength(0);
+    expect(await screen.findByText(/当前生效：Mock 离线演示/)).toBeInTheDocument();
   });
 });

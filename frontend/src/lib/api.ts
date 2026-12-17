@@ -457,9 +457,16 @@ export const api = {
       ok: boolean;
       message: string;
       provider?: string;
+      provider_id?: string;
+      provider_name?: string;
       model?: string;
       latency_ms?: number;
     }>("/api/v1/ai/test", config ?? null),
+  aiModels: (config?: unknown) =>
+    post<{ provider: string; provider_id?: string; provider_name?: string; models: string[] }>(
+      "/api/v1/ai/models",
+      config ?? null,
+    ),
 
   // trending
   listTrending: (
@@ -575,6 +582,15 @@ export const api = {
       `/api/v1/pipeline/runs/${id}/resume`,
       fromStage ? { from_stage: fromStage } : {},
     ),
+  regenerateRun: (
+    id: string,
+    body: { instruction?: string; target_words?: number; interrupt?: boolean } = {},
+  ) =>
+    post<{
+      run: import("./types").GenerationRunItem;
+      task: import("./types").TaskItem;
+      from_run_id: string;
+    }>(`/api/v1/pipeline/runs/${id}/regenerate`, body),
   editOutline: (id: string, outline: { sections: import("./types").OutlineSection[] }) =>
     put<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}/outline`, outline),
   regenerateSection: (id: string, sectionId: string) =>

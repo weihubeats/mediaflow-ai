@@ -92,6 +92,27 @@ async def resume_run(run_id: str, request: Request, body: dict | None = None) ->
     }
 
 
+@router.post("/pipeline/runs/{run_id}/regenerate")
+async def regenerate_run(run_id: str, request: Request, body: dict | None = None) -> dict:
+    """重新生产：以原 run 素材配置为模板全链路重跑，产出写回同一篇文章。
+
+    body.instruction / body.target_words 可覆盖；模型取当前 AI 设置（换模型后重产即生效）。
+    """
+    container = get_container(request)
+    body = body or {}
+    result = await container.pipeline_service.regenerate_run(
+        run_id,
+        instruction=body.get("instruction"),
+        target_words=body.get("target_words"),
+        interrupt=bool(body.get("interrupt")),
+    )
+    return {
+        "run": result["run"],
+        "task": task_to_item(await container.task_service.get(result["task_id"])),
+        "from_run_id": result["from_run_id"],
+    }
+
+
 @router.put("/pipeline/runs/{run_id}/outline")
 async def edit_outline(run_id: str, request: Request, body: dict) -> dict:
     """人工编辑大纲后继续生成（第四节：支持人工编辑大纲）。"""

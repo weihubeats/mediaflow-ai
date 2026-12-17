@@ -6,7 +6,7 @@
 写作角度：{{ angle }}
 全文大纲：{{ outline | tojson }}
 正在写：第 {{ section_index }}/{{ section_total }} 章 —— {{ section_title }}
-本章目标字数：{{ section_length }} 字
+全文目标字数：{{ target_words }} 字左右；本章目标字数：{{ section_length }} 字（按大纲分配，不要明显超出）
 本章要点（事实清单内取材，禁止编造）：{{ section_key_points | tojson }}
 
 {% if previous_tail %}

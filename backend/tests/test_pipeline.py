@@ -145,10 +145,13 @@ async def test_full_pipeline_success(client, scripted_provider):
     run = await _wait_run_status(client, run_id)
 
     assert run["status"] == "SUCCESS", run.get("error_message")
-    # 12 阶段全部完成
-    assert len(run["completed_stages"]) == 12
+    # 13 阶段全部完成（含质量修订）
+    assert len(run["completed_stages"]) == 13
     # AI 阶段有 StageRun 记录（含模板版本——第八节）；纯本地阶段无 AI 调用不记账
-    ai_stages = set(run["completed_stages"]) - {"source_analysis", "article_assembly", "final_validation"}
+    local_stages = {"source_analysis", "article_assembly", "final_validation"}
+    if (run["stage_outputs"].get("quality_revise") or {}).get("skipped"):
+        local_stages.add("quality_revise")
+    ai_stages = set(run["completed_stages"]) - local_stages
     stage_keys = {s["stage_key"] for s in run["stage_runs"]}
     assert ai_stages <= stage_keys
     assert all(s["template_version"] for s in run["stage_runs"])
@@ -299,7 +302,7 @@ async def test_no_db_txn_during_ai_calls(client, scripted_provider):
 
 async def test_context_truncation_note(client, scripted_provider):
     """超预算素材被截断并附带系统提示（模型可见）。"""
-    long_material = "性能提升 42%。" + ("细节内容。" * 8000)
+    long_material = "性能提升 42%。" + ("细节内容。" * 13000)
     resp = await client.post("/api/v1/pipeline/runs", json={
         "mode": "creative", "manual_text": long_material, "target_words": 1000,
     })

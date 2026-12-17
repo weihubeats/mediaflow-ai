@@ -150,12 +150,29 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) ->
             "estimated_length": estimated,
         })
 
-    # 与目标字数的偏差提示（不阻断，写完由 final_validation 报告）
+    # 与目标字数的偏差处理：偏差过大时按比例缩放每章 estimated_length，
+    # 避免错误的大纲估算一路传导到写作（如目标 800 字却每章写 700 字）。
     drift = ""
     if target_words > 0 and total > 0:
         ratio = total / target_words
         if ratio < 0.5 or ratio > 2.0:
-            drift = f"大纲估算总字数 {total} 与目标 {target_words} 偏差较大"
+            original_total = total
+            scaled_total = 0
+            for index, section in enumerate(normalized):
+                if index == len(normalized) - 1:
+                    scaled = max(80, target_words - scaled_total)
+                else:
+                    scaled = max(
+                        80,
+                        int(round(section["estimated_length"] * target_words / original_total)),
+                    )
+                section["estimated_length"] = scaled
+                scaled_total += scaled
+            total = scaled_total
+            drift = (
+                f"大纲估算总字数 {original_total} 与目标 {target_words} 偏差较大，"
+                f"已按比例缩放为 {total} 字"
+            )
     return {"sections": normalized, "estimated_total": total, "drift_warning": drift}
 
 

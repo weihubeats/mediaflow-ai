@@ -131,6 +131,37 @@ class _OpenAIStyleProvider(AIProvider):
             return {"ok": False, "message": "连通成功但模型返回空内容（可能被 max_tokens 截断）"}
         return {"ok": True, "message": f"连通正常，模型 {result.model}"}
 
+    async def list_models(self) -> list[str]:
+        """GET {base_url}/models 拉取该接口可用模型 ID（OpenAI 兼容协议）。"""
+        url = f"{self._base_url}/models"
+        try:
+            async with httpx.AsyncClient(timeout=min(self._timeout, 30)) as client:
+                resp = await client.get(url, headers=self._headers())
+        except httpx.HTTPError as exc:
+            raise ExternalServiceError(f"{self.name} 获取模型列表失败: {exc}") from exc
+        if resp.status_code >= 400:
+            detail = self._extract_error(resp)
+            raise ExternalServiceError(f"{self.name} 返回 {resp.status_code}: {detail}")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ExternalServiceError(f"{self.name} 模型列表响应不是合法 JSON") from exc
+        items = data.get("data") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise ExternalServiceError(f"{self.name} 模型列表响应结构异常")
+        models: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                model_id = item
+            elif isinstance(item, dict):
+                model_id = item.get("id") or item.get("name") or ""
+            else:
+                model_id = ""
+            model_id = str(model_id).strip()
+            if model_id and model_id not in models:
+                models.append(model_id)
+        return models
+
     @staticmethod
     def _extract_error(resp: httpx.Response) -> str:
         try:

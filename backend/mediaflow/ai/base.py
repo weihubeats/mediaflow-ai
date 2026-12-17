@@ -9,6 +9,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
+from mediaflow.core.errors import ExternalServiceError
+
 
 @dataclass(frozen=True)
 class GenerateRequest:
@@ -47,3 +49,7 @@ class AIProvider(ABC):
     @property
     @abstractmethod
     def model(self) -> str: ...
+
+    async def list_models(self) -> list[str]:
+        """列出当前凭证可用的模型 ID（用于设置页下拉选择）；默认不支持。"""
+        raise ExternalServiceError(f"{self.name} 不支持自动获取模型列表")

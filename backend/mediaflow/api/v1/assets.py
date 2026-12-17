@@ -33,7 +33,9 @@ def asset_to_item(asset, file_url: str) -> AssetItem:  # noqa: ANN001
 async def download_image(body: AssetDownloadRequest, request: Request) -> TaskItem:
     """创建图片下载任务（异步执行）。"""
     container = get_container(request)
-    task = await container.asset_service.enqueue_download(body.url, article_id=body.article_id)
+    task = await container.asset_service.enqueue_download(
+        body.url, article_id=body.article_id, referer=body.referer
+    )
     return task_to_item(task)
 
 

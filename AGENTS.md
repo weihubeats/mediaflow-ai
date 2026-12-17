@@ -40,6 +40,10 @@ cd frontend && npm run test && npx tsc -b && npm run build
 
 - `@/*` 指向 `src/*`，新增目录无需改配置（alias 已在 vite.config.ts）。
 - API 调用一律走 `lib/api.ts` 的类型化函数；新增端点先补 `lib/types.ts`。
+- 整篇重新生产入口在 `RunDetailPage`：非运行中显示"重新生产"按钮 → Dialog 可改
+  `instruction`/`target_words`、显示设置里的当前模型（引导去设置换模型）→ 调
+  `api.regenerateRun(id, body)` 成功后跳转新 run；与 `resumeRun`（断点续跑）、
+  `regenerateSection`（单章）语义不同，勿混用。
 - 轮询任务用 `api.waitTask(id)`（自带终态判断与 onTick 进度回调）。
 - UI 基元在 `components/ui/`（Button/Input/Card/Dialog），不要引第三方组件库。
 - Markdown 渲染必须过 `MarkdownPreview`（DOMPurify 消毒），不要直接 dangerouslySetInnerHTML。
@@ -112,18 +116,29 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - **恢复语义**：`extra.start_stage` 显式指定 → 从该阶段强制重跑（单章重生成依赖
   此语义）；未指定 → 自然恢复，跳过已有输出的阶段。编辑大纲/单章重生成后
   记得裁剪 start_stage 之后的阶段输出；
+- **整篇重新生产**（`PipelineService.regenerate_run` / `POST /pipeline/runs/{id}/regenerate`）：
+  与"恢复/单章重生成"（原地改 run、只跑部分阶段）不同，重新生产是**新建 run** 从
+  source_analysis 全链路重跑：读原 run 的 config_snapshot/extra 提取素材（source_ids /
+  manual_text / article_id）与开关，允许覆盖 `instruction`/`target_words`；复用原
+  `article_id` → `persist_ai_result` 更新同一篇文章并存新版本（可对比/回退），原 run
+  只读不改并在 `extra.regenerations` 记录派生 run。**模型取当前 AI 设置**（用户先在
+  设置里换模型再重产即生效），不沿用旧快照；父 run 运行中（RUNNING）禁止重产。
 - **反编造过滤**（validators.filter_fabricated_data）兼容 value/fact 两种条目字段，
   数值 token 必须出现在素材原文；MockProvider 的数值也是从 Prompt 素材里提取
   回填的——改 Mock 时保持这个性质；
 - **MockProvider 是阶段感知的**：未配置 Key 时管线可离线全流程跑通（对齐
   「不配置也能跑」理念），新阶段记得在 mock._compose 里补对应 handler。
-- **配图只用来源原图**（`pipeline/images.py`）：`runner._load_source` 合并
-  `Source.document.images` 与已下载 `Asset`（本地 Asset 优先 `/files/<relative_path>`，
-  未下载的原图退回原始 http URL）写入 `ctx.material["source_images"]`；
+- **配图只用来源原图，且一律先下载到本地**（`pipeline/images.py` +
+  `runner._localize_source_images`）：`runner._load_source` 合并 `Source.document.images`
+  与已下载 `Asset` 后，`_localize_source_images`（写作前、无 DB 长事务）把每张原始 http 图
+  下载为本地 Asset 并把 `url` 替换为 `/files/<relative_path>`（防源站防盗链）：已下载过的
+  Asset 按 `Asset.url` 复用、不再重复下载；Referer 取图片来源页面（`source_path`/来源 URL），
+  `SafeHttpClient` 仍做 SSRF 防护；单张失败只告警并**剔除该图**，绝不把原始 http URL 写进正文。
   `stage_article_assembly` 先 `filter_unknown_images` 清掉不在原图清单内的图片
   Markdown（禁止模型自己生成/编造图片），再按章节均摊确定性插入（章节标题+首段之后，
   最多 6 张，已存在不重复）。写作/去 AI 味 Prompt 明确禁止模型自行输出图片、要求原样保留图片行；
-  未下载的原图不会自动抓取，也不允许 AI 生成。
+  下载器 `asset_service.py` 支持 PNG/JPEG/GIF/WEBP/BMP（Pillow）与 SVG（禁用 script/事件），
+  对外下载 API `POST /assets/download` 可传 `referer`。
 - **文章末尾不留句读标点**（`validators.normalize_article_punctuation`）：
   `final_validation` 去掉标题行与正文末尾（含 `## 参考来源` 之前的正文末句）的
   `。！？；：，、` 等尾标点；`_persist_article` 在应用作者品牌结尾/签名后再 strip 一次 EOF。

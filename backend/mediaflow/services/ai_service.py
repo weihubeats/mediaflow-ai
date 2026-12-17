@@ -8,16 +8,15 @@ import time
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.ai.base import AIProvider, GenerateRequest
+from mediaflow.ai.config import resolve_ai_config_secrets, resolve_provider_entry
 from mediaflow.ai.factory import build_provider
 from mediaflow.core.errors import ExternalServiceError, ValidationError
 from mediaflow.models.article import VERSION_SOURCE_AI
 from mediaflow.models.task import TaskRecord
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.settings_service import (
-    SECRET_FIELDS,
     SETTING_AI,
     SettingsService,
-    resolve_masked_secrets,
 )
 from mediaflow.tasks.context import TaskContext
 from mediaflow.tasks.registry import task_handler
@@ -103,6 +102,23 @@ class AIService:
             timeout_seconds=timeout_seconds,
         )
 
+    async def list_models(self, ai_config: dict | None = None) -> dict:
+        """从 Provider 接口拉取可用模型列表（设置页“从接口拉取”按钮）。
+
+        与 test_provider 一致：临时配置里携带的脱敏密钥会先按供应商 id 还原为已保存的真实密钥。
+        """
+        saved = await self._settings.get(SETTING_AI)
+        config = saved if ai_config is None else resolve_ai_config_secrets(ai_config, saved)
+        entry = resolve_provider_entry(config)
+        provider = self.build_provider(config)
+        models = await provider.list_models()
+        return {
+            "provider": str(entry.get("kind") or "mock"),
+            "provider_id": str(entry.get("id") or ""),
+            "provider_name": str(entry.get("name") or ""),
+            "models": models,
+        }
+
     async def test_provider(self, ai_config: dict | None = None) -> dict:
         """连通性测试：用传入配置（未传则用当前设置）构造 Provider 并 ping。
 
@@ -110,18 +126,16 @@ class AIService:
         响应带 provider / model / latency_ms 便于设置页展示结果。
         """
         saved = await self._settings.get(SETTING_AI)
-        if ai_config is None:
-            config = saved
-        else:
-            config = resolve_masked_secrets(
-                ai_config, saved, SECRET_FIELDS.get(SETTING_AI, ())
-            )
-        provider_name = str(config.get("provider") or "mock")
+        config = saved if ai_config is None else resolve_ai_config_secrets(ai_config, saved)
+        entry = resolve_provider_entry(config)
+        provider_name = str(entry.get("kind") or "mock")
         started = time.perf_counter()
         provider = self.build_provider(config)
         result = dict(await provider.health_check())
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         result.setdefault("provider", provider_name)
+        result.setdefault("provider_id", str(entry.get("id") or ""))
+        result.setdefault("provider_name", str(entry.get("name") or ""))
         result.setdefault("model", getattr(provider, "model", ""))
         result["latency_ms"] = elapsed_ms
         return result

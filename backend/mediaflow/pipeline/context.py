@@ -38,6 +38,7 @@ class GenerationContext:
     platform: str = "generic"
     article_type: str = ""
     provider_name: str = ""
+    provider_id: str = ""
     model: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -48,13 +49,13 @@ class GenerationContext:
 
     # 上下文预算（字符）；可被 config 覆盖
     budgets: dict[str, int] = field(default_factory=lambda: {
-        "material_for_understand": 20000,
-        "material_for_outline": 12000,
-        "material_for_fact_extraction": 12000,
-        "material_for_writing": 6000,
-        "facts_for_writing": 20000,
-        "facts_for_outline": 20000,
-        "facts_for_review": 20000,
+        "material_for_understand": 45000,
+        "material_for_outline": 24000,
+        "material_for_fact_extraction": 14000,
+        "material_for_writing": 12000,
+        "facts_for_writing": 30000,
+        "facts_for_outline": 30000,
+        "facts_for_review": 30000,
         "github_analysis_for_understand": 8000,
         "github_analysis_for_writing": 6000,
         "previous_context": 1500,

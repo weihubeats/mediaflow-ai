@@ -85,3 +85,39 @@ class AnthropicProvider(AIProvider):
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "message": str(exc)}
         return {"ok": True, "message": f"连通正常，模型 {result.model}"}
+
+    async def list_models(self) -> list[str]:
+        """GET /v1/models 拉取可用 Claude 模型 ID（Anthropic 分页最多取 5 页）。"""
+        headers = {
+            "x-api-key": self._api_key,
+            "anthropic-version": API_VERSION,
+        }
+        models: list[str] = []
+        after_id = ""
+        for _ in range(5):
+            params: dict[str, str | int] = {"limit": 1000}
+            if after_id:
+                params["after_id"] = after_id
+            try:
+                async with httpx.AsyncClient(timeout=min(self._timeout, 30)) as client:
+                    resp = await client.get(
+                        f"{self._base_url}/v1/models", headers=headers, params=params
+                    )
+            except httpx.HTTPError as exc:
+                raise ExternalServiceError(f"anthropic 获取模型列表失败: {exc}") from exc
+            if resp.status_code >= 400:
+                try:
+                    detail = resp.json().get("error", {}).get("message", resp.text[:300])
+                except Exception:  # noqa: BLE001
+                    detail = resp.text[:300]
+                raise ExternalServiceError(f"anthropic 返回 {resp.status_code}: {detail}")
+            data = resp.json()
+            for item in data.get("data") or []:
+                if isinstance(item, dict):
+                    model_id = str(item.get("id") or "").strip()
+                    if model_id and model_id not in models:
+                        models.append(model_id)
+            if not data.get("has_more") or not data.get("last_id"):
+                break
+            after_id = str(data["last_id"])
+        return models

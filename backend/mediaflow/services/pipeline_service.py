@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
@@ -12,10 +13,23 @@ from mediaflow.db.base import utcnow
 from mediaflow.models.pipeline import (
     MODES,
     RUN_CANCELLED,
+    RUN_FAILED,
     RUN_PENDING,
     RUN_RUNNING,
     RUN_SUCCESS,
+    STAGE_CANCELLED,
+    STAGE_FAILED,
+    STAGE_PENDING,
+    STAGE_RUNNING,
     GenerationRun,
+    StageRun,
+)
+from mediaflow.models.task import (
+    TASK_CANCELLED,
+    TASK_FAILED,
+    TASK_PENDING,
+    TASK_RUNNING,
+    TaskRecord,
 )
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.runner import PipelineRunner
@@ -198,6 +212,8 @@ class PipelineService:
             "writing_context": writing_context_snapshot,
             "budgets": budgets or {},
             "provider_name": ai_settings.get("provider_name", ""),
+            "provider_id": ai_settings.get("provider_id", ""),
+            "provider_label": ai_settings.get("provider_label", ""),
             "model": ai_settings.get("model", ""),
         }
 
@@ -645,13 +661,281 @@ class PipelineService:
             logger.warning("刷新作者品牌快照失败（沿用旧快照）：%s", exc)
             return dict(snapshot or {})
 
+    async def _task_or_none(self, task_id: str | None):
+        """按 task_id 取任务记录；任务不存在时返回 None（历史遗留 run 可能指向已清理任务）。"""
+        if not task_id:
+            return None
+        try:
+            return await self._tasks.get(task_id)
+        except NotFoundError:
+            return None
+
+    def _task_alive(self, task) -> bool:
+        """任务是否仍存活：PENDING 排队中，或 RUNNING 且确有 Worker 在执行。"""
+        if task is None:
+            return False
+        if task.status == TASK_PENDING:
+            return True
+        if task.status == TASK_RUNNING:
+            return self._tasks.is_active(task.id)
+        return False
+
+    async def _force_finalize_task(self, task_id: str, *, status: str, error: str) -> None:
+        """收尾没有活跃执行的遗留任务行（仅 RUNNING/PENDING），避免永远停在 RUNNING。"""
+        async with self._factory() as session:
+            await session.execute(
+                update(TaskRecord)
+                .where(
+                    TaskRecord.id == task_id,
+                    TaskRecord.status.in_([TASK_PENDING, TASK_RUNNING]),
+                )
+                .values(
+                    status=status,
+                    last_error=error,
+                    finished_at=utcnow(),
+                    updated_at=utcnow(),
+                )
+            )
+            await session.commit()
+
+    async def _force_finalize_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        error: str,
+        stage_status: str = STAGE_CANCELLED,
+        stage_error_code: str = "interrupted",
+    ) -> None:
+        """强制收尾遗留的 RUNNING/PENDING run 及未完成阶段（仅在确认无存活任务时调用）。"""
+        now = utcnow()
+        async with self._factory() as session:
+            await session.execute(
+                update(GenerationRun)
+                .where(
+                    GenerationRun.id == run_id,
+                    GenerationRun.status.in_([RUN_RUNNING, RUN_PENDING]),
+                )
+                .values(status=status, error_message=error, updated_at=now)
+            )
+            await session.execute(
+                update(StageRun)
+                .where(
+                    StageRun.run_id == run_id,
+                    StageRun.status.in_([STAGE_PENDING, STAGE_RUNNING]),
+                )
+                .values(
+                    status=stage_status,
+                    error_code=stage_error_code,
+                    error_message=error,
+                    finished_at=now,
+                )
+            )
+            await session.commit()
+
     async def cancel_run(self, run_id: str) -> dict:
+        """中断任务（幂等）：运行中协作取消；任务已终态/不存在但 run 仍 RUNNING 时强制收尾。"""
         run = await self._load(run_id)
-        if run.task_id:
-            await self._tasks.cancel(run.task_id)
+        if run.status in (RUN_SUCCESS, RUN_FAILED, RUN_CANCELLED):
+            return await self.get_run(run_id)
+        task = await self._task_or_none(run.task_id)
+        if self._task_alive(task):
+            await self._tasks.cancel(task.id)
+            refreshed = await self._task_or_none(task.id)
+            if refreshed is not None and refreshed.status == TASK_CANCELLED:
+                # PENDING 任务取消是同步的：Worker 不会执行，需由服务端收尾 run
+                await self._force_finalize_run(
+                    run_id,
+                    status=RUN_CANCELLED,
+                    error="任务已取消（已完成阶段保留，可恢复）",
+                    stage_error_code="cancelled",
+                )
+            return await self.get_run(run_id)
+        if task is not None and task.status == TASK_RUNNING:
+            # DB 里是 RUNNING 但没有 Worker 在执行（僵尸任务）：一并收尾任务行与 run
+            await self._force_finalize_task(
+                task.id, status=TASK_FAILED, error="任务执行已中断（无活跃执行进程）"
+            )
+            await self._force_finalize_run(
+                run_id,
+                status=RUN_FAILED,
+                error="任务执行已中断（无活跃执行进程）",
+                stage_status=STAGE_FAILED,
+            )
+        elif task is not None and task.status == TASK_FAILED:
+            # 任务已失败（重试耗尽/进程中断）但 run 遗留 RUNNING：按失败收尾，解除重新生成阻塞
+            error = str(task.last_error or "任务执行失败")
+            await self._force_finalize_run(
+                run_id,
+                status=RUN_FAILED,
+                error=error,
+                stage_status=STAGE_FAILED,
+            )
+        elif task is not None and task.status == TASK_CANCELLED:
+            await self._force_finalize_run(
+                run_id,
+                status=RUN_CANCELLED,
+                error="任务已取消（已完成阶段保留，可恢复）",
+                stage_error_code="cancelled",
+            )
         else:
-            await self._mark(run_id, RUN_CANCELLED, error="无关联任务，直接取消")
+            await self._force_finalize_run(
+                run_id,
+                status=RUN_CANCELLED,
+                error="无存活任务，已中断运行（已完成阶段保留，可恢复）",
+            )
         return await self.get_run(run_id)
+
+    async def reconcile_orphan_runs(self) -> int:
+        """启动时收尾僵尸运行：run 仍 RUNNING/PENDING，但关联任务已终态或不存在。"""
+        async with self._factory() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(GenerationRun).where(
+                            GenerationRun.status.in_([RUN_RUNNING, RUN_PENDING])
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        reconciled = 0
+        for row in rows:
+            task = await self._task_or_none(row.task_id)
+            if self._task_alive(task):
+                continue  # 任务仍在队列/执行中：交给 Worker 恢复或继续执行
+            if task is not None and task.status == TASK_RUNNING:
+                await self._force_finalize_task(
+                    task.id, status=TASK_FAILED, error="任务执行已中断（无活跃执行进程）"
+                )
+                task = await self._task_or_none(task.id)
+            failed = task is not None and task.status == TASK_FAILED
+            error = str(
+                (task.last_error if task is not None else "")
+                or ("任务执行失败" if failed else "运行已中断（原执行任务已终止）")
+            )
+            await self._force_finalize_run(
+                row.id,
+                status=RUN_FAILED if failed else RUN_CANCELLED,
+                error=error,
+                stage_status=STAGE_FAILED if failed else STAGE_CANCELLED,
+            )
+            reconciled += 1
+        if reconciled:
+            logger.warning("生成运行恢复：%d 个僵尸运行已收尾", reconciled)
+        return reconciled
+
+    async def regenerate_run(
+        self,
+        run_id: str,
+        *,
+        instruction: str | None = None,
+        target_words: int | None = None,
+        interrupt: bool = False,
+    ) -> dict:
+        """重新生产：以原 run 的素材与配置为模板创建一个全新 run。
+
+        与 resume/regenerate_section 的差别：这里从 source_analysis 起全链路重跑，
+        产出写回同一篇文章（新版本可对比/回退），并读取**当前** AI 配置——因此
+        用户先在设置里换模型再点重新生产即可换模型重产。原 run 只读不改，历史完整保留。
+        instruction/target_words 可覆盖，未传则沿用原 run。
+        interrupt=True 时若原 run 仍在运行，先中断其任务再重产；无存活任务的僵尸 run
+        自动收尾后直接重产。
+        """
+        run = await self._load(run_id)
+        if run.status in (RUN_RUNNING, RUN_PENDING):
+            task = await self._task_or_none(run.task_id)
+            alive = self._task_alive(task)
+            if alive:
+                if not interrupt:
+                    raise InvalidStateError("运行进行中，不能重新生产（可先中断当前任务）")
+                await self._tasks.cancel(task.id)
+                deadline = asyncio.get_running_loop().time() + 6.0
+                while asyncio.get_running_loop().time() < deadline:
+                    current = await self._task_or_none(task.id)
+                    if current is None or not self._task_alive(current):
+                        break
+                    await asyncio.sleep(0.1)
+                current = await self._task_or_none(task.id)
+                if current is not None and self._task_alive(current):
+                    raise InvalidStateError("已请求中断当前任务，请稍候片刻后再试")
+                run = await self._load(run_id)
+                if run.status in (RUN_RUNNING, RUN_PENDING):
+                    await self._force_finalize_run(
+                        run_id,
+                        status=RUN_CANCELLED,
+                        error="已中断任务并重新生成（已完成阶段保留，可恢复）",
+                        stage_error_code="cancelled",
+                    )
+            else:
+                # 僵尸运行：任务已终态或不存在但 run 停在 RUNNING/PENDING → 自动收尾后重产
+                if task is not None and task.status == TASK_RUNNING:
+                    await self._force_finalize_task(
+                        task.id, status=TASK_FAILED, error="任务执行已中断（无活跃执行进程）"
+                    )
+                    task = await self._task_or_none(task.id)
+                failed = task is not None and task.status == TASK_FAILED
+                await self._force_finalize_run(
+                    run_id,
+                    status=RUN_FAILED if failed else RUN_CANCELLED,
+                    error=str(
+                        (task.last_error if task is not None else "")
+                        or ("任务执行失败" if failed else "运行已中断（原执行任务已终止）")
+                    ),
+                    stage_status=STAGE_FAILED if failed else STAGE_CANCELLED,
+                )
+            run = await self._load(run_id)
+        snapshot = dict(run.config_snapshot or {})
+        extra = dict(run.extra or {})
+
+        new_instruction = (
+            str(instruction).strip()
+            if instruction is not None
+            else str(snapshot.get("instruction") or run.instruction or "")
+        )
+        new_target_words = int(target_words) if target_words is not None else int(run.target_words)
+        if not 300 <= new_target_words <= 20000:
+            raise ValidationError("目标字数必须在 300-20000 之间")
+
+        # 素材标识：source_ids/source_id 优先，manual_text 与 article_id 作为补充
+        source_ids = [str(s) for s in (extra.get("source_ids") or []) if s]
+        source_id = str(run.source_id or "") or None
+        manual_text = extra.get("manual_text")
+        manual_title = str(extra.get("manual_title") or "")
+        # article_id 作为更新目标复用（产出写回同一篇）；原 run 若以文章为素材也会继续用它
+        article_id = str(run.article_id or "") or None
+
+        result = await self.create_run(
+            mode=run.mode,
+            source_id=source_id,
+            source_ids=source_ids,
+            article_id=article_id,
+            instruction=new_instruction,
+            target_words=new_target_words,
+            manual_text=manual_text,
+            manual_title=manual_title,
+            style_rules=str(snapshot.get("style_rules") or ""),
+            budgets=snapshot.get("budgets") if isinstance(snapshot.get("budgets"), dict) else None,
+            platform=str(snapshot.get("platform") or "generic"),
+            article_type=str(snapshot.get("article_type") or ""),
+            body_style_context=snapshot.get("use_style"),
+            use_style=snapshot.get("use_style"),
+            auto_deai=bool(extra.get("auto_deai", snapshot.get("auto_deai", True))),
+            auto_title=bool(extra.get("auto_title", snapshot.get("auto_title", True))),
+        )
+        new_run_id = result["run"]["id"]
+        # 在父 run 上记录派生关系（只读父 run 不改其产出，便于追溯）
+        async with self._factory() as session:
+            row = await session.get(GenerationRun, run_id)
+            if row is not None:
+                parent_extra = dict(row.extra or {})
+                regenerations = list(parent_extra.get("regenerations") or [])
+                regenerations.append(new_run_id)
+                parent_extra["regenerations"] = regenerations
+                row.extra = parent_extra
+                await session.commit()
+        return {"run": result["run"], "task_id": result["task_id"], "from_run_id": run_id}
 
     async def resume_run(self, run_id: str, *, from_stage: str | None = None) -> dict:
         """从失败/取消/指定阶段继续（复用已成功阶段输出，不重新抓取来源）。"""
@@ -1198,15 +1482,27 @@ class PipelineService:
                 await session.commit()
 
     async def _ai_config(self) -> dict:
+        from mediaflow.ai.config import resolve_provider_entry
         from mediaflow.ai.factory import build_provider
 
         settings = SettingsService(self._factory)
         config = await settings.get(SETTING_AI)
+        entry = resolve_provider_entry(config)
         try:
             provider = build_provider(config)
-            return {"provider_name": provider.name, "model": provider.model}
+            return {
+                "provider_name": provider.name,
+                "model": provider.model,
+                "provider_id": str(entry.get("id") or ""),
+                "provider_label": str(entry.get("name") or ""),
+            }
         except Exception:  # noqa: BLE001
-            return {"provider_name": "", "model": ""}
+            return {
+                "provider_name": "",
+                "model": "",
+                "provider_id": str(entry.get("id") or ""),
+                "provider_label": str(entry.get("name") or ""),
+            }
 
 
 # ---- 任务 handler：runner 的 TaskWorker 适配层 ----

@@ -59,6 +59,10 @@ class CancelHub:
         if task is not None and not task.done():
             task.cancel()
 
+    def is_active(self, task_id: str) -> bool:
+        """该任务当前是否有 Worker 正在执行（已注册取消事件）。"""
+        return task_id in self._events
+
 
 @dataclass(frozen=True)
 class TaskDefaults:
@@ -162,6 +166,10 @@ class TaskService:
             return await repo.get_logs(task_id, limit=limit)
 
     # ---- 取消 ----
+
+    def is_active(self, task_id: str) -> bool:
+        """任务当前是否正在被 Worker 执行（区别于 DB 里遗留的 RUNNING 行）。"""
+        return self._hub.is_active(task_id)
 
     async def cancel(self, task_id: str) -> TaskRecord:
         """取消任务：PENDING 直接 CANCELLED；RUNNING 请求协作取消并硬中断。"""

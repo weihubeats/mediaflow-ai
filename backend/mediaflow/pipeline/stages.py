@@ -1,4 +1,4 @@
-"""12 个生成阶段（第二节）。
+"""13 个生成阶段（第二节）。
 
 每个阶段只负责「取上下文 → 渲染 prompt → 调 Provider → 校验/兜底 → 返回输出」；
 编排、进度持久化、取消、恢复由 runner 负责。AI 调用期间不持有任何数据库事务。
@@ -69,6 +69,7 @@ STAGE_SEQUENCE: list[str] = [
     "article_assembly",
     "title_generation",
     "quality_review",
+    "quality_revise",
     "deai",
     "final_validation",
 ]
@@ -84,6 +85,7 @@ STAGE_LABELS: dict[str, str] = {
     "article_assembly": "组装文章",
     "title_generation": "生成标题候选",
     "quality_review": "质量检查",
+    "quality_revise": "按问题清单修订",
     "deai": "去 AI 味",
     "final_validation": "最终校验",
 }
@@ -556,6 +558,92 @@ def _select_compact_facts(
     return selected, len(compact)
 
 
+# 长素材事实提取：按段落分块逐块提取，避免 head-only 截断丢掉素材后半部分
+MAX_FACT_EXTRACTION_CHUNKS = 10
+MAX_MERGED_FACTS = 60
+
+
+def _split_material_chunks(
+    text: str, chunk_chars: int, max_chunks: int = MAX_FACT_EXTRACTION_CHUNKS
+) -> tuple[list[str], bool]:
+    """把素材按 Markdown 段落边界切成不超过 chunk_chars 的块。
+
+    返回 (chunks, truncated)：仅当块数超过 max_chunks 时截断并返回 truncated=True。
+    块内不切断代码块/引用块；单个超长块按字符硬切兜底。
+    """
+    if chunk_chars <= 0 or len(text) <= chunk_chars:
+        return ([text] if text else []), False
+    blocks = split_markdown_blocks(text)
+    if not blocks:
+        return [text[:chunk_chars]], len(text) > chunk_chars
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for block in blocks:
+        pieces = [block]
+        if len(block) > chunk_chars:
+            pieces = [
+                block[i : i + chunk_chars] for i in range(0, len(block), chunk_chars)
+            ]
+        for piece in pieces:
+            piece_size = len(piece) + 2
+            if current and size + piece_size > chunk_chars:
+                chunks.append("\n\n".join(current))
+                current, size = [], 0
+            current.append(piece)
+            size += piece_size
+    if current:
+        chunks.append("\n\n".join(current))
+    truncated = len(chunks) > max_chunks
+    return chunks[:max_chunks], truncated
+
+
+def _merge_chunk_facts(
+    chunk_fact_lists: list[list[dict]], limit: int = MAX_MERGED_FACTS
+) -> list[dict]:
+    """合并各分块提取的事实：轮询交错保留各段覆盖度，按 fact_text 去重并重编 fact_id。"""
+    seen: set[str] = set()
+    merged: list[dict] = []
+    max_len = max((len(items) for items in chunk_fact_lists), default=0)
+    for position in range(max_len):
+        for items in chunk_fact_lists:
+            if position >= len(items):
+                continue
+            item = items[position]
+            text = str(
+                item.get("fact_text")
+                or item.get("fact")
+                or item.get("value")
+                or ""
+            )
+            key = re.sub(r"\s+", "", text).lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+            if len(merged) >= limit:
+                break
+        if len(merged) >= limit:
+            break
+    renumbered: list[dict] = []
+    for index, item in enumerate(merged, start=1):
+        clone = dict(item)
+        clone["fact_id"] = f"fact-{index}"
+        renumbered.append(clone)
+    return renumbered
+
+
+def _dedupe_strings(items: list[Any], limit: int) -> list[str]:
+    out: list[str] = []
+    for item in items:
+        value = str(item).strip()
+        if value and value not in out:
+            out.append(value)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _keywords(texts: list[Any]) -> set[str]:
     tokens: set[str] = set()
     for text in texts:
@@ -961,26 +1049,90 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
     await deps.progress("fact_extraction", "提取可引用事实并核验证据链")
     understanding = ctx.output("understand")
     budget = ctx.budget("material_for_fact_extraction")
-    prompt, version = await deps.prompts.render(
-        "fact_extraction",
-        {
-            "content": _ctx_truncate(
-                ctx,
-                "fact_extraction",
-                str(ctx.material.get("material_text", "")),
-                budget,
-                "素材",
-            ),
-            "budget": budget,
-            "key_data": understanding.get("key_data", []),
-            "sources": _sources_summary(ctx),
-            "source_files": _github_source_files(ctx),
-        },
-    )
-    data, input_tokens, output_tokens = await _generate_json(
-        deps, "fact_extraction", prompt, "fact_extraction", version, max_tokens=8192
-    )
-    facts = validate_facts(data)
+    material_text = str(ctx.material.get("material_text", ""))
+    chunks, truncated = _split_material_chunks(material_text, budget)
+    if not chunks:
+        chunks = [""]
+    total_chunks = len(chunks)
+    if truncated:
+        kept_chars = sum(len(chunk) for chunk in chunks)
+        warning = (
+            f"上下文截断（fact_extraction·素材分块）：素材过长，仅对前 {kept_chars}/"
+            f"{len(material_text)} 字符（{total_chunks} 块）提取事实"
+        )
+        _record_context(
+            ctx,
+            "fact_extraction",
+            "素材分块",
+            {
+                "truncated": True,
+                "original_chars": len(material_text),
+                "kept_chars": kept_chars,
+                "omitted_chars": len(material_text) - kept_chars,
+                "skipped_code_blocks": 0,
+                "skipped_quotes": 0,
+                "protected_truncated": False,
+            },
+            kind="chunking",
+            warning=warning,
+            extra={"chunks": total_chunks, "budget": budget},
+        )
+    elif total_chunks > 1:
+        _record_context(
+            ctx,
+            "fact_extraction",
+            "素材分块",
+            {
+                "truncated": False,
+                "original_chars": len(material_text),
+                "kept_chars": len(material_text),
+                "omitted_chars": 0,
+                "skipped_code_blocks": 0,
+                "skipped_quotes": 0,
+                "protected_truncated": False,
+            },
+            kind="chunking",
+            extra={"chunks": total_chunks, "budget": budget},
+        )
+        await deps.progress(
+            "fact_extraction", f"长素材分 {total_chunks} 段提取事实（覆盖全文）"
+        )
+
+    chunk_fact_lists: list[list[dict]] = []
+    commands: list[Any] = []
+    code_snippets: list[Any] = []
+    numbers: list[Any] = []
+    tokens_in = tokens_out = 0
+    for index, chunk in enumerate(chunks, start=1):
+        prompt, version = await deps.prompts.render(
+            "fact_extraction",
+            {
+                "content": chunk,
+                "budget": len(chunk),
+                "key_data": understanding.get("key_data", []),
+                "sources": _sources_summary(ctx),
+                "source_files": _github_source_files(ctx),
+                "chunk_index": index,
+                "chunk_total": total_chunks,
+            },
+        )
+        data, input_tokens, output_tokens = await _generate_json(
+            deps, "fact_extraction", prompt, "fact_extraction", version, max_tokens=8192
+        )
+        tokens_in += input_tokens
+        tokens_out += output_tokens
+        chunk_facts = validate_facts(data)
+        chunk_fact_lists.append(chunk_facts["facts"])
+        commands.extend(chunk_facts["commands"])
+        code_snippets.extend(chunk_facts["code_snippets"])
+        numbers.extend(chunk_facts["numbers"])
+
+    facts = {
+        "facts": _merge_chunk_facts(chunk_fact_lists),
+        "commands": _dedupe_strings(commands, 20),
+        "code_snippets": _dedupe_strings(code_snippets, 10),
+        "numbers": _dedupe_strings(numbers, 30),
+    }
     # 确定性证据核验：语义单位匹配 + 路径/行号校验 + 多来源/冲突识别
     verified = verify_facts(facts["facts"], _ctx_sources(ctx), **_material_kwargs(ctx))
     facts["facts"] = verified
@@ -997,7 +1149,8 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
             f"事实核查：{counts.get('UNVERIFIED', 0)} 条未验证、"
             f"{counts.get('CONFLICTED', 0)} 条存在来源冲突（写作时将要求使用不确定性措辞）"
         )
-    facts["tokens"] = {"input": input_tokens, "output": output_tokens}
+    facts["chunks"] = total_chunks
+    facts["tokens"] = {"input": tokens_in, "output": tokens_out}
     return facts
 
 
@@ -1034,8 +1187,14 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
 # 5. outline：生成大纲（第四节字段）
 # ---------------------------------------------------------------------------
 
-async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
-    await deps.progress("outline", "生成文章大纲")
+async def _generate_outline(
+    ctx: GenerationContext,
+    deps: StageDeps,
+    *,
+    review_issues: list[str] | None = None,
+    record_stage_key: str = "outline",
+) -> tuple[dict, int, int]:
+    """渲染 outline Prompt → 调 Provider → 校验；可带审查问题清单重写。"""
     understanding = ctx.output("understand")
     facts = ctx.output("fact_extraction")
     angle = ctx.output("angle_selection")
@@ -1062,21 +1221,28 @@ async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
             ),
             "user_requirements": ctx.instruction or "无特殊要求",
             "writing_context": _writing_identity(ctx, include_brand=False) or None,
+            "review_issues": review_issues or None,
         },
         style_rules=ctx.style_rules,
     )
     data, input_tokens, output_tokens = await _generate_json(
-        deps, "outline", prompt, "outline", version
+        deps, record_stage_key, prompt, "outline", version
     )
     outline = validate_outline(data, ctx.target_words)
     outline["tokens"] = {"input": input_tokens, "output": output_tokens}
+    return outline, input_tokens, output_tokens
+
+
+async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
+    await deps.progress("outline", "生成文章大纲")
+    outline, _input_tokens, _output_tokens = await _generate_outline(ctx, deps)
     if outline.get("drift_warning"):
         ctx.warnings.append(outline["drift_warning"])
     return outline
 
 
 # ---------------------------------------------------------------------------
-# 6. outline_review：检查大纲完整性（可自动修订）
+# 6. outline_review：检查大纲完整性（可自动修订 / 未通过时按审查意见自动重写）
 # ---------------------------------------------------------------------------
 
 async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
@@ -1114,6 +1280,26 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             result["revised"] = True
         except ValueError as exc:
             result["issues"] = issues + [f"修订大纲无效（保留原大纲）：{exc}"]
+    if not result["ok"] and not result["revised"] and issues:
+        # 审查未通过且模型未给修订稿：带着问题清单自动重写一次大纲，
+        # 避免带着重复/编造章节继续写作。
+        await deps.progress("outline_review", "按审查意见自动重写大纲")
+        try:
+            repaired, in2, out2 = await _generate_outline(
+                ctx, deps, review_issues=issues, record_stage_key="outline_review"
+            )
+        except Exception as exc:  # noqa: BLE001 自动重写失败不阻断（保留原大纲并告警）
+            result["issues"] = issues + [f"自动重写大纲失败（保留原大纲）：{exc}"]
+        else:
+            ctx.set_output("outline", repaired)
+            result["revised"] = True
+            result["auto_revised"] = True
+            input_tokens += in2
+            output_tokens += out2
+            result["tokens"] = {"input": input_tokens, "output": output_tokens}
+            if repaired.get("drift_warning"):
+                ctx.warnings.append(repaired["drift_warning"])
+            ctx.warnings.append("大纲审查未通过，已按审查意见自动重写大纲")
     if not result["ok"] and not result["revised"]:
         # 结构性缺陷且无修订 → 记录问题但继续（人工可在前端编辑大纲后继续）
         ctx.warnings.append("大纲审查未通过且无自动修订：可人工编辑大纲后从 writing 继续")
@@ -1242,6 +1428,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     "section_total": total,
                     "section_title": section["title"],
                     "section_length": section["estimated_length"],
+                    "target_words": ctx.target_words,
                     "section_key_points": section["key_points"],
                     "section_fact_ids": requested_fact_ids,
                     "facts": facts_text,
@@ -1503,6 +1690,116 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 10b. quality_revise：按质量检查问题清单修订正文（事实保护，失败保留原文）
+# ---------------------------------------------------------------------------
+
+async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """消费 quality_review 的问题清单做一轮修订；未通过事实保护则保留原文。"""
+    assembled = ctx.output("article_assembly")
+    original = str(assembled["content"])
+    review = ctx.outputs.get("quality_review") or {}
+    issues = [str(item).strip() for item in (review.get("issues") or []) if str(item).strip()]
+    if ctx.mode == "faithful":
+        return {"content": original, "skipped": True, "reason": "faithful"}
+    if not issues:
+        return {"content": original, "skipped": True, "reason": "no_issues"}
+
+    await deps.progress("quality_revise", "按质量检查问题清单修订正文")
+    facts = ctx.output("fact_extraction")
+    review_facts, _ = _select_compact_facts(
+        ctx, "quality_revise", facts.get("facts", []), ctx.budget("facts_for_review"), "事实清单"
+    )
+    issues_payload = [
+        {
+            "issue_id": f"qr-{index}",
+            "issue_type": "quality_review",
+            "message": text,
+            "excerpt": "",
+        }
+        for index, text in enumerate(issues, start=1)
+    ]
+    prompt, version = await deps.prompts.render(
+        "quality_revise",
+        {
+            "title": ctx.material.get("title", ""),
+            "instructions": ctx.instruction or "（无）",
+            "issues_json": json.dumps(issues_payload, ensure_ascii=False),
+            "facts_json": json.dumps(review_facts, ensure_ascii=False),
+            "content": _ctx_truncate(
+                ctx, "quality_revise", original, ctx.budget("article_for_review"), "文章"
+            ),
+        },
+        style_rules=ctx.style_rules,
+    )
+    try:
+        data, input_tokens, output_tokens = await _generate_json(
+            deps,
+            "quality_revise",
+            prompt,
+            "quality_revise",
+            version,
+            max_tokens=8192,
+            temperature=0.3,
+        )
+    except Exception as exc:  # noqa: BLE001 修订失败不阻断主流程
+        ctx.warnings.append(f"质量修订失败（保留原文）：{exc}")
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "provider_error",
+            "error": str(exc),
+        }
+
+    revised = str(data.get("revised_content") or "").strip()
+    tokens = {"input": input_tokens, "output": output_tokens}
+    if not revised or len(revised) < len(original) * 0.5:
+        ctx.warnings.append("质量修订输出为空或明显过短，保留原文")
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "invalid_output",
+            "tokens": tokens,
+        }
+    if revised == original.strip():
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "unchanged",
+            "summary": str(data.get("summary") or ""),
+            "tokens": tokens,
+        }
+
+    # 事实保护：数字/版本/日期/链接/图片/代码/引用/标题结构不得丢失或改变
+    from mediaflow.deai.snapshot import compare_snapshots, extract_snapshot
+
+    passed, failures, guard_warnings = compare_snapshots(
+        extract_snapshot(original), extract_snapshot(revised)
+    )
+    if not passed:
+        ctx.warnings.append(
+            "质量修订未通过事实保护检查（保留原文）：" + "；".join(failures[:3])
+        )
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "fact_guard_failed",
+            "fact_failures": failures,
+            "tokens": tokens,
+        }
+    for item in guard_warnings:
+        ctx.warnings.append(f"质量修订：{item}")
+    return {
+        "content": revised,
+        "skipped": False,
+        "summary": str(data.get("summary") or ""),
+        "applied_issue_ids": [str(i) for i in (data.get("applied_issue_ids") or [])],
+        "fact_guard_warnings": guard_warnings,
+        "template_version": version,
+        "tokens": tokens,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 11. deai：去 AI 味（faithful 模式跳过，保持忠实性——InkFlow 实证规则）
 # ---------------------------------------------------------------------------
 
@@ -1573,17 +1870,16 @@ async def _call_deai_provider(
 
 
 async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
+    # 质量修订后的正文优先于组装原文（quality_revise 未改写时内容与组装原文一致）
+    base_output = ctx.outputs.get("quality_revise") or ctx.output("article_assembly")
+    original = str(base_output["content"])
     if ctx.mode == "faithful":
         await deps.progress("deai", "忠实模式跳过去 AI 味（保持忠实性）")
-        assembled = ctx.output("article_assembly")
-        return {"content": assembled["content"], "skipped": True, "reason": "faithful"}
+        return {"content": original, "skipped": True, "reason": "faithful"}
     if ctx.extra.get("auto_deai") is False:
         await deps.progress("deai", "按创作配置跳过自动去 AI 味（可在编辑器手动执行）")
-        assembled = ctx.output("article_assembly")
-        return {"content": assembled["content"], "skipped": True, "reason": "disabled_by_user"}
+        return {"content": original, "skipped": True, "reason": "disabled_by_user"}
 
-    assembled = ctx.output("article_assembly")
-    original = str(assembled["content"])
     brand_config = _brand_config_for_ctx(ctx)
     brand_title = _brand_article_title(ctx)
     brand_category = _brand_article_category(ctx)
@@ -1792,6 +2088,8 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         if message not in ctx.warnings:
             ctx.warnings.append(message)
     report = final_checks(content, all_facts, target_words=ctx.target_words)
+    for issue in report.get("issues") or []:
+        _add_warning_once(ctx, f"最终校验：{issue}")
     report["brand_ok"] = brand_validation["ok"]
     report["fact_coverage"] = {
         "facts_total": coverage["facts_total"],
@@ -1887,6 +2185,7 @@ STAGE_FUNCTIONS: dict[str, Callable[[GenerationContext, StageDeps], Awaitable[di
     "article_assembly": stage_article_assembly,
     "title_generation": stage_title_generation,
     "quality_review": stage_quality_review,
+    "quality_revise": stage_quality_revise,
     "deai": stage_deai,
     "final_validation": stage_final_validation,
 }

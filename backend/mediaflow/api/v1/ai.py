@@ -54,6 +54,13 @@ async def providers() -> dict:
     }
 
 
+@router.post("/models")
+async def list_models(request: Request, config: dict | None = None) -> dict:
+    """从 Provider 接口拉取可用模型列表（body 可传设置页临时配置）。"""
+    container = get_container(request)
+    return await container.ai_service.list_models(config)
+
+
 @router.post("/test")
 async def test_provider(request: Request, config: dict | None = None) -> dict:
     """连通性测试：body 可传临时配置（设置页“测试”按钮），否则用当前设置。"""

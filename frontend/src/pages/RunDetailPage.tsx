@@ -8,6 +8,7 @@ import {
   PanelLeftOpen,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Square,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -24,9 +25,11 @@ import { RunMaterialSidebar } from "@/components/run/RunMaterialSidebar";
 import { RunPipelineSidebar, STAGE_LABELS } from "@/components/run/RunPipelineSidebar";
 import { Button } from "@/components/ui/Button";
 import { Badge, ErrorState, Spinner } from "@/components/ui/Card";
+import { Dialog } from "@/components/ui/Dialog";
 import { Drawer } from "@/components/ui/Drawer";
-import { Select } from "@/components/ui/Input";
+import { Input, Select, Textarea } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
+import { activeProviderEntry, normalizeAiSettings } from "@/lib/aiConfig";
 import type { FactEvidenceItem, TitleCandidate, WrittenSection } from "@/lib/types";
 import { cn, truncate } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
@@ -46,6 +49,9 @@ export function RunDetailPage() {
   const queryClient = useQueryClient();
   const editorRef = useRef<ArticleEditorHandle | null>(null);
   const [factsOpen, setFactsOpen] = useState(false);
+  const [regenerateOpen, setRegenerateOpen] = useState(false);
+  const [regenInstruction, setRegenInstruction] = useState("");
+  const [regenWords, setRegenWords] = useState(3000);
 
   const leftOpen = useUiStore((s) => s.runLeftOpen);
   const centerOpen = useUiStore((s) => s.runCenterOpen);
@@ -91,6 +97,36 @@ export function RunDetailPage() {
       pushToast({ tone: "danger", title: "恢复失败", description: (err as ApiError).message }),
   });
 
+  // 当前 AI 配置（重新生成将使用设置里的当前模型）
+  const settingsQuery = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => api.getSettings(),
+    enabled: regenerateOpen,
+    staleTime: 30_000,
+  });
+
+  const regenerateMutation = useMutation({
+    mutationFn: (vars: { interrupt?: boolean }) =>
+      api.regenerateRun(runId, {
+        instruction: regenInstruction.trim() || undefined,
+        target_words: regenWords,
+        interrupt: vars.interrupt,
+      }),
+    onSuccess: (data) => {
+      setRegenerateOpen(false);
+      queryClient.invalidateQueries({ queryKey: ["pipeline-run", runId] });
+      queryClient.invalidateQueries({ queryKey: ["pipeline-runs"] });
+      pushToast({
+        tone: "success",
+        title: "已开始重新生成",
+        description: "新版本生成后将写回同一篇文章，历史版本可对比/回退。",
+      });
+      if (data?.run?.id) navigate(`/studio/runs/${data.run.id}`);
+    },
+    onError: (err) =>
+      pushToast({ tone: "danger", title: "重新生成失败", description: (err as ApiError).message }),
+  });
+
   if (runQuery.isPending) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -111,6 +147,12 @@ export function RunDetailPage() {
 
   const run = runQuery.data;
   const isRunning = run.status === "RUNNING" || run.status === "PENDING";
+  // 解析设置里的当前生效供应商与模型，供重新生成弹窗提示（切换供应商/模型后此处随之变化）
+  const aiSettings = normalizeAiSettings(settingsQuery.data?.ai);
+  const activeProvider = activeProviderEntry(aiSettings);
+  const currentModel = activeProvider
+    ? `${activeProvider.name} / ${activeProvider.model || "默认模型"}`
+    : "Mock 离线演示";
   const titleCandidates =
     (run.stage_outputs?.title_generation?.titles as TitleCandidate[] | undefined) ?? [];
   const writtenSections =
@@ -268,6 +310,24 @@ export function RunDetailPage() {
             </Button>
           )}
 
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7"
+            onClick={() => {
+              setRegenInstruction(run.instruction ?? "");
+              setRegenWords(run.target_words ?? 3000);
+              setRegenerateOpen(true);
+            }}
+            title={
+              isRunning
+                ? "中断当前任务并重新生成整篇文章"
+                : "用相同素材全链路重新生成，产出写回同一篇文章"
+            }
+          >
+            <Sparkles size={11} /> {isRunning ? "中断并重新生成" : "重新生成"}
+          </Button>
+
           {run.article_id && (
             <Link to={`/articles/${run.article_id}`} title="在独立全屏编辑器中打开">
               <Button size="sm" variant="outline" className="h-7">
@@ -376,6 +436,75 @@ export function RunDetailPage() {
           }}
         />
       </Drawer>
+
+      {/* 重新生成：全链路重跑，写回同一篇文章；模型取设置里的当前配置 */}
+      <Dialog
+        open={regenerateOpen}
+        onClose={() => setRegenerateOpen(false)}
+        title="重新生成文章"
+        width="30rem"
+      >
+        <div className="space-y-3">
+          <p className="text-[12px] leading-relaxed text-muted">
+            使用相同素材从头重新生成整篇文章。新内容将作为新版本写回同一篇文章，历史版本可随时对比与回退；原任务记录保持不变。
+          </p>
+          {isRunning && (
+            <div className="flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning-bg/50 px-2.5 py-2 text-[12px] leading-relaxed text-foreground">
+              <span className="mt-0.5 shrink-0 text-warning">●</span>
+              <span>
+                当前任务仍在运行（
+                {STAGE_LABELS[run.current_stage] ?? run.current_stage ?? "准备阶段"}）。
+                开始重新生成会先中断当前任务，已完成阶段的产出保留在原任务记录中，不会写入文章。
+              </span>
+            </div>
+          )}
+          <div className="flex items-center gap-2 rounded-md border border-border bg-muted-bg px-2.5 py-2 text-[12px]">
+            <span className="text-muted">本次模型</span>
+            <span className="font-medium text-foreground">
+              {currentModel || (run.model ? `${run.provider_name || ""} ${run.model}` : "设置中的当前模型")}
+            </span>
+            <Link to="/settings" className="ml-auto text-primary hover:underline" onClick={() => setRegenerateOpen(false)}>
+              去设置更换模型
+            </Link>
+          </div>
+          <label className="block">
+            <span className="mb-1 block text-[12px] font-medium">创作指令</span>
+            <Textarea
+              rows={3}
+              value={regenInstruction}
+              onChange={(e) => setRegenInstruction(e.target.value)}
+              placeholder="想让 AI 这次重点突出什么？留空则沿用原指令"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[12px] font-medium">目标字数</span>
+            <Input
+              type="number"
+              min={300}
+              max={20000}
+              value={regenWords}
+              onChange={(e) => setRegenWords(Number(e.target.value))}
+            />
+          </label>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button size="sm" variant="ghost" onClick={() => setRegenerateOpen(false)}>
+              取消
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => regenerateMutation.mutate({ interrupt: isRunning })}
+              disabled={regenerateMutation.isPending || regenWords < 300 || regenWords > 20000}
+            >
+              <Sparkles size={11} />
+              {regenerateMutation.isPending
+                ? "正在创建…"
+                : isRunning
+                  ? "中断并重新生成"
+                  : "开始重新生成"}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
     </div>
   );
 }

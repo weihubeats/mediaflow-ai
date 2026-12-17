@@ -68,8 +68,14 @@ def _usage_kwargs(usage: dict) -> dict:
 
 
 class PipelineRunner:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        storage=None,  # StorageProvider；缺省时由 get_services() 解析，便于测试注入
+    ):
         self._factory = session_factory
+        self._storage = storage
         self._recorder = StageRecorder(session_factory)
         self._prompts = PromptManager(session_factory)
         self._settings = SettingsService(session_factory)
@@ -300,6 +306,104 @@ class PipelineRunner:
                 session.expunge(run)
             return run
 
+    @staticmethod
+    def _page_referer(rows: list[dict]) -> dict[str, str]:
+        """按图片来源页面推导 Referer：优先 source_path（抓取页 URL），再退回来源 URL。
+
+        防盗链站点通常校验 Referer 是否来自同一站点/文章页，因此下载图片时显式带上。
+        """
+        referers: dict[str, str] = {}
+        for row in rows:
+            source_path = str(row.get("source_path") or "").strip()
+            source_url = str(row.get("source_url") or "").strip()
+            candidate = source_path if source_path.startswith(("http://", "https://")) else source_url
+            if candidate.startswith(("http://", "https://")):
+                # 用站点根作为 referer 候选（逐图按 host 精确匹配在下方完成）
+                from urllib.parse import urlparse
+                referers[urlparse(candidate).netloc] = candidate
+        return referers
+
+    async def _localize_source_images(
+        self,
+        refs: list[dict],
+        *,
+        source_row: dict | None = None,
+        referer: str = "",
+    ) -> tuple[list[dict], list[str]]:
+        """把来源原图下载为本地 Asset 并替换 url 为 /files/...。
+
+        约束：
+        - 已是 /files/... 的直接保留（幂等，断点续跑不重复下载）；
+        - 已下载过的原图（Asset.url 命中）直接复用本地路径；
+        - 单张下载/校验失败：剔除该图并告警，绝不把原始 http URL 写进正文；
+        - 网络下载不持有 DB 事务，落库走短事务（见 persist_asset）。
+        """
+        from urllib.parse import urlparse
+
+        from sqlalchemy import select
+
+        from mediaflow.models.asset import Asset
+        from mediaflow.services.asset_service import download_and_save_image, persist_asset
+        from mediaflow.tasks.handlers.deps import get_services
+
+        if not refs:
+            return [], []
+
+        storage = self._storage or get_services().storage
+        source_id = str((source_row or {}).get("id") or "") or None
+        page_referers = self._page_referer(refs)
+        source_url = str((source_row or {}).get("url") or "")
+        default_referer = referer or source_url
+
+        # 一次性查出该来源已下载的图，避免逐张开事务
+        original_urls = [
+            str(ref.get("source_url") or ref.get("url") or "").strip()
+            for ref in refs
+            if str(ref.get("url") or "").startswith(("http://", "https://"))
+        ]
+        existing: dict[str, str] = {}
+        if original_urls:
+            async with self._factory() as session:
+                rows = (
+                    await session.execute(select(Asset).where(Asset.url.in_(set(original_urls))))
+                ).scalars().all()
+                for asset in rows:
+                    if asset.relative_path:
+                        existing[asset.url] = f"/files/{asset.relative_path}"
+
+        localized: list[dict] = []
+        warnings: list[str] = []
+        for ref in refs:
+            url = str(ref.get("url") or "").strip()
+            if url.startswith("/files/"):
+                localized.append(ref)
+                continue
+            if not url.startswith(("http://", "https://")):
+                warnings.append(f"跳过非法图片地址：{url[:120]}")
+                continue
+
+            original = str(ref.get("source_url") or url).strip()
+            local_url = existing.get(original)
+            if not local_url:
+                host = urlparse(url).netloc
+                ref_referer = page_referers.get(host) or default_referer
+                try:
+                    saved = await download_and_save_image(
+                        url, storage=storage, referer=ref_referer or None
+                    )
+                    await persist_asset(saved, self._factory, source_id=source_id)
+                    local_url = saved.file_url
+                    existing[original] = local_url
+                except Exception as exc:  # noqa: BLE001 - 单图失败不阻断整篇
+                    warnings.append(f"图片本地化失败，已剔除：{url[:120]}（{exc}）")
+                    continue
+
+            new_ref = dict(ref)
+            new_ref["url"] = local_url
+            new_ref["source_url"] = original
+            localized.append(new_ref)
+        return localized, warnings
+
     async def _build_context(self, run: GenerationRun) -> GenerationContext:
         config = dict(run.config_snapshot or {})
         extra_dict = dict(run.extra or {})
@@ -367,6 +471,7 @@ class PipelineRunner:
             platform=str(config.get("platform") or "generic"),
             article_type=str(config.get("article_type") or ""),
             provider_name=str(config.get("provider_name") or ""),
+            provider_id=str(config.get("provider_id") or ""),
             model=str(config.get("model") or ""),
             extra=extra_dict,
         )
@@ -403,7 +508,15 @@ class PipelineRunner:
                         "source_id": "",
                         "source_title": str(extra_dict.get("manual_title") or "手动素材"),
                     })
-        ctx.material["source_images"] = source_images[:15]
+        # 图片本地化：来源原图先下载到本地 Asset 再写入正文，避免直链触发源站防盗链。
+        # 失败的单张图剔除（只告警、不把原始 http URL 写进正文），不阻断整条管线。
+        source_images, image_warnings = await self._localize_source_images(
+            source_images[:15],
+            source_row=source_data,
+            referer=str(extra_dict.get("manual_referer") or ""),
+        )
+        ctx.material["source_images"] = source_images
+        ctx.material["source_images_localize_warnings"] = image_warnings
         ctx.material["manual_title"] = str(extra_dict.get("manual_title") or "")
         # 手动粘贴素材：source_analysis 阶段直接从 material 读取
         if extra_dict.get("manual_text") and not extra_sids:
@@ -429,6 +542,7 @@ class PipelineRunner:
             ctx.material["github_analysis"] = github_analysis
         outputs = dict(run.stage_outputs or {})
         ctx.warnings = [str(w) for w in outputs.pop(WARNINGS_KEY, [])]
+        ctx.warnings.extend([str(w) for w in image_warnings])
         ctx.outputs = outputs
         return ctx
 
@@ -527,21 +641,25 @@ class PipelineRunner:
             }
 
     async def _build_provider(self, ctx: GenerationContext):
+        from mediaflow.ai.config import pin_provider_config, resolve_provider_entry
+
         if ctx.provider_name and ctx.model:
-            # 配置快照里已有 Provider 信息：按快照重建，保证同一 run 模型一致
+            # 配置快照里已有 Provider 信息：按快照固定供应商条目与模型，保证同一 run 不漂移
             ai_config = await self._settings.get(SETTING_AI)
-            ai_config = {**ai_config, "provider": ctx.provider_name}
-            section_key = ctx.provider_name
-            if section_key in ("openai", "anthropic", "openai_compatible") and isinstance(
-                ai_config.get(section_key), dict
-            ):
-                ai_config[section_key] = {**ai_config[section_key], "model": ctx.model}
-            return build_provider(ai_config)
-        # 新运行：读当前 AI 设置并写入快照
+            pinned = pin_provider_config(
+                ai_config,
+                provider_id=ctx.provider_id,
+                kind=ctx.provider_name,
+                model=ctx.model,
+            )
+            return build_provider(pinned)
+        # 新运行：读当前 AI 设置（当前生效的供应商条目）并写入快照
         ai_config = await self._settings.get(SETTING_AI)
+        entry = resolve_provider_entry(ai_config)
         provider = build_provider(ai_config)
         ctx.provider_name = provider.name
         ctx.model = provider.model
+        ctx.provider_id = str(entry.get("id") or "")
         return provider
 
     async def _persist_article(self, ctx: GenerationContext) -> str:

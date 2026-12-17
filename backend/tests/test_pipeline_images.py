@@ -114,6 +114,61 @@ def test_normalize_article_punctuation_trims_edges_and_headings_only():
     assert strip_trailing_punctuation("保留中间。的句号") == "保留中间。的句号"
 
 
+async def _seed_source_with_remote_image(app, image_base: str) -> tuple[str, str]:
+    """种一个来源：图片指向远程 URL 且尚无 Asset（模拟防盗链原始图）。"""
+    from uuid import uuid4
+
+    from mediaflow.models.source import Source
+
+    container = app.state.container
+    remote_url = f"{image_base}/img.png"
+    async with container.session_factory() as session:
+        source = Source(
+            url="https://blog.example.com/post-remote",
+            url_hash=uuid4().hex,
+            source_type="blog",
+            fetch_status="FETCHED",
+            title="远程配图来源",
+            content="博客正文：顺序写速度提升 42%，默认开启 WAL 模式。",
+            markdown_content="博客正文：顺序写速度提升 42%，默认开启 WAL 模式。",
+            document={"images": [{
+                "url": remote_url,
+                "source_path": "https://blog.example.com/post-remote",
+                "alt": "远程架构图",
+                "kind": "image",
+            }]},
+            metadata_json={},
+        )
+        session.add(source)
+        await session.commit()
+        return source.id, remote_url
+
+
+async def test_pipeline_localizes_remote_image_to_local_asset(
+    app, client, image_server, png_bytes, scripted_provider
+):
+    """来源图只有原始 http URL：生成时先下载为本地 Asset，正文只引用 /files/...。"""
+    source_id, remote_url = await _seed_source_with_remote_image(app, image_server)
+
+    resp = await client.post(
+        "/api/v1/pipeline/runs",
+        json={"mode": "technical", "source_id": source_id, "target_words": 1200},
+    )
+    assert resp.status_code == 200, resp.text
+    run_id = resp.json()["run"]["id"]
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+
+    article = (await client.get(f"/api/v1/articles/{run['article_id']}")).json()
+    content = article["content"]
+    assert remote_url not in content          # 原始防盗链地址不得出现在正文
+    assert "![远程架构图](/files/images/" in content
+
+    assets = (await client.get("/api/v1/assets", params={"source_id": source_id})).json()
+    assert assets["total"] == 1
+    assert assets["items"][0]["url"] == remote_url
+
+
 async def _seed_source_with_image(app, png_bytes: bytes) -> tuple[str, str]:
     container = app.state.container
     relative_path = "images/2026/12/source-demo.png"

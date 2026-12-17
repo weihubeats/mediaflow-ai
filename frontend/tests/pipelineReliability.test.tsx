@@ -134,6 +134,7 @@ const ALL_STAGES = [
   "article_assembly",
   "title_generation",
   "quality_review",
+  "quality_revise",
   "deai",
   "final_validation",
 ];
@@ -184,7 +185,7 @@ describe("RunPipelineSidebar 可观测性", () => {
         completed_stages: ["source_analysis", "understand"],
         remaining_stages: ALL_STAGES.slice(2),
         completed_count: 2,
-        total_stages: 12,
+        total_stages: 13,
         current_retry_count: 1,
         retry_count: 2,
         total_duration_ms: 65000,
@@ -279,13 +280,13 @@ describe("RunPipelineSidebar 可观测性", () => {
       ],
     });
     const { container } = renderSidebar(run);
-    expect(screen.getByText("已完成 2/12 阶段")).toBeInTheDocument();
+    expect(screen.getByText("已完成 2/13 阶段")).toBeInTheDocument();
     expect(screen.getByText("正在执行：提取关键事实")).toBeInTheDocument();
     expect(screen.getByText("1200/300 tk")).toBeInTheDocument();
     expect(screen.getAllByText(/耗时 1m 5s/).length).toBeGreaterThan(0);
     expect(screen.getByText("未配置模型价格（仅显示 Token）")).toBeInTheDocument();
     expect(screen.getByText(/累计重试 2 次（当前阶段 1 次）/)).toBeInTheDocument();
-    expect(screen.getByText(/剩余 10 个阶段：/)).toBeInTheDocument();
+    expect(screen.getByText(/剩余 11 个阶段：/)).toBeInTheDocument();
     expect(screen.getByText(/单篇累计：1200\/300 tk/)).toBeInTheDocument();
     // 阶段明细：Token/耗时/重试/调用次数/Provider/错误码
     expect(screen.getByText("输入 1,200 tk")).toBeInTheDocument();
@@ -319,7 +320,7 @@ describe("RunPipelineSidebar 可观测性", () => {
         completed_stages: ALL_STAGES,
         remaining_stages: [],
         completed_count: 12,
-        total_stages: 12,
+        total_stages: 13,
         current_retry_count: 0,
         retry_count: 0,
         total_duration_ms: 12000,

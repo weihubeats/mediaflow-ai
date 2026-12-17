@@ -71,6 +71,9 @@ class MockProvider(AIProvider):
     async def health_check(self) -> dict:
         return {"ok": True, "message": "Mock provider 始终可用（离线演示模式）"}
 
+    async def list_models(self) -> list[str]:
+        return [self._model]
+
     # ---- 简单生成（ai_generate 等旧路径） ----
 
     def _plain(self, prompt: str) -> str:

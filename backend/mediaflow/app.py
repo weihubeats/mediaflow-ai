@@ -189,6 +189,8 @@ class Container:
 
         self.worker = TaskWorker(self.session_factory, self.hub, concurrency=s.worker_concurrency)
         await self.worker.start()
+        # 收尾历史遗留的僵尸运行（run 仍 RUNNING/PENDING 但任务已终态/不存在），避免页面卡死且无法重新生成
+        await self.pipeline_service.reconcile_orphan_runs()
 
         self.scheduler = MediaflowScheduler(
             settings_service=self.settings_service,
