@@ -5,6 +5,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Query, Request, Response
 
 from mediaflow.api.deps import get_container
+from mediaflow.api.file_security import (
+    SVG_MEDIA_TYPE,
+    apply_file_security_headers,
+    is_svg_media_type,
+    normalize_media_type,
+)
 from mediaflow.api.schemas import AssetDownloadRequest, AssetItem, TaskItem, iso_z
 from mediaflow.api.v1.tasks import task_to_item
 
@@ -68,11 +74,24 @@ async def get_asset(asset_id: str, request: Request) -> AssetItem:
 
 @router.get("/{asset_id}/file")
 async def get_asset_file(asset_id: str, request: Request) -> Response:
-    """经 StorageProvider 读取文件内容（不暴露文件系统路径）。"""
+    """经 StorageProvider 读取文件内容（不暴露文件系统路径），并按类型加固响应头。"""
     container = get_container(request)
     asset = await container.asset_service.get(asset_id)
     data = await container.asset_service.read_file(asset)
-    return Response(content=data, media_type=asset.mime)
+    media_type = normalize_media_type(asset.mime)
+    is_svg = (
+        is_svg_media_type(media_type)
+        or asset.relative_path.lower().endswith(".svg")
+        or (asset.format or "").upper() == "SVG"
+    )
+    if is_svg:
+        media_type = SVG_MEDIA_TYPE
+    elif not media_type:
+        media_type = "application/octet-stream"
+    filename = asset.filename or asset.relative_path.rsplit("/", 1)[-1]
+    response = Response(content=data, media_type=media_type)
+    apply_file_security_headers(response, media_type=media_type, filename=filename)
+    return response
 
 
 @router.delete("/{asset_id}")

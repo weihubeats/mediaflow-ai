@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from mediaflow.ai.anthropic_provider import AnthropicProvider
 from mediaflow.ai.base import AIProvider
-from mediaflow.ai.config import resolve_provider_entry
+from mediaflow.ai.config import PROVIDER_KINDS, resolve_provider_entry
 from mediaflow.ai.mock import MockProvider
 from mediaflow.ai.openai_provider import OpenAICompatibleProvider, OpenAIProvider
 from mediaflow.core.errors import ValidationError
@@ -44,9 +44,37 @@ def _resolve_model(section: dict, default: str = "") -> str:
     return default
 
 
+def _assert_known_kind(cfg: dict) -> None:
+    """未知类型明确报错：不能因为兼容规范化而悄悄变成 openai_compatible。"""
+    providers = cfg.get("providers")
+    if isinstance(providers, list):
+        entries = [p for p in providers if isinstance(p, dict)]
+        active = str(cfg.get("active_provider_id") or "")
+        legacy = str(cfg.get("provider") or "")
+        target = next((p for p in entries if str(p.get("id")) == active), None)
+        if target is None:
+            target = next(
+                (p for p in entries if str(p.get("id")) == legacy or str(p.get("kind")) == legacy),
+                None,
+            )
+        if target is None:
+            target = entries[0] if entries else None
+        if target is not None:
+            kind = str(target.get("kind") or target.get("id") or "")
+            if kind not in PROVIDER_KINDS:
+                raise ValidationError(
+                    f"不支持的供应商类型: {kind or '(空)'}（可选 {' / '.join(PROVIDER_KINDS)}）"
+                )
+            return
+    kind = str(cfg.get("provider") or "")
+    if kind and kind not in PROVIDER_KINDS:
+        raise ValidationError(f"不支持的供应商类型: {kind}")
+
+
 def build_provider(ai_config: dict) -> AIProvider:
     """从业务设置（settings:ai）构建 Provider；支持多供应商列表与旧固定槽位结构。"""
     cfg = ai_config or {}
+    _assert_known_kind(cfg)
     entry = resolve_provider_entry(cfg)
     kind = str(entry.get("kind") or entry.get("id") or "mock")
     raw_timeout = cfg.get("timeout_seconds", 120)

@@ -25,7 +25,9 @@ def test_env_override(tmp_path, monkeypatch):
     assert settings.host == "127.0.0.1"
 
 
-def test_defaults_are_local_first():
+def test_defaults_are_local_first(monkeypatch):
+    # CI 会设置 MEDIAFLOW_DATA_HOME 做数据隔离；本用例验证「未设置环境变量时的默认值」
+    monkeypatch.delenv("MEDIAFLOW_DATA_HOME", raising=False)
     settings = Settings()
     assert settings.host == "127.0.0.1"  # 默认仅监听回环
     assert settings.port == 8200

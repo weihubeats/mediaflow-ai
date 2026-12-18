@@ -61,7 +61,11 @@ class TaskContext:
 
     # ---- 取消 ----
 
+    def is_cancelled(self) -> bool:
+        """当前任务是否已收到取消请求。"""
+        return self.cancel_event is not None and self.cancel_event.is_set()
+
     def check_cancel(self) -> None:
         """协作式取消检查点：已请求取消则抛 TaskCancelledError。"""
-        if self.cancel_event is not None and self.cancel_event.is_set():
+        if self.is_cancelled():
             raise TaskCancelledError("任务已被用户取消")

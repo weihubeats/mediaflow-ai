@@ -232,6 +232,23 @@ class Article(Base, UUIDPkMixin, TimestampMixin):
     last_published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
 
 
+class ArticleGenerationLease(Base, TimestampMixin):
+    """文章级生成提交租约：每篇文章至多一行，token 单调递增作为 fencing token。
+
+    - run_id 指向当前持有提交权的 run；NULL 表示租约已失效（如 run 被取消）；
+    - 获取租约走 SQLite 条件 upsert（原子 CAS），只有旧持有 run 已终态或租约失效
+      才能被新 run 抢占，保证同一 article_id 同时只有一个有权提交最终版本的 run。
+    """
+
+    __tablename__ = "article_generation_leases"
+
+    article_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("articles.id", ondelete="CASCADE"), primary_key=True
+    )
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    token: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
 class ArticleVersion(Base, UUIDPkMixin):
     """版本快照不可变，只有 created_at，无 updated_at。"""
 

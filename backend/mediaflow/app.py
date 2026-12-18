@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -14,6 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from mediaflow import __version__
+from mediaflow.api.file_security import apply_file_security_headers
 from mediaflow.branding.learning_service import BrandLearningService
 from mediaflow.branding.service import AuthorBrandingService
 from mediaflow.config import Settings
@@ -62,6 +64,24 @@ _PLACEHOLDER_HTML = """<!doctype html><html lang="zh"><head><meta charset="utf-8
 <p>前端产物尚未构建。请执行：<code>cd frontend &amp;&amp; npm install &amp;&amp; npm run build</code>，然后重启服务。</p>
 <p>API 健康检查：<a href="/api/v1/health">/api/v1/health</a></p>
 </body></html>"""
+
+
+class SecureStaticFiles(StaticFiles):
+    """本地素材直链：在默认文件响应上补充 nosniff / CSP / 下载处置等安全头。
+
+    SVG 强制 attachment + CSP sandbox，避免存量或异常 SVG 在应用同源上下文内联执行；
+    PNG/JPEG/WebP/GIF 等位图保持内联展示，仅补 nosniff。
+    """
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):  # noqa: ANN001
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        media_type = getattr(response, "media_type", None) or response.headers.get("content-type")
+        apply_file_security_headers(
+            response,
+            media_type=media_type,
+            filename=os.path.basename(os.fspath(full_path)),
+        )
+        return response
 
 
 class Container:
@@ -242,7 +262,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(api_router, prefix="/api/v1")
 
     # 本地素材直链（LocalStorageProvider.get_url 的服务端实现）
-    app.mount("/files", StaticFiles(directory=settings.storage_dir), name="files")
+    app.mount("/files", SecureStaticFiles(directory=settings.storage_dir), name="files")
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_fallback(full_path: str):

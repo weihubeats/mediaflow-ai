@@ -39,6 +39,7 @@ from mediaflow.models.article import (
     VERSION_SOURCE_MANUAL,
     Article,
     ArticleCategory,
+    ArticleGenerationLease,
     ArticlePublication,
     ArticleRepoLink,
     ArticleSourceLink,
@@ -47,6 +48,7 @@ from mediaflow.models.article import (
     ArticleTopicLink,
     ArticleVersion,
 )
+from mediaflow.models.pipeline import RUN_PENDING, RUN_RUNNING, GenerationRun
 from mediaflow.repositories.articles import (
     ArticleRepository,
     ArticleVersionRepository,
@@ -1083,7 +1085,6 @@ class ArticleService:
         """文章详情内容生产链路：素材/仓库/热点/图片/管线运行/发布记录/平台状态。"""
         from mediaflow.models.article import ExportRecord
         from mediaflow.models.asset import Asset
-        from mediaflow.models.pipeline import GenerationRun
         from mediaflow.models.source import Source
         from mediaflow.models.topic import TrendingTopic
 
@@ -1368,6 +1369,9 @@ class ArticleService:
         article_type: str | None = None,
         publish_platform: str | None = None,
         creation_source: str | None = None,
+        expected_lease_token: int | None = None,
+        expected_version_no: int | None = None,
+        expected_updated_at: str | None = None,
     ) -> dict:
         """原子落库 AI 生成结果：创建/更新文章 + 备份人工修改 + AI 版本 + 绑定 run.article_id。
 
@@ -1375,8 +1379,11 @@ class ArticleService:
         已与当前内容一致则跳过重复存版本，绝不重复创建文章或版本。
         Prompt 06：新文章同时写入创作来源/类型/平台并关联来源素材、会话选题与 GitHub 仓库；
         这些关联写入失败不阻断文章落库（来源可能已被删除）。
+
+        并发提交保护（传入 expected_lease_token 时生效）：在同一事务内校验 run 仍活跃、
+        租约 run_id + fencing token 仍匹配当前 run、文章版本仍等于预期值。任一不符即
+        抛 InvalidStateError，绝不静默覆盖新 run 的内容或用户在生成期间的人工编辑。
         """
-        from mediaflow.models.pipeline import GenerationRun
         from mediaflow.models.source import Source
         from mediaflow.models.topic import TrendingTopic
 
@@ -1389,6 +1396,43 @@ class ArticleService:
                 article = await repo.get(article_id)
                 if article is None:
                     raise NotFoundError(f"文章不存在: {article_id}")
+
+                # 提交前一致性校验：run 仍活跃 + 租约/fencing token 匹配 + 版本符合预期。
+                # 与后续写文章/存版本在同一短事务内，SQLite 串行化写入保证校验与提交原子。
+                if bind_run_id and expected_lease_token is not None:
+                    run_row = await session.get(GenerationRun, bind_run_id)
+                    if run_row is None or run_row.status not in (RUN_PENDING, RUN_RUNNING):
+                        raise InvalidStateError(
+                            "生成运行已结束或取消，无权限提交文章版本", code="stale_run"
+                        )
+                    lease = await session.get(ArticleGenerationLease, article_id)
+                    if (
+                        lease is None
+                        or lease.run_id != bind_run_id
+                        or int(lease.token or 0) != int(expected_lease_token)
+                    ):
+                        raise InvalidStateError(
+                            "文章生成提交权已被其它运行接管，当前运行不能覆盖",
+                            code="lease_lost",
+                        )
+                if (
+                    expected_version_no is not None
+                    and article.current_version_no != expected_version_no
+                ):
+                    raise InvalidStateError(
+                        f"文章已被其它运行提交新版本"
+                        f"（当前 v{article.current_version_no} != 预期 v{expected_version_no}），拒绝覆盖",
+                        code="version_conflict",
+                    )
+                # 人工编辑只改正文/updated_at、不增加版本号：用 updated_at 乐观锁检出此类冲突
+                if expected_updated_at is not None and article.updated_at is not None:
+                    current_iso = article.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if current_iso != expected_updated_at:
+                        raise InvalidStateError(
+                            "文章在生成期间被人工编辑修改，拒绝覆盖用户输入",
+                            code="manual_edit_conflict",
+                        )
+
                 versions = await version_repo.list_for_article(article_id)
                 latest_content = versions[0].content if versions else None
                 if (article.content or "").strip() and latest_content != article.content:

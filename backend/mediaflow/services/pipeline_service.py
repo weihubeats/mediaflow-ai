@@ -34,6 +34,7 @@ from mediaflow.models.task import (
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.runner import PipelineRunner
 from mediaflow.pipeline.stages import STAGE_SEQUENCE
+from mediaflow.services.generation_lease import ArticleGenerationLeaseService
 from mediaflow.services.settings_service import SETTING_AI, SETTING_PRICING, SettingsService
 from mediaflow.tasks.context import TaskContext
 from mediaflow.tasks.registry import task_handler
@@ -87,6 +88,7 @@ class PipelineService:
         manual_title: str = "",
         style_rules: str = "",
         budgets: dict | None = None,
+        image_budget: dict | None = None,
         platform: str = "generic",
         article_type: str = "",
         use_style: bool | None = None,
@@ -191,6 +193,8 @@ class PipelineService:
             logger.warning("作者写作上下文构建失败（继续无作者上下文生成）：%s", exc)
 
         # 生成配置快照（第八节：记录本次生成的完整配置）
+        from mediaflow.pipeline.image_budget import budget_to_dict, resolve_image_budget
+
         ai_settings = await self._ai_config()
         config_snapshot = {
             "mode": mode,
@@ -211,6 +215,7 @@ class PipelineService:
             "author_brand_snapshot": author_brand_snapshot,
             "writing_context": writing_context_snapshot,
             "budgets": budgets or {},
+            "image_budget": budget_to_dict(resolve_image_budget(image_budget)),
             "provider_name": ai_settings.get("provider_name", ""),
             "provider_id": ai_settings.get("provider_id", ""),
             "provider_label": ai_settings.get("provider_label", ""),
@@ -241,6 +246,24 @@ class PipelineService:
             session.add(run)
             await session.commit()
             run_id = run.id
+
+        # 文章级提交权：同一 article_id 同时只允许一个有权提交最终版本的 run。
+        # 抢占租约（SQLite 原子 CAS）：已有活跃 run 时拒绝创建，避免连点重新生成产生重复 run。
+        # 无 article_id（新文章）不参与租约——每次产出的是不同文章，不存在相互覆盖。
+        if article_id:
+            token = await ArticleGenerationLeaseService(self._factory).acquire(article_id, run_id)
+            if token is None:
+                # 抢占失败：清理刚创建的占位 run，避免留下可恢复的僵尸 run
+                async with self._factory() as session:
+                    stray = await session.get(GenerationRun, run_id)
+                    if stray is not None:
+                        await session.delete(stray)
+                        await session.commit()
+                raise InvalidStateError(
+                    "该文章已有正在生成或排队中的任务，请等待完成或先中断后再重新生成",
+                    code="generation_in_progress",
+                )
+            await self._set_lease_token(run_id, token)
 
         task = await self._tasks.create(
             TASK_TYPE_PIPELINE,
@@ -709,8 +732,13 @@ class PipelineService:
     ) -> None:
         """强制收尾遗留的 RUNNING/PENDING run 及未完成阶段（仅在确认无存活任务时调用）。"""
         now = utcnow()
+        article_id: str | None = None
+        changed = False
         async with self._factory() as session:
-            await session.execute(
+            run = await session.get(GenerationRun, run_id)
+            if run is not None:
+                article_id = str(run.article_id or "") or None
+            result = await session.execute(
                 update(GenerationRun)
                 .where(
                     GenerationRun.id == run_id,
@@ -718,6 +746,7 @@ class PipelineService:
                 )
                 .values(status=status, error_message=error, updated_at=now)
             )
+            changed = result.rowcount > 0
             await session.execute(
                 update(StageRun)
                 .where(
@@ -732,6 +761,9 @@ class PipelineService:
                 )
             )
             await session.commit()
+        # 取消/失败收尾后租约立即失效：即使旧 worker 迟到完成，也因租约/版本校验无法提交。
+        if changed and article_id:
+            await ArticleGenerationLeaseService(self._factory).invalidate(article_id, run_id)
 
     async def cancel_run(self, run_id: str) -> dict:
         """中断任务（幂等）：运行中协作取消；任务已终态/不存在但 run 仍 RUNNING 时强制收尾。"""
@@ -917,6 +949,11 @@ class PipelineService:
             manual_title=manual_title,
             style_rules=str(snapshot.get("style_rules") or ""),
             budgets=snapshot.get("budgets") if isinstance(snapshot.get("budgets"), dict) else None,
+            image_budget=(
+                snapshot.get("image_budget")
+                if isinstance(snapshot.get("image_budget"), dict)
+                else None
+            ),
             platform=str(snapshot.get("platform") or "generic"),
             article_type=str(snapshot.get("article_type") or ""),
             body_style_context=snapshot.get("use_style"),
@@ -950,6 +987,8 @@ class PipelineService:
                     raise InvalidStateError("已有排队/执行中的生成任务")
         if run.status == RUN_SUCCESS and not from_stage:
             raise InvalidStateError("已完成的运行需指定起始阶段才能重新生成")
+        # 恢复同一篇：先续租（可能已被取消失效或被其它 run 接管），确保恢复后仍有提交权
+        await self._renew_lease(run_id, run.article_id)
         await self._runner.prepare_resume(run_id, from_stage=from_stage)
         task = await self._tasks.create(
             TASK_TYPE_PIPELINE,
@@ -1026,6 +1065,8 @@ class PipelineService:
             row.error_message = None
             row.updated_at = utcnow()
             await session.commit()
+        # 单章重生成同样写回文章，需先确认仍持有该文章的提交租约
+        await self._renew_lease(run_id, run.article_id)
         task = await self._tasks.create(
             TASK_TYPE_PIPELINE, {"run_id": run_id}, timeout_seconds=1800, max_attempts=3
         )
@@ -1472,6 +1513,29 @@ class PipelineService:
                 run.task_id = task_id
                 await session.commit()
 
+    async def _set_lease_token(self, run_id: str, token: int) -> None:
+        """把租约 fencing token 写入 run.extra，供 runner 落库时做提交权校验。"""
+        async with self._factory() as session:
+            run = await session.get(GenerationRun, run_id)
+            if run is not None:
+                extra = dict(run.extra or {})
+                extra["generation_lease_token"] = int(token)
+                run.extra = extra
+                run.updated_at = utcnow()
+                await session.commit()
+
+    async def _renew_lease(self, run_id: str, article_id: str | None) -> None:
+        """resume/regenerate_section 续租：文章已被其它活跃 run 接管时拒绝恢复。"""
+        if not article_id:
+            return
+        token = await ArticleGenerationLeaseService(self._factory).acquire(article_id, run_id)
+        if token is None:
+            raise InvalidStateError(
+                "该文章已被其它生成任务接管，当前运行无法恢复（请重新生产）",
+                code="generation_in_progress",
+            )
+        await self._set_lease_token(run_id, token)
+
     async def _mark(self, run_id: str, status: str, *, error: str | None = None) -> None:
         async with self._factory() as session:
             run = await session.get(GenerationRun, run_id)
@@ -1517,7 +1581,8 @@ async def pipeline_generate_handler(ctx: TaskContext) -> dict:
         raise ValidationError("缺少 run_id")
 
     service = PipelineService(ctx.session_factory, task_service=services.task_service)
-    runner = PipelineRunner(ctx.session_factory)
+    # 把 TaskContext 的取消检查能力传给 PipelineRunner（含图片本地化阶段）
+    runner = PipelineRunner(ctx.session_factory, check_cancel=ctx.check_cancel)
 
     async def progress(stage_key: str, message: str) -> None:
         await ctx.log(f"[{stage_key}] {message}")
@@ -1527,7 +1592,9 @@ async def pipeline_generate_handler(ctx: TaskContext) -> dict:
     def check_cancel() -> None:
         ctx.check_cancel()
 
-    status = await runner.execute(run_id, check_cancel=check_cancel, progress_hook=progress)
+    status = await runner.execute(
+        run_id, check_cancel=check_cancel, progress_hook=progress
+    )
     run = await service.get_run(run_id)
     if status == RUN_SUCCESS:
         return {

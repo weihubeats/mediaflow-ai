@@ -73,9 +73,11 @@ class PipelineRunner:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         storage=None,  # StorageProvider；缺省时由 get_services() 解析，便于测试注入
+        check_cancel=None,  # Callable[[], None]；由 TaskContext 注入（execute 可覆盖）
     ):
         self._factory = session_factory
         self._storage = storage
+        self._check_cancel = check_cancel
         self._recorder = StageRecorder(session_factory)
         self._prompts = PromptManager(session_factory)
         self._settings = SettingsService(session_factory)
@@ -90,6 +92,7 @@ class PipelineRunner:
         progress_hook=None,  # (stage_key, message) -> None
     ) -> str:
         """执行/续跑一次生成，返回最终状态（SUCCESS/FAILED/CANCELLED）。"""
+        cancel_check = check_cancel or self._check_cancel
         # 短事务 1：装载 run
         run = await self._load_run(run_id)
         if run is None:
@@ -106,7 +109,40 @@ class PipelineRunner:
             await self._recorder.clear_extra(run_id, ["start_stage"])
         run.extra = raw_extra
 
-        ctx = await self._build_context(run)
+        # 素材装载（含来源图片本地化）同样受取消控制：取消发生在图片下载阶段时
+        # 必须把 run 标记为 CANCELLED，不能把 TaskCancelledError 漏成普通失败。
+        try:
+            ctx = await self._build_context(
+                run, check_cancel=cancel_check, progress_hook=progress_hook
+            )
+            # 文章级提交保护：读取本 run 的租约 fencing token，并在生成开始前记录文章
+            # 版本基线。基线在每次 execute 开始时读取，因此 resume/单章重跑不会把上一轮
+            # 自己提交的版本误判为冲突；而生成期间的人工编辑/其他 run 提交会被检出。
+            ctx.lease_token = raw_extra.get("generation_lease_token")
+            if ctx.article_id:
+                from mediaflow.models.article import Article
+
+                async with self._factory() as baseline_session:
+                    baseline_article = await baseline_session.get(Article, ctx.article_id)
+                    ctx.article_baseline_version = (
+                        int(baseline_article.current_version_no)
+                        if baseline_article is not None
+                        else None
+                    )
+                    ctx.article_baseline_updated_at = (
+                        baseline_article.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if baseline_article is not None and baseline_article.updated_at is not None
+                        else None
+                    )
+        except TaskCancelledError:
+            await self._cancel_run(run_id, None, reason="任务取消")
+            return RUN_CANCELLED
+        except PipelineCancelled:
+            await self._cancel_run(run_id, None, reason="阶段间取消")
+            return RUN_CANCELLED
+        except asyncio.CancelledError:
+            await self._cancel_run(run_id, None, reason="任务硬中断")
+            raise
         provider = await self._build_provider(ctx)
         # 以实际 Provider/模型为准（配置快照仅用于按同一模型重建）
         ctx.provider_name = getattr(provider, "name", "") or ctx.provider_name
@@ -141,7 +177,7 @@ class PipelineRunner:
             recorder=self._recorder,
             run_id=run_id,
             progress=_combined_progress,
-            check_cancel=check_cancel,
+            check_cancel=cancel_check,
             model=ctx.model,
             provider_name=ctx.provider_name,
             pricing=pricing,
@@ -307,21 +343,30 @@ class PipelineRunner:
             return run
 
     @staticmethod
-    def _page_referer(rows: list[dict]) -> dict[str, str]:
-        """按图片来源页面推导 Referer：优先 source_path（抓取页 URL），再退回来源 URL。
+    def _referer_for_ref(
+        ref: dict,
+        referer_by_source: dict[str, str],
+        default_referer: str,
+    ) -> str:
+        """按图片自身所属页面推导 Referer，不同来源之间不混用。
 
-        防盗链站点通常校验 Referer 是否来自同一站点/文章页，因此下载图片时显式带上。
+        优先级：图片记录的 source_path（页面 URL）→ 所属来源的 URL → 默认 Referer
+        （手动素材 manual_referer / 主来源 URL）。
         """
-        referers: dict[str, str] = {}
-        for row in rows:
-            source_path = str(row.get("source_path") or "").strip()
-            source_url = str(row.get("source_url") or "").strip()
-            candidate = source_path if source_path.startswith(("http://", "https://")) else source_url
-            if candidate.startswith(("http://", "https://")):
-                # 用站点根作为 referer 候选（逐图按 host 精确匹配在下方完成）
-                from urllib.parse import urlparse
-                referers[urlparse(candidate).netloc] = candidate
-        return referers
+        source_path = str(ref.get("source_path") or "").strip()
+        if source_path.startswith(("http://", "https://")):
+            return source_path
+        source_id = str(ref.get("source_id") or "").strip()
+        if source_id and source_id in referer_by_source:
+            return referer_by_source[source_id]
+        return default_referer
+
+    @staticmethod
+    def _localized_ref(ref: dict, local_url: str, original_url: str) -> dict:
+        new_ref = dict(ref)
+        new_ref["url"] = local_url
+        new_ref["source_url"] = original_url
+        return new_ref
 
     async def _localize_source_images(
         self,
@@ -329,82 +374,342 @@ class PipelineRunner:
         *,
         source_row: dict | None = None,
         referer: str = "",
-    ) -> tuple[list[dict], list[str]]:
+        source_referers: dict[str, str] | None = None,
+        check_cancel=None,
+        progress=None,  # async (message: str, stats: dict) -> None
+        budget=None,
+    ) -> tuple[list[dict], list[str], dict]:
         """把来源原图下载为本地 Asset 并替换 url 为 /files/...。
 
         约束：
         - 已是 /files/... 的直接保留（幂等，断点续跑不重复下载）；
-        - 已下载过的原图（Asset.url 命中）直接复用本地路径；
-        - 单张下载/校验失败：剔除该图并告警，绝不把原始 http URL 写进正文；
+        - 已下载过的原图（Asset.url 命中）直接复用本地路径；同一批次相同 URL 只下载一次；
+        - URL 归一化去重；不同来源按各自页面推导 Referer，不混用；
+        - 取消（TaskCancelledError / asyncio.CancelledError）原样传播，不吞成普通失败警告，
+          取消后不再开始下一张图片，且清理未落库的文件；
+        - 受资源预算约束（数量/单图字节/总字节/总耗时/并发）：预算耗尽时保留已成功图片、
+          跳过剩余图片并记录具体原因，文章继续生成，绝不把原始 http URL 写回正文；
         - 网络下载不持有 DB 事务，落库走短事务（见 persist_asset）。
         """
-        from urllib.parse import urlparse
+        import asyncio
+        import time
 
         from sqlalchemy import select
 
         from mediaflow.models.asset import Asset
-        from mediaflow.services.asset_service import download_and_save_image, persist_asset
+        from mediaflow.pipeline.image_budget import (
+            DEFAULT_IMAGE_BUDGET,
+            budget_to_dict,
+            human_bytes,
+        )
+        from mediaflow.pipeline.images import normalize_image_url
+        from mediaflow.services.asset_service import (
+            ImageTooLargeError,
+            discard_saved_image,
+            download_and_save_image,
+            persist_asset,
+        )
+        from mediaflow.tasks.context import TaskCancelledError
         from mediaflow.tasks.handlers.deps import get_services
 
+        budget = budget or DEFAULT_IMAGE_BUDGET
+        warnings: list[str] = []
+        skip_reasons: list[dict] = []
+        stats: dict = {
+            "discovered": len(refs or []),
+            "unique": 0,
+            "downloaded": 0,
+            "reused": 0,
+            "failed": 0,
+            "skipped": 0,
+            "bytes_downloaded": 0,
+            "processed": 0,
+            "total": 0,
+            "progress_percent": 0.0,
+            "skip_reasons": skip_reasons,
+            "warnings": warnings,
+            "budget": budget_to_dict(budget),
+        }
         if not refs:
-            return [], []
+            return [], warnings, stats
+        if check_cancel:
+            check_cancel()
 
         storage = self._storage or get_services().storage
         source_id = str((source_row or {}).get("id") or "") or None
-        page_referers = self._page_referer(refs)
         source_url = str((source_row or {}).get("url") or "")
         default_referer = referer or source_url
+        referer_by_source = {
+            str(k): str(v) for k, v in (source_referers or {}).items() if k and v
+        }
 
-        # 一次性查出该来源已下载的图，避免逐张开事务
-        original_urls = [
-            str(ref.get("source_url") or ref.get("url") or "").strip()
-            for ref in refs
-            if str(ref.get("url") or "").startswith(("http://", "https://"))
-        ]
+        def _skip(code: str, url: str, detail: str) -> None:
+            stats["skipped"] += 1
+            skip_reasons.append({"reason": code, "url": url, "detail": detail})
+            warnings.append(detail)
+
+        def _progress_message() -> str:
+            total = stats["total"]
+            percent = stats["progress_percent"]
+            return (
+                f"图片本地化 {stats['processed']}/{total}（{percent:.0f}%）："
+                f"已发现 {stats['discovered']}，已下载 {stats['downloaded']}，"
+                f"复用 {stats['reused']}，失败 {stats['failed']}，跳过 {stats['skipped']}，"
+                f"已下载 {human_bytes(stats['bytes_downloaded'])}"
+            )
+
+        async def _emit_progress() -> None:
+            if progress is not None:
+                await progress(_progress_message(), stats)
+
+        # 1) 归一化 + 去重；/files/... 已本地化直接保留
+        localized_by_index: dict[int, dict] = {}
+        pending: list[dict] = []
+        seen: set[str] = set()
+        for index, ref in enumerate(refs):
+            if not isinstance(ref, dict):
+                continue
+            url = str(ref.get("url") or "").strip()
+            if url.startswith("/files/"):
+                localized_by_index[index] = ref
+                continue
+            if not url.startswith(("http://", "https://")):
+                _skip("invalid", url, f"跳过非法图片地址：{url[:120]}")
+                continue
+            normalized = normalize_image_url(url)
+            if normalized in seen:
+                _skip("duplicate", url, f"图片跳过（重复 URL，已去重）：{url[:120]}")
+                continue
+            seen.add(normalized)
+            original = str(ref.get("source_url") or url).strip()
+            pending.append({
+                "index": index,
+                "ref": ref,
+                "url": url,
+                "original": original,
+                "normalized": normalized,
+                "original_norm": normalize_image_url(original),
+                "referer": self._referer_for_ref(ref, referer_by_source, default_referer),
+            })
+        stats["unique"] = len(pending)
+
+        # 2) 一次性查出已下载过的 Asset（按归一化 URL 复用，不再重复下载）
         existing: dict[str, str] = {}
-        if original_urls:
+        raw_urls: set[str] = set()
+        for item in pending:
+            raw_urls.update({item["url"], item["original"], item["normalized"], item["original_norm"]})
+        if raw_urls:
             async with self._factory() as session:
                 rows = (
-                    await session.execute(select(Asset).where(Asset.url.in_(set(original_urls))))
+                    await session.execute(select(Asset).where(Asset.url.in_(raw_urls)))
                 ).scalars().all()
                 for asset in rows:
                     if asset.relative_path:
-                        existing[asset.url] = f"/files/{asset.relative_path}"
+                        existing[normalize_image_url(asset.url)] = f"/files/{asset.relative_path}"
 
-        localized: list[dict] = []
-        warnings: list[str] = []
-        for ref in refs:
-            url = str(ref.get("url") or "").strip()
-            if url.startswith("/files/"):
-                localized.append(ref)
-                continue
-            if not url.startswith(("http://", "https://")):
-                warnings.append(f"跳过非法图片地址：{url[:120]}")
-                continue
+        results: dict[int, dict] = dict(localized_by_index)
+        to_download: list[dict] = []
+        for item in pending:
+            local_url = existing.get(item["normalized"]) or existing.get(item["original_norm"])
+            if local_url:
+                stats["reused"] += 1
+                results[item["index"]] = self._localized_ref(item["ref"], local_url, item["original"])
+            else:
+                to_download.append(item)
 
-            original = str(ref.get("source_url") or url).strip()
-            local_url = existing.get(original)
-            if not local_url:
-                host = urlparse(url).netloc
-                ref_referer = page_referers.get(host) or default_referer
-                try:
-                    saved = await download_and_save_image(
-                        url, storage=storage, referer=ref_referer or None
+        # 3) 预算与并发处理待下载图片
+        started_at = time.monotonic()
+        deadline = started_at + budget.max_duration_seconds
+        downloads_started = 0
+        bytes_downloaded = 0
+        cursor = 0
+        processed = stats["reused"]
+        stats["total"] = len(pending)
+        stats["processed"] = processed
+        stats["progress_percent"] = (
+            round(processed / stats["total"] * 100, 1) if stats["total"] else 100.0
+        )
+        if check_cancel:
+            check_cancel()
+        await _emit_progress()
+
+        async def _process_one(item: dict) -> None:
+            nonlocal downloads_started, bytes_downloaded, processed
+            url = item["url"]
+            saved = None
+            persisted = False
+            reserved_bytes = 0
+            cancelled = False
+            try:
+                if check_cancel:
+                    check_cancel()
+                if downloads_started >= budget.max_images:
+                    _skip(
+                        "max_images",
+                        url,
+                        f"图片跳过（超出单次图片数量预算 {budget.max_images} 张）：{url[:120]}",
                     )
-                    await persist_asset(saved, self._factory, source_id=source_id)
-                    local_url = saved.file_url
-                    existing[original] = local_url
-                except Exception as exc:  # noqa: BLE001 - 单图失败不阻断整篇
-                    warnings.append(f"图片本地化失败，已剔除：{url[:120]}（{exc}）")
-                    continue
+                elif time.monotonic() >= deadline:
+                    _skip(
+                        "duration",
+                        url,
+                        f"图片跳过（超出图片本地化耗时预算 {budget.max_duration_seconds:g}s）：{url[:120]}",
+                    )
+                elif bytes_downloaded >= budget.max_total_bytes:
+                    _skip(
+                        "total_bytes",
+                        url,
+                        f"图片跳过（超出图片总下载字节预算 {human_bytes(budget.max_total_bytes)}）：{url[:120]}",
+                    )
+                else:
+                    remaining_total = max(0, budget.max_total_bytes - bytes_downloaded)
+                    effective_max = min(budget.max_bytes_per_image, remaining_total)
+                    remaining_duration = max(0.05, deadline - time.monotonic())
+                    downloads_started += 1
+                    try:
+                        saved = await asyncio.wait_for(
+                            download_and_save_image(
+                                url,
+                                storage=storage,
+                                referer=item["referer"] or None,
+                                max_bytes=effective_max,
+                                timeout_seconds=remaining_duration,
+                                check_cancel=check_cancel,
+                            ),
+                            timeout=remaining_duration,
+                        )
+                        # 下载完成后、落库前检查取消
+                        if check_cancel:
+                            check_cancel()
+                        size = len(saved.image.data)
+                        if bytes_downloaded + size > budget.max_total_bytes:
+                            _skip(
+                                "total_bytes",
+                                url,
+                                "图片跳过（超出图片总下载字节预算 "
+                                f"{human_bytes(budget.max_total_bytes)}）：{url[:120]}",
+                            )
+                        elif time.monotonic() > deadline:
+                            _skip(
+                                "duration",
+                                url,
+                                "图片跳过（超出图片本地化耗时预算 "
+                                f"{budget.max_duration_seconds:g}s）：{url[:120]}",
+                            )
+                        else:
+                            # 先预占字节预算（同步区），避免并发下载同时通过检查后超总量
+                            bytes_downloaded += size
+                            reserved_bytes = size
+                            stats["bytes_downloaded"] = bytes_downloaded
+                            if check_cancel:
+                                check_cancel()
+                            await persist_asset(
+                                saved,
+                                self._factory,
+                                source_id=source_id,
+                                check_cancel=check_cancel,
+                            )
+                            persisted = True
+                            stats["downloaded"] += 1
+                            existing[item["normalized"]] = saved.file_url
+                            results[item["index"]] = self._localized_ref(
+                                item["ref"], saved.file_url, item["original"]
+                            )
+                    except (TaskCancelledError, asyncio.CancelledError):
+                        raise
+                    except TimeoutError:
+                        _skip(
+                            "duration",
+                            url,
+                            "图片跳过（超出图片本地化耗时预算 "
+                            f"{budget.max_duration_seconds:g}s）：{url[:120]}",
+                        )
+                    except ImageTooLargeError:
+                        if effective_max < budget.max_bytes_per_image:
+                            _skip(
+                                "total_bytes",
+                                url,
+                                "图片跳过（超出图片总下载字节预算 "
+                                f"{human_bytes(budget.max_total_bytes)}）：{url[:120]}",
+                            )
+                        else:
+                            _skip(
+                                "per_image_bytes",
+                                url,
+                                "图片跳过（超出单图大小预算 "
+                                f"{human_bytes(budget.max_bytes_per_image)}）：{url[:120]}",
+                            )
+                    except Exception as exc:  # noqa: BLE001 - 单图失败不阻断整篇
+                        if time.monotonic() > deadline:
+                            _skip(
+                                "duration",
+                                url,
+                                "图片跳过（超出图片本地化耗时预算 "
+                                f"{budget.max_duration_seconds:g}s）：{url[:120]}",
+                            )
+                        else:
+                            stats["failed"] += 1
+                            warnings.append(f"图片本地化失败，已剔除：{url[:120]}（{exc}）")
+            except (TaskCancelledError, asyncio.CancelledError):
+                cancelled = True
+                raise
+            finally:
+                if saved is not None and not persisted:
+                    # 未落库（预算丢弃 / 取消 / 落库失败）：清理文件，避免留下未关联文件
+                    await discard_saved_image(saved, storage)
+                if reserved_bytes and not persisted:
+                    bytes_downloaded -= reserved_bytes
+                    stats["bytes_downloaded"] = bytes_downloaded
+                if not cancelled:
+                    processed += 1
+                    stats["processed"] = processed
+                    stats["progress_percent"] = (
+                        round(processed / stats["total"] * 100, 1)
+                        if stats["total"]
+                        else 100.0
+                    )
+            # 每张图片处理完成后检查取消：取消后不再开始下一张图片
+            if check_cancel:
+                check_cancel()
+            await _emit_progress()
 
-            new_ref = dict(ref)
-            new_ref["url"] = local_url
-            new_ref["source_url"] = original
-            localized.append(new_ref)
-        return localized, warnings
+        async def _worker() -> None:
+            nonlocal cursor
+            while True:
+                if check_cancel:
+                    check_cancel()
+                if cursor >= len(to_download):
+                    return
+                item = to_download[cursor]
+                cursor += 1
+                await _process_one(item)
 
-    async def _build_context(self, run: GenerationRun) -> GenerationContext:
+        if to_download:
+            worker_count = max(1, min(budget.max_concurrency, len(to_download)))
+            workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+            try:
+                await asyncio.gather(*workers)
+            except BaseException:
+                for worker in workers:
+                    if not worker.done():
+                        worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+
+        if check_cancel:
+            check_cancel()
+        localized = [results[index] for index in sorted(results)]
+        return localized, warnings, stats
+
+    async def _build_context(
+        self,
+        run: GenerationRun,
+        *,
+        check_cancel=None,
+        progress_hook=None,
+    ) -> GenerationContext:
+        from mediaflow.pipeline.image_budget import resolve_image_budget
+        from mediaflow.pipeline.images import normalize_image_url
         config = dict(run.config_snapshot or {})
         extra_dict = dict(run.extra or {})
         # 短事务 1b：装载素材（不重新抓取——第八节要求；支持多来源合并）
@@ -484,13 +789,19 @@ class PipelineRunner:
         # 来源原图清单：正文配图只允许使用这些图片（已下载 Asset 优先，原图兜底）
         source_images: list[dict] = []
         seen_image_urls: set[str] = set()
+        referer_by_source: dict[str, str] = {}
         for loaded in loaded_sources:
+            sid = str(loaded.get("id") or "").strip()
+            page_url = str(loaded.get("url") or "").strip()
+            if sid and page_url.startswith(("http://", "https://")):
+                referer_by_source[sid] = page_url
             for ref in loaded.get("images") or []:
                 if not isinstance(ref, dict):
                     continue
                 url = str(ref.get("url") or "").strip()
-                if url and url not in seen_image_urls:
-                    seen_image_urls.add(url)
+                key = normalize_image_url(url)
+                if url and key not in seen_image_urls:
+                    seen_image_urls.add(key)
                     source_images.append(ref)
         manual_text = str(extra_dict.get("manual_text") or "")
         if manual_text:
@@ -498,8 +809,9 @@ class PipelineRunner:
 
             for match in IMAGE_MD_RE.finditer(manual_text):
                 url = match.group(2).strip()
-                if is_allowed_image_url(url) and url not in seen_image_urls:
-                    seen_image_urls.add(url)
+                key = normalize_image_url(url)
+                if is_allowed_image_url(url) and key not in seen_image_urls:
+                    seen_image_urls.add(key)
                     source_images.append({
                         "url": url,
                         "source_url": url,
@@ -509,14 +821,26 @@ class PipelineRunner:
                         "source_title": str(extra_dict.get("manual_title") or "手动素材"),
                     })
         # 图片本地化：来源原图先下载到本地 Asset 再写入正文，避免直链触发源站防盗链。
-        # 失败的单张图剔除（只告警、不把原始 http URL 写进正文），不阻断整条管线。
-        source_images, image_warnings = await self._localize_source_images(
-            source_images[:15],
+        # 受取消控制与资源预算约束：失败/超预算的图片剔除（只告警、不把原始 http URL
+        # 写进正文），不阻断整条管线。
+        image_budget = resolve_image_budget(config.get("image_budget"))
+
+        async def _image_progress(message: str, _stats: dict) -> None:
+            if progress_hook is not None:
+                await progress_hook("source_analysis", message)
+
+        source_images, image_warnings, image_stats = await self._localize_source_images(
+            source_images,
             source_row=source_data,
             referer=str(extra_dict.get("manual_referer") or ""),
+            source_referers=referer_by_source,
+            check_cancel=check_cancel,
+            progress=_image_progress if progress_hook is not None else None,
+            budget=image_budget,
         )
         ctx.material["source_images"] = source_images
         ctx.material["source_images_localize_warnings"] = image_warnings
+        ctx.material["image_localization"] = image_stats
         ctx.material["manual_title"] = str(extra_dict.get("manual_title") or "")
         # 手动粘贴素材：source_analysis 阶段直接从 material 读取
         if extra_dict.get("manual_text") and not extra_sids:
@@ -727,12 +1051,41 @@ class PipelineRunner:
             article_type=article_type,
             publish_platform=publish_platform,
             creation_source="pipeline",
+            # 提交权/fencing token + 版本基线：由 article_service 在同一事务内校验，
+            # 过期 run 或人工编辑冲突会抛 InvalidStateError，本 run 落 FAILED 而不覆盖内容。
+            expected_lease_token=ctx.lease_token,
+            expected_version_no=ctx.article_baseline_version,
+            expected_updated_at=ctx.article_baseline_updated_at,
         )
         return str(result["article_id"])
 
     async def _cancel_run(
-        self, run_id: str, ctx: GenerationContext, *, reason: str
+        self, run_id: str, ctx: GenerationContext | None, *, reason: str
     ) -> None:
+        # 租约立即失效：即使旧 worker 因竞态继续执行（如迟到的 finish_run(RUNNING)），
+        # 也会因租约 run_id/fencing token 失配而无法提交文章版本。
+        from mediaflow.services.generation_lease import ArticleGenerationLeaseService
+
+        canceled_run = await self._load_run(run_id)
+        if canceled_run is not None and canceled_run.article_id:
+            await ArticleGenerationLeaseService(self._factory).invalidate(
+                canceled_run.article_id, run_id
+            )
+        if ctx is not None:
+            outputs = _now_json(ctx.outputs, ctx.warnings)
+            completed = self._completed(ctx)
+            model = ctx.model
+            provider_name = ctx.provider_name
+        else:
+            # 取消发生在素材装载/图片本地化阶段（ctx 尚未构建）：保留 DB 中已有阶段输出
+            run = await self._load_run(run_id)
+            snapshot = dict(run.config_snapshot or {}) if run else {}
+            raw_outputs = dict(run.stage_outputs or {}) if run else {}
+            warnings = [str(w) for w in raw_outputs.pop(WARNINGS_KEY, [])]
+            outputs = _now_json(raw_outputs, warnings)
+            completed = [key for key in STAGE_SEQUENCE if key in raw_outputs]
+            model = str(snapshot.get("model") or "")
+            provider_name = str(snapshot.get("provider_name") or "")
         await self._recorder.fail_running_stages(
             run_id,
             error=f"{reason}（AI 调用中断）",
@@ -744,10 +1097,10 @@ class PipelineRunner:
             run_id,
             status=RUN_CANCELLED,
             error=f"{reason}（已完成阶段保留，可恢复）",
-            outputs=_now_json(ctx.outputs, ctx.warnings),
-            completed=self._completed(ctx),
-            model=ctx.model,
-            provider_name=ctx.provider_name,
+            outputs=outputs,
+            completed=completed,
+            model=model,
+            provider_name=provider_name,
             **_usage_kwargs(usage),
         )
         logger.info("生成取消 run=%s：%s", run_id, reason)

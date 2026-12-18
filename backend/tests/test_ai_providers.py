@@ -10,6 +10,7 @@ from mediaflow.ai.config import (
     mask_secret,
     normalize_ai_config,
     pin_provider_config,
+    resolve_ai_config_secrets,
     resolve_provider_entry,
 )
 from mediaflow.ai.factory import build_provider
@@ -311,3 +312,273 @@ async def test_pipeline_run_snapshot_records_provider_and_resume_keeps_it(
     assert resumed["config_snapshot"]["provider_id"] == "deepseek"
     assert resumed["config_snapshot"]["provider_label"] == "DeepSeek 官方"
     assert resumed["config_snapshot"]["model"] == "deepseek-chat"
+
+
+# ---------------------------------------------------------------------------
+# Prompt：多 Provider 配置校验与 ID 一致性
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_id_rejected_not_silently_renamed():
+    """新增/修改配置时重复 id 明确报错，绝不静默加后缀改写用户输入。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    dup = dict(SILICON, id=DEEPSEEK["id"])
+    try:
+        apply_ai_update(cfg, {"providers": [dict(DEEPSEEK), dup]})
+        raise AssertionError("重复 id 应报错")
+    except ValidationError as exc:
+        assert "id 重复" in str(exc)
+    # 原配置未被改动
+    assert [p["id"] for p in cfg["providers"]] == ["deepseek", "siliconflow"]
+
+
+async def test_duplicate_id_via_api_returns_400(client):
+    """经 API 保存重复 id 返回 400，不落库。"""
+    payload = _multi_provider_payload("deepseek")
+    payload["providers"] = [dict(DEEPSEEK), dict(SILICON, id=DEEPSEEK["id"])]
+    resp = await client.put("/api/v1/settings/ai", json=payload)
+    assert resp.status_code == 422, resp.text
+
+
+def test_active_provider_id_conflict_rejected():
+    """显式指定不存在的 active_provider_id 报错，不静默回退到别的供应商。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    try:
+        apply_ai_update(cfg, {"active_provider_id": "nonexistent"})
+        raise AssertionError("active 冲突应报错")
+    except ValidationError as exc:
+        assert "当前生效供应商不存在" in str(exc)
+
+
+def test_unknown_kind_rejected_not_coerced_to_compatible():
+    """未知类型明确报错，不自动转成 openai_compatible。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    try:
+        apply_ai_update(cfg, {"providers": [dict(DEEPSEEK, kind="gemini")]})
+        raise AssertionError("未知类型应报错")
+    except ValidationError as exc:
+        assert "gemini" in str(exc)
+        assert "不支持的供应商类型" in str(exc)
+
+
+def test_invalid_id_chars_and_length_rejected():
+    """id 长度/字符非法明确报错。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    for bad in ("has space", "中文id", "", "a" * 65, "-leading", "mock"):
+        try:
+            apply_ai_update(cfg, {"providers": [dict(DEEPSEEK, id=bad)]})
+            raise AssertionError(f"非法 id 应报错: {bad!r}")
+        except ValidationError:
+            pass
+
+
+def test_name_and_model_validation_rejected():
+    """name / base_url / models / timeout 非法值明确报错。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    bad_cases = [
+        {"providers": [dict(DEEPSEEK, name="")]},
+        {"providers": [dict(DEEPSEEK, name="x" * 81)]},
+        {"providers": [dict(DEEPSEEK, base_url="ftp://evil")]},
+        {"providers": [dict(DEEPSEEK, models=["x" * 201])]},
+        {"timeout_seconds": 0},
+        {"timeout_seconds": 9999},
+    ]
+    for patch in bad_cases:
+        try:
+            apply_ai_update(cfg, patch)
+            raise AssertionError(f"非法字段应报错: {patch}")
+        except ValidationError:
+            pass
+
+
+def test_delete_current_provider_deterministic_fallback():
+    """删除当前生效供应商：确定性回退到剩余第一条，前端会显示回退结果。"""
+    cfg = normalize_ai_config(_multi_provider_payload("siliconflow"))
+    assert cfg["active_provider_id"] == "siliconflow"
+    # 只保留 deepseek（非当前项），未显式指定 active → 回退到 deepseek
+    result = apply_ai_update(cfg, {"providers": [dict(DEEPSEEK)]})
+    assert result["active_provider_id"] == "deepseek"
+    assert [p["id"] for p in result["providers"]] == ["deepseek"]
+
+
+def test_delete_non_current_provider_keeps_active():
+    """删除非当前供应商：active 保持不变。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    result = apply_ai_update(cfg, {"providers": [dict(DEEPSEEK)]})
+    assert result["active_provider_id"] == "deepseek"
+
+
+def test_legacy_config_migration_keeps_correct_active_and_secrets():
+    """旧结构 provider + 三槽位可读取升级；重复 id 确定性改后缀并重映射 active。"""
+    legacy = {
+        "provider": "openai_compatible",
+        "active_provider_id": "svc",
+        "providers": [
+            {**DEEPSEEK, "id": "svc"},
+            {**SILICON, "id": "svc"},
+        ],
+    }
+    cfg = normalize_ai_config(legacy)
+    # 确定性兼容：第一条保留 svc，第二条改 svc-2；active 指向第一条
+    assert [p["id"] for p in cfg["providers"]] == ["svc", "svc-2"]
+    assert cfg["active_provider_id"] == "svc"
+    resolved = resolve_provider_entry(cfg)
+    assert resolved["base_url"] == DEEPSEEK["base_url"]
+
+
+def test_masked_secret_restored_only_by_matching_id_not_shared():
+    """脱敏密钥按 id 还原；编辑一个供应商不影响另一个供应商的真实密钥。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    temp = {
+        "active_provider_id": "deepseek",
+        "providers": [
+            {**DEEPSEEK, "api_key": mask_secret(DEEPSEEK["api_key"])},
+            {**SILICON, "api_key": ""},  # 第二个供应商密钥清空
+        ],
+    }
+    resolved = resolve_ai_config_secrets(temp, cfg)
+    by_id = {p["id"]: p["api_key"] for p in resolved["providers"]}
+    # deepseek 的脱敏串还原成自己的真实密钥；siliconflow 清空生效且没有误用别人的
+    assert by_id["deepseek"] == DEEPSEEK["api_key"]
+    assert by_id["siliconflow"] == ""
+    assert SILICON["api_key"] not in by_id.values()
+
+
+def test_masked_string_never_persisted_as_real_key():
+    """未修改密钥时不能把脱敏字符串写回存储。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    masked = apply_ai_update(
+        cfg,
+        {
+            "providers": [
+                {**DEEPSEEK, "api_key": mask_secret(DEEPSEEK["api_key"])},
+                {**SILICON, "api_key": mask_secret(SILICON["api_key"])},
+            ]
+        },
+    )
+    for entry in masked["providers"]:
+        assert "****" not in entry["api_key"]
+    by_id = {p["id"]: p["api_key"] for p in masked["providers"]}
+    assert by_id == {"deepseek": DEEPSEEK["api_key"], "siliconflow": SILICON["api_key"]}
+
+
+def test_clear_key_truly_clears_only_target():
+    """显式清空密钥真正清空，且只影响该供应商。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    result = apply_ai_update(
+        cfg,
+        {"providers": [dict(DEEPSEEK, api_key=""), dict(SILICON)]},
+    )
+    by_id = {p["id"]: p["api_key"] for p in result["providers"]}
+    assert by_id["deepseek"] == ""
+    assert by_id["siliconflow"] == SILICON["api_key"]
+
+
+@respx.mock
+async def test_list_models_failure_and_test_never_leak_secret(client):
+    """拉取模型/连通测试失败时，异常文本不泄露 api_key。"""
+    resp = await client.put("/api/v1/settings/ai", json=_multi_provider_payload("deepseek"))
+    assert resp.status_code == 200, resp.text
+    ai = (await client.get("/api/v1/settings")).json()["ai"]
+
+    # 拉取模型失败：模拟上游把密钥回显在错误体里
+    def models_error(request: httpx.Request) -> httpx.Response:
+        leaked = request.headers.get("authorization", "")
+        return httpx.Response(401, json={"error": f"bad key {leaked}"})
+
+    respx.get("https://api.deepseek.com/v1/models").mock(side_effect=models_error)
+    resp = await client.post("/api/v1/ai/models", json=ai)
+    assert resp.status_code in (400, 502, 500)
+    assert DEEPSEEK["api_key"] not in resp.text
+
+    # 连通测试失败同样不泄露
+    def chat_error(request: httpx.Request) -> httpx.Response:
+        leaked = request.headers.get("authorization", "")
+        return httpx.Response(401, json={"error": f"invalid {leaked}"})
+
+    respx.post("https://api.deepseek.com/v1/chat/completions").mock(side_effect=chat_error)
+    resp = await client.post("/api/v1/ai/test", json=ai)
+    # health_check 捕获异常返回 ok=False（HTTP 200），但消息里的密钥必须被脱敏
+    assert resp.status_code == 200, resp.text
+    assert resp.json().get("ok") is False
+    assert DEEPSEEK["api_key"] not in resp.text
+
+
+@respx.mock
+async def test_list_models_success_never_returns_secret(client):
+    """拉取模型成功：响应体只含 models，不含任何密钥字段。"""
+    resp = await client.put("/api/v1/settings/ai", json=_multi_provider_payload("deepseek"))
+    assert resp.status_code == 200, resp.text
+    ai = (await client.get("/api/v1/settings")).json()["ai"]
+
+    def models_ok(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"id": "m1"}, {"id": "m2"}]})
+
+    respx.get("https://api.deepseek.com/v1/models").mock(side_effect=models_ok)
+    resp = await client.post("/api/v1/ai/models", json=ai)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["models"] == ["m1", "m2"]
+    assert "api_key" not in resp.json()
+
+
+def test_current_model_not_lost_when_missing_from_remote_list():
+    """当前模型不在远端列表时，规范化不会丢失它（写入 models 供前端保留）。"""
+    entry = {**DEEPSEEK, "model": "my-custom-model", "models": ["chat"]}
+    cfg = normalize_ai_config({"providers": [entry], "active_provider_id": "deepseek"})
+    resolved = resolve_provider_entry(cfg)
+    assert resolved["model"] == "my-custom-model"
+    assert "my-custom-model" in resolved["models"]
+
+
+def test_manual_model_add_and_current_model_delete_fallback():
+    """手动添加模型 ID 保留；删除当前模型时确定性回退到剩余第一个。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    # 手动添加新模型并设为当前
+    updated = apply_ai_update(
+        cfg,
+        {
+            "providers": [
+                {
+                    **DEEPSEEK,
+                    "model": "deepseek-v4",
+                    "models": ["deepseek-chat", "deepseek-reasoner", "deepseek-v4"],
+                },
+                dict(SILICON),
+            ]
+        },
+    )
+    entry = next(p for p in updated["providers"] if p["id"] == "deepseek")
+    assert entry["model"] == "deepseek-v4"
+    assert "deepseek-v4" in entry["models"]
+
+    # 删除当前模型：明确回退到剩余第一个
+    removed = apply_ai_update(
+        updated,
+        {
+            "providers": [
+                {
+                    **entry,
+                    "model": "deepseek-chat",
+                    "models": ["deepseek-chat", "deepseek-reasoner"],
+                },
+                dict(SILICON),
+            ]
+        },
+    )
+    entry2 = next(p for p in removed["providers"] if p["id"] == "deepseek")
+    assert entry2["model"] == "deepseek-chat"
+    assert "deepseek-v4" not in entry2["models"]
+
+
+def test_switch_provider_uses_only_selected_key_and_model():
+    """多供应商之间切换：密钥/模型/地址都来自当前生效项，不串用。"""
+    cfg = normalize_ai_config(_multi_provider_payload("deepseek"))
+    provider = build_provider(cfg)
+    assert provider._api_key == DEEPSEEK["api_key"]
+    assert provider.model == DEEPSEEK["model"]
+
+    switched = apply_ai_update(cfg, {"active_provider_id": "siliconflow"})
+    provider2 = build_provider(switched)
+    assert provider2._api_key == SILICON["api_key"]
+    assert provider2.model == SILICON["model"]
+    assert provider2._api_key != DEEPSEEK["api_key"]

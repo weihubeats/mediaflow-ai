@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from mediaflow.pipeline.context import split_markdown_blocks
 
@@ -19,6 +20,39 @@ MAX_ARTICLE_IMAGES = 6
 IMAGE_MD_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _HTTP_RE = re.compile(r"^https?://", re.IGNORECASE)
 _HEADING_RE = re.compile(r"^#{1,6}\s")
+
+
+def normalize_image_url(url: str) -> str:
+    """归一化图片 URL（去重/复用 Asset 的键）：去空白与 fragment，scheme/host 小写，去默认端口。
+
+    保留 query（带签名的图片地址依赖 query 区分）；`/files/...` 本地地址原样返回。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("/files/") or not _HTTP_RE.match(raw):
+        return raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not host:
+        return raw
+    host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = host_part
+    if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        netloc = f"{host_part}:{port}"
+    if parts.username:
+        userinfo = parts.username + (f":{parts.password}" if parts.password else "")
+        netloc = f"{userinfo}@{netloc}"
+    path = parts.path or "/"
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
 
 
 def _clean_alt(text: str, fallback: str = "素材配图", limit: int = 80) -> str:
@@ -48,7 +82,7 @@ def build_image_refs(
     文档里有但尚未下载的图片退回原始 http(s) URL（仍属于原图，不生成新图）。
     """
     assets_by_url = {
-        str(item.get("url") or ""): item
+        normalize_image_url(str(item.get("url") or "")): item
         for item in (assets or [])
         if str(item.get("url") or "").strip()
     }
@@ -56,9 +90,10 @@ def build_image_refs(
     seen: set[str] = set()
 
     def _push(url: str, *, alt: str, source_url: str, source_path: str = "") -> None:
-        if not is_allowed_image_url(url) or url in seen:
+        key = normalize_image_url(url)
+        if not is_allowed_image_url(url) or key in seen:
             return
-        seen.add(url)
+        seen.add(key)
         refs.append({
             "url": url,
             "source_url": source_url,
@@ -75,10 +110,11 @@ def build_image_refs(
         original = str(raw.get("url") or "").strip()
         if not original:
             continue
-        asset = assets_by_url.get(original)
+        original_key = normalize_image_url(original)
+        asset = assets_by_url.get(original_key)
         if asset is not None:
             relative = str(asset.get("relative_path") or "").strip()
-            used_assets.add(original)
+            used_assets.add(original_key)
             local_url = f"/files/{relative}" if relative else original
             _push(
                 local_url,

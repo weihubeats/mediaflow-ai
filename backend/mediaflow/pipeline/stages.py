@@ -25,17 +25,30 @@ from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCE
 from mediaflow.pipeline.context import GenerationContext, safe_truncate, split_markdown_blocks
 from mediaflow.pipeline.cost import compute_cost
 from mediaflow.pipeline.fact_evidence import (
+    build_fact_index,
     build_fact_references,
+    build_global_summary,
     check_fact_coverage,
     compact_facts_for_prompt,
+    dedupe_facts_global,
+    detect_fact_conflicts,
     format_reference_line,
     normalize_sources,
+    retrieve_facts_for_query,
     verify_facts,
 )
 from mediaflow.pipeline.images import (
     allowed_image_urls,
     filter_unknown_images,
     inject_images_into_sections,
+)
+from mediaflow.pipeline.layered_analysis import (
+    build_coverage_report,
+    chunk_cache_key,
+    coverage_warning,
+    detect_uncovered_sources,
+    plan_chunks,
+    summarize_chunk,
 )
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.validators import (
@@ -52,6 +65,7 @@ from mediaflow.pipeline.validators import (
     validate_outline,
     validate_understanding,
 )
+from mediaflow.tasks.context import TaskCancelledError
 
 logger = logging.getLogger(__name__)
 
@@ -896,26 +910,39 @@ def _compact_outline(sections: list[dict]) -> list[dict]:
     return compact
 
 
-def _select_section_facts(all_facts: list[dict], section: dict) -> tuple[list[dict], list[str]]:
-    """按大纲 fact_ids 或章节关键词为本节挑选事实与证据（优先已验证条目）。"""
+def _select_section_facts(
+    all_facts: list[dict], section: dict, *, fact_index: list[dict] | None = None
+) -> tuple[list[dict], list[str]]:
+    """按大纲 fact_ids 或章节关键词为本节挑选事实（复用分层重要事实索引，优先已验证）。
+
+    fact_index 由分层分析的 build_fact_index 生成（关键词+证据权重），存在时用
+    fact_evidence.retrieve_facts_for_query 统一检索，避免每个章节重写一套关键词打分。
+    """
     requested = [str(fid) for fid in (section.get("fact_ids") or []) if str(fid)]
     if requested:
         wanted = set(requested)
         selected = [f for f in all_facts if str(f.get("fact_id") or "") in wanted]
         if selected:
             return selected, requested
-    verified = [
-        f for f in all_facts if f.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED")
-    ]
-    pool = verified or all_facts
-    keywords = _keywords(
-        [
+    query = " ".join(
+        str(part or "")
+        for part in [
             section.get("title"),
             section.get("purpose"),
             *(section.get("key_points") or []),
             *(section.get("source_references") or []),
         ]
     )
+    if fact_index is not None:
+        selected = retrieve_facts_for_query(all_facts, query, index=fact_index, limit=12)
+        if selected:
+            return selected, requested
+    # 兜底：无索引时沿用关键词逐条打分（兼容旧 run / 单章重生成的旧输出）
+    verified = [
+        f for f in all_facts if f.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED")
+    ]
+    pool = verified or all_facts
+    keywords = _keywords([query])
     if keywords:
         scored: list[tuple[int, int, dict]] = []
         for idx, fact in enumerate(pool):
@@ -981,6 +1008,7 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
         "sources": _sources_summary(ctx),
         "sources_count": len(_sources_summary(ctx)),
         "source_images_count": len(ctx.material.get("source_images") or []),
+        "image_localization": ctx.material.get("image_localization") or {},
     }
     # 素材本体放入 ctx（不落 stage_outputs 全文，run.stage_outputs 只存结构化摘要）
     ctx.material["material_text"] = material_text
@@ -1045,113 +1073,242 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
 # 3. fact_extraction：提取关键事实
 # ---------------------------------------------------------------------------
 
+def _sync_layered_progress(ctx: GenerationContext, prior: dict, done: dict, version: str) -> None:
+    """把已完成的分块缓存实时写入 ctx.outputs，使失败/取消路径也能被 runner 落库。
+
+    runner 在阶段失败/取消时用 ctx.outputs 写回 stage_outputs；这里把部分进度挂在
+    fact_extraction 输出下，恢复时 stage_fact_extraction 从 _layered.done 读取并跳过
+    已完成分块，实现「失败后从未完成分块恢复」。
+    """
+    output = dict(prior)
+    output["_layered"] = {"prompt_version": version, "done": dict(done)}
+    ctx.outputs["fact_extraction"] = output
+
+
 async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict:
-    await deps.progress("fact_extraction", "提取可引用事实并核验证据链")
+    """分层事实提取：分块 → 逐块提取 → 逐块摘要 → 合并 → 去重 → 冲突 → 全局摘要 → 索引。
+
+    九步中的确定性部分（分块规划/缓存/去重/冲突/摘要/索引/覆盖率）由
+    layered_analysis + fact_evidence 承担；本阶段只做编排（渲染 prompt → 调 Provider）。
+    - 分块数按上下文窗口 × Token 预算动态决定，不再写死 10 块；
+    - 已成功分块缓存到输出，失败恢复只补未完成块；取消在每个分块边界检查；
+    - 重复素材（相同指纹+提示词版本）复用缓存，不重复调用模型。
+    """
+    await deps.progress("fact_extraction", "分层提取可引用事实并核验证据链")
     understanding = ctx.output("understand")
-    budget = ctx.budget("material_for_fact_extraction")
     material_text = str(ctx.material.get("material_text", ""))
-    chunks, truncated = _split_material_chunks(material_text, budget)
-    if not chunks:
-        chunks = [""]
-    total_chunks = len(chunks)
-    if truncated:
-        kept_chars = sum(len(chunk) for chunk in chunks)
-        warning = (
-            f"上下文截断（fact_extraction·素材分块）：素材过长，仅对前 {kept_chars}/"
-            f"{len(material_text)} 字符（{total_chunks} 块）提取事实"
-        )
+    sources = _ctx_sources(ctx)
+    plan = plan_chunks(ctx, material_text, source_count=len(sources))
+
+    # 恢复：读取已完成分块的缓存（阶段输出在 runner 失败时已落库）
+    prior = dict(ctx.outputs.get("fact_extraction") or {})
+    layered_cache = dict(prior.get("_layered") or {})
+    done: dict[str, dict] = dict(layered_cache.get("done") or {})
+    prompt_context = {
+        "key_data": understanding.get("key_data", []),
+        "sources": _sources_summary(ctx),
+        "source_files": _github_source_files(ctx),
+    }
+    prompt_context_key = json.dumps(prompt_context, ensure_ascii=False, sort_keys=True, default=str)
+
+    total_chunks = max(1, plan.total_chunks or len(plan.chunks) or 1)
+    if plan.truncated or total_chunks > 1:
         _record_context(
             ctx,
             "fact_extraction",
-            "素材分块",
+            "分层素材分块",
             {
-                "truncated": True,
-                "original_chars": len(material_text),
-                "kept_chars": kept_chars,
-                "omitted_chars": len(material_text) - kept_chars,
+                "truncated": bool(plan.truncated),
+                "original_chars": plan.original_chars,
+                "kept_chars": plan.processed_chars,
+                "omitted_chars": plan.omitted_chars,
                 "skipped_code_blocks": 0,
                 "skipped_quotes": 0,
-                "protected_truncated": False,
+                "protected_truncated": bool(plan.budget_exhausted),
             },
             kind="chunking",
-            warning=warning,
-            extra={"chunks": total_chunks, "budget": budget},
-        )
-    elif total_chunks > 1:
-        _record_context(
-            ctx,
-            "fact_extraction",
-            "素材分块",
-            {
-                "truncated": False,
-                "original_chars": len(material_text),
-                "kept_chars": len(material_text),
-                "omitted_chars": 0,
-                "skipped_code_blocks": 0,
-                "skipped_quotes": 0,
-                "protected_truncated": False,
+            extra={
+                "chunks": total_chunks,
+                "planned_chunks": plan.planned_chunks,
+                "budget": plan.chunk_chars,
+                "token_budget": plan.token_budget,
+                "estimated_input_tokens": plan.estimated_input_tokens,
             },
-            kind="chunking",
-            extra={"chunks": total_chunks, "budget": budget},
-        )
-        await deps.progress(
-            "fact_extraction", f"长素材分 {total_chunks} 段提取事实（覆盖全文）"
         )
 
     chunk_fact_lists: list[list[dict]] = []
+    chunk_summaries: list[str] = []
     commands: list[Any] = []
     code_snippets: list[Any] = []
     numbers: list[Any] = []
     tokens_in = tokens_out = 0
-    for index, chunk in enumerate(chunks, start=1):
-        prompt, version = await deps.prompts.render(
+    cached_chunks = 0
+    failed_chunks = 0
+    chunks_to_process = plan.chunks or [""]
+
+    for index, chunk in enumerate(chunks_to_process, start=1):
+        deps.check_cancel()  # 取消在每个分块边界检查，绝不吞成普通失败
+        cache_key = chunk_cache_key(chunk, str(layered_cache.get("prompt_version", "")), prompt_context_key)
+        cached = done.get(cache_key)
+        if cached is not None:
+            chunk_facts = list(cached.get("facts") or [])
+            chunk_fact_lists.append(chunk_facts)
+            chunk_summaries.append(str(cached.get("summary") or ""))
+            commands.extend(cached.get("commands") or [])
+            code_snippets.extend(cached.get("code_snippets") or [])
+            numbers.extend(cached.get("numbers") or [])
+            tokens_in += int(cached.get("tokens_in") or 0)
+            tokens_out += int(cached.get("tokens_out") or 0)
+            cached_chunks += 1
+            continue
+
+        await deps.progress(
             "fact_extraction",
-            {
-                "content": chunk,
-                "budget": len(chunk),
-                "key_data": understanding.get("key_data", []),
-                "sources": _sources_summary(ctx),
-                "source_files": _github_source_files(ctx),
-                "chunk_index": index,
-                "chunk_total": total_chunks,
-            },
+            f"分层分析第 {index}/{total_chunks} 段（已缓存 {cached_chunks} 段）",
         )
-        data, input_tokens, output_tokens = await _generate_json(
-            deps, "fact_extraction", prompt, "fact_extraction", version, max_tokens=8192
-        )
+        version = str(layered_cache.get("prompt_version", ""))
+        try:
+            prompt, version = await deps.prompts.render(
+                "fact_extraction",
+                {
+                    "content": chunk,
+                    "budget": len(chunk),
+                    "key_data": understanding.get("key_data", []),
+                    "sources": _sources_summary(ctx),
+                    "source_files": _github_source_files(ctx),
+                    "chunk_index": index,
+                    "chunk_total": total_chunks,
+                },
+            )
+            data, input_tokens, output_tokens = await _generate_json(
+                deps, "fact_extraction", prompt, "fact_extraction", version, max_tokens=8192
+            )
+        except (TaskCancelledError, PipelineCancelled, asyncio.CancelledError):
+            # 取消不吞：让 runner 走取消路径；已完成的块缓存已实时写入 ctx.outputs
+            raise
+        except Exception as exc:  # noqa: BLE001 单块失败 → 整个阶段失败，可从已完成块恢复
+            failed_chunks += 1
+            # 先同步已完成块缓存到 ctx.outputs，确保失败路径 runner 落库后可恢复
+            _sync_layered_progress(ctx, prior, done, version)
+            logger.warning("分层事实提取第 %s/%s 块失败（可从已完成块恢复）：%s", index, total_chunks, exc)
+            raise
+        chunk_validated = validate_facts(data)
+        chunk_facts = chunk_validated["facts"]
+        chunk_fact_lists.append(chunk_facts)
+        # 每块摘要：优先用模型在本块提取时顺带产出的 chunk_summary（不额外调用模型），
+        # 缺失时确定性从本块事实/原文补齐（兼容旧模板 DB 覆盖层与测试 ScriptedProvider）。
+        model_summary = str(
+            data.get("chunk_summary")
+            or data.get("summary")
+            or ""
+        ).strip()
+        chunk_summaries.append(model_summary or summarize_chunk(chunk, chunk_facts))
+        commands.extend(chunk_validated["commands"])
+        code_snippets.extend(chunk_validated["code_snippets"])
+        numbers.extend(chunk_validated["numbers"])
         tokens_in += input_tokens
         tokens_out += output_tokens
-        chunk_facts = validate_facts(data)
-        chunk_fact_lists.append(chunk_facts["facts"])
-        commands.extend(chunk_facts["commands"])
-        code_snippets.extend(chunk_facts["code_snippets"])
-        numbers.extend(chunk_facts["numbers"])
+        # 缓存已成功分块（含真实 Token，恢复时统计口径不变）
+        done[cache_key] = {
+            "facts": chunk_facts,
+            "summary": chunk_summaries[-1],
+            "commands": chunk_validated["commands"],
+            "code_snippets": chunk_validated["code_snippets"],
+            "numbers": chunk_validated["numbers"],
+            "tokens_in": input_tokens,
+            "tokens_out": output_tokens,
+        }
+        _sync_layered_progress(ctx, prior, done, version)
 
-    facts = {
-        "facts": _merge_chunk_facts(chunk_fact_lists),
-        "commands": _dedupe_strings(commands, 20),
-        "code_snippets": _dedupe_strings(code_snippets, 10),
-        "numbers": _dedupe_strings(numbers, 30),
+    # 合并 → 全局去重（跨分块重复事实合并证据，不丢来源）
+    merged = _merge_chunk_facts(
+        chunk_fact_lists, limit=max(MAX_MERGED_FACTS, min(200, total_chunks * 8))
+    )
+    merged, duplicates = dedupe_facts_global(merged, limit=max(MAX_MERGED_FACTS, total_chunks * 6))
+
+    # 确定性证据核验（唯一核验来源）：语义单位匹配 + 路径/行号 + 多来源冲突
+    verified = verify_facts(merged, sources, **_material_kwargs(ctx))
+    # 横向冲突检测（不同分块/来源对同一模板给出不同数值）
+    conflicts = detect_fact_conflicts(verified)
+    conflict_ids = {str(c["fact_id"]) for c in conflicts} | {
+        str(c["conflict_with"]) for c in conflicts if c.get("conflict_with")
     }
-    # 确定性证据核验：语义单位匹配 + 路径/行号校验 + 多来源/冲突识别
-    verified = verify_facts(facts["facts"], _ctx_sources(ctx), **_material_kwargs(ctx))
-    facts["facts"] = verified
+    for item in verified:
+        if str(item.get("fact_id")) in conflict_ids:
+            item["verification_status"] = "CONFLICTED"
+            item.setdefault("verification_note", "分层冲突检测：不同来源数值不一致")
     counts = Counter(str(item.get("verification_status") or "UNVERIFIED") for item in verified)
-    facts["verification_summary"] = {
+    verification_summary = {
         "total": len(verified),
         "verified": counts.get("VERIFIED", 0),
         "partially_verified": counts.get("PARTIALLY_VERIFIED", 0),
         "unverified": counts.get("UNVERIFIED", 0),
         "conflicted": counts.get("CONFLICTED", 0),
     }
+
+    # 全局结构化摘要 + 重要事实索引 + 按章节检索函数所需索引
+    global_summary = build_global_summary(
+        verified, chunk_summaries, understanding=understanding
+    )
+    fact_index = build_fact_index(verified)
+
+    # 覆盖率统计（含未覆盖来源）：一是分块截断导致整段未分析，二是无事实指向该来源
+    covered_source_ids = {
+        str(f.get("source_id") or "") for f in verified if f.get("source_id")
+    }
+    uncovered = detect_uncovered_sources(material_text, plan, sources)
+    for source in sources:
+        sid = str(source.get("id") or "")
+        label = str(source.get("title") or source.get("url") or sid or "未命名来源")
+        if (
+            sid
+            and sid not in covered_source_ids
+            and label not in uncovered
+            and plan.processed_chars >= plan.original_chars
+        ):
+            # 原文已全部处理但该来源无任何事实：提示（可能因无证据未提取，不假装覆盖）
+            uncovered.append(label)
+    coverage = build_coverage_report(
+        plan,
+        done_chunks=len(chunk_fact_lists),
+        failed_chunks=failed_chunks,
+        cached_chunks=cached_chunks,
+        raw_fact_count=sum(len(items) for items in chunk_fact_lists),
+        merged_fact_count=len(verified),
+        uncovered_sources=uncovered,
+    )
+    warning = coverage_warning(coverage)
+    if warning:
+        _add_warning_once(ctx, warning)
+    if duplicates:
+        _add_warning_once(ctx, f"全局去重合并 {duplicates} 条重复事实（已并入证据链，未丢失来源）")
     if counts.get("UNVERIFIED") or counts.get("CONFLICTED"):
-        ctx.warnings.append(
+        _add_warning_once(
+            ctx,
             f"事实核查：{counts.get('UNVERIFIED', 0)} 条未验证、"
-            f"{counts.get('CONFLICTED', 0)} 条存在来源冲突（写作时将要求使用不确定性措辞）"
+            f"{counts.get('CONFLICTED', 0)} 条存在来源冲突（写作将标注不确定性）",
         )
-    facts["chunks"] = total_chunks
-    facts["tokens"] = {"input": tokens_in, "output": tokens_out}
-    return facts
+
+    result = {
+        "facts": verified,
+        "commands": _dedupe_strings(commands, 20),
+        "code_snippets": _dedupe_strings(code_snippets, 10),
+        "numbers": _dedupe_strings(numbers, 30),
+        "verification_summary": verification_summary,
+        "conflicts": conflicts,
+        "global_summary": global_summary,
+        "chunk_summaries": chunk_summaries,
+        "fact_index": fact_index,
+        "coverage": coverage,
+        "chunks": total_chunks,
+        "duplicates_merged": duplicates,
+        "tokens": {"input": tokens_in, "output": tokens_out},
+        "_layered": {
+            "prompt_version": version,
+            "done": done,
+        },
+    }
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1342,6 +1499,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
     prompts_used: list[str] = []
     outline_for_prompt = {"sections": _compact_outline(sections)}
     all_facts = facts.get("facts", [])
+    fact_index = facts.get("fact_index") or []
 
     try:
         for index, section in enumerate(sections, start=1):
@@ -1390,7 +1548,9 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     },
                 )
             else:
-                section_facts, requested_fact_ids = _select_section_facts(all_facts, section)
+                section_facts, requested_fact_ids = _select_section_facts(
+                    all_facts, section, fact_index=fact_index
+                )
                 all_compact = compact_facts_for_prompt(section_facts, limit=60, excerpt_chars=160)
                 compact_section_facts, _ = _select_compact_facts(
                     ctx,

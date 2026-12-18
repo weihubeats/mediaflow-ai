@@ -183,7 +183,8 @@ async def test_source_fetch_task_cancel_and_retry(client, fast_worker):
                 "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1764000000",
             }, json={}))
             retry = (await client.post(f"/api/v1/tasks/{task_id}/retry")).json()
-            assert retry["status"] == "PENDING"
+            # fast_worker 轮询间隔 0.05s，重试后可能已被立即认领，PENDING/RUNNING 均属正常
+            assert retry["status"] in ("PENDING", "RUNNING")
             retried = await wait_task(client, task_id)
             assert retried["status"] == "FAILED"  # 重跑后依然限流失败，但完成了完整重试轮次
     finally:

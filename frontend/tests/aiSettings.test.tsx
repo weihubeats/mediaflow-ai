@@ -104,6 +104,7 @@ function stubFetch(options: {
   ai: Record<string, unknown>;
   testResponse?: Record<string, unknown>;
   modelsResponse?: Record<string, unknown>;
+  modelsStatus?: number;
 }) {
   const calls: Call[] = [];
   let savedAi = structuredClone(options.ai);
@@ -187,6 +188,9 @@ function stubFetch(options: {
         );
       }
       if (url.pathname === "/api/v1/ai/models" && method === "POST") {
+        if (options.modelsStatus && options.modelsStatus >= 400) {
+          return jsonResponse({ code: "external_service_error", message: "上游拉取失败" }, options.modelsStatus);
+        }
         return jsonResponse(
           options.modelsResponse ?? {
             provider: "openai_compatible",
@@ -474,6 +478,107 @@ describe("SettingsPage 多供应商 AI 配置", () => {
     expect(body.active_provider_id).toBe("openai");
     expect(body.providers).toHaveLength(1);
     expect(body.providers[0]).toMatchObject({ id: "openai", api_key: "" });
+  });
+
+  it("删除当前生效供应商时明确显示回退结果", async () => {
+    stubFetch({
+      ai: {
+        active_provider_id: "deepseek",
+        provider: "openai_compatible",
+        timeout_seconds: 120,
+        providers: [
+          {
+            id: "deepseek",
+            name: "DeepSeek",
+            kind: "openai_compatible",
+            api_key: "sk-d****2222",
+            base_url: "https://api.deepseek.com/v1",
+            model: "chat",
+            models: ["chat"],
+          },
+          {
+            id: "siliconflow",
+            name: "硅基流动",
+            kind: "openai_compatible",
+            api_key: "sk-s****4444",
+            base_url: "https://api.siliconflow.cn/v1",
+            model: "v3",
+            models: ["v3"],
+          },
+        ],
+      },
+    });
+    renderPage(<SettingsPage />);
+
+    expect(await screen.findByText(/当前生效：DeepSeek（OpenAI 兼容接口）/)).toBeInTheDocument();
+    // 删除当前生效的 deepseek，应回退到 siliconflow 并显示明确提示
+    fireEvent.click(screen.getByRole("button", { name: "删除供应商 DeepSeek" }));
+
+    expect(
+      await screen.findByText(/已删除当前生效供应商「DeepSeek」，生效项回退到「硅基流动」/),
+    ).toBeInTheDocument();
+  });
+
+  it("拉取模型失败时保留已保存模型并提示，不清空当前模型", async () => {
+    stubFetch({
+      ai: {
+        active_provider_id: "sensenova",
+        provider: "openai_compatible",
+        timeout_seconds: 120,
+        providers: [
+          {
+            id: "sensenova",
+            name: "SenseNova",
+            kind: "openai_compatible",
+            api_key: "sk-s****cdef",
+            base_url: "https://token.sensenova.cn/v1",
+            model: "kept-model",
+            models: ["kept-model"],
+          },
+        ],
+      },
+      modelsStatus: 502,
+    });
+    renderPage(<SettingsPage />);
+
+    expect(await screen.findByText(/当前生效：SenseNova/)).toBeInTheDocument();
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe("kept-model");
+
+    fireEvent.click(screen.getByRole("button", { name: /从接口拉取模型/ }));
+    expect(await screen.findByText(/拉取模型失败：上游拉取失败/)).toBeInTheDocument();
+    // 当前模型和已保存模型均未丢失
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe("kept-model");
+    expect(screen.getByText("已配置 1 个模型，可随时切换")).toBeInTheDocument();
+  });
+
+  it("拉取成功但列表为空时明确提示，且保留已有模型", async () => {
+    stubFetch({
+      ai: {
+        active_provider_id: "sensenova",
+        provider: "openai_compatible",
+        timeout_seconds: 120,
+        providers: [
+          {
+            id: "sensenova",
+            name: "SenseNova",
+            kind: "openai_compatible",
+            api_key: "sk-s****cdef",
+            base_url: "https://token.sensenova.cn/v1",
+            model: "kept-model",
+            models: ["kept-model"],
+          },
+        ],
+      },
+      modelsResponse: { provider: "openai_compatible", models: [] },
+    });
+    renderPage(<SettingsPage />);
+
+    expect(await screen.findByText(/当前生效：SenseNova/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /从接口拉取模型/ }));
+    expect(
+      await screen.findByText(/接口返回空模型列表，已保留当前已保存的模型/),
+    ).toBeInTheDocument();
+    expect((screen.getByLabelText("当前模型") as HTMLSelectElement).value).toBe("kept-model");
   });
 
   it("缺少 Base URL 的兼容接口不能保存，也不能设为当前", async () => {

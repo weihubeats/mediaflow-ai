@@ -22,6 +22,26 @@ pytest_plugins = ("pytest_asyncio",)
 
 
 @pytest.fixture(autouse=True)
+def isolate_from_real_credentials_and_data(monkeypatch):
+    """CI/本地测试的数据与密钥隔离护栏（数据隔离，第四节）。
+
+    - 清空真实模型密钥环境变量：默认测试必须用 MockProvider/ScriptedProvider，
+      绝不允许普通测试误用真实 API Key 或产生费用。真实模型测试是独立 opt-in
+      workflow（见 .github/workflows/real-model-tests.yml），设置
+      MEDIAFLOW_REAL_LLM_TEST=1 时本护栏放行，保留其密钥。
+    - 强制 MEDIAFLOW_DATA_HOME 指向一个不存在的临时子路径，确保任何绕过 settings
+      fixture 直接读环境变量的代码也碰不到真实用户数据。
+    """
+    import os
+
+    real_llm_opt_in = os.environ.get("MEDIAFLOW_REAL_LLM_TEST") == "1"
+    if not real_llm_opt_in:
+        for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_BASE_URL"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("MEDIAFLOW_REAL_LLM_TEST", "0")
+
+
+@pytest.fixture(autouse=True)
 def fake_dns(monkeypatch):
     """离线测试：把 DNS 解析固定为公网 IP。
 
@@ -157,6 +177,96 @@ def image_server(png_bytes: bytes):
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        SafeHttpClient.allow_private_default = original_allow
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture()
+def image_http_server(png_bytes):
+    """可编程本地图片服务：记录请求/Referer/并发数，支持慢速分块、延迟与自定义路由。"""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from mediaflow.sources.ssrf import SafeHttpClient
+
+    original_allow = SafeHttpClient.allow_private_default
+    SafeHttpClient.allow_private_default = frozenset({"127.0.0.1", "localhost"})
+
+    class _State:
+        def __init__(self) -> None:
+            self.routes: dict[str, dict] = {
+                "/img.png": {"body": png_bytes, "ctype": "image/png"},
+                "/img2.png": {"body": png_bytes, "ctype": "image/png"},
+                "/img3.png": {"body": png_bytes, "ctype": "image/png"},
+                "/img4.png": {"body": png_bytes, "ctype": "image/png"},
+                "/text.txt": {"body": b"hello, not an image", "ctype": "text/plain"},
+            }
+            self.requests: list[dict] = []
+            self.on_request = None
+            self.lock = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+            self.url = ""
+
+    state = _State()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            with state.lock:
+                state.requests.append({"path": path, "referer": self.headers.get("Referer")})
+                state.active += 1
+                state.max_active = max(state.max_active, state.active)
+            try:
+                if state.on_request is not None:
+                    try:
+                        state.on_request(path)
+                    except Exception:  # noqa: BLE001 - 测试回调异常不影响响应
+                        pass
+                route = state.routes.get(path)
+                if route is None:
+                    body, status, ctype = b"", 404, "text/plain"
+                    delay = chunk_delay = 0.0
+                    chunk_size = 0
+                else:
+                    body = route.get("body", b"")
+                    status = int(route.get("status", 200))
+                    ctype = route.get("ctype", "application/octet-stream")
+                    delay = float(route.get("delay", 0.0))
+                    chunk_delay = float(route.get("chunk_delay", 0.0))
+                    chunk_size = int(route.get("chunk_size", 0))
+                if delay > 0:
+                    time.sleep(delay)
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if chunk_delay > 0 and chunk_size > 0:
+                    for offset in range(0, len(body), chunk_size):
+                        self.wfile.write(body[offset : offset + chunk_size])
+                        self.wfile.flush()
+                        time.sleep(chunk_delay)
+                else:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                with state.lock:
+                    state.active -= 1
+
+        def log_message(self, *args):  # noqa: ANN002
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    state.url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield state
     finally:
         SafeHttpClient.allow_private_default = original_allow
         server.shutdown()

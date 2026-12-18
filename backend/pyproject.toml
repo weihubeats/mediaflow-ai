@@ -20,6 +20,8 @@ dependencies = [
     "brotli>=1.1,<2.0",      # 部分站点/代理返回 Content-Encoding: br
     "zstandard>=0.22,<1.0",  # Content-Encoding: zstd
     "jinja2>=3.1,<4.0",      # Prompt 模板
+    "defusedxml>=0.7,<1.0",  # SVG 安全解析（禁 DOCTYPE/实体/外部引用）
+    "nh3>=0.3,<1.0",         # SVG 元素/属性/CSS 白名单净化（Rust ammonia 绑定）
 ]
 
 [project.optional-dependencies]

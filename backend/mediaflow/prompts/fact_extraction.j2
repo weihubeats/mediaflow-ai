@@ -10,17 +10,18 @@
 {{ source_files | tojson }}
 {% endif %}
 
-素材正文（前 {{ budget }} 字）：
+素材正文（第 {{ chunk_index | default(1) }}/{{ chunk_total | default(1) }} 段，约 {{ budget }} 字）：
 {{ content }}
 
 {% if chunk_total and chunk_total > 1 %}
-【分段说明】这是素材的第 {{ chunk_index }}/{{ chunk_total }} 段（系统已按段落分块，稍后会合并去重）。请只针对本段提取事实，不要假设或编造其他段落内容。
+【分层分析说明】超长素材已按上下文窗口与 Token 预算动态分为 {{ chunk_total }} 段。这是第 {{ chunk_index }}/{{ chunk_total }} 段。请只针对本段提取事实并写本段摘要，不要假设或编造其他段落内容；系统稍后会合并全部段落、全局去重、检测跨段冲突并生成全局结构化摘要。
 {% endif %}
 
 已识别的关键数据（可信白名单）：{{ key_data | tojson }}
 
 请输出严格的 JSON：
 {
+  "chunk_summary": "本段 1-2 句摘要（概括本段独有技术细节/观点，供全局结构化摘要汇总）",
   "facts": [
     {
       "fact_id": "fact-1",
@@ -49,6 +50,8 @@
 - 每条事实必须给出 evidence：source_excerpt 必须逐字摘录素材原文（不要概括改写），source_location 指出定位
 - GitHub 来源的源码/README 事实必须填 source_file_path（只能使用上面列出的采样文件路径或 README.md）与行号；无法确定行号可省略
 - 数值/性能/版本类事实必须保留原文单位与限定语（例如「100 个节点」不能写成「100 个用户」）
-- fact_id 唯一（fact-1、fact-2…），facts 按「写文章时最可能引用」排序，最多 30 条（覆盖素材各个主要观点/作者/章节，不要只挑数字）
+- fact_id 唯一（fact-1、fact-2…），facts 按「写文章时最可能引用」排序，最多 30 条（覆盖本段各个主要观点/作者/章节，不要只挑数字）
+- 每条事实优先带上 source_id（来自来源列表）与 source_location（段落/行号定位）；GitHub 源码事实填 source_file_path 与行号
 - 素材包含多个作者/章节/观点时，每个主要观点至少提取 1 条 claim 类事实；不要只覆盖开头部分
 - 若素材中找不到某条事实的证据，不要输出该条，禁止编造 source_excerpt
+- chunk_summary 只写本段确实出现的内容；模型给出的 chunk_summary 会被采用，缺失时系统从本段事实确定性补齐

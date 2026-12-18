@@ -139,6 +139,19 @@ cd frontend && npm run test && npx tsc -b && npm run build
   最多 6 张，已存在不重复）。写作/去 AI 味 Prompt 明确禁止模型自行输出图片、要求原样保留图片行；
   下载器 `asset_service.py` 支持 PNG/JPEG/GIF/WEBP/BMP（Pillow）与 SVG（禁用 script/事件），
   对外下载 API `POST /assets/download` 可传 `referer`。
+- **图片本地化取消与预算**（`pipeline/image_budget.py` + `runner._localize_source_images`）：
+  预算默认值集中定义在 `ImageLocalizationBudget`（`max_images=8`、`max_bytes_per_image=5MB`、
+  `max_total_bytes=20MB`、`max_duration_seconds=45`、`max_concurrency=3`），单次 run 可用
+  `POST /pipeline/runs` 的 `image_budget` 覆盖并写入 `config_snapshot.image_budget`；
+  预算耗尽时保留已成功图片、跳过剩余并记录 `skip_reasons`（`max_images`/`per_image_bytes`/
+  `total_bytes`/`duration`/`duplicate`/`invalid`），文章继续生成且正文绝不回退远程 URL；
+  统计写入 `ctx.material["image_localization"]` 与 `source_analysis` 阶段输出。
+  `TaskContext.check_cancel` 经 `PipelineRunner(check_cancel=...)` 贯穿图片下载全链路
+  （下载前/请求流式分块与轮询/响应后写文件前/解析后/落库前/每张完成后），`TaskCancelledError`
+  与 `asyncio.CancelledError` 必须原样传播、不得转成普通失败警告；取消或预算丢弃时
+  `discard_saved_image` 清理已写文件，不留未关联文件、不写新 Asset；`persist_asset` 支持
+  `check_cancel`，未提交即回滚；`SafeHttpClient.get(..., check_cancel=...)` 支持流式取消；
+  URL 用 `normalize_image_url` 归一化去重，Referer 按每张图自身 `source_path`/所属来源 URL 推导。
 - **文章末尾不留句读标点**（`validators.normalize_article_punctuation`）：
   `final_validation` 去掉标题行与正文末尾（含 `## 参考来源` 之前的正文末句）的
   `。！？；：，、` 等尾标点；`_persist_article` 在应用作者品牌结尾/签名后再 strip 一次 EOF。
@@ -447,3 +460,39 @@ cd frontend && npm run test && npx tsc -b && npm run build
   GET 详情、不会重复触发模型；估算/运行展示预计与实际调用、Token、费用（未配置价格明确提示）；
 - **测试**：`backend/tests/test_style_compare.py`（18 项，含 10 主题多终稿验收）、
   `frontend/tests/styleCompare.test.tsx`（3 项）；报告 `docs/style-compare-report.md`。
+
+## 多 AI Provider 配置校验与 ID 一致性（ai/config.py）
+
+- **ID 不静默改写**：`apply_ai_update` 的 `providers` 整体替换路径对重复 `id`、非法 `id`（`PROVIDER_ID_RE`：1–64 位字母/数字/`_`/`-`，字母数字开头，保留字 `mock`）、未知 `kind` 一律抛 `ValidationError`（422），禁止旧 `_dedupe_ids` 那种自动加后缀改名；只有旧配置读取/迁移才走 `_dedupe_ids_compat` 确定性加 `-2/-3` 并用 `_remap_active_for_compat` 保证 `active_provider_id` 指向原条目。
+- **严格校验边界**（`_validate_raw_entry` + `validate_normalized_entry`）：kind ∈ `PROVIDER_KINDS`、name 1–80、base_url ≤2048 且 http(s)、openai_compatible 必填 base_url、model ≤200、models ≤100 且每项非空 ≤200、api_key ≤4096、timeout 0<秒≤3600；新配置里未知 kind 绝不自动归入 openai_compatible，只有 `normalize_entry`（兼容读取/临时配置）才对未知 kind 兜底。
+- **active 一致性**：显式 `active_provider_id` 指向不存在条目必须报错；删除当前生效项（未显式给 active）才确定性回退到剩余第一条。前端 `validateAiSettings` 同规则，`removeProvider` 删除当前项时展示回退结果 notice。
+- **脱敏密钥按 ID 还原**：`resolve_ai_config_secrets` 严格按 `id` 匹配已存条目回填脱敏串，不因 kind/base_url 相同误用别的供应商密钥；清空用 `""` 或 `null`；`_looks_like_masked` 拒绝把无法还原的脱敏串当明文 Key 存。
+- **测试/拉取模型不泄密**：`ai_service.list_models/test_provider` 的异常文本经 `_scrub_text`、返回值经 `_scrub_result` 递归清理密钥字段与密钥字符串（`ExternalServiceError` → 502）；`health_check` 自身捕获异常返回 `ok=False`（HTTP 200），断言看 `ok` 字段而非状态码。测试：`tests/test_ai_providers.py`、`frontend/tests/aiConfig.test.ts`、`frontend/tests/aiSettings.test.tsx`。
+
+## 文章级生成提交租约与版本一致性（pipeline 并发安全）
+
+- **单一提交权**：`article_generation_leases`（迁移 0018）以 `article_id` 为主键，一篇文章至多一行；`run_id` 是当前持有者（NULL=失效），`token` 单调递增作 fencing token。同一篇文章同时只有一个有权提交最终版本的 run，不依赖前端禁用按钮，不引入 Redis。
+- **原子抢占**：`ArticleGenerationLeaseService.acquire` 用 SQLite 条件 upsert（`INSERT ... ON CONFLICT DO UPDATE ... WHERE`）在单条 SQL 内完成「旧持有者是否已终态→换 run→token+1」；`rowcount=0` 表示被活跃 run 占用，调用方抛 `InvalidStateError(code="generation_in_progress")`（409）。**相关子查询必须用 `text()` 原生 SQL 显式关联外层租约表**——SQLAlchemy 的 `exists(ArticleGenerationLease.run_id...)` 会编译成交叉连接，多篇文章租约表上误判活跃持有者（踩过坑）。
+- **抢占时机**：`create_run` 先建 run 行（PENDING）再 acquire——保证并发时活跃性子查询能看到对方的 PENDING 行；抢占失败则删除占位 run 再报错。无 `article_id`（首生成新文章）不参与租约，产出各属不同文章不相覆盖。
+- **提交权校验**：token 写 `run.extra.generation_lease_token`；runner 在生成开始时读 token 与文章 `current_version_no`/`updated_at` 基线，`_persist_article` 传给 `ArticleService.persist_ai_result(..., expected_lease_token, expected_version_no, expected_updated_at)`，在**同一短事务内**校验 run 活跃 + 租约 run_id/token 匹配 + 版本 + updated_at 乐观锁（人工编辑只改正文不升版本，必须靠 updated_at 检出）。任一不符抛 `InvalidStateError`（`stale_run`/`lease_lost`/`version_conflict`/`manual_edit_conflict`），run 落 FAILED 而非静默覆盖。
+- **取消/恢复区分**：`cancel_run`、`_force_finalize_run`、runner `_cancel_run` 均调 `invalidate`（仅置 `run_id=NULL`、保留 token），旧 run 迟到完成必失资格；`resume_run`/`regenerate_section` 复用原 run 前先 `_renew_lease` 续租（被其它活跃 run 接管则拒绝）；`regenerate_run` 新建 run 全链路重跑、独立抢占租约。`reconcile_orphan_runs` 收尾僵尸 run 后租约同样失效。
+- **测试**：`tests/test_pipeline_concurrency.py`（7 类并发/恢复场景：连点重生成、中断后抢占、旧 run 迟到写入、双 run 争抢/跨文章并行、生成期人工编辑、DB 提交后 worker 未标记、重启恢复），均验证最终 DB 正文与版本顺序；全量 `pytest` 636 passed / 1 skipped。
+
+## 超长素材分层分析与事实覆盖率（layered_analysis.py）
+
+- **9 步分层**：分块 → 逐块提取 → 每块摘要 → 合并 → 全局去重 → 冲突检测 → 全局结构化摘要 → 重要事实索引 → 按章节检索。确定性部分集中在 `pipeline/layered_analysis.py` 与 `fact_evidence.py` 的 dedupe/detect/build_*/retrieve_* 函数；`stages.stage_fact_extraction` 只做编排（渲染 prompt → 调 Provider），遵守「阶段不巨型化」。
+- **动态分块数**：`plan_chunks` 按 `chunk_chars`（聚焦度）× 上下文窗口 × Token 预算 × 绝对上限（默认 48）动态决定块数，`MAX_FACT_EXTRACTION_CHUNKS=10` 不再是硬上限；预算可用 `budgets.fact_context_window / fact_token_budget / fact_reserved_per_call / fact_max_chunks / material_for_fact_extraction` 覆盖。极长代码块段内按字符硬切，单块不撑爆窗口。
+- **事实溯源不丢**：每块 fact_extraction prompt 要求带 source_id / source_location / source_excerpt / fact_type；`verify_facts` 是唯一确定性核验入口，全局去重 `dedupe_facts_global` 把重复条目的 supporting_sources / merged_fact_ids 并入主条目，绝不因摘要丢来源。
+- **覆盖率与告警**：`build_coverage_report` 记录原始/处理长度、分块/成功/失败/截断数、事实数、未覆盖来源；`coverage_warning` 把未覆盖部分明确写入 `_warnings`（用户可见）。预算耗尽保留已分析部分 + 告警，不静默截断。
+- **成本控制**：`estimate_tokens` 事前估算；缓存键 `chunk_cache_key(chunk, prompt_version, context)` 复用相同素材/模板的分块分析，不重复调用；每块摘要优先用模型顺带产出的 `chunk_summary`，缺失时确定性补齐（不额外增加调用）。
+- **取消与恢复**：每块边界 `deps.check_cancel()`；单块失败不吞成告警——实时把已完成块写入 `ctx.outputs["fact_extraction"]["_layered"]["done"]`，抛错让 run FAILED；resume 时 `stage_fact_extraction` 从该缓存跳过已完成块，只补未完成块。取消异常（TaskCancelledError/PipelineCancelled/CancelledError）原样上抛给 runner。
+- **按章节检索**：`build_fact_index`（关键词+证据权重）→ `_select_section_facts(..., fact_index=...)` 复用 `retrieve_facts_for_query`，旧 run 无索引时回退关键词打分。
+- **测试**：`tests/test_layered_analysis.py`（15 项：≤10/＞10 块、极长代码块、多来源溯源、重复/冲突事实、索引检索、全局摘要、尾部唯一信息覆盖、失败恢复、取消、预算耗尽）。全量 pytest 651 passed / 1 skipped。
+
+## CI 与发布门禁（.github/workflows/）
+
+- **主门禁 `ci.yml`**：PR 到 main / push main / 手动触发。backend job（Python 3.12，`pip install -e ".[dev]"` + pip cache 按 `backend/pyproject.toml`）跑 ruff check、`scripts/check_migrations.py`、全量 pytest；integration job 把 9 类关键集成测试逐组分步执行（任一步失败即红）；frontend job（Node 20，npm cache 按 `package-lock.json`）跑 `npm ci`、`npm test`、`npx tsc -b`、`npm run build`。`concurrency` 取消同分支旧 run。
+- **ruff format 未启用**：项目尚未采用 `ruff format`（大量文件未格式化），按需求「如果项目已采用」不加 format check，`ci.yml` 内保留注释说明。
+- **迁移检查不用 `alembic check`**：SQLite FTS5 影子表会让 autogenerate 误报漂移。`scripts/check_migrations.py` 确定性检查：迁移链单一 head 且无断链、空库 `run_migrations` 到 head、二次执行幂等、`Base.metadata` 业务表齐全、关键表存在且 `alembic_version=head`。
+- **数据隔离/密钥安全**：workflow 顶层 `MEDIAFLOW_DATA_HOME=${{ runner.temp }}/...`、`MEDIAFLOW_REAL_LLM_TEST=0`、真实密钥 env 置空；`conftest.py` autouse fixture 在非 opt-in 时清空 `OPENAI_API_KEY/ANTHROPIC_API_KEY/DEEPSEEK_API_KEY/OPENAI_BASE_URL`（opt-in 真实模型时放行）；测试默认 ScriptedProvider/MockProvider + `fake_dns` 离线。
+- **真实模型测试**：仅 `.github/workflows/real-model-tests.yml` 的 `workflow_dispatch` 手动触发，需输入 `confirm=YES` 且配置 Secrets `REAL_LLM_API_KEY`（可选 `REAL_LLM_MODEL`/`REAL_LLM_BASE_URL`），PR 绝不触发。发布前清单见 `.github/CI.md`。

@@ -29,6 +29,9 @@ async def create_run(request: Request, body: dict) -> dict:
         manual_title=str(body.get("manual_title") or ""),
         style_rules=str(body.get("style_rules") or ""),
         budgets=body.get("budgets") if isinstance(body.get("budgets"), dict) else None,
+        image_budget=(
+            body.get("image_budget") if isinstance(body.get("image_budget"), dict) else None
+        ),
         platform=str(body.get("platform") or "generic"),
         article_type=str(body.get("article_type") or ""),
         body_style_context=body.get("style_context"),

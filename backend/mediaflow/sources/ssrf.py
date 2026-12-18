@@ -56,6 +56,10 @@ class UnsafeURLError(ValidationError):
     code = "unsafe_url"
 
 
+class ResponseTooLargeError(ValidationError):
+    """响应体超过大小上限（调用方可用于区分「超限」与「下载失败」）。"""
+
+
 @dataclass(frozen=True)
 class SafeFetchResult:
     url: str            # 最终响应的 URL（经过逐跳校验）
@@ -180,8 +184,10 @@ class SafeHttpClient:
 
     # ---- 核心 ----
 
-    async def get(self, url: str, *, headers: dict | None = None) -> SafeFetchResult:
-        return await self._request("GET", url, headers=headers)
+    async def get(
+        self, url: str, *, headers: dict | None = None, check_cancel=None
+    ) -> SafeFetchResult:
+        return await self._request("GET", url, headers=headers, check_cancel=check_cancel)
 
     async def get_json(self, url: str, *, headers: dict | None = None) -> object:
         result = await self.get(url, headers=headers)
@@ -212,17 +218,22 @@ class SafeHttpClient:
         headers: dict | None,
         json_body: dict | None = None,
         raw_body: bytes | None = None,
+        check_cancel=None,
     ) -> httpx.Response:
         current = url
         seen: set[str] = set()
 
         for hop in range(self._max_redirects + 1):
+            if check_cancel is not None:
+                check_cancel()
             current = await validate_url_deep(current, allow_hosts=self._allow_hosts)
             if current in seen:
                 raise UnsafeURLError(f"检测到重定向循环: {current}")
             seen.add(current)
 
-            response = await self._send_capped(method, current, headers, json_body, raw_body)
+            response = await self._send_capped(
+                method, current, headers, json_body, raw_body, check_cancel=check_cancel
+            )
 
             if 300 <= response.status_code < 400:
                 location = response.headers.get("location")
@@ -248,13 +259,16 @@ class SafeHttpClient:
         headers: dict | None,
         json_body: dict | None = None,
         raw_body: bytes | None = None,
+        check_cancel=None,
     ) -> httpx.Response:
-        """发请求并流式读取，超过大小上限立即中断连接。"""
+        """发请求并流式读取，超过大小上限立即中断连接；支持协作式取消检查。"""
         build_kwargs: dict = {}
         if json_body is not None:
             build_kwargs["json"] = json_body
         elif raw_body is not None:
             build_kwargs["content"] = raw_body
+        if check_cancel is not None:
+            check_cancel()
         request = self._client.build_request(
             method,
             url,
@@ -266,16 +280,15 @@ class SafeHttpClient:
         try:
             body = bytearray()
             async for chunk in response.aiter_bytes(64 * 1024):
+                if check_cancel is not None:
+                    check_cancel()
                 received += len(chunk)
                 if received > self._max_bytes:
-                    raise ValidationError(
+                    raise ResponseTooLargeError(
                         f"响应超过大小上限（{self._max_bytes // (1024 * 1024)}MB）: {url}"
                     )
                 body.extend(chunk)
-        except ValidationError:
-            await response.aclose()
-            raise
-        except httpx.HTTPError:
+        except BaseException:
             await response.aclose()
             raise
         finally:

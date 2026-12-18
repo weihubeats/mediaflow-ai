@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -1078,3 +1079,243 @@ def compact_facts_for_prompt(
             }
         )
     return compact
+
+
+# ---------------------------------------------------------------------------
+# 分层事实分析：全局去重、冲突检测、全局摘要、重要事实索引、按章节检索
+# ---------------------------------------------------------------------------
+
+
+def _keywords(texts: list) -> set[str]:
+    """从文本提取检索关键词（英文 token + 中文 2-gram），与 stages._keywords 同构。"""
+    tokens: set[str] = set()
+    for text in texts or []:
+        value = str(text or "")
+        for match in re.findall(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{1,}", value):
+            tokens.add(match.lower())
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", value):
+            if len(run) <= 4:
+                tokens.add(run)
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return {token for token in tokens if len(token) >= 2}
+
+
+def _fact_text_of(fact: dict) -> str:
+    return str(
+        fact.get("fact_text") or fact.get("fact") or fact.get("value") or ""
+    ).strip()
+
+
+def dedupe_facts_global(facts: list[dict], limit: int = 120) -> tuple[list[dict], int]:
+    """全局去重（分层合并后再做一次）：同规范化文本合并证据，不丢来源。
+
+    返回 (去重后事实, 合并掉的重复条数)。合并时保留首次出现顺序（轮询交错的覆盖度
+    已在 stages._merge_chunk_facts 完成），并把重复条目的 supporting_sources 并入
+    主条目，源事实的 fact_id 记入 merged_fact_ids 以便追溯。
+    """
+    primary: list[dict] = []
+    by_key: dict[str, dict] = {}
+    duplicates = 0
+    for raw in facts or []:
+        if not isinstance(raw, dict):
+            continue
+        fact = dict(raw)
+        text = _fact_text_of(fact)
+        key = re.sub(r"\s+", "", text).lower()
+        if not key:
+            continue
+        existing = by_key.get(key)
+        if existing is not None:
+            duplicates += 1
+            merged_ids = list(existing.get("merged_fact_ids") or [])
+            if fact.get("fact_id"):
+                merged_ids.append(str(fact["fact_id"]))
+            existing["merged_fact_ids"] = merged_ids
+            supports = list(existing.get("supporting_sources") or [])
+            for support in (fact.get("supporting_sources") or []):
+                if support not in supports:
+                    supports.append(support)
+            if supports:
+                existing["supporting_sources"] = supports
+            # 冲突状态合并：任一条冲突则整体标冲突
+            if fact.get("verification_status") == "CONFLICTED":
+                existing["verification_status"] = "CONFLICTED"
+            continue
+        if len(primary) >= limit:
+            duplicates += 1
+            continue
+        by_key[key] = fact
+        primary.append(fact)
+    return primary, duplicates
+
+
+def detect_fact_conflicts(facts: list[dict]) -> list[dict]:
+    """分层冲突检测：不同事实共享同一「数字模板」但数值不同 → 认定为冲突对。
+
+    verify_facts 已对单条事实与原文做过冲突标注；这里补一层「事实之间的横向冲突」
+    （例如不同分块/来源分别给出性能提升 42% 与 62%）。返回冲突对列表，不修改入参。
+    """
+    groups: dict[str, list[dict]] = {}
+    for fact in facts or []:
+        text = _fact_text_of(fact)
+        if not text or not _NUM_RE.search(text):
+            continue
+        template = _sentence_template(text)
+        if "{N}" not in template:
+            continue
+        groups.setdefault(template, []).append(fact)
+    conflicts: list[dict] = []
+    for template, items in groups.items():
+        if len(items) < 2:
+            continue
+        seen_values: dict[str, dict] = {}
+        for item in items:
+            numbers = tuple(m.group(0) for m in _NUM_RE.finditer(_compact(_fact_text_of(item))))
+            signature = "|".join(numbers)
+            if not signature:
+                continue
+            if signature in seen_values:
+                other = seen_values[signature]
+                if str(other.get("fact_id")) == str(item.get("fact_id")):
+                    continue
+                conflicts.append({
+                    "fact_id": str(item.get("fact_id") or ""),
+                    "conflict_with": str(other.get("fact_id") or ""),
+                    "fact_text": _fact_text_of(item),
+                    "conflicting_text": _fact_text_of(other),
+                    "template": template,
+                })
+            else:
+                seen_values[signature] = item
+    return conflicts[:40]
+
+
+def build_global_summary(
+    facts: list[dict],
+    chunk_summaries: list[str],
+    *,
+    understanding: dict | None = None,
+    max_points: int = 10,
+) -> dict:
+    """全局结构化摘要（确定性汇总，不额外调用模型）。
+
+    汇总各分块摘要 + 已核验事实，产出覆盖全素材的结构化视图：核心要点、关键数值、
+    技术细节、局限（仅来自素材标注）与证据计数。启发式聚合会显式标注 heuristic。
+    """
+    understanding = understanding or {}
+    points: list[str] = []
+    for summary in chunk_summaries or []:
+        text = str(summary or "").strip()
+        if text and text not in points and len(points) < max_points:
+            points.append(text)
+    if not points:
+        points = [str(p) for p in (understanding.get("key_points") or [])][:max_points]
+
+    key_data: list[dict] = []
+    seen_numbers: set[str] = set()
+    for fact in facts or []:
+        if fact.get("verification_status") not in ("VERIFIED", "PARTIALLY_VERIFIED", "CONFLICTED"):
+            continue
+        text = _fact_text_of(fact)
+        for num, unit in number_units(text):
+            signature = f"{num}{unit}"
+            if signature in seen_numbers:
+                continue
+            seen_numbers.add(signature)
+            key_data.append({
+                "value": signature,
+                "context": text[:160],
+                "fact_id": str(fact.get("fact_id") or ""),
+            })
+            if len(key_data) >= 20:
+                break
+        if len(key_data) >= 20:
+            break
+
+    statuses = Counter(str(f.get("verification_status") or "UNVERIFIED") for f in (facts or []))
+    types = Counter(str(f.get("fact_type") or "claim") for f in (facts or []))
+    return {
+        "summary": str(understanding.get("summary") or ""),
+        "chunk_summaries": [str(s) for s in (chunk_summaries or []) if s],
+        "key_points": points[:max_points],
+        "key_data": key_data,
+        "technical_details": [
+            str(d) for d in (understanding.get("technical_details") or [])
+        ][:10],
+        "limitations": [str(d) for d in (understanding.get("limitations") or [])][:6],
+        "status_counts": dict(statuses),
+        "type_counts": dict(types),
+        "heuristic": True,  # 明确声明为确定性聚合，非模型独立判断
+    }
+
+
+def build_fact_index(facts: list[dict]) -> list[dict]:
+    """重要事实索引：按证据强度+事实类型+冲突加权排序，供写作/大纲按章节检索。
+
+    每条索引项带关键词（由 fact_text+source_excerpt 提取），供 _keywords 复用做检索。
+    返回按重要性降序的索引，不改变 facts 顺序。
+    """
+    def _score(fact: dict) -> tuple[int, int]:
+        status = str(fact.get("verification_status") or "UNVERIFIED")
+        base = {"VERIFIED": 4, "PARTIALLY_VERIFIED": 3, "CONFLICTED": 2, "UNVERIFIED": 1}.get(status, 1)
+        kind = str(fact.get("fact_type") or "claim")
+        bonus = 2 if kind in ("performance", "numeric", "version", "architecture") else 0
+        if fact.get("supporting_sources"):
+            bonus += 1
+        return base + bonus, len(_fact_text_of(fact))
+
+    indexed: list[dict] = []
+    for fact in facts or []:
+        text = " ".join([
+            _fact_text_of(fact),
+            str(fact.get("source_excerpt") or ""),
+            str(fact.get("source_title") or ""),
+            str(fact.get("source_location") or ""),
+        ])
+        indexed.append({
+            "fact_id": str(fact.get("fact_id") or ""),
+            "keywords": sorted(_keywords([text])),
+            "status": str(fact.get("verification_status") or "UNVERIFIED"),
+            "fact_type": str(fact.get("fact_type") or "claim"),
+            "weight": _score(fact)[0],
+        })
+    indexed.sort(key=lambda item: (-item["weight"], item["fact_id"]))
+    return indexed[:120]
+
+
+def retrieve_facts_for_query(
+    facts: list[dict],
+    query: str,
+    *,
+    index: list[dict] | None = None,
+    limit: int = 12,
+) -> list[dict]:
+    """按章节/查询检索相关事实：索引关键词命中优先，已验证优先，保序返回。"""
+    query_keywords = _keywords([query])
+    if not query_keywords:
+        verified = [f for f in (facts or []) if f.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED")]
+        return (verified or list(facts or []))[:limit]
+    weights: dict[str, int] = {}
+    if index:
+        for item in index:
+            overlap = len(query_keywords & set(item.get("keywords") or []))
+            if overlap:
+                weights[str(item.get("fact_id"))] = overlap + int(item.get("weight") or 0) / 10
+    scored: list[tuple[float, int, dict]] = []
+    for position, fact in enumerate(facts or []):
+        fid = str(fact.get("fact_id") or "")
+        score = float(weights.get(fid, 0))
+        if not score:
+            text = " ".join(
+                str(fact.get(key) or "")
+                for key in ("fact_text", "fact", "source_excerpt", "source_title", "source_location")
+            ).lower()
+            score = float(sum(1 for kw in query_keywords if kw in text))
+        if score <= 0:
+            continue
+        if fact.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED"):
+            score += 0.5
+        scored.append((score, position, fact))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [fact for _, _, fact in scored[:limit]]

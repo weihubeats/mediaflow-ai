@@ -164,7 +164,18 @@ export function AISettingsPanel({
   const [modelInput, setModelInput] = useState("");
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const [modelsHint, setModelsHint] = useState<string | null>(null);
+  const [activeNotice, setActiveNotice] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // 切换/删除供应商时清理上一个供应商的临时测试结果与模型候选数据
+  const clearTransient = () => {
+    setTestResult(null);
+    setFetchedModels([]);
+    setModelsError(null);
+    setModelsHint(null);
+    setModelInput("");
+  };
 
   // 选中的供应商被删除或尚未选择时，回退到当前生效项 / 第一条
   useEffect(() => {
@@ -172,6 +183,7 @@ export function AISettingsPanel({
     if (!current.providers.some((p) => p.id === selectedId)) {
       const fallback = activeEntry?.id ?? current.providers[0]?.id ?? "mock";
       setSelectedId(fallback);
+      clearTransient();
     }
   }, [current.providers, activeEntry, selectedId]);
 
@@ -183,6 +195,11 @@ export function AISettingsPanel({
   const savedEntry = selectedEntry
     ? savedNorm.providers.find((p) => p.id === selectedEntry.id)
     : null;
+
+  const selectProvider = (id: string) => {
+    if (id !== effectiveSelectedId) clearTransient();
+    setSelectedId(id);
+  };
 
   const meta = selectedEntry ? KIND_META[selectedEntry.kind] : null;
   const providerInfo = selectedEntry
@@ -212,12 +229,23 @@ export function AISettingsPanel({
   const fetchModels = useMutation({
     mutationFn: (config: AISettings) => api.aiModels(config),
     onSuccess: (result) => {
+      const list = (Array.isArray(result.models) ? result.models : []).filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      );
       setModelsError(null);
-      setFetchedModels(Array.isArray(result.models) ? result.models : []);
+      setFetchedModels(list); // 只更新临时候选列表，绝不自动改写已保存的 models
+      if (list.length === 0) {
+        setModelsHint("接口返回空模型列表，已保留当前已保存的模型；可手动添加模型 ID");
+      } else if (selectedEntry?.model && !list.includes(selectedEntry.model)) {
+        setModelsHint(`当前模型 ${selectedEntry.model} 不在接口返回列表中，已保留原模型`);
+      } else {
+        setModelsHint(null);
+      }
     },
     onError: (error) => {
-      setFetchedModels([]);
       setModelsError((error as ApiError).message);
+      setModelsHint("拉取模型失败，已保留当前已保存的模型列表");
+      // 失败时保留上一次拉取的候选列表与已保存模型，只提示错误
     },
   });
 
@@ -238,6 +266,7 @@ export function AISettingsPanel({
       // 凭证/地址/类型变了，之前拉取的模型列表不再可信
       setFetchedModels([]);
       setModelsError(null);
+      setModelsHint(null);
     }
     setProviders(
       current.providers.map((p) =>
@@ -260,25 +289,30 @@ export function AISettingsPanel({
     setProviders([...current.providers, entry]);
     setSelectedId(id);
     setShowKey(false);
-    setTestResult(null);
-    setFetchedModels([]);
-    setModelsError(null);
-    setModelInput("");
+    clearTransient();
   };
 
   const removeProvider = (id: string) => {
+    const removed = current.providers.find((p) => p.id === id);
     const remaining = current.providers.filter((p) => p.id !== id);
-    const nextActive =
-      current.active_provider_id === id
-        ? (remaining[0]?.id ?? "mock")
-        : current.active_provider_id;
+    const wasActive = current.active_provider_id === id;
+    const nextActive = wasActive ? (remaining[0]?.id ?? "mock") : current.active_provider_id;
     setProviders(remaining, nextActive);
     if (selectedId === id) {
       setSelectedId(nextActive === "mock" ? (remaining[0]?.id ?? "mock") : nextActive);
     }
-    setTestResult(null);
-    setFetchedModels([]);
-    setModelsError(null);
+    if (wasActive) {
+      const fallbackName =
+        nextActive === "mock"
+          ? MOCK_META.title
+          : (remaining.find((p) => p.id === nextActive)?.name ?? "第一条供应商");
+      setActiveNotice(
+        `已删除当前生效供应商「${removed?.name ?? id}」，生效项回退到「${fallbackName}」`,
+      );
+    } else {
+      setActiveNotice(null);
+    }
+    clearTransient();
   };
 
   const switchActive = (id: string) => {
@@ -296,7 +330,8 @@ export function AISettingsPanel({
       return;
     }
     setFormError(null);
-    setTestResult(null);
+    setActiveNotice(null);
+    clearTransient();
     onChange(candidate);
     onSave(candidate);
   };
@@ -334,8 +369,15 @@ export function AISettingsPanel({
   const removeModel = (name: string) => {
     if (!selectedEntry) return;
     const models = selectedEntry.models.filter((item) => item !== name);
-    const model = selectedEntry.model === name ? (models[0] ?? "") : selectedEntry.model;
+    const removingCurrent = selectedEntry.model === name;
+    const fallback = models[0] ?? "";
+    const model = removingCurrent ? fallback : selectedEntry.model;
     updateEntry({ models, model });
+    setModelsHint(
+      removingCurrent
+        ? `已删除当前模型 ${name}，当前模型${fallback ? `回退为 ${fallback}` : "已清空，请手动添加模型 ID"}`
+        : `已删除模型 ${name}，当前模型保持不变`,
+    );
   };
 
   const keySaved = Boolean(savedEntry?.api_key?.trim());
@@ -415,6 +457,15 @@ export function AISettingsPanel({
         </Badge>
       </div>
 
+      {activeNotice && (
+        <div
+          role="status"
+          className="mb-3 rounded-md border border-warning/30 bg-warning-bg/50 px-3 py-2 text-[12px] text-warning"
+        >
+          {activeNotice}
+        </div>
+      )}
+
       {/* 供应商列表 */}
       <div className="mb-3 rounded-lg border border-border bg-white">
         <div className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
@@ -438,7 +489,7 @@ export function AISettingsPanel({
                 ? "bg-primary/[0.03]"
                 : "hover:bg-muted-bg/40",
             )}
-            onClick={() => setSelectedId("mock")}
+            onClick={() => selectProvider("mock")}
           >
             <span
               className={cn(
@@ -493,7 +544,7 @@ export function AISettingsPanel({
                   "flex cursor-pointer flex-wrap items-center gap-2 px-3.5 py-2.5 transition-colors",
                   isSelected ? "bg-primary/[0.03]" : "hover:bg-muted-bg/40",
                 )}
-                onClick={() => setSelectedId(entry.id)}
+                onClick={() => selectProvider(entry.id)}
               >
                 <span
                   className={cn(
@@ -945,6 +996,16 @@ export function AISettingsPanel({
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {modelsHint && !modelsError && (
+                  <div
+                    role="status"
+                    className="mt-2 flex items-start gap-1.5 text-[11px] leading-relaxed text-warning"
+                  >
+                    <Info size={12} className="mt-0.5 shrink-0" />
+                    <span className="break-words">{modelsHint}</span>
                   </div>
                 )}
 

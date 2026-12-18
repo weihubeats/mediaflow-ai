@@ -160,3 +160,203 @@ async def test_download_with_article_link(client, image_server):
     assets = (await client.get("/api/v1/assets", params={"article_id": aid})).json()
     assert assets["total"] == 1
     assert assets["items"][0]["article_id"] == aid
+
+
+# ---------------------------------------------------------------------------
+# 图片下载取消与资源清理
+# ---------------------------------------------------------------------------
+
+
+def _stored_files(storage):
+    root = storage.root
+    return [path for path in root.rglob("*") if path.is_file()] if root.exists() else []
+
+
+async def test_download_cancelled_before_request_leaves_no_file(app, image_http_server):
+    """下载前已取消：不发请求、不落文件，TaskCancelledError 原样传播。"""
+    import pytest
+
+    from mediaflow.services.asset_service import download_and_save_image
+    from mediaflow.tasks.context import TaskCancelledError
+
+    storage = app.state.container.storage
+
+    def cancel() -> None:
+        raise TaskCancelledError("任务已被用户取消")
+
+    with pytest.raises(TaskCancelledError):
+        await download_and_save_image(
+            f"{image_http_server.url}/img.png", storage=storage, check_cancel=cancel
+        )
+    assert image_http_server.requests == []
+    assert _stored_files(storage) == []
+
+
+async def test_download_cancelled_during_request_aborts_and_cleans(
+    app, image_http_server, png_bytes
+):
+    """请求进行中取消：中止连接并快速返回，不留文件。"""
+    import threading
+    import time
+
+    import pytest
+
+    from mediaflow.services.asset_service import download_and_save_image
+    from mediaflow.tasks.context import TaskCancelledError
+
+    storage = app.state.container.storage
+    image_http_server.routes["/slow.png"] = {
+        "body": png_bytes * 20,
+        "ctype": "image/png",
+        "chunk_size": 32,
+        "chunk_delay": 0.05,
+    }
+    started = threading.Event()
+    image_http_server.on_request = lambda _path: started.set()
+
+    def cancel() -> None:
+        if started.is_set():
+            raise TaskCancelledError("任务已被用户取消")
+
+    begin = time.monotonic()
+    with pytest.raises(TaskCancelledError):
+        await download_and_save_image(
+            f"{image_http_server.url}/slow.png",
+            storage=storage,
+            check_cancel=cancel,
+            timeout_seconds=10,
+        )
+    elapsed = time.monotonic() - begin
+    assert elapsed < 2.0, f"取消耗时过长：{elapsed:.2f}s"
+    assert [req["path"] for req in image_http_server.requests] == ["/slow.png"]
+    assert _stored_files(storage) == []
+
+
+async def test_download_cancelled_after_receive_before_write(
+    app, image_http_server, monkeypatch
+):
+    """下载完成、文件写入前取消：不写存储文件。"""
+    import pytest
+
+    import mediaflow.services.asset_service as asset_module
+    from mediaflow.tasks.context import TaskCancelledError
+
+    storage = app.state.container.storage
+    parsed = {"done": False}
+    original_parse = asset_module.parse_image_bytes
+
+    def parse_then_flag(data: bytes):
+        parsed["done"] = True
+        return original_parse(data)
+
+    monkeypatch.setattr(asset_module, "parse_image_bytes", parse_then_flag)
+
+    def cancel() -> None:
+        if parsed["done"]:
+            raise TaskCancelledError("任务已被用户取消")
+
+    with pytest.raises(TaskCancelledError):
+        await asset_module.download_and_save_image(
+            f"{image_http_server.url}/img.png", storage=storage, check_cancel=cancel
+        )
+    assert [req["path"] for req in image_http_server.requests] == ["/img.png"]
+    assert _stored_files(storage) == []
+
+
+async def test_cancel_after_storage_write_removes_orphan_file(
+    app, image_http_server, monkeypatch
+):
+    """文件已写入后取消：清理已写入文件，不留未关联文件。"""
+    import pytest
+
+    from mediaflow.services.asset_service import download_and_save_image
+    from mediaflow.tasks.context import TaskCancelledError
+
+    storage = app.state.container.storage
+    original_save = storage.save
+    written = {"done": False}
+
+    async def save_and_flag(key: str, data: bytes) -> str:
+        path = await original_save(key, data)
+        written["done"] = True
+        return path
+
+    monkeypatch.setattr(storage, "save", save_and_flag)
+
+    def cancel() -> None:
+        if written["done"]:
+            raise TaskCancelledError("任务已被用户取消")
+
+    with pytest.raises(TaskCancelledError):
+        await download_and_save_image(
+            f"{image_http_server.url}/img.png", storage=storage, check_cancel=cancel
+        )
+    assert _stored_files(storage) == []
+
+
+async def test_persist_asset_cancelled_writes_no_asset(app, image_http_server):
+    """Asset 持久化前取消：不写 Asset 行；清理后不留孤儿文件。"""
+    import pytest
+    from sqlalchemy import func, select
+
+    from mediaflow.models.asset import Asset
+    from mediaflow.services.asset_service import (
+        discard_saved_image,
+        download_and_save_image,
+        persist_asset,
+    )
+    from mediaflow.tasks.context import TaskCancelledError
+
+    storage = app.state.container.storage
+    saved = await download_and_save_image(
+        f"{image_http_server.url}/img.png", storage=storage
+    )
+    assert len(_stored_files(storage)) == 1
+
+    def cancel() -> None:
+        raise TaskCancelledError("任务已被用户取消")
+
+    with pytest.raises(TaskCancelledError):
+        await persist_asset(
+            saved, app.state.container.session_factory, check_cancel=cancel
+        )
+    async with app.state.container.session_factory() as session:
+        count = (
+            await session.execute(select(func.count()).select_from(Asset))
+        ).scalar_one()
+    assert count == 0
+    await discard_saved_image(saved, storage)
+    assert _stored_files(storage) == []
+
+
+async def test_download_task_cancel_cleans_up_file_and_asset(
+    app, client, image_http_server, png_bytes
+):
+    """任务取消链路：下载中取消 → 任务 CANCELLED，不留 Asset 行与孤儿文件。"""
+    import asyncio
+
+    image_http_server.routes["/slow.png"] = {
+        "body": png_bytes * 20,
+        "ctype": "image/png",
+        "chunk_size": 32,
+        "chunk_delay": 0.05,
+    }
+    resp = await client.post(
+        "/api/v1/assets/download", json={"url": f"{image_http_server.url}/slow.png"}
+    )
+    assert resp.status_code == 200, resp.text
+    task_id = resp.json()["id"]
+
+    for _ in range(100):
+        if image_http_server.requests:
+            break
+        await asyncio.sleep(0.05)
+    assert image_http_server.requests, "下载请求未开始"
+
+    cancel_resp = await client.post(f"/api/v1/tasks/{task_id}/cancel")
+    assert cancel_resp.status_code == 200, cancel_resp.text
+    task = await wait_task(client, task_id)
+    assert task["status"] == "CANCELLED", task
+
+    assert (await client.get("/api/v1/assets")).json()["total"] == 0
+    assert _stored_files(app.state.container.storage) == []

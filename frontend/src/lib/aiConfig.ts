@@ -96,21 +96,10 @@ export function normalizeAiSettings(raw: unknown): AISettings {
   const rawProviders = Array.isArray(obj.providers) ? obj.providers : null;
   let providers: AIProviderEntry[];
   if (rawProviders) {
-    providers = [];
-    const seen = new Set<string>();
-    rawProviders.forEach((item, index) => {
-      const fallbackId = `provider-${index + 1}`;
-      const entry = normalizeProviderEntry(item, fallbackId);
-      if (!entry) return;
-      let id = entry.id;
-      let suffix = 2;
-      while (seen.has(id)) {
-        id = `${entry.id}-${suffix}`;
-        suffix += 1;
-      }
-      seen.add(id);
-      providers.push({ ...entry, id });
-    });
+    // 不静默重命名用户 id：重复 id 交由 validateAiSettings 明确报错，由用户自行修正
+    providers = rawProviders
+      .map((item, index) => normalizeProviderEntry(item, `provider-${index + 1}`))
+      .filter((entry): entry is AIProviderEntry => entry !== null);
   } else {
     providers = legacyEntries(obj);
   }
@@ -163,17 +152,46 @@ export function nextProviderId(kind: ProviderKind, existing: string[]): string {
   return id;
 }
 
+const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
 /** 校验当前草稿里的供应商配置，返回错误信息；空数组表示可保存 */
 export function validateAiSettings(ai: AISettings): string[] {
   const errors: string[] = [];
   const ids = new Set<string>();
   for (const entry of ai.providers) {
-    if (!entry.name.trim()) errors.push("供应商名称不能为空");
+    const label = entry.name?.trim() || entry.id;
     if (ids.has(entry.id)) errors.push(`供应商 id 重复：${entry.id}`);
     ids.add(entry.id);
-    if (entry.kind === "openai_compatible" && !entry.base_url.trim()) {
-      errors.push(`「${entry.name || entry.id}」是 OpenAI 兼容接口，必须填写 Base URL`);
+    if (!PROVIDER_ID_PATTERN.test(entry.id) || entry.id === "mock") {
+      errors.push(`供应商 id 非法：${entry.id || "(空)"}（1–64 位字母、数字、下划线或连字符）`);
     }
+    if (!entry.name?.trim() || entry.name.trim().length > 80) {
+      errors.push("供应商名称长度必须在 1–80 字符之间");
+    }
+    if (!isProviderKind(entry.kind)) {
+      errors.push(`「${label}」的供应商类型不受支持：${entry.kind}`);
+    }
+    if (entry.api_key.length > 4096) errors.push(`「${label}」的 API Key 不能超过 4096 字符`);
+    const baseUrl = entry.base_url.trim();
+    if (baseUrl.length > 2048) errors.push(`「${label}」的 Base URL 不能超过 2048 字符`);
+    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+      errors.push(`「${label}」的 Base URL 必须以 http:// 或 https:// 开头`);
+    }
+    if (entry.kind === "openai_compatible" && !baseUrl) {
+      errors.push(`「${label}」是 OpenAI 兼容接口，必须填写 Base URL`);
+    }
+    if (entry.models.length > 100) errors.push(`「${label}」的模型列表最多 100 个`);
+    for (const model of entry.models) {
+      if (!model.trim() || model.trim().length > 200) {
+        errors.push(`「${label}」包含非法模型 ID`);
+        break;
+      }
+    }
+    if (entry.model.length > 200) errors.push(`「${label}」的当前模型 ID 不能超过 200 字符`);
+  }
+  const timeout = Number(ai.timeout_seconds);
+  if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 3600) {
+    errors.push("请求超时必须在 0–3600 秒之间");
   }
   if (ai.active_provider_id !== "mock" && !ids.has(ai.active_provider_id)) {
     errors.push("当前生效的供应商不存在，请重新选择");

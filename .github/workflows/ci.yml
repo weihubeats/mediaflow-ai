@@ -1,0 +1,141 @@
+name: CI
+
+# 默认质量门禁：PR 与 push 到 main 均运行。
+# 全程离线、独立临时数据目录、默认 MockProvider，绝不调用真实模型。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # 允许手动重跑门禁
+
+# 同一分支连续推送时取消旧的进行中 run，节省 runner 时间
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 数据隔离：所有路径指向 runner 的临时目录；测试 conftest 另用 tmp_path 逐用例隔离
+  MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
+  # 明确关闭真实模型测试（test_quality.py 的 optional 用例靠这个开关跳过）
+  MEDIAFLOW_REAL_LLM_TEST: "0"
+  # 不注入任何真实 API Key：CI 环境里这些变量保持为空
+  OPENAI_API_KEY: ""
+  ANTHROPIC_API_KEY: ""
+  DEEPSEEK_API_KEY: ""
+
+jobs:
+  backend:
+    name: Backend · Python 3.12 · Ruff + Pytest + Migrations
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Ruff lint check
+        run: ruff check mediaflow tests
+
+      # 项目尚未采用 ruff format（当前代码库 165 个文件未格式化），
+      # 按需求「Ruff Format Check（如果项目已采用）」，此处不启用以免全仓误红。
+      # 若将来统一格式化，取消注释并把全仓纳入一次格式化提交：
+      # - name: Ruff format check
+      #   run: ruff format --check mediaflow tests
+
+      - name: Alembic migration check
+        run: python ../scripts/check_migrations.py
+
+      - name: Pytest (full suite, offline)
+        run: python -m pytest tests/ -q --basetemp=${{ runner.temp }}/mf-pytest
+
+  integration:
+    name: Backend · 9 类关键集成测试（逐组计时，任一失败即红）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      # 每组独立 step：GitHub Actions 会显示每一步耗时；任一步非零退出 → job 失败 → workflow 失败
+      - name: '① 新用户首次启动 / 健康'
+        run: time python -m pytest tests/test_config_and_health.py tests/test_stability.py -q --basetemp=${{ runner.temp }}/mf-i1
+
+      - name: '② SQLite 空库迁移'
+        run: |
+          python ../scripts/check_migrations.py
+          time python -m pytest tests/test_db.py -q --basetemp=${{ runner.temp }}/mf-i2
+
+      - name: '③ AI 多供应商配置'
+        run: time python -m pytest tests/test_ai_providers.py -q --basetemp=${{ runner.temp }}/mf-i3
+
+      - name: '④ Pipeline 全流程'
+        run: time python -m pytest tests/test_pipeline.py tests/test_e2e_scenarios.py -q --basetemp=${{ runner.temp }}/mf-i4
+
+      - name: '⑤ 图片下载和本地化'
+        run: time python -m pytest tests/test_pipeline_images.py tests/test_assets.py -q --basetemp=${{ runner.temp }}/mf-i5
+
+      - name: '⑥ 作者品牌'
+        run: time python -m pytest tests/test_author_branding.py -q --basetemp=${{ runner.temp }}/mf-i6
+
+      - name: '⑦ 事实核查'
+        run: time python -m pytest tests/test_fact_evidence.py tests/test_layered_analysis.py -q --basetemp=${{ runner.temp }}/mf-i7
+
+      - name: '⑧ 文章导出'
+        run: time python -m pytest tests/test_publisher.py tests/test_publish_center.py -q --basetemp=${{ runner.temp }}/mf-i8
+
+      - name: '⑨ 中断和重新生成'
+        run: time python -m pytest tests/test_run_interrupt.py tests/test_regenerate_run.py -q --basetemp=${{ runner.temp }}/mf-i9
+
+  frontend:
+    name: Frontend · Node 20 · npm test + tsc + build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies (npm ci, lockfile 精确锁定)
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      - name: TypeScript check
+        run: npx tsc -b
+
+      - name: Production build
+        run: npm run build

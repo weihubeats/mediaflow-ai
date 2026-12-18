@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 
 from mediaflow.core.errors import ValidationError
@@ -70,6 +71,81 @@ def _clean_models(value: object) -> list[str]:
         if text and text not in out:
             out.append(text)
     return out
+
+
+# 新配置/修改配置的严格校验边界（旧配置读取仍走兼容规范化，不受这些限制影响）
+PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+MAX_NAME_LENGTH = 80
+MAX_MODEL_LENGTH = 200
+MAX_MODELS = 100
+MAX_BASE_URL_LENGTH = 2048
+MAX_API_KEY_LENGTH = 4096
+MAX_TIMEOUT_SECONDS = 3600
+
+
+def _validate_kind(raw: dict) -> str:
+    kind = str(raw.get("kind") or "").strip()
+    if kind not in PROVIDER_KINDS:
+        raise ValidationError(
+            f"不支持的供应商类型: {kind or '(空)'}（可选 {' / '.join(PROVIDER_KINDS)}）"
+        )
+    if kind == "mock":
+        raise ValidationError("mock 为内置供应商，不能作为自定义供应商保存")
+    return kind
+
+
+def _validate_entry_id(entry_id: str) -> str:
+    if not entry_id or not PROVIDER_ID_RE.match(entry_id):
+        raise ValidationError(
+            f"供应商 id 非法: {entry_id or '(空)'}（1–64 位字母、数字、下划线或连字符，且以字母/数字开头）"
+        )
+    if entry_id == "mock":
+        raise ValidationError("供应商 id 不能为 mock（内置保留）")
+    return entry_id
+
+
+def _validate_raw_entry(raw: dict) -> str:
+    """严格校验新增/修改的供应商原始字段；返回校验后的 kind。"""
+    if not isinstance(raw, dict):
+        raise ValidationError("供应商配置必须是对象")
+    kind = _validate_kind(raw)
+    _validate_entry_id(str(raw.get("id") or "").strip())
+    if "name" in raw and not str(raw.get("name") or "").strip():
+        raise ValidationError("供应商名称不能为空")
+    if "models" in raw and not isinstance(raw.get("models"), list):
+        raise ValidationError("models 必须是模型 ID 数组")
+    return kind
+
+
+def validate_normalized_entry(entry: dict) -> None:
+    """校验规范化后的供应商字段（长度/协议/数组；model 不在 models 时由规范化补齐）。"""
+    name = str(entry.get("name") or "").strip()
+    if not name or len(name) > MAX_NAME_LENGTH:
+        raise ValidationError(f"供应商名称长度必须在 1–{MAX_NAME_LENGTH} 字符之间")
+    base_url = str(entry.get("base_url") or "").strip()
+    if len(base_url) > MAX_BASE_URL_LENGTH:
+        raise ValidationError(f"Base URL 不能超过 {MAX_BASE_URL_LENGTH} 字符")
+    if base_url and not base_url.lower().startswith(("http://", "https://")):
+        raise ValidationError(f"Base URL 必须以 http:// 或 https:// 开头: {base_url!r}")
+    if entry.get("kind") == "openai_compatible" and not base_url:
+        raise ValidationError(f"「{name}」是 OpenAI 兼容接口，必须填写 Base URL")
+    model = str(entry.get("model") or "").strip()
+    if len(model) > MAX_MODEL_LENGTH:
+        raise ValidationError(f"模型 ID 不能超过 {MAX_MODEL_LENGTH} 字符")
+    models = entry.get("models")
+    if not isinstance(models, list):
+        raise ValidationError("models 必须是模型 ID 数组")
+    if len(models) > MAX_MODELS:
+        raise ValidationError(f"模型列表最多 {MAX_MODELS} 个")
+    for item in models:
+        if not isinstance(item, str) or not item.strip() or len(item.strip()) > MAX_MODEL_LENGTH:
+            raise ValidationError(f"模型 ID 非法: {item!r}")
+    if len(str(entry.get("api_key") or "")) > MAX_API_KEY_LENGTH:
+        raise ValidationError(f"API Key 不能超过 {MAX_API_KEY_LENGTH} 字符")
+
+
+def _looks_like_masked(value: str) -> bool:
+    return bool(value) and mask_secret(value) == value
 
 
 def normalize_entry(raw: dict, *, default_id: str = "") -> dict:
@@ -127,9 +203,17 @@ def _legacy_entries(raw: dict) -> list[dict]:
     return entries
 
 
-def _dedupe_ids(entries: list[dict]) -> list[dict]:
+def _dedupe_ids_compat(entries: list[dict]) -> tuple[list[dict], list[str], list[str]]:
+    """仅用于旧配置读取/迁移的确定性重复 ID 兼容处理。
+
+    返回 (规范化条目, 原 id 列表, 新 id 列表)。重复 id 按出现顺序追加 -2/-3，
+    调用方据此重映射 active_provider_id，保证它仍指向原配置指定的那一条。
+    新配置/修改配置不走这里：重复 id 在 apply_ai_update 中直接报错。
+    """
     seen: set[str] = set()
     out: list[dict] = []
+    original_ids: list[str] = []
+    final_ids: list[str] = []
     for entry in entries:
         base = str(entry.get("id") or entry.get("kind") or "provider")
         if base == "mock":
@@ -143,11 +227,29 @@ def _dedupe_ids(entries: list[dict]) -> list[dict]:
         clone = dict(entry)
         clone["id"] = entry_id
         out.append(clone)
-    return out
+        original_ids.append(base)
+        final_ids.append(entry_id)
+    return out, original_ids, final_ids
+
+
+def _remap_active_for_compat(active_id: str, original_ids: list[str], final_ids: list[str]) -> str:
+    if active_id == "mock":
+        return active_id
+    # 未改名的原始条目优先（重复 id 的第一条保持原名）
+    for original, final in zip(original_ids, final_ids, strict=True):
+        if active_id == original == final:
+            return active_id
+    for original, final in zip(original_ids, final_ids, strict=True):
+        if active_id == original:
+            return final
+    return active_id
 
 
 def _build_canonical(providers: list[dict], active_id: str, timeout: object) -> dict:
-    entries = _dedupe_ids([normalize_entry(p) for p in providers if isinstance(p, dict)])
+    entries, original_ids, final_ids = _dedupe_ids_compat(
+        [normalize_entry(p) for p in providers if isinstance(p, dict)]
+    )
+    active_id = _remap_active_for_compat(active_id, original_ids, final_ids)
     active_entry = None
     if active_id != "mock":
         active_entry = next((p for p in entries if p["id"] == active_id), None)
@@ -289,18 +391,8 @@ def resolve_ai_config_secrets(patch: dict | None, saved: dict | None) -> dict:
     entries: list[dict] = []
     for entry in patch_norm["providers"]:
         clone = dict(entry)
+        # 严格按 id 还原：禁止因 kind/base_url 相同而误用另一个供应商的密钥
         saved_entry = saved_by_id.get(entry["id"])
-        if saved_entry is None:
-            # 兼容旧临时配置（id 为 kind）与已保存自定义 id 同 kind 的情况
-            saved_entry = next(
-                (
-                    p
-                    for p in saved_norm["providers"]
-                    if p["kind"] == entry["kind"]
-                    and p.get("base_url") == entry.get("base_url")
-                ),
-                None,
-            )
         if saved_entry is not None:
             saved_key = str(saved_entry.get("api_key") or "")
             if saved_key and clone.get("api_key") == mask_secret(saved_key):
@@ -356,23 +448,20 @@ def apply_ai_update(current_raw: dict | None, patch: dict | None) -> dict:
     timeout = current["timeout_seconds"]
 
     # 1) providers 列表整体替换（新前端保存：支持增删/改名/多模型/切换当前模型）
+    # 严格模式：重复 id / 未知 kind / 非法表单字段一律明确报错，不静默改名、不自动归到 openai_compatible
     if "providers" in patch:
         raw_list = patch.get("providers")
         if not isinstance(raw_list, list):
             raise ValidationError("providers 必须是供应商数组")
         by_id = {p["id"]: p for p in providers}
+        seen_ids: set[str] = set()
         next_entries: list[dict] = []
         for raw in raw_list:
-            if not isinstance(raw, dict):
-                continue
-            kind = str(raw.get("kind") or "openai_compatible").strip()
-            if kind not in PROVIDER_KINDS:
-                raise ValidationError(f"不支持的供应商类型: {kind}")
-            if kind == "mock":
-                continue
+            kind = _validate_raw_entry(raw)
             entry_id = str(raw.get("id") or "").strip()
-            if not entry_id or entry_id == "mock":
-                entry_id = kind
+            if entry_id in seen_ids:
+                raise ValidationError(f"供应商 id 重复：{entry_id}（不允许自动修改用户输入的 id）")
+            seen_ids.add(entry_id)
             prev = by_id.get(entry_id) or {}
             api_key_raw = raw.get("api_key", _OMIT)
             if api_key_raw is _OMIT:
@@ -382,21 +471,28 @@ def apply_ai_update(current_raw: dict | None, patch: dict | None) -> dict:
             else:
                 value = str(api_key_raw)
                 prev_key = str(prev.get("api_key") or "")
-                api_key = prev_key if (prev_key and value == mask_secret(prev_key)) else value
-            next_entries.append(
-                normalize_entry(
-                    {
-                        "id": entry_id,
-                        "name": raw.get("name") or prev.get("name") or "",
-                        "kind": kind,
-                        "api_key": api_key,
-                        "base_url": raw.get("base_url", prev.get("base_url", "")),
-                        "model": raw.get("model", prev.get("model", "")),
-                        "models": raw.get("models", prev.get("models", [])),
-                    }
-                )
+                if prev_key and value == mask_secret(prev_key):
+                    # 未修改密钥：还原真实值，绝不把脱敏串写回存储
+                    api_key = prev_key
+                elif not prev_key and _looks_like_masked(value):
+                    # 新供应商拿到一个无法还原的脱敏串：拒绝保存，避免密文变成明文 Key
+                    raise ValidationError("API Key 为脱敏值且无可还原的已保存密钥，请输入完整密钥或留空")
+                else:
+                    api_key = value
+            entry = normalize_entry(
+                {
+                    "id": entry_id,
+                    "name": raw.get("name") or prev.get("name") or "",
+                    "kind": kind,
+                    "api_key": api_key,
+                    "base_url": raw.get("base_url", prev.get("base_url", "")),
+                    "model": raw.get("model", prev.get("model", "")),
+                    "models": raw.get("models", prev.get("models", [])),
+                }
             )
-        providers = _dedupe_ids(next_entries)
+            validate_normalized_entry(entry)
+            next_entries.append(entry)
+        providers = next_entries
 
     # 2) 旧结构 section 更新（旧前端/脚本仍可 PUT {"openai": {...}}）
     # 新前端保存时会把旧结构镜像（openai/anthropic/openai_compatible）一并回传，
@@ -432,9 +528,11 @@ def apply_ai_update(current_raw: dict | None, patch: dict | None) -> dict:
                     target["api_key"] = value
         if target["model"] and target["model"] not in target["models"]:
             target["models"].insert(0, target["model"])
+        validate_normalized_entry(target)
 
     # 3) 当前生效供应商切换
-    if "active_provider_id" in patch and patch["active_provider_id"] is not None:
+    explicit_active = "active_provider_id" in patch and patch["active_provider_id"] is not None
+    if explicit_active:
         active = str(patch["active_provider_id"]).strip() or "mock"
     elif "provider" in patch and patch["provider"] is not None:
         legacy_provider = str(patch["provider"]).strip() or "mock"
@@ -454,15 +552,20 @@ def apply_ai_update(current_raw: dict | None, patch: dict | None) -> dict:
     # 4) 超时（保留小数：测试/高级用户可配 0.15 秒）
     if "timeout_seconds" in patch and patch["timeout_seconds"] is not None:
         value = patch["timeout_seconds"]
+        if isinstance(value, bool):
+            raise ValidationError("请求超时必须是正数")
         try:
             numeric = float(value)
-        except (TypeError, ValueError):
-            numeric = 0
-        if numeric > 0:
-            timeout = numeric if isinstance(value, float) else int(numeric)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("请求超时必须是数字") from exc
+        if not 0 < numeric <= MAX_TIMEOUT_SECONDS:
+            raise ValidationError(f"请求超时必须在 0–{MAX_TIMEOUT_SECONDS} 秒之间")
+        timeout = numeric if isinstance(value, float) else int(numeric)
 
-    # 校验 active 合法性
+    # 校验 active 合法性：显式指定不存在的 id 必须报错；删除生效项时确定性地回退
     ids = {p["id"] for p in providers}
+    if explicit_active and active != "mock" and active not in ids:
+        raise ValidationError(f"当前生效供应商不存在: {active}")
     if active != "mock" and active not in ids:
         active = providers[0]["id"] if providers else "mock"
 

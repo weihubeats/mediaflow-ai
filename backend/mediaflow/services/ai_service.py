@@ -46,6 +46,47 @@ _SYSTEM_PROMPT = (
     "风格自然口语化、有信息量，避免空洞套话；不要输出与写作无关的解释。"
 )
 
+def _collect_secrets(config: dict | None) -> list[str]:
+    """收集当前配置里的真实密钥，用于测试结果/异常文本脱敏。"""
+    secrets: list[str] = []
+    if not isinstance(config, dict):
+        return secrets
+    for entry in config.get("providers") or []:
+        if isinstance(entry, dict) and str(entry.get("api_key") or ""):
+            secrets.append(str(entry["api_key"]))
+    for section in ("openai", "anthropic", "openai_compatible"):
+        sec = config.get(section)
+        if isinstance(sec, dict) and str(sec.get("api_key") or ""):
+            secrets.append(str(sec["api_key"]))
+    return list(dict.fromkeys(secrets))
+
+
+def _scrub_text(text: str, secrets: list[str]) -> str:
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+def _scrub_result(value, secrets: list[str]):  # noqa: ANN001
+    """递归清理 Provider 测试/模型接口返回值里的密钥字段与密钥字符串。"""
+    secret_fields = {"api_key", "apikey", "authorization", "x-api-key"}
+    if isinstance(value, dict):
+        return {
+            key: (
+                "***"
+                if str(key).lower() in secret_fields
+                else _scrub_result(item, secrets)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_result(item, secrets) for item in value]
+    if isinstance(value, str):
+        return _scrub_text(value, secrets)
+    return value
+
+
 _MODE_PROMPTS = {
     AI_MODE_CREATE: (
         "请根据以下写作要求，从零创作一篇完整文章。\n\n写作要求：\n{instruction}\n"
@@ -111,12 +152,16 @@ class AIService:
         config = saved if ai_config is None else resolve_ai_config_secrets(ai_config, saved)
         entry = resolve_provider_entry(config)
         provider = self.build_provider(config)
-        models = await provider.list_models()
+        secrets = _collect_secrets(config)
+        try:
+            models = await provider.list_models()
+        except Exception as exc:  # noqa: BLE001 - 网络异常文本统一脱敏后返回，不落日志
+            raise ExternalServiceError(_scrub_text(str(exc), secrets)) from None
         return {
             "provider": str(entry.get("kind") or "mock"),
             "provider_id": str(entry.get("id") or ""),
             "provider_name": str(entry.get("name") or ""),
-            "models": models,
+            "models": _scrub_result(models, secrets),
         }
 
     async def test_provider(self, ai_config: dict | None = None) -> dict:
@@ -131,7 +176,12 @@ class AIService:
         provider_name = str(entry.get("kind") or "mock")
         started = time.perf_counter()
         provider = self.build_provider(config)
-        result = dict(await provider.health_check())
+        secrets = _collect_secrets(config)
+        try:
+            raw_result = dict(await provider.health_check())
+        except Exception as exc:  # noqa: BLE001 - 连通测试异常文本统一脱敏，不落日志
+            raise ExternalServiceError(_scrub_text(str(exc), secrets)) from None
+        result = _scrub_result(raw_result, secrets)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         result.setdefault("provider", provider_name)
         result.setdefault("provider_id", str(entry.get("id") or ""))

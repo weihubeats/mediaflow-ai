@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from dataclasses import dataclass
 
@@ -10,14 +12,24 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.models.asset import Asset
 from mediaflow.repositories.assets import SqlAlchemyAssetRepository
+from mediaflow.services.svg_sanitizer import looks_like_svg, sanitize_svg
 from mediaflow.storage.base import StorageProvider
 from mediaflow.tasks.context import TaskCancelledError, TaskContext
 from mediaflow.tasks.registry import task_handler
 from mediaflow.tasks.service import TaskService
 
+logger = logging.getLogger(__name__)
+
 TASK_TYPE_DOWNLOAD_IMAGE = "download_image"
 
-DEFAULT_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25MB
+DEFAULT_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25MB（独立下载任务默认上限）
+DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 60.0
+# 协作式取消轮询间隔：等待网络请求时定期检查取消信号，避免长时间卡在不可中断的 await
+CANCEL_POLL_INTERVAL_SECONDS = 0.05
+
+
+class ImageTooLargeError(ValidationError):
+    """图片超过允许的字节上限（单图预算 / 剩余总量预算）。"""
 
 _URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
@@ -25,15 +37,8 @@ _URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 _ALLOWED_FORMATS = {"PNG", "JPEG", "GIF", "WEBP", "BMP"}
 _EXT_BY_FORMAT = {"PNG": "png", "JPEG": "jpg", "GIF": "gif", "WEBP": "webp", "BMP": "bmp"}
 
-# SVG：Pillow 无法识别，但来源站点（尤其 logo/示意图）常用；单独按文本矢量图校验。
-# 拒绝脚本与事件处理器，避免把可执行内容当作图片保存后被内联渲染。
-_SVG_START_RE = re.compile(
-    rb"^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)?<svg\b", re.IGNORECASE
-)
-_SVG_UNSAFE_RE = re.compile(
-    rb"<\s*script\b|<\s*foreignObject\b|\bon[a-z]+\s*=|javascript\s*:|data\s*:\s*text/html",
-    re.IGNORECASE,
-)
+# SVG：Pillow 无法识别，但来源站点（尤其 logo/示意图）常用；由 svg_sanitizer 做
+# defusedxml 安全解析 + nh3 白名单净化（元素/属性/CSS/外部引用），不合规内容直接拒绝。
 
 
 def validate_image_url(url: str) -> str:
@@ -53,35 +58,19 @@ class DownloadedImage:
     format: str | None
 
 
-def _svg_dimension(data: bytes, name: str) -> int | None:
-    """从 SVG 根标签读取 width/height（仅用于展示元数据，解析失败不影响保存）。"""
-    match = re.search(
-        rb"<svg\b[^>]*\b" + name.encode() + rb"\s*=\s*[\"']?\s*(\d+(?:\.\d+)?)",
-        data[:4096], re.IGNORECASE,
-    )
-    if not match:
-        return None
-    try:
-        return int(float(match.group(1)))
-    except (ValueError, OverflowError):
-        return None
-
-
 def parse_image_bytes(data: bytes) -> DownloadedImage:
-    """用 Pillow 校验并提取图片元数据；非图片内容抛 ValidationError。"""
+    """用 Pillow 校验并提取图片元数据；SVG 经安全净化后保存；非图片内容抛 ValidationError。"""
     from io import BytesIO
 
     from PIL import Image, UnidentifiedImageError
 
     # SVG 先于 Pillow 处理：Pillow 不识别矢量图，但它是来源站点的常见配图格式。
-    if _SVG_START_RE.match(data):
-        if _SVG_UNSAFE_RE.search(data):
-            raise ValidationError("SVG 含脚本或事件处理器，拒绝保存")
-        width = _svg_dimension(data, "width")
-        height = _svg_dimension(data, "height")
+    # 保存的是净化后的 SVG 字节（剥离脚本/事件/外部引用/CSS url 等），不是原始内容。
+    if looks_like_svg(data):
+        sanitized = sanitize_svg(data)
         return DownloadedImage(
-            data=data, mime="image/svg+xml", ext="svg",
-            width=width, height=height, format="SVG",
+            data=sanitized.data, mime="image/svg+xml", ext="svg",
+            width=sanitized.width, height=sanitized.height, format="SVG",
         )
 
     try:
@@ -191,12 +180,47 @@ class SavedImage:
         return f"/files/{self.relative_path}"
 
 
+async def _await_with_cancel(awaitable, check_cancel):
+    """等待异步操作，同时轮询协作式取消信号；取消时中止底层请求并向上传播。"""
+    if check_cancel is None:
+        return await awaitable
+    task = asyncio.ensure_future(awaitable)
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=CANCEL_POLL_INTERVAL_SECONDS)
+            if done:
+                break
+            check_cancel()
+        return task.result()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001 - 清理阶段忽略子任务异常，保留原始取消
+                pass
+        raise
+
+
+async def discard_stored_image(relative_path: str, storage: StorageProvider) -> None:
+    """删除已写入存储但未落 Asset 的文件，避免取消/预算丢弃留下孤儿文件。"""
+    try:
+        await storage.delete(relative_path)
+    except Exception as exc:  # noqa: BLE001 - 清理失败只告警，不覆盖原始异常
+        logger.warning("清理未关联图片文件失败 %s：%s", relative_path, exc)
+
+
+async def discard_saved_image(saved: SavedImage, storage: StorageProvider) -> None:
+    await discard_stored_image(saved.relative_path, storage)
+
+
 async def download_and_save_image(
     url: str,
     *,
     storage: StorageProvider,
     referer: str | None = None,
     max_bytes: int | None = None,
+    timeout_seconds: float | None = None,
     check_cancel=None,
     on_progress=None,
 ) -> SavedImage:
@@ -204,17 +228,27 @@ async def download_and_save_image(
 
     不含数据库事务，调用方在拿到结果后自行短事务落 Asset 行。任务 handler 与
     管线"素材图片本地化"共用本函数，保证下载/校验行为单一来源。
+
+    取消语义：
+    - 请求前、请求中（流式分块 + 轮询）、响应后、解析后、写文件后、落库前均检查取消；
+    - 取消（TaskCancelledError / asyncio.CancelledError）原样传播，不转成普通下载失败；
+    - 文件已写入但未成功返回/未落库时清理文件，不留未关联文件。
     """
     from uuid import uuid4
 
     import httpx
 
     from mediaflow.db.base import utcnow
-    from mediaflow.sources.ssrf import SafeHttpClient
+    from mediaflow.sources.ssrf import ResponseTooLargeError, SafeHttpClient
 
     url = validate_image_url(url)
     # 运行时读取，便于测试/配置调整大小上限（默认参数会固化定义时的值）
     limit = max_bytes if max_bytes is not None else DEFAULT_MAX_DOWNLOAD_BYTES
+    timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None and timeout_seconds > 0
+        else DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
+    )
     if on_progress:
         await on_progress(5.0, f"开始下载：{url}")
     if check_cancel:
@@ -223,31 +257,54 @@ async def download_and_save_image(
     headers = {"Referer": referer} if referer else None
     try:
         async with SafeHttpClient(
-            timeout_seconds=60, max_bytes=limit, headers=headers
+            timeout_seconds=timeout, max_bytes=limit, headers=headers
         ) as client:
-            response = await client.get(url, headers=headers)
-    except TaskCancelledError:
+            response = await _await_with_cancel(
+                client.get(url, headers=headers, check_cancel=check_cancel),
+                check_cancel,
+            )
+    except (TaskCancelledError, asyncio.CancelledError):
+        raise
+    except ResponseTooLargeError as exc:
+        raise ImageTooLargeError(f"图片超过大小上限（{limit} 字节）: {url}") from exc
+    except ValidationError as exc:
+        if "大小上限" in str(exc):
+            raise ImageTooLargeError(f"图片超过大小上限（{limit} 字节）: {url}") from exc
         raise
     except httpx.HTTPError as exc:
         raise ValidationError(f"下载失败：{exc}") from exc
     if response.status_code >= 400:
         raise ValidationError(f"下载失败：HTTP {response.status_code}")
     data = response.content
+    if len(data) > limit:
+        raise ImageTooLargeError(f"图片超过大小上限（{limit} 字节）: {url}")
     if not data:
         raise ValidationError("下载内容为空")
+    # 下载完成后、文件写入前检查取消
     if check_cancel:
         check_cancel()
 
     if on_progress:
         await on_progress(70.0, "校验图片元数据")
     image = parse_image_bytes(data)
+    if check_cancel:
+        check_cancel()
 
     now = utcnow()
     key = f"images/{now:%Y/%m}/{uuid4().hex}.{image.ext}"
     if on_progress:
         await on_progress(85.0, "写入本地存储")
     # 业务层只依赖 StorageProvider，不直接碰文件系统（第四节约束）
-    relative_path = await storage.save(key, image.data)
+    relative_path: str | None = None
+    try:
+        relative_path = await storage.save(key, image.data)
+        # 文件写入后再次检查取消；若已取消则清理文件，避免留下未关联文件
+        if check_cancel:
+            check_cancel()
+    except BaseException:
+        if relative_path:
+            await discard_stored_image(relative_path, storage)
+        raise
     return SavedImage(url=url, relative_path=relative_path, image=image)
 
 
@@ -257,9 +314,14 @@ async def persist_asset(
     *,
     article_id: str | None = None,
     source_id: str | None = None,
+    check_cancel=None,
 ) -> Asset:
-    """短事务写入 Asset 行（独立提交，避免长事务）。"""
+    """短事务写入 Asset 行（独立提交，避免长事务）；取消时不写入新 Asset。"""
+    if check_cancel:
+        check_cancel()
     async with session_factory() as session:
+        if check_cancel:
+            check_cancel()
         repo = SqlAlchemyAssetRepository(session)
         asset = Asset(
             article_id=str(article_id) if article_id else None,
@@ -274,6 +336,8 @@ async def persist_asset(
             format=saved.image.format,
         )
         await repo.add(asset)
+        if check_cancel:
+            check_cancel()
         await session.commit()
         return asset
 
@@ -296,16 +360,26 @@ async def download_image_handler(ctx: TaskContext) -> dict:
     async def _progress(value: float, message: str) -> None:
         await ctx.set_progress(value, message)
 
+    storage = get_services().storage
     saved = await download_and_save_image(
         url,
-        storage=get_services().storage,
+        storage=storage,
         referer=referer,
         check_cancel=ctx.check_cancel,
         on_progress=_progress,
     )
-    asset = await persist_asset(
-        saved, ctx.session_factory, article_id=article_id, source_id=source_id
-    )
+    try:
+        # 取消检查贯穿到 Asset 落库前；若取消/失败未落库，清理已写入文件
+        asset = await persist_asset(
+            saved,
+            ctx.session_factory,
+            article_id=article_id,
+            source_id=source_id,
+            check_cancel=ctx.check_cancel,
+        )
+    except BaseException:
+        await discard_saved_image(saved, storage)
+        raise
     await ctx.log(
         f"已保存 {saved.relative_path}（{saved.image.format} "
         f"{saved.image.width}x{saved.image.height}，{len(saved.image.data) // 1024}KB）"

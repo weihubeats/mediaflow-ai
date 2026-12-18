@@ -264,3 +264,590 @@ async def test_pipeline_article_uses_source_images_only_and_clean_ending(
     assert body
     assert body[-1] not in "。！？；：，、"
     assert not content.rstrip().endswith("。")
+
+
+# ---------------------------------------------------------------------------
+# 图片本地化：取消传播、资源预算、去重/复用/Referer 与进度反馈
+# ---------------------------------------------------------------------------
+
+
+def _runner(app, *, check_cancel=None):
+    from mediaflow.pipeline.runner import PipelineRunner
+
+    return PipelineRunner(
+        app.state.container.session_factory,
+        storage=app.state.container.storage,
+        check_cancel=check_cancel,
+    )
+
+
+def _stored_files(app):
+    root = app.state.container.storage.root
+    return [path for path in root.rglob("*") if path.is_file()] if root.exists() else []
+
+
+async def _asset_count(app) -> int:
+    from sqlalchemy import func, select
+
+    async with app.state.container.session_factory() as session:
+        return (
+            await session.execute(select(func.count()).select_from(Asset))
+        ).scalar_one()
+
+
+def _refs(base: str, paths: list[str], *, source_path: str = "https://blog.example.com/post"):
+    return [
+        {
+            "url": f"{base}{path}",
+            "source_url": f"{base}{path}",
+            "alt": f"图{index}",
+            "source_path": source_path,
+            "source_id": "",
+            "source_title": "来源",
+        }
+        for index, path in enumerate(paths)
+    ]
+
+
+async def test_localize_dedupes_urls_reuses_assets_and_reports_progress(
+    app, image_http_server, png_bytes
+):
+    """URL 归一化去重、同批次不重复下载、已存在 Asset 复用、进度字段完整。"""
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    base = image_http_server.url
+    refs = [
+        {"url": f"{base}/img.png", "source_url": f"{base}/img.png", "alt": "一",
+         "source_path": "https://blog.example.com/p1"},
+        {"url": f"{base}/img.png#frag", "source_url": f"{base}/img.png#frag", "alt": "重复1",
+         "source_path": "https://blog.example.com/p1"},
+        {"url": f" {base}/img2.png?x=1 ", "source_url": f"{base}/img2.png?x=1", "alt": "二",
+         "source_path": "https://blog.example.com/p1"},
+        {"url": f"{base}/img2.png?x=1", "source_url": f"{base}/img2.png?x=1", "alt": "重复2",
+         "source_path": "https://blog.example.com/p1"},
+    ]
+    messages: list[str] = []
+
+    async def on_progress(message: str, stats: dict) -> None:
+        messages.append(message)
+
+    runner = _runner(app)
+    localized, warnings, stats = await runner._localize_source_images(
+        refs,
+        source_row={"url": "https://blog.example.com/p1"},
+        budget=ImageLocalizationBudget(max_concurrency=1),
+        progress=on_progress,
+    )
+    # 同一批次相同（归一化后）URL 只下载一次
+    assert [req["path"] for req in image_http_server.requests] == ["/img.png", "/img2.png"]
+    assert len(localized) == 2
+    assert all(item["url"].startswith("/files/") for item in localized)
+    assert stats["discovered"] == 4
+    assert stats["unique"] == 2
+    assert stats["downloaded"] == 2
+    assert stats["reused"] == 0
+    assert stats["failed"] == 0
+    assert stats["skipped"] == 2
+    assert stats["bytes_downloaded"] == 2 * len(png_bytes)
+    assert stats["progress_percent"] == 100.0
+    assert [item["reason"] for item in stats["skip_reasons"]] == ["duplicate", "duplicate"]
+    assert any("重复 URL" in warning for warning in warnings)
+    assert messages and "已发现 4" in messages[-1]
+    assert "已下载 2" in messages[-1] and "失败 0" in messages[-1]
+    assert "2/2" in messages[-1] and "100%" in messages[-1]
+    assert await _asset_count(app) == 2
+    assert len(_stored_files(app)) == 2
+
+    # 再次本地化同一批 refs：复用已存在 Asset，不重复请求
+    localized_again, _warnings2, stats2 = await runner._localize_source_images(
+        refs,
+        source_row={"url": "https://blog.example.com/p1"},
+        budget=ImageLocalizationBudget(max_concurrency=1),
+    )
+    assert len(image_http_server.requests) == 2
+    assert [item["url"] for item in localized_again] == [item["url"] for item in localized]
+    assert stats2["reused"] == 2
+    assert stats2["downloaded"] == 0
+    assert stats2["skipped"] == 2
+    assert await _asset_count(app) == 2
+    assert len(_stored_files(app)) == 2
+
+
+async def test_localize_referer_per_source_not_mixed(app, image_http_server):
+    """不同来源的图片各自使用自己的页面 Referer，不混用。"""
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    base = image_http_server.url
+    refs = [
+        {"url": f"{base}/img.png", "source_url": f"{base}/img.png", "alt": "A",
+         "source_path": "https://a.example.com/post-a", "source_id": "src-a"},
+        {"url": f"{base}/img2.png", "source_url": f"{base}/img2.png", "alt": "B",
+         "source_path": "manual_text", "source_id": "src-b"},
+        {"url": f"{base}/img3.png", "source_url": f"{base}/img3.png", "alt": "C",
+         "source_path": "", "source_id": ""},
+    ]
+    runner = _runner(app)
+    localized, _warnings, stats = await runner._localize_source_images(
+        refs,
+        source_row={"url": "https://default.example.com/page"},
+        source_referers={"src-b": "https://b.example.com/post-b"},
+        budget=ImageLocalizationBudget(max_concurrency=1),
+    )
+    assert len(localized) == 3 and stats["downloaded"] == 3
+    referers = {req["path"]: req["referer"] for req in image_http_server.requests}
+    assert referers == {
+        "/img.png": "https://a.example.com/post-a",
+        "/img2.png": "https://b.example.com/post-b",
+        "/img3.png": "https://default.example.com/page",
+    }
+
+
+async def test_localize_cancel_before_download_propagates(app, image_http_server):
+    """下载前取消：TaskCancelledError 原样传播，不发请求、不落 Asset/文件。"""
+    import pytest
+
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+    from mediaflow.tasks.context import TaskCancelledError
+
+    def cancel() -> None:
+        raise TaskCancelledError("任务已被用户取消")
+
+    runner = _runner(app)
+    with pytest.raises(TaskCancelledError):
+        await runner._localize_source_images(
+            _refs(image_http_server.url, ["/img.png"]),
+            source_row={"url": "https://blog.example.com/post"},
+            check_cancel=cancel,
+            budget=ImageLocalizationBudget(max_concurrency=1),
+        )
+    assert image_http_server.requests == []
+    assert await _asset_count(app) == 0
+    assert _stored_files(app) == []
+
+
+async def test_localize_multi_image_cancel_stops_next_download_and_cleans(
+    app, image_http_server
+):
+    """多张图片中途取消：已成功的保留，取消后不再下载下一张，且无未关联文件。"""
+    import pytest
+
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+    from mediaflow.tasks.context import TaskCancelledError
+
+    base = image_http_server.url
+    cancelled = {"flag": False}
+    messages: list[str] = []
+
+    async def on_progress(message: str, stats: dict) -> None:
+        messages.append(message)
+        if stats["downloaded"] >= 1:
+            cancelled["flag"] = True
+
+    def cancel() -> None:
+        if cancelled["flag"]:
+            raise TaskCancelledError("任务已被用户取消")
+
+    runner = _runner(app)
+    with pytest.raises(TaskCancelledError):
+        await runner._localize_source_images(
+            _refs(base, ["/img.png", "/img2.png", "/img3.png"]),
+            source_row={"url": "https://blog.example.com/post"},
+            check_cancel=cancel,
+            progress=on_progress,
+            budget=ImageLocalizationBudget(max_concurrency=1),
+        )
+    # 取消后不能继续下载下一张图片
+    assert [req["path"] for req in image_http_server.requests] == ["/img.png"]
+    # 已成功本地化的图片保留；没有未关联文件
+    assert await _asset_count(app) == 1
+    assert len(_stored_files(app)) == 1
+    assert any("已发现 3" in message for message in messages)
+    assert any("已下载 1" in message for message in messages)
+
+
+async def test_localize_cancel_after_download_before_persist_discards_file(
+    app, image_http_server, monkeypatch
+):
+    """下载完成、Asset 落库前取消：TaskCancelledError 传播且清理已写文件，不写 Asset。"""
+    import pytest
+
+    import mediaflow.services.asset_service as asset_module
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+    from mediaflow.tasks.context import TaskCancelledError
+
+    original = asset_module.download_and_save_image
+    downloaded = {"flag": False}
+
+    async def download_then_flag(*args, **kwargs):
+        saved = await original(*args, **kwargs)
+        downloaded["flag"] = True
+        return saved
+
+    monkeypatch.setattr(asset_module, "download_and_save_image", download_then_flag)
+
+    def cancel() -> None:
+        if downloaded["flag"]:
+            raise TaskCancelledError("任务已被用户取消")
+
+    runner = _runner(app)
+    with pytest.raises(TaskCancelledError):
+        await runner._localize_source_images(
+            _refs(image_http_server.url, ["/img.png"]),
+            source_row={"url": "https://blog.example.com/post"},
+            check_cancel=cancel,
+            budget=ImageLocalizationBudget(max_concurrency=1),
+        )
+    assert [req["path"] for req in image_http_server.requests] == ["/img.png"]
+    assert await _asset_count(app) == 0
+    assert _stored_files(app) == []
+
+
+async def test_localize_per_image_bytes_budget_skips_and_records_reason(
+    app, image_http_server, png_bytes
+):
+    """超出单图字节预算：跳过并记录原因，不落 Asset/文件，不写远程 URL 回退。"""
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    runner = _runner(app)
+    localized, warnings, stats = await runner._localize_source_images(
+        _refs(image_http_server.url, ["/img.png", "/img2.png"]),
+        source_row={"url": "https://blog.example.com/post"},
+        budget=ImageLocalizationBudget(
+            max_bytes_per_image=16,
+            max_total_bytes=10 * 1024 * 1024,
+            max_concurrency=1,
+        ),
+    )
+    assert localized == []
+    assert stats["downloaded"] == 0 and stats["failed"] == 0 and stats["skipped"] == 2
+    assert stats["bytes_downloaded"] == 0
+    assert [item["reason"] for item in stats["skip_reasons"]] == [
+        "per_image_bytes",
+        "per_image_bytes",
+    ]
+    assert all("单图大小预算" in warning for warning in warnings)
+    assert await _asset_count(app) == 0
+    assert _stored_files(app) == []
+
+
+async def test_localize_total_bytes_budget_preserves_success_and_skips_rest(
+    app, image_http_server, png_bytes
+):
+    """超出总下载字节预算：保留已成功图片，跳过剩余图片并记录原因。"""
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    base = image_http_server.url
+    runner = _runner(app)
+    localized, warnings, stats = await runner._localize_source_images(
+        _refs(base, ["/img.png", "/img2.png"]),
+        source_row={"url": "https://blog.example.com/post"},
+        budget=ImageLocalizationBudget(
+            max_bytes_per_image=len(png_bytes) + 100,
+            max_total_bytes=len(png_bytes) + 10,
+            max_concurrency=1,
+        ),
+    )
+    assert len(localized) == 1
+    assert localized[0]["url"].startswith("/files/")
+    assert localized[0]["source_url"] == f"{base}/img.png"
+    assert stats["downloaded"] == 1 and stats["skipped"] == 1
+    assert stats["bytes_downloaded"] == len(png_bytes)
+    assert stats["skip_reasons"][0]["reason"] == "total_bytes"
+    assert any("总下载字节预算" in warning for warning in warnings)
+    # 被跳过的远程 URL 不得出现在本地化结果里（不会回退写进正文）
+    assert f"{base}/img2.png" not in [item["source_url"] for item in localized]
+    assert await _asset_count(app) == 1
+    assert len(_stored_files(app)) == 1
+
+
+async def test_localize_max_images_budget_skips_remaining(app, image_http_server):
+    """超出图片数量预算：只下载前 N 张，其余跳过并记录原因。"""
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    runner = _runner(app)
+    localized, warnings, stats = await runner._localize_source_images(
+        _refs(image_http_server.url, ["/img.png", "/img2.png", "/img3.png"]),
+        source_row={"url": "https://blog.example.com/post"},
+        budget=ImageLocalizationBudget(max_images=1, max_concurrency=1),
+    )
+    assert len(localized) == 1
+    assert [req["path"] for req in image_http_server.requests] == ["/img.png"]
+    assert stats["downloaded"] == 1 and stats["skipped"] == 2
+    assert [item["reason"] for item in stats["skip_reasons"]] == ["max_images", "max_images"]
+    assert all("图片数量预算" in warning for warning in warnings)
+    assert await _asset_count(app) == 1
+    assert len(_stored_files(app)) == 1
+
+
+async def test_localize_duration_budget_skips_slow_images(
+    app, image_http_server, png_bytes
+):
+    """超出本地化耗时预算：跳过慢图并记录原因，不落文件，不阻断后续流程。"""
+    import time
+
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    image_http_server.routes["/slow.png"] = {
+        "body": png_bytes,
+        "ctype": "image/png",
+        "delay": 0.8,
+    }
+    runner = _runner(app)
+    begin = time.monotonic()
+    localized, warnings, stats = await runner._localize_source_images(
+        _refs(image_http_server.url, ["/slow.png"]),
+        source_row={"url": "https://blog.example.com/post"},
+        budget=ImageLocalizationBudget(max_duration_seconds=0.15, max_concurrency=1),
+    )
+    elapsed = time.monotonic() - begin
+    assert elapsed < 1.0, f"耗时预算未生效：{elapsed:.2f}s"
+    assert localized == []
+    assert stats["skipped"] == 1 and stats["failed"] == 0
+    assert stats["skip_reasons"][0]["reason"] == "duration"
+    assert any("耗时预算" in warning for warning in warnings)
+    assert await _asset_count(app) == 0
+    assert _stored_files(app) == []
+
+
+async def test_localize_single_failure_continues(app, image_http_server):
+    """单张图片失败只告警剔除，后续图片继续本地化。"""
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    base = image_http_server.url
+    runner = _runner(app)
+    localized, warnings, stats = await runner._localize_source_images(
+        _refs(base, ["/text.txt", "/img.png"]),
+        source_row={"url": "https://blog.example.com/post"},
+        budget=ImageLocalizationBudget(max_concurrency=1),
+    )
+    assert len(localized) == 1
+    assert localized[0]["source_url"] == f"{base}/img.png"
+    assert stats["failed"] == 1 and stats["downloaded"] == 1
+    assert any("图片本地化失败，已剔除" in warning for warning in warnings)
+    assert await _asset_count(app) == 1
+    assert len(_stored_files(app)) == 1
+
+
+async def test_localize_concurrency_budget_limits_parallel_downloads(app, image_http_server):
+    """单任务最大并发下载数生效：并发请求数不超过预算。"""
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    for path in ("/img.png", "/img2.png", "/img3.png", "/img4.png"):
+        image_http_server.routes[path] = {
+            "body": image_http_server.routes[path]["body"],
+            "ctype": "image/png",
+            "delay": 0.2,
+        }
+    runner = _runner(app)
+    localized, _warnings, stats = await runner._localize_source_images(
+        _refs(image_http_server.url, ["/img.png", "/img2.png", "/img3.png", "/img4.png"]),
+        source_row={"url": "https://blog.example.com/post"},
+        budget=ImageLocalizationBudget(max_concurrency=2, max_images=4),
+    )
+    assert len(localized) == 4 and stats["downloaded"] == 4
+    assert len(image_http_server.requests) == 4
+    assert image_http_server.max_active <= 2
+    assert image_http_server.max_active == 2
+    assert await _asset_count(app) == 4
+    assert len(_stored_files(app)) == 4
+
+
+async def _seed_source_with_remote_images(app, urls: list[str]) -> str:
+    container = app.state.container
+    async with container.session_factory() as session:
+        source = Source(
+            url="https://blog.example.com/post-multi",
+            url_hash=uuid4().hex,
+            source_type="blog",
+            fetch_status="FETCHED",
+            title="多图来源",
+            content="博客正文：顺序写速度提升 42%，默认开启 WAL 模式。",
+            markdown_content="博客正文：顺序写速度提升 42%，默认开启 WAL 模式。",
+            document={
+                "images": [
+                    {
+                        "url": url,
+                        "source_path": "https://blog.example.com/post-multi",
+                        "alt": f"远程图{index}",
+                        "kind": "image",
+                    }
+                    for index, url in enumerate(urls)
+                ]
+            },
+            metadata_json={},
+        )
+        session.add(source)
+        await session.commit()
+        return source.id
+
+
+async def test_pipeline_image_budget_exhausted_still_generates_article(
+    app, client, image_http_server, png_bytes, scripted_provider
+):
+    """预算耗尽：保留已成功图片、跳过剩余、记录原因、文章继续生成且正文不含远程 URL。"""
+    base = image_http_server.url
+    urls = [f"{base}/img.png", f"{base}/img2.png"]
+    source_id = await _seed_source_with_remote_images(app, urls)
+
+    resp = await client.post(
+        "/api/v1/pipeline/runs",
+        json={
+            "mode": "technical",
+            "source_id": source_id,
+            "target_words": 1200,
+            "image_budget": {
+                "max_total_bytes": len(png_bytes) + 10,
+                "max_concurrency": 1,
+            },
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    run_id = resp.json()["run"]["id"]
+    task_id = resp.json()["task"]["id"]
+    run = await _wait_run_status(client, run_id)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+
+    # 进度反馈：任务日志包含「已发现/已下载/失败/字节/进度」
+    logs = (await client.get(f"/api/v1/tasks/{task_id}/logs")).json()
+    image_logs = [item["message"] for item in logs if "图片本地化" in item["message"]]
+    assert image_logs, logs
+    assert any("已发现 2" in message and "已下载 1" in message for message in image_logs)
+    assert any("失败 0" in message and "已下载" in message for message in image_logs)
+
+    snapshot = run["config_snapshot"]["image_budget"]
+    assert snapshot["max_total_bytes"] == len(png_bytes) + 10
+    assert snapshot["max_concurrency"] == 1
+    assert snapshot["max_images"] >= 1
+
+    stats = run["stage_outputs"]["source_analysis"]["image_localization"]
+    assert stats["discovered"] == 2
+    assert stats["downloaded"] == 1
+    assert stats["skipped"] == 1
+    assert stats["failed"] == 0
+    assert stats["bytes_downloaded"] == len(png_bytes)
+    assert stats["skip_reasons"][0]["reason"] == "total_bytes"
+
+    article = (await client.get(f"/api/v1/articles/{run['article_id']}")).json()
+    content = article["content"]
+    assert "/files/images/" in content
+    for url in urls:
+        assert url not in content  # 远程 URL 绝不回退写入正文
+    assets = (await client.get("/api/v1/assets", params={"source_id": source_id})).json()
+    assert assets["total"] == 1
+
+
+async def test_pipeline_cancel_during_image_download_marks_run_cancelled(
+    app, client, image_http_server, png_bytes, scripted_provider
+):
+    """管线图片下载期间取消：run 标记 CANCELLED，不留 Asset 与孤儿文件。"""
+    import asyncio
+
+    image_http_server.routes["/slow.png"] = {
+        "body": png_bytes * 20,
+        "ctype": "image/png",
+        "chunk_size": 32,
+        "chunk_delay": 0.05,
+    }
+    source_id = await _seed_source_with_remote_images(
+        app, [f"{image_http_server.url}/slow.png"]
+    )
+    resp = await client.post(
+        "/api/v1/pipeline/runs",
+        json={"mode": "technical", "source_id": source_id, "target_words": 1200},
+    )
+    assert resp.status_code == 200, resp.text
+    run_id = resp.json()["run"]["id"]
+
+    for _ in range(100):
+        if any(req["path"] == "/slow.png" for req in image_http_server.requests):
+            break
+        await asyncio.sleep(0.05)
+    assert image_http_server.requests, "图片下载未开始"
+
+    cancel_resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/cancel")
+    assert cancel_resp.status_code == 200, cancel_resp.text
+    run = await _wait_run_status(client, run_id, timeout=8.0)
+    assert run["status"] == "CANCELLED", run
+    assert await _asset_count(app) == 0
+    assert _stored_files(app) == []
+
+
+async def test_localize_hard_cancel_asyncio_error_propagates_and_cleans(
+    app, image_http_server, png_bytes
+):
+    """Worker 硬中断（asyncio.CancelledError）原样传播，不留 Asset/孤儿文件。"""
+    import asyncio
+
+    import pytest
+
+    from mediaflow.pipeline.image_budget import ImageLocalizationBudget
+
+    image_http_server.routes["/slow.png"] = {
+        "body": png_bytes * 20,
+        "ctype": "image/png",
+        "chunk_size": 32,
+        "chunk_delay": 0.05,
+    }
+    runner = _runner(app)
+    task = asyncio.create_task(
+        runner._localize_source_images(
+            _refs(image_http_server.url, ["/slow.png"]),
+            source_row={"url": "https://blog.example.com/post"},
+            budget=ImageLocalizationBudget(max_concurrency=1),
+        )
+    )
+    for _ in range(100):
+        if image_http_server.requests:
+            break
+        await asyncio.sleep(0.05)
+    assert image_http_server.requests
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await _asset_count(app) == 0
+    assert _stored_files(app) == []
+
+
+def test_image_budget_defaults_and_override_parsing():
+    """预算集中定义：保守默认值、字段别名解析与非法值回退。"""
+    from mediaflow.pipeline.image_budget import (
+        DEFAULT_IMAGE_BUDGET,
+        budget_to_dict,
+        resolve_image_budget,
+    )
+
+    assert DEFAULT_IMAGE_BUDGET.max_images == 8
+    assert DEFAULT_IMAGE_BUDGET.max_bytes_per_image == 5 * 1024 * 1024
+    assert DEFAULT_IMAGE_BUDGET.max_total_bytes == 20 * 1024 * 1024
+    assert DEFAULT_IMAGE_BUDGET.max_duration_seconds == 45.0
+    assert DEFAULT_IMAGE_BUDGET.max_concurrency == 3
+    assert budget_to_dict()["max_concurrency"] == 3
+
+    parsed = resolve_image_budget(
+        {
+            "max_image_count": 4,
+            "max_image_bytes": 1024,
+            "max_total_download_bytes": 2048,
+            "max_seconds": 5,
+            "max_concurrent_downloads": 2,
+        }
+    )
+    assert parsed.max_images == 4
+    assert parsed.max_bytes_per_image == 1024
+    assert parsed.max_total_bytes == 2048
+    assert parsed.max_duration_seconds == 5.0
+    assert parsed.max_concurrency == 2
+
+    # 非法值忽略、并发至少 1、耗时必须为正
+    fallback = resolve_image_budget(
+        {
+            "max_images": -1,
+            "max_bytes_per_image": "oops",
+            "max_duration_seconds": 0,
+            "max_concurrency": 0,
+        }
+    )
+    assert fallback.max_images == DEFAULT_IMAGE_BUDGET.max_images
+    assert fallback.max_bytes_per_image == DEFAULT_IMAGE_BUDGET.max_bytes_per_image
+    assert fallback.max_duration_seconds == DEFAULT_IMAGE_BUDGET.max_duration_seconds
+    assert fallback.max_concurrency == 1

@@ -41,6 +41,10 @@ class GenerationContext:
     provider_id: str = ""
     model: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+    # 文章级生成提交保护：租约 fencing token 与生成开始时的文章版本/更新时间基线
+    lease_token: int | None = None
+    article_baseline_version: int | None = None
+    article_baseline_updated_at: str | None = None
 
     outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     material: dict[str, Any] = field(default_factory=dict)
