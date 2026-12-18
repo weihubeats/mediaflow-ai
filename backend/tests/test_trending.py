@@ -527,6 +527,26 @@ async def test_scheduler_enqueues_collect_and_throttles(client, app):
     assert tasks_again["total"] == 1
 
 
+async def test_scheduler_first_run_not_throttled_on_fresh_host(client, app, monkeypatch):
+    """刚启动的机器 monotonic 可能小于节流间隔（如 30s < 60min），首次调度不应被误跳过。"""
+    import mediaflow.scheduler as scheduler_mod
+
+    class _FakeTime:
+        @staticmethod
+        def monotonic() -> float:
+            return 30.0  # 模拟 uptime 仅 30 秒的新机器
+
+    container = app.state.container
+    await container.settings_service.update(
+        "trending",
+        {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60},
+    )
+    monkeypatch.setattr(scheduler_mod, "time", _FakeTime)
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    tasks = (await client.get("/api/v1/tasks?type=trending_collect")).json()
+    assert tasks["total"] == 1
+
+
 def test_parse_analysis_normalizes_angles_and_title_whitespace():
     from mediaflow.services.trending_service import _parse_analysis
 

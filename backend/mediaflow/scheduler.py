@@ -33,8 +33,10 @@ class MediaflowScheduler:
         self._trending = trending_service
         self._backup = backup_service
         self._scheduler: AsyncIOScheduler | None = None
-        self._last_trending_run: float = 0.0
-        self._last_backup_run: float = 0.0
+        # None 表示尚未运行过：不能用 0.0，否则刚启动的机器（monotonic 小于节流间隔）
+        # 首次调度会被误判为「刚运行过」而跳过
+        self._last_trending_run: float | None = None
+        self._last_backup_run: float | None = None
 
     def start(self) -> None:
         self._scheduler = AsyncIOScheduler()
@@ -66,7 +68,7 @@ class MediaflowScheduler:
         if interval_minutes <= 0:
             return
         now = time.monotonic()
-        if now - self._last_trending_run < interval_minutes * 60:
+        if self._last_trending_run is not None and now - self._last_trending_run < interval_minutes * 60:
             return
         self._last_trending_run = now
         task = await self._trending.enqueue_collect(None)
@@ -78,7 +80,7 @@ class MediaflowScheduler:
         if interval_hours <= 0:
             return
         now = time.monotonic()
-        if now - self._last_backup_run < interval_hours * 3600:
+        if self._last_backup_run is not None and now - self._last_backup_run < interval_hours * 3600:
             return
         self._last_backup_run = now
         result = await self._backup.create_backup()
