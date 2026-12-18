@@ -15,8 +15,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # 数据隔离：所有路径指向 runner 的临时目录；测试 conftest 另用 tmp_path 逐用例隔离
-  MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
   # 明确关闭真实模型测试（test_quality.py 的 optional 用例靠这个开关跳过）
   MEDIAFLOW_REAL_LLM_TEST: "0"
   # 不注入任何真实 API Key：CI 环境里这些变量保持为空
@@ -56,9 +54,13 @@ jobs:
       #   run: ruff format --check mediaflow tests
 
       - name: Alembic migration check
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: python ../scripts/check_migrations.py
 
       - name: Pytest (full suite, offline)
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: python -m pytest tests/ -q --basetemp=${{ runner.temp }}/mf-pytest
 
   integration:
@@ -83,33 +85,52 @@ jobs:
           python -m pip install -e ".[dev]"
 
       # 每组独立 step：GitHub Actions 会显示每一步耗时；任一步非零退出 → job 失败 → workflow 失败
+      # 数据隔离：MEDIAFLOW_DATA_HOME 指向 runner 临时目录（runner 上下文仅 step 级 env 可用）
       - name: '① 新用户首次启动 / 健康'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_config_and_health.py tests/test_stability.py -q --basetemp=${{ runner.temp }}/mf-i1
 
       - name: '② SQLite 空库迁移'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: |
           python ../scripts/check_migrations.py
           time python -m pytest tests/test_db.py -q --basetemp=${{ runner.temp }}/mf-i2
 
       - name: '③ AI 多供应商配置'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_ai_providers.py -q --basetemp=${{ runner.temp }}/mf-i3
 
       - name: '④ Pipeline 全流程'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_pipeline.py tests/test_e2e_scenarios.py -q --basetemp=${{ runner.temp }}/mf-i4
 
       - name: '⑤ 图片下载和本地化'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_pipeline_images.py tests/test_assets.py -q --basetemp=${{ runner.temp }}/mf-i5
 
       - name: '⑥ 作者品牌'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_author_branding.py -q --basetemp=${{ runner.temp }}/mf-i6
 
       - name: '⑦ 事实核查'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_fact_evidence.py tests/test_layered_analysis.py -q --basetemp=${{ runner.temp }}/mf-i7
 
       - name: '⑧ 文章导出'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_publisher.py tests/test_publish_center.py -q --basetemp=${{ runner.temp }}/mf-i8
 
       - name: '⑨ 中断和重新生成'
+        env:
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-ci-data
         run: time python -m pytest tests/test_run_interrupt.py tests/test_regenerate_run.py -q --basetemp=${{ runner.temp }}/mf-i9
 
   frontend:

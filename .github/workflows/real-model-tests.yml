@@ -58,7 +58,6 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.REAL_LLM_API_KEY }}
       MEDIAFLOW_REAL_LLM_MODEL: ${{ secrets.REAL_LLM_MODEL || 'gpt-4o-mini' }}
       OPENAI_BASE_URL: ${{ secrets.REAL_LLM_BASE_URL }}
-      MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-real-llm-data
     steps:
       - uses: actions/checkout@v4
 
@@ -77,4 +76,5 @@ jobs:
       - name: Run real model integration test
         env:
           TARGET: ${{ inputs.test_target }}
+          MEDIAFLOW_DATA_HOME: ${{ runner.temp }}/mediaflow-real-llm-data
         run: python -m pytest "$TARGET" -q --basetemp=${{ runner.temp }}/mf-pytest-real
