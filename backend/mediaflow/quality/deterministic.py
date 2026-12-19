@@ -23,6 +23,7 @@ from mediaflow.pipeline.editorial import (
     build_section_increment_report,
     detect_article_repetition,
 )
+from mediaflow.pipeline.editorial_quality import build_editorial_quality_review
 from mediaflow.pipeline.fact_evidence import check_fact_coverage
 from mediaflow.quality.report import (
     DIMENSIONS,
@@ -928,6 +929,13 @@ def run_deterministic_checks(
     increment_report = build_section_increment_report(
         content, sections=None, brief=None, facts=fact_list, claims=claim_report["claims"]
     )
+    editorial_quality = build_editorial_quality_review(
+        content,
+        facts=fact_list,
+        claims=claim_report["claims"],
+        target_words=target_words,
+        title=title,
+    )
     for item in increment_report["repeated_conclusions"][:5]:
         add_issue(
             "increment_repeated_conclusion",
@@ -1041,6 +1049,12 @@ def run_deterministic_checks(
         "increment_total_new_facts": increment_report["metrics"]["total_new_facts"],
         "increment_total_new_evidence": increment_report["metrics"]["total_new_evidence"],
         "increment_total_new_analysis": increment_report["metrics"]["total_new_analysis"],
+        "editorial_chapter_repetition_degree": editorial_quality["chapter_repetition_degree"],
+        "editorial_information_increment_score": editorial_quality["information_increment_score"],
+        "editorial_argumentation_score": editorial_quality["argumentation"]["score"],
+        "editorial_template_score": editorial_quality["ai_template_expressions"]["score"],
+        "editorial_completeness_ok": editorial_quality["completeness"]["ok"],
+        "editorial_must_fix_count": len(editorial_quality["must_fix_paragraphs"]),
         "sources_count": len(source_list),
         "tech_term_hits": tech_term_hits,
         "style_rules_provided": bool((style_rules or "").strip()),
@@ -1127,12 +1141,15 @@ def run_deterministic_checks(
         "completeness": base_completeness,
     }
     checks_run = sorted({issue["issue_type"] for issue in issues})
-    return _finalize_report(
+    report = _finalize_report(
         issues=issues[:max_issues],
         metrics=metrics,
         base_scores=base_scores,
         checks_run=checks_run,
     )
+    # 独立编辑质量报告与事实/来源维度分开呈现，不把事实审查等同于文章质量审查
+    report["editorial_quality"] = editorial_quality
+    return report
 
 
 def _empty_metrics() -> dict:
@@ -1188,6 +1205,12 @@ def _empty_metrics() -> dict:
         "repetition_repeated_conclusions": 0,
         "repetition_low_increment_paragraphs": 0,
         "repetition_title_pattern_repeats": 0,
+        "editorial_chapter_repetition_degree": 0.0,
+        "editorial_information_increment_score": 0.0,
+        "editorial_argumentation_score": 0.0,
+        "editorial_template_score": 0.0,
+        "editorial_completeness_ok": False,
+        "editorial_must_fix_count": 0,
         "sources_count": 0,
         "tech_term_hits": 0,
         "style_rules_provided": False,

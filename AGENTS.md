@@ -143,6 +143,32 @@ cd frontend && npm run test && npx tsc -b && npm run build
   伪造证据/README 当源码证据拒绝、作者推断不入事实，以及管线级「研究先回答→源码事实→
   写作 Prompt 注入→最终文章包含真实源码路径/函数发现」。
 
+## 独立 Editorial Quality Review（`pipeline/editorial_quality.py`）
+
+- **与事实审查分离**：`build_editorial_quality_review` 是独立于 `technical_review`/Claim 事实审查的
+  编辑质量审查，确定性输出 `chapter_repetition_degree`、`information_increment` 评分、
+  `argumentation`、`ai_template_expressions`、`completeness`、`required_revisions` /
+  `must_fix_paragraphs`，并标记 `independent_from_fact_review=true`。
+- **重复与呼应**：跨章节句子相似度聚类检测无意义重复/同一结论反复解释/主题重复；带明确回指
+  （如前文所述/上一节/第 X 节）且后文提供新数字、源码细节或新分析时归入 `reasonable_callbacks`，
+  不计入无意义重复与重复度。
+- **信息增量**：逐章统计新事实、新数字/源码标识符、源码发现、技术分析与独立判断，给出每章
+  0-100 分；没有新增事实/源码发现/分析/判断或只是改写复述的章节进入 `low_increment_sections`。
+- **论证/完整性/模板**：检测结论缺论据、相关性直接写成因果、无证据因果、推测写成确定事实、
+  前后未解决矛盾；检测未完成句子、未闭合代码围栏/`:::`/加粗/行内代码/括号、错误链接、
+  参考来源无法对应正文；检测重复章节开头/转折/总结模板、每章机械总结结构与无信息量过渡句。
+- **编辑修订与阶段集成**：`editorial_quality_review` 位于 `quality_review → quality_revise` 之间
+  （本地确定性阶段，已注册 STAGE_SEQUENCE/LABELS/FUNCTIONS/LOCAL_STAGE_KEYS 与前端
+  `RunPipelineSidebar`）。`quality_revise` 只消费 `must_fix` 编辑质量项，并与模型质量问题一起
+  进入 Prompt；`quality_revise.j2` 明确要求优先合并重复/删除无效段落/补充真正缺失信息、
+  禁止只做同义词替换、不得为降低 AI 痕迹破坏技术准确性（修改后须同步 DB）。
+  `final_validation` 会再次确定性复核并输出 `checks.editorial_quality` 与完整
+  `editorial_quality_report`；`quality/deterministic.py` 的质量评估报告也附带独立
+  `editorial_quality` 字段与指标。
+- **测试**：`tests/test_editorial_quality.py` 覆盖多章节重复观点与合理呼应、低信息增量、
+  无证据推断/因果/矛盾、未完成结尾/未闭合 Markdown/错误链接/参考来源失配、AI 模板化表达、
+  必须修改段落与管线级独立审查/修订 Prompt 注入。
+
 ## 图片语义分类与智能配图（Prompt 05）
 
 - **分类单一来源**：`sources/github/images.py` 的 `ImageRole` + `classify_image_role` 规则优先判定
@@ -579,7 +605,7 @@ cd frontend && npm run test && npx tsc -b && npm run build
 
 ## 文章策划 EditorialBrief 与独立观点生成（editorial.py）
 
-- **阶段顺序**：`angle_selection → editorial_brief → outline → outline_review → writing`。`editorial_brief` 在 `STAGE_SEQUENCE` / `STAGE_LABELS` / `STAGE_FUNCTIONS` 注册，前端 `RunPipelineSidebar` 的 `STAGE_LABELS`/`STAGE_ORDER` 同步（共 16 阶段，含 `source_research`）；新增/调整阶段时测试中的阶段计数与集合断言（`test_pipeline.py`、`test_pipeline_reliability.py`、`test_e2e_scenarios.py`、`test_regenerate_run.py`、`frontend/tests/pipelineReliability.test.tsx`）必须同步。
+- **阶段顺序**：`angle_selection → editorial_brief → outline → outline_review → writing`。`editorial_brief` 在 `STAGE_SEQUENCE` / `STAGE_LABELS` / `STAGE_FUNCTIONS` 注册，前端 `RunPipelineSidebar` 的 `STAGE_LABELS`/`STAGE_ORDER` 同步（共 17 阶段，含 `source_research`、`editorial_quality_review`）；新增/调整阶段时测试中的阶段计数与集合断言（`test_pipeline.py`、`test_pipeline_reliability.py`、`test_e2e_scenarios.py`、`test_regenerate_run.py`、`frontend/tests/pipelineReliability.test.tsx`）必须同步。
 - **EditorialBrief 10 字段**：`core_question / target_reader / reader_pain / central_thesis / key_evidence / competing_view / author_insight / article_angle / excluded_topics / article_value`；`validate_editorial_brief` 缺必填字段直接报错，`brief_quality_checks` 确定性标记 README 复述式核心判断、无推理的 author_insight、多个问号、空 excluded_topics/competing_view、无依据 key_evidence，告警写入 `ctx.warnings`（`文章策划：...`）与 stage output 的 `quality`。
 - **章节职责字段与章节研究规划**：每章必须带 `section_purpose / research_question(main_question) / section_role / key_claims / required_evidence / must_study / allowed_evidence / new_information / information_gain_target / previous_section_dependency / depends_on / avoid_repeating / author_analysis`（`validate_outline` 保留并兼容旧 `purpose`，旧大纲回退推导角色/依赖/证据字段）。`section_role` 限定 `background/principle/implementation/comparison/evaluation/conclusion`；`depends_on` 只能指向更早章节，产出 `dependencies` 图。`merge_similar_outline_sections` 在 `stage_outline`/`outline_review` 生成前合并核心研究问题高度相似（≥0.75）的章节，禁止为凑章节数拆分，`validate_outline` 默认 `min_sections=1`。`build_section_research_plan` 为每章产出独立问题、允许事实/证据、充分性状态（素材不足时缩小建议篇幅并注入「当前素材不足以确认」约束）、信息增量目标（与前后文换说法相似即判无增量）与前文核心观点/禁止重复清单；写作 Prompt 注入这些字段与前文已写核心观点。`analyze_outline_quality` 确定性检查研究问题重复、无信息增量、标题句式重复、README 目录翻译（≥半数标题命中素材 `##/###`）、偏离 EditorialBrief（共享二元组 <4）与依赖错误；issues 合并进 `outline_review` 并阻断 `ok`（人工编辑大纲的缺失字段不触发自动重写），`outline_review` 输出 `section_research_plan`，`writing` 输出 `section_research_plan` 并逐章落库研究问题/角色/增量目标/证据状态。
 - **写作与质检注入**：`stage_writing` 的 `common_vars` 必须传 `editorial_brief` 与上述 8 个职责字段 + `written_titles`；`article.j2`（creative 默认模板）与 `technical.j2` 都必须包含 EditorialBrief/本章职责占位与四层观点要求，改模板后必须同步 DB 覆盖层。`outline.j2`/`outline_review.j2`/`quality_review.j2`/`quality_evaluate.j2` 同样需要同步。

@@ -47,6 +47,7 @@ from mediaflow.pipeline.editorial import (
     extract_section_core_conclusions,
     merge_similar_outline_sections,
 )
+from mediaflow.pipeline.editorial_quality import build_editorial_quality_review
 from mediaflow.pipeline.fact_evidence import (
     build_fact_index,
     build_fact_references,
@@ -123,6 +124,7 @@ STAGE_SEQUENCE: list[str] = [
     "article_assembly",
     "title_generation",
     "quality_review",
+    "editorial_quality_review",
     "quality_revise",
     "deai",
     "technical_review",
@@ -142,6 +144,7 @@ STAGE_LABELS: dict[str, str] = {
     "article_assembly": "组装文章",
     "title_generation": "生成标题候选",
     "quality_review": "质量检查",
+    "editorial_quality_review": "编辑质量审查",
     "quality_revise": "按问题清单修订",
     "deai": "去 AI 味",
     "technical_review": "最终技术审查",
@@ -150,7 +153,13 @@ STAGE_LABELS: dict[str, str] = {
 
 # 本地确定性阶段（无模型调用）：同样记录 StageRun（耗时/重试/失败观测），但不计入 Token/费用
 LOCAL_STAGE_KEYS: frozenset[str] = frozenset(
-    {"source_analysis", "article_assembly", "technical_review", "final_validation"}
+    {
+        "source_analysis",
+        "article_assembly",
+        "editorial_quality_review",
+        "technical_review",
+        "final_validation",
+    }
 )
 
 
@@ -4039,6 +4048,47 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 10a. editorial_quality_review：独立编辑质量审查（确定性，不与事实审查混同）
+# ---------------------------------------------------------------------------
+
+async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """独立 Editorial Quality Review：章节重复/信息增量/论证/完整性/AI 模板化表达。"""
+    await deps.progress("editorial_quality_review", "编辑质量审查中")
+    assembled = ctx.output("article_assembly")
+    review = ctx.outputs.get("quality_review") or {}
+    report = build_editorial_quality_review(
+        str(assembled.get("content") or ""),
+        sections=(ctx.output("outline").get("sections") or []),
+        brief=_brief_from_ctx(ctx),
+        facts=(ctx.output("fact_extraction").get("facts") or []),
+        claims=review.get("claims") or [],
+        target_words=ctx.target_words,
+        title=str(ctx.material.get("title") or ""),
+    )
+    for warning in report.get("warnings") or []:
+        _add_warning_once(ctx, warning)
+    return {
+        "ok": report["ok"],
+        "summary": report["summary"],
+        "overall_score": report["overall_score"],
+        "chapter_repetition_degree": report["chapter_repetition_degree"],
+        "information_increment_score": report["information_increment_score"],
+        "argumentation": report["argumentation"],
+        "completeness": report["completeness"],
+        "repetition": report["repetition"],
+        "information_increment": report["information_increment"],
+        "ai_template_expressions": report["ai_template_expressions"],
+        "required_revisions": report["required_revisions"],
+        "must_fix_paragraphs": report["must_fix_paragraphs"],
+        "issue_messages": report["issue_messages"],
+        "issue_counts": report["issue_counts"],
+        "metrics": report["metrics"],
+        "issues": report["issues"],
+        "report": report,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 10b. quality_revise：按质量检查问题清单修订正文（事实保护，失败保留原文）
 # ---------------------------------------------------------------------------
 
@@ -4048,9 +4098,14 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
     original = str(assembled["content"])
     review = ctx.outputs.get("quality_review") or {}
     issues = [str(item).strip() for item in (review.get("issues") or []) if str(item).strip()]
+    editorial = ctx.outputs.get("editorial_quality_review") or {}
+    editorial_revisions = [
+        item for item in (editorial.get("required_revisions") or [])
+        if isinstance(item, dict) and item.get("must_fix")
+    ]
     if ctx.mode == "faithful":
         return {"content": original, "skipped": True, "reason": "faithful"}
-    if not issues:
+    if not issues and not editorial_revisions:
         return {"content": original, "skipped": True, "reason": "no_issues"}
 
     await deps.progress("quality_revise", "按质量检查问题清单修订正文")
@@ -4067,6 +4122,18 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         }
         for index, text in enumerate(issues, start=1)
     ]
+    for revision in editorial_revisions:
+        issues_payload.append({
+            "issue_id": revision.get("revision_id") or f"eq-{len(issues_payload) + 1}",
+            "issue_type": "editorial_quality",
+            "editorial_issue_type": revision.get("issue_type", ""),
+            "message": revision.get("message") or revision.get("reason", ""),
+            "excerpt": revision.get("excerpt", ""),
+            "action": revision.get("action", ""),
+            "suggestion": revision.get("suggestion", ""),
+            "forbid_synonym_rewrite": True,
+            "preserve_technical_accuracy": True,
+        })
     prompt, version = await deps.prompts.render(
         "quality_revise",
         {
@@ -4083,6 +4150,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ][:10],
                 ensure_ascii=False,
             ),
+            "editorial_revisions": editorial_revisions,
             "content": _ctx_truncate(
                 ctx, "quality_revise", original, ctx.budget("article_for_review"), "文章"
             ),
@@ -4684,6 +4752,30 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "issues_count": len(increment_report["issues"]),
         "metrics": increment_report["metrics"],
     }
+    # 独立 Editorial Quality Review：与 technical_review 事实审查分开，最终正文再复核一次，
+    # 避免修订/去 AI 味后重新引入重复、低信息增量、模板化表达或结构损坏。
+    editorial_quality = build_editorial_quality_review(
+        content,
+        sections=(ctx.output("outline").get("sections") or []),
+        brief=brief,
+        facts=all_facts,
+        claims=claim_report.get("claims") or [],
+        target_words=ctx.target_words,
+        title=final_title,
+    )
+    report["editorial_quality"] = {
+        "ok": editorial_quality["ok"],
+        "summary": editorial_quality["summary"],
+        "overall_score": editorial_quality["overall_score"],
+        "chapter_repetition_degree": editorial_quality["chapter_repetition_degree"],
+        "information_increment_score": editorial_quality["information_increment_score"],
+        "argumentation_score": editorial_quality["argumentation"]["score"],
+        "ai_template_expressions_score": editorial_quality["ai_template_expressions"]["score"],
+        "completeness_ok": editorial_quality["completeness"]["ok"],
+        "issue_counts": editorial_quality["issue_counts"],
+        "metrics": editorial_quality["metrics"],
+        "required_revisions": editorial_quality["must_fix_paragraphs"][:10],
+    }
     tech_review = ctx.outputs.get("technical_review") or {}
     report["technical_review"] = {
         "ok": tech_review.get("ok", True),
@@ -4698,6 +4790,8 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         _add_warning_once(ctx, f"最终校验（信息增量）：{issue}")
     for warning in increment_report["warnings"][:5]:
         _add_warning_once(ctx, f"最终校验（信息增量）：{warning}")
+    for warning in editorial_quality["warnings"][:6]:
+        _add_warning_once(ctx, f"最终校验：{warning}")
     report["markdown"] = {
         "normalization": markdown_analysis["normalization"],
         "structure": markdown_analysis["structure"],
@@ -4726,6 +4820,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "editorial_brief": brief,
         "repetition_report": repetition_report,
         "increment_report": increment_report,
+        "editorial_quality_report": editorial_quality,
         "technical_review": tech_review,
         "claim_recheck": {
             "rerun": bool(claim_recheck.get("rerun")),
@@ -4808,6 +4903,7 @@ STAGE_FUNCTIONS: dict[str, Callable[[GenerationContext, StageDeps], Awaitable[di
     "article_assembly": stage_article_assembly,
     "title_generation": stage_title_generation,
     "quality_review": stage_quality_review,
+    "editorial_quality_review": stage_editorial_quality_review,
     "quality_revise": stage_quality_revise,
     "deai": stage_deai,
     "technical_review": stage_technical_review,

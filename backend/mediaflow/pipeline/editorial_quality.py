@@ -1,0 +1,1983 @@
+"""独立 Editorial Quality Review：文章编辑质量审查（确定性，无模型调用）。
+
+与 technical_review（事实/证据审查）刻意分离：本模块回答的是「文章作为一篇
+技术文章是否站得住」，而不是重复做 claim 事实核验。审查维度：
+
+1. 章节重复：跨章节重复观点/同一结论反复解释，区分合理前后呼应（有回指且带来
+   新信息）与无意义重复；给出章节重复度。
+2. 信息增量：每章是否带来新事实、源码发现、技术分析或独立判断；只有改写/复述
+   的章节判为低信息增量并给出评分。
+3. 论证质量：结论论据是否充分、相关性是否被写成因果、推测是否写成事实、是否
+   存在未解决的前后矛盾。
+4. 文章完整性：未完成句子、未闭合 Markdown 结构、失效/格式错误链接、参考来源
+   无法对应正文结论。
+5. AI 模板化表达：重复章节开头/转折句/总结句、每章机械观点总结结构、无信息量
+   过渡句。
+6. 编辑修订：输出定位到段落/行号的 required_revisions（merge/delete/add_info/
+   complete/fix_* 等），明确禁止仅做同义词替换、禁止破坏技术准确性。
+
+所有规则确定性可离线单测；报告输出 chapter_repetition_degree、information_increment
+score、argumentation、ai_template_expressions、completeness、required_revisions /
+must_fix_paragraphs。
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from typing import Any
+from urllib.parse import urlparse
+
+from mediaflow.pipeline.claims import CAUSAL_MARKERS, CERTAINTY_MARKERS, HEDGE_MARKERS
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])|\n+")
+_FENCE_RE = re.compile(r"^(```+|~~~+)")
+_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)]*)\)")
+_BROKEN_LINK_RE = re.compile(r"\[[^\]\n]{1,120}\]\([^)\n]*$")
+_REFERENCE_HEADING_RE = re.compile(r"参考来源|参考资料|References?", re.IGNORECASE)
+_NUM_RE = re.compile(
+    r"\d+(?:\.\d+)?(?:%|％|倍|ms|毫秒|秒|s|QPS|TPS|GB|MB|KB|个|条|次|人|行)?",
+    re.IGNORECASE,
+)
+_IDENTIFIER_RE = re.compile(
+    r"`([^`\n]{2,80})`|([\w./-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|rb|php|sh|yaml|yml|json|toml|md))"
+    r"|([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)"
+)
+_PATH_RE = re.compile(
+    r"(?<![\w/])(?:[\w.-]+/)+[\w.-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|rb|php|sh|yaml|yml|json|toml|md)"
+)
+_CODE_FENCE_LINE_RE = re.compile(r"^(```|~~~)")
+_PURE_TRANSITION_RE = re.compile(
+    r"^(?:此外|同时|另外|接下来|然后|最后|总的来说|综上所述|总而言之|值得注意的是|"
+    r"需要指出的是|不难发现|由此可见|换句话说|也就是说|这意味着|从某种程度上说|"
+    r"不可否认|众所周知)[，,。：:；;]*$"
+)
+_TRANSITION_START_RE = re.compile(
+    r"^(?:首先|其次|再次|最后|此外|同时|另外|接下来|然后|与此同时|值得注意的是|"
+    r"需要指出的是|不可否认|众所周知|总的来说|综上所述|总而言之|换句话说|也就是说|"
+    r"不难发现|由此可见|从[^，。；\n]{1,10}来看|随着[^，。；\n]{1,24}(?:的发展|兴起|普及)|"
+    r"在当今|本章将|本节将|下面我们|接下来我们)"
+)
+_DANGLING_END_RE = re.compile(
+    r"(?:[，,、：:；;—\-]|\.\.\.|…|"
+    r"(?:例如|比如|包括|以及|和|与|或者?|但是?|然而|因此|所以|从而|其中|如下|"
+    r"如下所示|这说明|这表明|这意味着|说明|表明|意味着|证明|待补充|待完善|待确定|"
+    r"待续|还需要进一步|需要进一步|将在下一|详见下文|接下来|为了|由于|因为))$"
+)
+_FIXED_EXPRESSIONS = (
+    "首先", "其次", "最后", "综上所述", "总而言之", "总的来说", "值得注意的是",
+    "换句话说", "也就是说", "与此同时", "不难发现", "由此可见", "这意味着",
+    "核心逻辑在于", "真正的问题是", "需要指出的是", "从某种意义上说",
+)
+_ANALYSIS_MARKERS = (
+    "因为", "由于", "所以", "因此", "意味着", "取决于", "相比", "不同于", "优势",
+    "代价", "权衡", "取舍", "边界", "局限", "风险", "实现上", "调用链", "源码",
+    "设计", "架构", "性能", "测试", "数据", "函数", "模块", "接口", "问题在于",
+    "关键在于", "原因在于",
+)
+_JUDGMENT_MARKERS = (
+    "我认为", "我的判断", "作者认为", "判断", "结论是", "更适合", "不适合",
+    "值得", "不值得", "取舍", "应该", "不应该", "取决于", "关键在于", "问题在于",
+    "优势在于", "风险在于", "代价是", "本质上",
+)
+_STRONG_CONCLUSION_MARKERS = (
+    "因此", "所以", "可见", "由此", "这说明", "这表明", "这意味着", "说明",
+    "证明", "表明", "结论是", "关键在于", "核心在于", "归根结底", "可以确定",
+    "显然", "必然", "一定", "优于", "更适合", "不适合",
+)
+_EVIDENCE_SUPPORT_MARKERS = (
+    "源码中", "源码显示", "源码实现", "源码里", "源代码", "代码中", "代码显示",
+    "函数实现", "调用链", "测试结果", "测试显示", "基准测试", "benchmark",
+    "实测", "数据显示", "结果显示", "日志", "接口返回", "根据文档", "项目文档",
+)
+_SPECULATION_MARKERS = (
+    "可能", "或许", "似乎", "推测", "推断", "估计", "大概率", "也许", "应该是",
+    "想必", "疑似", "看起来",
+)
+_SPECULATION_CERTAINTY_MARKERS = (
+    "一定", "必然", "确定", "显然", "证明", "可见", "肯定", "无疑", "毫无疑问",
+    "毋庸置疑", "就是", "说明", "表明",
+)
+_CALLBACK_MARKERS = (
+    "如前文", "前文", "前面", "上文", "上一节", "之前提到", "前面提到", "前文已",
+    "回到", "呼应", "正如前", "第", "回顾", "再次提到", "前面讨论",
+    "as discussed", "as mentioned", "previously",
+)
+_CORRELATION_MARKERS = (
+    "相关", "关联", "伴随", "随着", "一起", "同步", "正比",
+    "correlation", "correlated",
+)
+_UNFINISHED_WORDS = (
+    "例如", "比如", "包括", "以及", "但是", "然而", "因此", "所以", "其中",
+    "如下", "这说明", "这表明", "这意味着", "还", "待续", "待补充", "TODO", "TBD",
+)
+_CONTRADICTION_PAIRS = (
+    (
+        ("未实现", "尚未实现", "没有实现", "不支持", "尚未支持", "未提供", "无法", "不能"),
+        ("已实现", "已经实现", "已支持", "完全支持", "支持所有", "所有场景", "生产可用"),
+    ),
+    (
+        ("仅支持", "只支持", "局限于", "单一"),
+        ("支持所有", "全部支持", "任意场景", "任意规模", "所有场景"),
+    ),
+    (
+        ("尚未验证", "未核实", "不确定", "未知", "待验证"),
+        ("已经确认", "已证实", "显然", "一定", "确定"),
+    ),
+)
+_STOP_SUBJECTS = {
+    "文章", "项目", "系统", "这个", "一个", "我们", "可以", "能够", "已经", "需要",
+    "因为", "所以", "因此", "但是", "然而", "如果", "没有", "不是", "只是", "以及",
+    "进行", "通过", "使用", "支持", "实现", "功能", "问题", "方面", "情况", "时候",
+}
+
+
+def _as_text(value: Any) -> str:
+    return str(value if value is not None else "").strip()
+
+
+def _compact(text: str) -> str:
+    value = _as_text(text).lower()
+    value = re.sub(r"[`*_>#]+", " ", value)
+    value = re.sub(r"\s+", "", value)
+    return value
+
+
+def _normalize(text: str) -> str:
+    value = _as_text(text).lower()
+    value = replace_links_and_images(value)
+    value = re.sub(r"[`*_>#]+", " ", value)
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+def replace_links_and_images(text: str) -> str:
+    """把 Markdown 图片/链接替换为可读文本，避免 URL 干扰语义比较。"""
+    value = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text or "")
+    value = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", value)
+    return value
+
+
+def _bigrams(text: str) -> set[str]:
+    compact = _compact(text)
+    if len(compact) < 2:
+        return set()
+    return {compact[i : i + 2] for i in range(len(compact) - 1)}
+
+
+def _jaccard(left: set[str], right: set[str]) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / max(1, len(left | right))
+
+
+def _containment(left: set[str], right: set[str]) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / max(1, min(len(left), len(right)))
+
+
+def _numbers(text: str) -> set[str]:
+    return {item.lower() for item in _NUM_RE.findall(text or "")}
+
+
+def _identifiers(text: str) -> set[str]:
+    values: set[str] = set()
+    for match in _IDENTIFIER_RE.finditer(text or ""):
+        token = next((group for group in match.groups() if group), "")
+        token = token.strip().strip("`")
+        if token:
+            values.add(token.lower())
+    for match in _PATH_RE.finditer(text or ""):
+        values.add(match.group(0).lower())
+    return values
+
+
+def _has_hedge(text: str) -> bool:
+    return any(marker in (text or "") for marker in HEDGE_MARKERS)
+
+
+def _sentences(text: str) -> list[dict]:
+    result: list[dict] = []
+    cleaned = replace_links_and_images(text or "")
+    for part in _SENTENCE_SPLIT_RE.split(cleaned):
+        sentence = part.strip().lstrip("-*+0123456789.、) ").strip()
+        normalized = _normalize(sentence)
+        if len(_compact(sentence)) < 2:
+            continue
+        result.append({
+            "text": sentence[:300],
+            "normalized": normalized,
+            "grams": _bigrams(sentence),
+            "numbers": _numbers(sentence),
+            "identifiers": _identifiers(sentence),
+        })
+    return result
+
+
+def _join_paragraph_lines(lines: list[str]) -> str:
+    """同一段落内的软换行不应把中文句子切断。"""
+    if not lines:
+        return ""
+    result = lines[0].strip()
+    for line in lines[1:]:
+        piece = line.strip()
+        if not piece:
+            continue
+        if re.search(r"[A-Za-z0-9]$", result) and re.match(r"^[A-Za-z0-9]", piece):
+            result += " " + piece
+        else:
+            result += piece
+    return result
+
+
+def _parse_article(content: str) -> dict:
+    """解析正文为章节、段落、参考来源；保留行号供必须修改段落定位。"""
+    lines = (content or "").split("\n")
+    sections: list[dict] = []
+    paragraphs: list[dict] = []
+    references: list[dict] = []
+    fence_issues: list[dict] = []
+    directive_issues: list[dict] = []
+    directive_stack: list[tuple[int, str]] = []
+    current_section: dict | None = None
+    buffer: list[str] = []
+    buffer_start = 0
+    in_fence = False
+    fence_start = 0
+    fence_marker = ""
+    reference_mode = False
+    reference_start = None
+
+    def ensure_section() -> dict:
+        nonlocal current_section
+        if current_section is None:
+            current_section = {
+                "section_id": "section-1",
+                "title": "正文",
+                "level": 0,
+                "line_start": 1,
+                "line_end": 1,
+                "outline": {},
+                "main_question": "",
+                "key_claims": [],
+            }
+            sections.append(current_section)
+        return current_section
+
+    def flush_paragraph() -> None:
+        nonlocal buffer, buffer_start
+        if not buffer:
+            return
+        section = ensure_section()
+        text = _join_paragraph_lines(buffer).strip()
+        if text:
+            section_index = sections.index(section)
+            paragraph_no = sum(1 for item in paragraphs if item["section_index"] == section_index) + 1
+            paragraph = {
+                "paragraph_id": f"sec-{section_index + 1}-p-{paragraph_no}",
+                "section_index": section_index,
+                "section_id": section["section_id"],
+                "section_title": section["title"],
+                "line_start": buffer_start,
+                "line_end": buffer_start + len(buffer) - 1,
+                "text": text,
+            }
+            paragraph["sentences"] = _sentences(text)
+            paragraphs.append(paragraph)
+            section["line_end"] = max(int(section.get("line_end") or 1), paragraph["line_end"])
+            section.setdefault("paragraph_ids", []).append(paragraph["paragraph_id"])
+            section.setdefault("paragraphs", []).append(paragraph)
+        buffer = []
+        buffer_start = 0
+
+    for line_no, raw in enumerate(lines, start=1):
+        stripped = raw.strip()
+        fence_match = _CODE_FENCE_LINE_RE.match(stripped)
+        if fence_match:
+            if not in_fence:
+                in_fence = True
+                fence_start = line_no
+                fence_marker = fence_match.group(1)[:3]
+            elif stripped.startswith(fence_marker):
+                in_fence = False
+                fence_start = 0
+            if not reference_mode:
+                flush_paragraph()
+            continue
+        if in_fence:
+            continue
+        if stripped.startswith(":::"):
+            if stripped == ":::":
+                if directive_stack:
+                    directive_stack.pop()
+                else:
+                    directive_issues.append({
+                        "line_start": line_no,
+                        "message": "出现多余的 ::: 闭合标记",
+                    })
+            else:
+                directive_stack.append((line_no, stripped))
+            if not reference_mode:
+                flush_paragraph()
+            continue
+        heading = _HEADING_RE.match(stripped)
+        if heading:
+            flush_paragraph()
+            title = heading.group(2).strip()
+            if _REFERENCE_HEADING_RE.search(title):
+                reference_mode = True
+                reference_start = line_no
+                current_section = None
+                continue
+            if reference_mode:
+                continue
+            current_section = {
+                "section_id": f"section-{len(sections) + 1}",
+                "title": title,
+                "level": len(heading.group(1)),
+                "line_start": line_no,
+                "line_end": line_no,
+                "outline": {},
+                "main_question": "",
+                "key_claims": [],
+                "paragraphs": [],
+                "paragraph_ids": [],
+            }
+            sections.append(current_section)
+            continue
+        if reference_mode:
+            if not stripped:
+                continue
+            link = _LINK_RE.search(stripped)
+            title = ""
+            url = ""
+            if link:
+                title = link.group(2).strip()
+                url = link.group(3).strip()
+            else:
+                title = stripped.lstrip("-*+ ").strip()
+            file_match = re.search(
+                r"（([^（）]+?\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|rb|php|sh|yaml|yml|json|toml|md)"
+                r"(?::\d+(?:-\d+)?)?)）",
+                stripped,
+            )
+            file_path = file_match.group(1) if file_match else ""
+            if not file_path:
+                path_match = _PATH_RE.search(stripped)
+                file_path = path_match.group(0) if path_match else ""
+            references.append({
+                "reference_id": f"ref-{len(references) + 1}",
+                "line_start": line_no,
+                "title": title,
+                "url": url,
+                "file_path": file_path,
+                "text": stripped[:240],
+            })
+            continue
+        if not stripped:
+            flush_paragraph()
+            continue
+        if stripped.startswith(("|", "![", "<img", "<!--")):
+            flush_paragraph()
+            continue
+        ensure_section()
+        if not buffer:
+            buffer_start = line_no
+        buffer.append(stripped)
+    flush_paragraph()
+    if in_fence:
+        fence_issues.append({
+            "line_start": fence_start,
+            "message": "代码围栏未闭合",
+        })
+    if directive_stack:
+        for line_no, raw in directive_stack:
+            directive_issues.append({
+                "line_start": line_no,
+                "message": f"结构化块未闭合：{raw[:40]}",
+            })
+    for section in sections:
+        section["content"] = "\n".join(
+            paragraph["text"] for paragraph in section.get("paragraphs", [])
+        )
+    body_end = reference_start - 1 if reference_start else len(lines)
+    return {
+        "lines": lines,
+        "sections": sections,
+        "paragraphs": paragraphs,
+        "references": references,
+        "reference_start": reference_start,
+        "body_text": "\n".join(lines[:body_end]),
+        "fence_issues": fence_issues,
+        "directive_issues": directive_issues,
+    }
+
+
+def _attach_outline(sections: list[dict], outline_sections: list[dict] | None) -> None:
+    outline = [item for item in (outline_sections or []) if isinstance(item, dict)]
+    if not outline:
+        return
+    used: set[int] = set()
+    for index, section in enumerate(sections):
+        match_index = None
+        title_norm = _compact(section.get("title") or "")
+        if title_norm:
+            for oi, item in enumerate(outline):
+                if oi not in used and _compact(item.get("title") or "") == title_norm:
+                    match_index = oi
+                    break
+        if match_index is None and index < len(outline) and index not in used:
+            match_index = index
+        if match_index is None:
+            continue
+        used.add(match_index)
+        item = outline[match_index]
+        section["outline"] = item
+        section["section_id"] = str(item.get("section_id") or section["section_id"])
+        section["main_question"] = _as_text(
+            item.get("research_question") or item.get("main_question") or item.get("question")
+        )
+        key_claims = item.get("key_claims") or []
+        if isinstance(key_claims, str):
+            key_claims = [key_claims]
+        section["key_claims"] = [_as_text(claim) for claim in key_claims[:8] if _as_text(claim)]
+
+
+def _fact_text(fact: dict) -> str:
+    return _as_text(fact.get("fact_text") or fact.get("fact") or fact.get("value"))
+
+
+def _fact_matches(fact: dict, text: str) -> bool:
+    numbers = _numbers(_fact_text(fact))
+    if numbers:
+        normalized = _compact(text)
+        hits = sum(1 for number in numbers if number in normalized)
+        if hits / max(1, len(numbers)) >= 0.5:
+            return True
+    return _containment(_fact_text(fact) and _bigrams(_fact_text(fact)), _bigrams(text)) >= 0.55
+
+
+def _is_verified_fact(fact: dict) -> bool:
+    return str(fact.get("verification_status") or "").upper() in {
+        "VERIFIED", "PARTIALLY_VERIFIED",
+    }
+
+
+def _claim_matches_sentence(claim: dict, sentence: str) -> bool:
+    excerpt = _as_text(claim.get("excerpt"))
+    text = _as_text(claim.get("claim_text"))
+    if excerpt and (excerpt in sentence or _compact(excerpt) in _compact(sentence)):
+        return True
+    if text and _containment(_bigrams(text), _bigrams(sentence)) >= 0.55:
+        return True
+    return False
+
+
+def _claim_verified(claim: dict) -> bool:
+    return (
+        str(claim.get("verification_status") or "").upper() == "VERIFIED"
+        and str(claim.get("claim_type") or "").upper()
+        in {"DIRECT_FACT", "MEASURED_RESULT"} - {""}
+    )
+
+
+def _section_sentences(section: dict) -> list[dict]:
+    result: list[dict] = []
+    for paragraph in section.get("paragraphs", []):
+        for sentence in paragraph["sentences"]:
+            item = dict(sentence)
+            item.update({
+                "section_index": section.get("_index", 0),
+                "section_id": section.get("section_id", ""),
+                "section_title": section.get("title", ""),
+                "paragraph_id": paragraph["paragraph_id"],
+                "line_start": paragraph["line_start"],
+            })
+            result.append(item)
+    return result
+
+
+def _sentence_similarity(left: dict, right: dict) -> float:
+    if left["normalized"] == right["normalized"]:
+        return 1.0
+    jac = _jaccard(left["grams"], right["grams"])
+    contain = max(
+        _containment(left["grams"], right["grams"]),
+        _containment(right["grams"], left["grams"]),
+    )
+    if contain >= 0.78:
+        return max(jac, contain)
+    return jac
+
+
+def _is_conclusion_sentence(text: str) -> bool:
+    return any(marker in text for marker in _STRONG_CONCLUSION_MARKERS) or bool(
+        re.search(r"(?:结论|判断|说明|证明|表明|意味着|取决于|因此|所以|可见)", text)
+    )
+
+
+def _analyze_information_increment(
+    sections: list[dict],
+    facts: list[dict],
+    claims: list[dict],
+) -> dict:
+    seen_numbers: set[str] = set()
+    seen_identifiers: set[str] = set()
+    seen_fact_ids: set[str] = set()
+    seen_sentence_norms: set[str] = set()
+    seen_analysis_norms: set[str] = set()
+    seen_finding_norms: set[str] = set()
+    seen_prior_sentences: list[dict] = []
+    section_reports: list[dict] = []
+    low_sections: list[dict] = []
+
+    for index, section in enumerate(sections):
+        section["_index"] = index
+        sentences = [
+            item for item in _section_sentences(section)
+            if len(_compact(item["text"])) >= 4
+        ]
+        section_report: dict[str, Any] = {
+            "section_id": section.get("section_id", f"section-{index + 1}"),
+            "title": section.get("title", ""),
+            "word_count": len(re.sub(r"\s+", "", section.get("content") or "")),
+            "sentence_count": len(sentences),
+            "new_facts": [],
+            "new_numbers": [],
+            "new_identifiers": [],
+            "new_source_findings": [],
+            "new_analysis": [],
+            "new_judgments": [],
+            "novel_sentences": [],
+            "paraphrase_overlap": 0,
+            "paragraph_ids": section.get("paragraph_ids", []),
+        }
+        new_numbers: list[str] = []
+        new_identifiers: list[str] = []
+        new_facts: list[str] = []
+        new_source_findings: list[str] = []
+        new_analysis: list[str] = []
+        new_judgments: list[str] = []
+        novel_sentences: list[str] = []
+        paraphrase_overlap = 0
+
+        for sentence in sentences:
+            text = sentence["text"]
+            norm = sentence["normalized"]
+            numbers = sentence["numbers"]
+            identifiers = sentence["identifiers"]
+            fresh_numbers = sorted(number for number in numbers if number not in seen_numbers)
+            fresh_identifiers = sorted(
+                ident for ident in identifiers if ident not in seen_identifiers
+            )
+            if fresh_numbers:
+                new_numbers.extend(fresh_numbers)
+                seen_numbers.update(fresh_numbers)
+            if fresh_identifiers:
+                new_identifiers.extend(fresh_identifiers)
+                seen_identifiers.update(fresh_identifiers)
+
+            matched_facts: list[tuple[str, dict]] = []
+            for fact in facts:
+                if not _fact_matches(fact, section.get("content") or text):
+                    continue
+                key = _as_text(fact.get("fact_id") or _fact_text(fact))
+                if key and key not in seen_fact_ids:
+                    matched_facts.append((key, fact))
+            for key, _fact in matched_facts:
+                seen_fact_ids.add(key)
+                new_facts.append(key)
+
+            has_source_marker = bool(
+                _PATH_RE.search(text)
+                or identifiers
+                or any(
+                    marker in text
+                    for marker in ("源码", "函数", "调用链", "模块", "接口", "代码", "类")
+                )
+            )
+            if has_source_marker and norm not in seen_finding_norms:
+                new_source_findings.append(text[:120])
+                seen_finding_norms.add(norm)
+
+            if any(marker in text for marker in _ANALYSIS_MARKERS):
+                if norm and norm not in seen_analysis_norms:
+                    new_analysis.append(text[:120])
+                    seen_analysis_norms.add(norm)
+            if any(marker in text for marker in _JUDGMENT_MARKERS):
+                if norm and norm not in seen_analysis_norms:
+                    new_judgments.append(text[:120])
+                    seen_analysis_norms.add(norm)
+
+            is_template = _PURE_TRANSITION_RE.match(norm) is not None or bool(
+                _TRANSITION_START_RE.match(text) and len(_compact(text)) <= 12
+            )
+            if norm and norm not in seen_sentence_norms and not is_template:
+                novel_sentences.append(text[:120])
+                seen_sentence_norms.add(norm)
+
+            if seen_prior_sentences:
+                best_sim = max(
+                    _sentence_similarity(sentence, prior)
+                    for prior in seen_prior_sentences[-80:]
+                )
+                if best_sim >= 0.55 and not fresh_numbers and not fresh_identifiers:
+                    paraphrase_overlap += 1
+            seen_prior_sentences.append(sentence)
+
+        # 每个新事实只计一次（同章多个句子命中同一事实不重复计数）
+        new_facts = list(dict.fromkeys(new_facts))
+        new_numbers = list(dict.fromkeys(new_numbers))
+        new_identifiers = list(dict.fromkeys(new_identifiers))
+        new_source_findings = list(dict.fromkeys(new_source_findings))
+        new_analysis = list(dict.fromkeys(new_analysis))
+        new_judgments = list(dict.fromkeys(new_judgments))
+        novel_sentences = list(dict.fromkeys(novel_sentences))
+
+        total_sentences = max(1, len(sentences))
+        novel_ratio = len(novel_sentences) / total_sentences
+        evidence_points = min(
+            40,
+            len(new_facts) * 20 + min(20, len(new_numbers) * 10) + min(20, len(new_identifiers) * 10),
+        )
+        source_points = min(20, len(new_source_findings) * 10)
+        analysis_points = min(25, len(new_analysis) * 10 + len(new_judgments) * 8)
+        novel_points = round(15 * novel_ratio)
+        score = min(100, evidence_points + source_points + analysis_points + novel_points)
+        no_new_signal = not (
+            new_facts or new_numbers or new_identifiers or new_source_findings
+            or new_analysis or new_judgments
+        )
+        if no_new_signal:
+            score = min(score, 15 if paraphrase_overlap else 25)
+        if not novel_sentences and paraphrase_overlap:
+            score = min(score, 20)
+        # 只有「完全没有新增事实/源码发现/分析/判断」或「大段改写复述」才判低信息增量；
+        # 第一章即使只是铺垫，只要带来新数字/事实/分析也不应被误判。
+        low_increment = no_new_signal or (
+            score < 30 and paraphrase_overlap >= max(1, len(sentences) // 2)
+        )
+        reasons: list[str] = []
+        if not new_facts and not new_numbers:
+            reasons.append("没有新增事实或可核对数字")
+        if not new_source_findings and not new_identifiers:
+            reasons.append("没有新增源码发现或技术细节")
+        if not new_analysis and not new_judgments:
+            reasons.append("没有新增技术分析或独立判断")
+        if paraphrase_overlap and not novel_sentences:
+            reasons.append("章节内容是对前文的改写/复述")
+        section_report.update({
+            "new_facts": new_facts,
+            "new_numbers": new_numbers,
+            "new_identifiers": new_identifiers,
+            "new_source_findings": new_source_findings,
+            "new_analysis": new_analysis,
+            "new_judgments": new_judgments,
+            "novel_sentences": novel_sentences,
+            "paraphrase_overlap": paraphrase_overlap,
+            "score": round(score, 1),
+            "level": "high" if score >= 70 else "medium" if score >= 45 else "low",
+            "low_increment": low_increment,
+            "reasons": reasons,
+            "new_fact_count": len(new_facts),
+            "new_source_finding_count": len(new_source_findings),
+            "new_analysis_count": len(new_analysis) + len(new_judgments),
+            "novel_sentence_count": len(novel_sentences),
+        })
+        section_reports.append(section_report)
+        if low_increment and len(section.get("content") or "") >= 30:
+            low_sections.append({
+                "section_id": section_report["section_id"],
+                "title": section_report["title"],
+                "score": section_report["score"],
+                "reasons": reasons,
+                "paragraph_ids": section.get("paragraph_ids", []),
+            })
+
+    scores = [item["score"] for item in section_reports]
+    overall = round(sum(scores) / len(scores), 1) if scores else 100.0
+    return {
+        "score": overall,
+        "level": "high" if overall >= 70 else "medium" if overall >= 45 else "low",
+        "sections": section_reports,
+        "low_increment_sections": low_sections,
+        "metrics": {
+            "sections": len(section_reports),
+            "low_increment_sections": len(low_sections),
+            "avg_section_score": overall,
+            "total_new_facts": sum(item["new_fact_count"] for item in section_reports),
+            "total_new_source_findings": sum(
+                item["new_source_finding_count"] for item in section_reports
+            ),
+            "total_new_analysis": sum(
+                item["new_analysis_count"] for item in section_reports
+            ),
+            "total_novel_sentences": sum(
+                item["novel_sentence_count"] for item in section_reports
+            ),
+        },
+    }
+
+
+def _section_prior_has_new_info(section_report: dict | None) -> bool:
+    if not section_report:
+        return False
+    return bool(
+        section_report.get("new_facts")
+        or section_report.get("new_source_findings")
+        or section_report.get("new_analysis")
+        or section_report.get("new_judgments")
+        or section_report.get("new_numbers")
+        or section_report.get("new_identifiers")
+    )
+
+
+def _analyze_repetition(
+    sections: list[dict],
+    increment: dict,
+) -> tuple[dict, list[dict]]:
+    meaningful: list[dict] = []
+    for section in sections:
+        for sentence in _section_sentences(section):
+            if len(_compact(sentence["text"])) >= 8 and sentence["grams"]:
+                meaningful.append(sentence)
+    # 限制两两比较规模，避免超长文章 O(n^2) 阻塞
+    meaningful = meaningful[:360]
+    by_section: dict[str, dict] = {
+        item["section_id"]: item for item in increment.get("sections") or []
+    }
+    pairs: list[dict] = []
+    meaningless: list[dict] = []
+    callbacks: list[dict] = []
+    duplicate_ids: set[int] = set()
+    for i, left in enumerate(meaningful):
+        for j in range(i + 1, len(meaningful)):
+            right = meaningful[j]
+            if left["section_index"] == right["section_index"]:
+                continue
+            similarity = _sentence_similarity(left, right)
+            if similarity < 0.55:
+                continue
+            # 语义重复门槛：更高相似度或包含关系；低相似度仅对结论句放宽
+            high = similarity >= 0.66 or right["normalized"] == left["normalized"]
+            conclusion_like = _is_conclusion_sentence(left["text"]) and _is_conclusion_sentence(
+                right["text"]
+            )
+            if not high and not (conclusion_like and similarity >= 0.55):
+                continue
+            new_numbers = right["numbers"] - left["numbers"]
+            new_identifiers = right["identifiers"] - left["identifiers"]
+            later_info = _section_prior_has_new_info(by_section.get(right["section_id"]))
+            has_callback = any(
+                marker.lower() in right["text"].lower() for marker in _CALLBACK_MARKERS
+            ) or any(marker.lower() in left["text"].lower() for marker in _CALLBACK_MARKERS)
+            adds_info = bool(new_numbers or new_identifiers or (
+                later_info and similarity < 0.98
+            ))
+            pair = {
+                "left_section": left["section_title"],
+                "right_section": right["section_title"],
+                "left_section_id": left["section_id"],
+                "right_section_id": right["section_id"],
+                "left_paragraph_id": left["paragraph_id"],
+                "right_paragraph_id": right["paragraph_id"],
+                "left_line_start": left["line_start"],
+                "right_line_start": right["line_start"],
+                "left_text": left["text"][:140],
+                "right_text": right["text"][:140],
+                "similarity": round(similarity, 3),
+                "has_callback": has_callback,
+                "adds_new_info": adds_info,
+                "is_conclusion": conclusion_like or _is_conclusion_sentence(right["text"]),
+                "right_sentence": right,
+                "left_sentence": left,
+            }
+            pairs.append(pair)
+            if has_callback and adds_info and similarity < 0.99:
+                callbacks.append({
+                    "from_section": left["section_title"],
+                    "to_section": right["section_title"],
+                    "excerpt": right["text"][:140],
+                    "similarity": pair["similarity"],
+                    "reason": "存在明确回指且后文提供了新数字/源码细节或新分析，视为合理前后呼应",
+                })
+                continue
+            pair["repeat_type"] = "meaningless_repetition"
+            meaningless.append(pair)
+            duplicate_ids.add(id(left))
+            duplicate_ids.add(id(right))
+
+    # 同一结论在多个章节反复解释：按跨章节的重复句聚类
+    parent: dict[int, int] = {}
+
+    def find(x: int) -> int:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for pair in meaningless:
+        if pair["repeat_type"] == "meaningless_repetition":
+            union(id(pair["left_sentence"]), id(pair["right_sentence"]))
+    groups: dict[int, list[dict]] = {}
+    for sentence in meaningful:
+        root = find(id(sentence))
+        groups.setdefault(root, []).append(sentence)
+    repeated_conclusions: list[dict] = []
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        distinct_sections = list(dict.fromkeys(item["section_title"] for item in group))
+        if len(distinct_sections) < 2:
+            continue
+        if not any(_is_conclusion_sentence(item["text"]) for item in group):
+            continue
+        repeated_conclusions.append({
+            "conclusion": group[0]["text"][:140],
+            "count": len(group),
+            "sections": distinct_sections,
+            "examples": [item["text"][:100] for item in group[:3]],
+        })
+    repeated_conclusions.sort(key=lambda item: item["count"], reverse=True)
+
+    # 章节主题重复：标题/首段高度相似
+    section_topic_duplicates: list[dict] = []
+    for index, left in enumerate(sections):
+        for right in sections[index + 1 :]:
+            title_sim = _jaccard(_bigrams(left.get("title") or ""), _bigrams(right.get("title") or ""))
+            left_first = (left.get("paragraphs") or [{}])[0].get("text", "") if left.get("paragraphs") else ""
+            right_first = (right.get("paragraphs") or [{}])[0].get("text", "") if right.get("paragraphs") else ""
+            topic_sim = _jaccard(_bigrams(left_first[:220]), _bigrams(right_first[:220]))
+            if title_sim >= 0.65 or topic_sim >= 0.62:
+                section_topic_duplicates.append({
+                    "left": left.get("title", ""),
+                    "right": right.get("title", ""),
+                    "left_paragraph_id": left.get("paragraph_ids", [""])[0] if left.get("paragraph_ids") else "",
+                    "right_paragraph_id": right.get("paragraph_ids", [""])[0] if right.get("paragraph_ids") else "",
+                    "title_similarity": round(title_sim, 3),
+                    "topic_similarity": round(topic_sim, 3),
+                })
+
+    total_sentences = max(1, len(meaningful))
+    ratio = min(1.0, len(duplicate_ids) / total_sentences)
+    degree = round(ratio * 100, 1)
+    level = "high" if degree >= 30 else "medium" if degree >= 12 else "low"
+    issues: list[dict] = []
+    for pair in meaningless[:8]:
+        issues.append({
+            "issue_type": "meaningless_repetition",
+            "dimension": "repetition",
+            "severity": "major",
+            "section": pair["right_section"],
+            "paragraph_id": pair["right_paragraph_id"],
+            "line_start": pair["right_line_start"],
+            "excerpt": pair["right_text"],
+            "message": (
+                f"章节「{pair['right_section']}」重复表达「{pair['left_section']}」中的观点"
+                f"（相似度 {pair['similarity']}）：{pair['right_text'][:50]}"
+            ),
+            "reason": "两处句子高度相似且后文没有新增信息或明确回指，属于无意义重复",
+            "suggestion": "与重复段落合并，只保留一处核心表述并补充新增证据；禁止仅用同义词替换",
+            "action": "merge",
+            "must_fix": True,
+        })
+    for item in repeated_conclusions[:5]:
+        if any(item["conclusion"][:40] in issue["excerpt"] for issue in issues):
+            continue
+        issues.append({
+            "issue_type": "repeated_conclusion",
+            "dimension": "repetition",
+            "severity": "major",
+            "section": item["sections"][-1],
+            "paragraph_id": "",
+            "line_start": None,
+            "excerpt": item["conclusion"][:120],
+            "message": f"同一结论在多个章节反复出现（{item['count']} 次）：{item['conclusion'][:50]}",
+            "reason": f"出现在章节：{'、'.join(item['sections'][:4])}",
+            "suggestion": "合并重复结论，保留论证最充分的一处，删除其余重复解释",
+            "action": "merge",
+            "must_fix": True,
+        })
+    for pair in section_topic_duplicates[:5]:
+        issues.append({
+            "issue_type": "section_topic_duplicate",
+            "dimension": "repetition",
+            "severity": "major",
+            "section": pair["right"],
+            "paragraph_id": pair["right_paragraph_id"],
+            "line_start": None,
+            "excerpt": f"{pair['left']} / {pair['right']}",
+            "message": f"章节主题重复：「{pair['left']}」与「{pair['right']}」内容高度相似，建议合并",
+            "reason": "标题或开篇内容高度相似，容易造成整章重复",
+            "suggestion": "合并章节或删除重复章节，保留各自独有的证据与判断",
+            "action": "merge",
+            "must_fix": True,
+        })
+
+    metrics = {
+        "sections": len(sections),
+        "sentences": len(meaningful),
+        "meaningless_repetitions": len(meaningless),
+        "repeated_conclusions": len(repeated_conclusions),
+        "section_topic_duplicates": len(section_topic_duplicates),
+        "reasonable_callbacks": len(callbacks),
+        "duplicate_sentences": len(duplicate_ids),
+        "ratio": round(ratio, 3),
+        "chapter_repetition_degree": degree,
+        "level": level,
+    }
+    report = {
+        "degree": degree,
+        "degree_ratio": round(ratio, 3),
+        "level": level,
+        "repeated_conclusions": repeated_conclusions[:10],
+        "repeated_opinions": [
+            {
+                "left_section": pair["left_section"],
+                "right_section": pair["right_section"],
+                "left_text": pair["left_text"],
+                "right_text": pair["right_text"],
+                "similarity": pair["similarity"],
+            }
+            for pair in meaningless[:12]
+        ],
+        "meaningless_repetitions": [
+            {
+                "left_section": pair["left_section"],
+                "right_section": pair["right_section"],
+                "left_text": pair["left_text"],
+                "right_text": pair["right_text"],
+                "right_paragraph_id": pair["right_paragraph_id"],
+                "right_line_start": pair["right_line_start"],
+                "similarity": pair["similarity"],
+            }
+            for pair in meaningless[:12]
+        ],
+        "section_topic_duplicates": section_topic_duplicates[:10],
+        "reasonable_callbacks": callbacks[:10],
+        "metrics": metrics,
+    }
+    return report, issues
+
+
+def _sentence_has_support(
+    sentence: dict,
+    paragraph: dict,
+    section: dict,
+    facts: list[dict],
+    claims: list[dict],
+) -> bool:
+    """只把「本句自带证据/同段同主题证据」算作支撑，不能用同段无关句子的源码字样兜底。"""
+    text = sentence["text"]
+    paragraph_text = paragraph.get("text") or ""
+    section_text = section.get("content") or ""
+    if sentence["numbers"] or sentence["identifiers"]:
+        return True
+    if any(_fact_matches(fact, text) and _is_verified_fact(fact) for fact in facts):
+        return True
+    if any(_claim_matches_sentence(claim, text) and _claim_verified(claim) for claim in claims):
+        return True
+    if any(marker.lower() in text.lower() for marker in _EVIDENCE_SUPPORT_MARKERS):
+        return True
+    # 同一段落上一句给出数据/源码/测试，且与本句共享主题，可作为本句论据；
+    # 仅仅同段出现「源码」字样不能支撑另一个主题的结论。
+    previous_texts = [
+        part.strip()
+        for part in _SENTENCE_SPLIT_RE.split(paragraph_text)
+        if part.strip() and part.strip() != text.strip()
+    ]
+    support_markers = (
+        "源码中", "源码显示", "代码中", "函数实现", "调用链", "测试结果", "测试显示",
+        "基准测试", "benchmark", "实测", "数据显示", "结果显示", "接口返回",
+    )
+    sentence_subjects = _subject_tokens(text)
+    for previous in previous_texts:
+        if not any(marker.lower() in previous.lower() for marker in support_markers):
+            continue
+        if len(sentence_subjects & _subject_tokens(previous)) >= 2:
+            return True
+    if any(_fact_matches(fact, section_text) and _is_verified_fact(fact) for fact in facts):
+        return True
+    return False
+
+
+def _subject_tokens(text: str) -> set[str]:
+    tokens = set(_identifiers(text))
+    tokens.update(word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", text or ""))
+    compact = _compact(text)
+    grams = {compact[i : i + 2] for i in range(max(0, len(compact) - 1))}
+    return {token for token in tokens | grams if token not in _STOP_SUBJECTS}
+
+
+def _is_conditional_sentence(text: str) -> bool:
+    return bool(re.search(r"(?:如果|若|假如|假设|当[^。]{1,12}时|在[^。]{1,12}场景|在[^。]{1,12}情况下)", text))
+
+
+def _analyze_argumentation(
+    sections: list[dict],
+    paragraphs: list[dict],
+    facts: list[dict],
+    claims: list[dict],
+) -> tuple[dict, list[dict]]:
+    issues: list[dict] = []
+    sentences_with_context: list[dict] = []
+    for section in sections:
+        for paragraph in section.get("paragraphs", []):
+            for sentence in paragraph["sentences"]:
+                item = dict(sentence)
+                item.update({
+                    "section": section,
+                    "paragraph": paragraph,
+                    "paragraph_id": paragraph["paragraph_id"],
+                    "line_start": paragraph["line_start"],
+                })
+                sentences_with_context.append(item)
+
+    # 1) 结论缺少论据
+    for item in sentences_with_context:
+        text = item["text"]
+        if len(_compact(text)) < 10:
+            continue
+        has_conclusion = any(marker in text for marker in _STRONG_CONCLUSION_MARKERS)
+        if not has_conclusion:
+            continue
+        supported = _sentence_has_support(
+            item, item["paragraph"], item["section"], facts, claims
+        )
+        hedged = _has_hedge(text)
+        if not supported and not hedged:
+            issues.append({
+                "issue_type": "insufficient_evidence",
+                "dimension": "argumentation",
+                "severity": "major",
+                "section": item["section"].get("title", ""),
+                "paragraph_id": item["paragraph_id"],
+                "line_start": item["line_start"],
+                "excerpt": text[:140],
+                "message": f"结论缺少足够论据：{text[:60]}",
+                "reason": "该句给出强结论，但所在段落没有可核对的事实、数据、源码实现或论证依据",
+                "suggestion": "补充可核对证据（事实/源码文件与函数/测试数据），或降低结论确定性",
+                "action": "add_info",
+                "must_fix": True,
+            })
+            continue
+        # Claim 已标为 UNKNOWN/INFERENCE/OPINION 但仍以确定语气表达
+        for claim in claims:
+            if not _claim_matches_sentence(claim, text):
+                continue
+            claim_type = str(claim.get("claim_type") or "").upper()
+            if claim_type in ("INFERENCE", "OPINION", "UNKNOWN") and not hedged:
+                if any(marker in text for marker in CERTAINTY_MARKERS) or any(
+                    marker in text for marker in _STRONG_CONCLUSION_MARKERS
+                ):
+                    issues.append({
+                        "issue_type": "speculation_as_fact",
+                        "dimension": "argumentation",
+                        "severity": "major",
+                        "section": item["section"].get("title", ""),
+                        "paragraph_id": item["paragraph_id"],
+                        "line_start": item["line_start"],
+                        "excerpt": text[:140],
+                        "message": f"把推断/观点写成确定事实：{text[:60]}",
+                        "reason": f"Claim 类型为 {claim_type}，但正文没有使用不确定性措辞",
+                        "suggestion": "改为「从现有实现来看可能…」等推断措辞，或补充直接证据；无证据则删除",
+                        "action": "hedge",
+                        "must_fix": True,
+                    })
+                    break
+
+    # 2) 相关性直接写成因果 / 无证据归因
+    for item in sentences_with_context:
+        text = item["text"]
+        if len(_compact(text)) < 10 or _is_conditional_sentence(text):
+            continue
+        if re.search(r"(?:不等于|不能说明|无法证明|并非因果|相关不等于)", text):
+            continue
+        causal = any(marker in text for marker in CAUSAL_MARKERS)
+        correlation = any(marker in text for marker in _CORRELATION_MARKERS) or bool(
+            re.search(r"越[^，。；]{0,16}越", text)
+        )
+        supported = _sentence_has_support(
+            item, item["paragraph"], item["section"], facts, claims
+        )
+        hedged = _has_hedge(text)
+        if causal and correlation and not hedged:
+            issues.append({
+                "issue_type": "correlation_as_causation",
+                "dimension": "argumentation",
+                "severity": "major",
+                "section": item["section"].get("title", ""),
+                "paragraph_id": item["paragraph_id"],
+                "line_start": item["line_start"],
+                "excerpt": text[:140],
+                "message": f"从相关性直接推导因果关系：{text[:60]}",
+                "reason": "句中同时出现相关性表述与因果结论，没有给出机制或排除混杂因素",
+                "suggestion": "改为「可能相关/仍需验证」，或补充因果机制与 Benchmark/对照证据",
+                "action": "rewrite_claim",
+                "must_fix": True,
+            })
+        elif causal and not supported and not hedged:
+            # 无数字/源码/基准支撑的因果句，单独记录为无证据因果
+            if not any(
+                i["paragraph_id"] == item["paragraph_id"] and i["issue_type"] == "unsupported_causality"
+                for i in issues
+            ):
+                issues.append({
+                    "issue_type": "unsupported_causality",
+                    "dimension": "argumentation",
+                    "severity": "major",
+                    "section": item["section"].get("title", ""),
+                    "paragraph_id": item["paragraph_id"],
+                    "line_start": item["line_start"],
+                    "excerpt": text[:140],
+                    "message": f"因果关系缺少证据支撑：{text[:60]}",
+                    "reason": "使用因果连接词但没有对应实现、测试或基准证据",
+                    "suggestion": "补充因果机制与证据，或改为相关性/推断措辞",
+                    "action": "add_info",
+                    "must_fix": True,
+                })
+
+    # 3) 推测写成确定事实（纯文本兜底）
+    for item in sentences_with_context:
+        text = item["text"]
+        if len(_compact(text)) < 10:
+            continue
+        if re.search(r"(?:不能推断|无法推断|并不意味着|不等于|尚不能)", text):
+            continue
+        spec_hit = any(marker in text for marker in _SPECULATION_MARKERS)
+        certainty_hit = any(marker in text for marker in _SPECULATION_CERTAINTY_MARKERS)
+        support = _sentence_has_support(item, item["paragraph"], item["section"], facts, claims)
+        certainty_phrase = re.search(
+            r"(?:可以确定|可以断定|毫无疑问|毋庸置疑|显然|必然|一定|肯定)",
+            text,
+        )
+        if (spec_hit and certainty_hit and not _has_hedge(text)) or (
+            certainty_phrase and not support and not _has_hedge(text)
+        ):
+            if any(
+                issue.get("paragraph_id") == item["paragraph_id"]
+                and issue.get("issue_type") == "speculation_as_fact"
+                for issue in issues
+            ):
+                continue
+            issues.append({
+                "issue_type": "speculation_as_fact",
+                "dimension": "argumentation",
+                "severity": "major",
+                "section": item["section"].get("title", ""),
+                "paragraph_id": item["paragraph_id"],
+                "line_start": item["line_start"],
+                "excerpt": text[:140],
+                "message": f"把推测写成确定事实：{text[:60]}",
+                "reason": "没有可核对依据却使用确定性/必然性措辞，或推测句直接落到确定结论",
+                "suggestion": "删除确定性结论，改为推断措辞；如有关键依据则补充证据",
+                "action": "hedge",
+                "must_fix": True,
+            })
+
+    # 4) 未解决的前后矛盾（同一主题的相反状态）
+    for i, left in enumerate(sentences_with_context):
+        for right in sentences_with_context[i + 1 :]:
+            left_text, right_text = left["text"], right["text"]
+            if _is_conditional_sentence(left_text) or _is_conditional_sentence(right_text):
+                continue
+            subject_left = _subject_tokens(left_text)
+            subject_right = _subject_tokens(right_text)
+            if len(subject_left & subject_right) < 2:
+                continue
+            matched = False
+            for negative, positive in _CONTRADICTION_PAIRS:
+                left_neg = any(marker in left_text for marker in negative)
+                right_pos = any(marker in right_text for marker in positive)
+                right_neg = any(marker in right_text for marker in negative)
+                left_pos = any(marker in left_text for marker in positive)
+                if (left_neg and right_pos) or (left_pos and right_neg):
+                    matched = True
+                    break
+            if not matched:
+                continue
+            if any(
+                issue["issue_type"] == "unresolved_contradiction"
+                and issue["paragraph_id"] in (left["paragraph_id"], right["paragraph_id"])
+                for issue in issues
+            ):
+                continue
+            issues.append({
+                "issue_type": "unresolved_contradiction",
+                "dimension": "argumentation",
+                "severity": "major",
+                "section": right["section"].get("title", ""),
+                "paragraph_id": right["paragraph_id"],
+                "line_start": right["line_start"],
+                "excerpt": right_text[:140],
+                "message": f"前后结论存在未解决的矛盾：{left_text[:40]} / {right_text[:40]}",
+                "reason": (
+                    f"「{left['section'].get('title', '')}」与「{right['section'].get('title', '')}」"
+                    "对同一主题给出相反结论"
+                ),
+                "suggestion": "统一前后结论，或明确各自适用条件；未解决前不得保留两种冲突说法",
+                "action": "resolve_contradiction",
+                "must_fix": True,
+            })
+            break
+
+    # 限制并计数
+    filtered: list[dict] = []
+    seen: set[tuple] = set()
+    for issue in issues:
+        key = (issue["issue_type"], issue.get("paragraph_id"), issue.get("excerpt", "")[:40])
+        if key in seen:
+            continue
+        seen.add(key)
+        filtered.append(issue)
+    counts = Counter(item["issue_type"] for item in filtered)
+    score = max(0, 100 - 12 * counts.get("insufficient_evidence", 0) - 15 * counts.get(
+        "correlation_as_causation", 0
+    ) - 12 * counts.get("unsupported_causality", 0) - 12 * counts.get(
+        "speculation_as_fact", 0
+    ) - 15 * counts.get("unresolved_contradiction", 0))
+    report = {
+        "score": score,
+        "issues": filtered[:30],
+        "counts": dict(counts),
+        "metrics": {
+            "issues": len(filtered),
+            "insufficient_evidence": counts.get("insufficient_evidence", 0),
+            "correlation_as_causation": counts.get("correlation_as_causation", 0),
+            "unsupported_causality": counts.get("unsupported_causality", 0),
+            "speculation_as_fact": counts.get("speculation_as_fact", 0),
+            "unresolved_contradiction": counts.get("unresolved_contradiction", 0),
+        },
+    }
+    return report, filtered
+
+
+def _valid_link_url(url: str) -> tuple[bool, str]:
+    target = (url or "").strip()
+    if not target:
+        return False, "链接为空"
+    if re.search(r"\s", target):
+        return False, "链接包含空白字符"
+    lowered = target.lower()
+    if lowered.startswith(("javascript:", "data:", "file:", "vbscript:")):
+        return False, "链接使用不安全/不支持协议"
+    if "http//" in lowered or "https//" in lowered:
+        return False, "链接协议格式错误"
+    if lowered.startswith(("http://", "https://")):
+        try:
+            parsed = urlparse(target)
+            hostname = parsed.hostname
+        except ValueError:
+            return False, "链接主机名包含非法字符"
+        if not hostname:
+            return False, "HTTP 链接缺少主机名"
+        if hostname in {"", "."} or (
+            "." not in hostname
+            and hostname != "localhost"
+            and not re.match(r"^\d+\.\d+\.\d+\.\d+$", hostname)
+        ):
+            return False, "HTTP 链接主机名无效"
+    if lowered.startswith("www.") or re.match(r"^https?:[^/]", lowered):
+        return False, "链接缺少有效协议分隔"
+    return True, ""
+
+
+def _incomplete_end(text: str) -> str:
+    value = _as_text(text).rstrip()
+    if not value:
+        return ""
+    cleaned = value.rstrip("`）)]】\"”’'")
+    if re.search(r"(?:\.\.\.|…)$", cleaned):
+        return "以省略号/未完成标记结尾"
+    stripped = cleaned.rstrip("。！？!?")
+    if stripped != cleaned:
+        # 有完整句末标点；只有明确悬空连接词/未完成短语才判未完成
+        base = stripped.rstrip("，,、：:；;—-")
+    else:
+        base = cleaned
+    if base.endswith(("例如", "比如", "包括", "以及", "但是", "然而", "因此", "所以", "其中")):
+        return "以悬空连接词/列举词结尾"
+    if base.endswith(("这说明", "这表明", "这意味着", "说明", "表明", "意味着", "证明")):
+        return "停在未给出结论的推断短语"
+    if base.endswith(("还需要进一步", "需要进一步", "将在下一", "详见下文", "待补充", "待完善", "待确定", "待续", "TODO", "TBD")):
+        return "结尾明显未完成或待补充"
+    if value[-1] in "，,、：:；;—-" or value.endswith("..."):
+        return "以逗号/冒号/分号等未完成标点结尾"
+    return ""
+
+
+def _analyze_completeness(
+    parsed: dict,
+    body_text: str,
+    references: list[dict],
+    reference_start: int | None,
+    article_title: str = "",
+) -> tuple[dict, list[dict]]:
+    issues: list[dict] = []
+    unfinished: list[dict] = []
+    unclosed: list[dict] = []
+    malformed_links: list[dict] = []
+    unmatched_references: list[dict] = []
+
+    paragraphs = parsed.get("paragraphs") or []
+    for paragraph in paragraphs:
+        sentences = paragraph.get("sentences") or []
+        if not sentences:
+            continue
+        last = sentences[-1]["text"]
+        reason = _incomplete_end(last)
+        if reason:
+            unfinished.append({
+                "paragraph_id": paragraph["paragraph_id"],
+                "section": paragraph["section_title"],
+                "line_start": paragraph["line_start"],
+                "excerpt": last[:140],
+                "reason": reason,
+            })
+        # 括号未闭合（排除链接/代码中的括号）
+        cleaned = replace_links_and_images(paragraph["text"])
+        for left_char, right_char, label in (("（", "）", "中文括号"), ("(", ")", "英文括号")):
+            if cleaned.count(left_char) > cleaned.count(right_char):
+                unclosed.append({
+                    "paragraph_id": paragraph["paragraph_id"],
+                    "section": paragraph["section_title"],
+                    "line_start": paragraph["line_start"],
+                    "excerpt": paragraph["text"][:140],
+                    "message": f"{label}未闭合",
+                })
+        # 未闭合加粗/行内代码
+        if cleaned.count("**") % 2 == 1:
+            unclosed.append({
+                "paragraph_id": paragraph["paragraph_id"],
+                "section": paragraph["section_title"],
+                "line_start": paragraph["line_start"],
+                "excerpt": paragraph["text"][:140],
+                "message": "加粗标记 ** 未闭合",
+            })
+        if cleaned.count("`") % 2 == 1:
+            unclosed.append({
+                "paragraph_id": paragraph["paragraph_id"],
+                "section": paragraph["section_title"],
+                "line_start": paragraph["line_start"],
+                "excerpt": paragraph["text"][:140],
+                "message": "行内代码标记 ` 未闭合",
+            })
+
+    for item in parsed.get("fence_issues") or []:
+        unclosed.append({
+            "paragraph_id": "",
+            "section": "",
+            "line_start": item.get("line_start"),
+            "excerpt": "```",
+            "message": item.get("message") or "代码围栏未闭合",
+        })
+    for item in parsed.get("directive_issues") or []:
+        unclosed.append({
+            "paragraph_id": "",
+            "section": "",
+            "line_start": item.get("line_start"),
+            "excerpt": ":::",
+            "message": item.get("message") or "结构化块未闭合",
+        })
+
+    lines = parsed.get("lines") or []
+    for index, line in enumerate(lines, start=1):
+        for match in _LINK_RE.finditer(line):
+            url = match.group(3).strip()
+            ok, reason = _valid_link_url(url)
+            if not ok:
+                malformed_links.append({
+                    "line_start": index,
+                    "excerpt": match.group(0)[:140],
+                    "url": url[:120],
+                    "reason": reason,
+                })
+        if _BROKEN_LINK_RE.search(line):
+            malformed_links.append({
+                "line_start": index,
+                "excerpt": line.strip()[:140],
+                "url": "",
+                "reason": "Markdown 链接括号未闭合",
+            })
+        # 裸链接/畸形协议
+        if re.search(r"(?:https?//|(?:https?://)\s|(?:https?://)[^\s]*[，。；])", line):
+            if not any(item["line_start"] == index for item in malformed_links):
+                malformed_links.append({
+                    "line_start": index,
+                    "excerpt": line.strip()[:140],
+                    "url": "",
+                    "reason": "裸链接协议格式错误",
+                })
+
+    # 参考来源必须能对应正文：标题/文件路径/URL 域名至少有一个能在正文找到线索
+    body_lower = f"{article_title or ''}\n{body_text or ''}".lower()
+    generic_titles = {
+        "原始素材", "原始来源", "来源", "参考来源", "参考资料", "github 源码研究",
+    }
+    for ref in references:
+        title = ref.get("title") or ""
+        file_path = ref.get("file_path") or ""
+        url = ref.get("url") or ""
+        title_clean = re.sub(r"（[^）]*）", "", title).strip()
+        if (
+            not url
+            and not file_path
+            and (
+                title_clean.lower() in generic_titles
+                or re.fullmatch(r"第[一二三四五六七八九十0-9]+[章节部分]", title_clean)
+            )
+        ):
+            # 事实清单里的章节定位不是外部参考链接，不做「无法对应正文」判断
+            continue
+        tokens = {
+            token.lower()
+            for token in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{2,}|[\u4e00-\u9fff]{2}", title_clean)
+            if token.lower() not in {"github", "source", "repo", "原始", "始素", "素材", "参考"}
+        }
+        matched = False
+        if file_path:
+            path_clean = re.sub(r":\d+(?:-\d+)?$", "", file_path)
+            if path_clean.lower() in body_lower or Path_basename(path_clean).lower() in body_lower:
+                matched = True
+        if not matched and tokens and any(token in body_lower for token in tokens):
+            matched = True
+        if not matched and url:
+            try:
+                parsed_url = urlparse(url)
+                host = (parsed_url.hostname or "").lower().removeprefix("www.")
+                path_value = parsed_url.path
+            except ValueError:
+                host, path_value = "", ""
+            if host and host in body_lower:
+                matched = True
+            if path_value and len(path_value.strip("/")) >= 4:
+                segment = path_value.strip("/").split("/")[-1].lower()
+                if segment and segment in body_lower:
+                    matched = True
+        if not matched and not tokens and not file_path and not url:
+            continue
+        if not matched:
+            unmatched_references.append({
+                "reference_id": ref.get("reference_id", ""),
+                "line_start": ref.get("line_start"),
+                "title": title[:120],
+                "url": url[:160],
+                "file_path": file_path,
+                "reason": "参考来源的标题/文件路径/URL 均无法对应正文中的任何结论",
+            })
+
+    for item in unfinished:
+        issues.append({
+            "issue_type": "unfinished_sentence",
+            "dimension": "completeness",
+            "severity": "major",
+            "section": item["section"],
+            "paragraph_id": item["paragraph_id"],
+            "line_start": item["line_start"],
+            "excerpt": item["excerpt"],
+            "message": f"存在未完成句子（{item['reason']}）：{item['excerpt'][:50]}",
+            "reason": item["reason"],
+            "suggestion": "补全句子或删除悬空片段，禁止留下半句话",
+            "action": "complete",
+            "must_fix": True,
+        })
+    for item in unclosed:
+        issues.append({
+            "issue_type": "unclosed_markdown_structure",
+            "dimension": "completeness",
+            "severity": "major",
+            "section": item.get("section", ""),
+            "paragraph_id": item.get("paragraph_id", ""),
+            "line_start": item.get("line_start"),
+            "excerpt": item.get("excerpt", ""),
+            "message": f"Markdown 结构未闭合：{item['message']}",
+            "reason": item["message"],
+            "suggestion": "补齐对应的闭合标记（代码围栏 / ::: 块 / 加粗 / 行内代码 / 括号）",
+            "action": "fix_markdown",
+            "must_fix": True,
+        })
+    for item in malformed_links:
+        issues.append({
+            "issue_type": "malformed_link",
+            "dimension": "completeness",
+            "severity": "major",
+            "section": "",
+            "paragraph_id": "",
+            "line_start": item["line_start"],
+            "excerpt": item["excerpt"],
+            "message": f"链接格式错误：{item['reason']}（{item['excerpt'][:50]}）",
+            "reason": item["reason"],
+            "suggestion": "修正为合法 Markdown 链接与 URL，无法修复则删除链接",
+            "action": "fix_link",
+            "must_fix": True,
+        })
+    for item in unmatched_references:
+        issues.append({
+            "issue_type": "reference_not_corresponding",
+            "dimension": "completeness",
+            "severity": "major",
+            "section": "参考来源",
+            "paragraph_id": "",
+            "line_start": item.get("line_start"),
+            "excerpt": f"{item.get('title', '')} {item.get('url', '')}".strip()[:140],
+            "message": f"参考来源无法对应正文结论：{item.get('title') or item.get('url')}",
+            "reason": item["reason"],
+            "suggestion": "删除无法对应正文的参考来源，或在正文补充对应结论与引用",
+            "action": "fix_reference",
+            "must_fix": True,
+        })
+
+    report = {
+        "ok": not issues,
+        "issues": issues,
+        "unfinished_sentences": unfinished[:20],
+        "unclosed_structures": unclosed[:20],
+        "malformed_links": malformed_links[:20],
+        "unmatched_references": unmatched_references[:12],
+        "metrics": {
+            "issues": len(issues),
+            "unfinished_sentences": len(unfinished),
+            "unclosed_structures": len(unclosed),
+            "malformed_links": len(malformed_links),
+            "unmatched_references": len(unmatched_references),
+            "references": len(references),
+        },
+    }
+    return report, issues
+
+
+def Path_basename(path: str) -> str:
+    return str(path or "").replace("\\", "/").rstrip("/").split("/")[-1]
+
+
+def _opening_pattern(text: str) -> str:
+    value = _as_text(text)
+    match = re.match(
+        r"^(首先|其次|再次|最后|此外|同时|另外|与此同时|值得注意的是|需要指出的是|"
+        r"不可否认|众所周知|总的来说|综上所述|总而言之|换句话说|也就是说|不难发现|"
+        r"由此可见|从[^，。；\n]{1,10}来看|随着[^，。；\n]{1,24}(?:的发展|兴起|普及)|"
+        r"在当今|本章将|本节将|下面我们|接下来我们)",
+        value,
+    )
+    if match:
+        return match.group(1)
+    first_clause = re.split(r"[，,。；;：:]", value)[0].strip()
+    return first_clause[:8] if len(first_clause) <= 12 else ""
+
+
+def _analyze_template_expressions(
+    sections: list[dict],
+    paragraphs: list[dict],
+) -> tuple[dict, list[dict]]:
+    issues: list[dict] = []
+    all_text = "\n".join(paragraph.get("text", "") for paragraph in paragraphs)
+    non_code = re.sub(r"```[\s\S]*?```", "", all_text)
+    expression_counts: dict[str, int] = {}
+    for marker in _FIXED_EXPRESSIONS:
+        count = non_code.count(marker)
+        if count:
+            expression_counts[marker] = count
+
+    opening_groups: dict[str, list[dict]] = {}
+    summary_sections: list[dict] = []
+    empty_transitions: list[dict] = []
+    transition_start_counts: Counter = Counter()
+    for section in sections:
+        sec_sentences = _section_sentences(section)
+        if not sec_sentences:
+            continue
+        first = sec_sentences[0]
+        pattern = _opening_pattern(first["text"])
+        if pattern:
+            opening_groups.setdefault(pattern, []).append({
+                "section": section.get("title", ""),
+                "section_id": section.get("section_id", ""),
+                "paragraph_id": first["paragraph_id"],
+                "line_start": first["line_start"],
+                "text": first["text"][:120],
+            })
+        last = sec_sentences[-1]
+        summary_markers = (
+            "综上所述", "总而言之", "总的来说", "总之", "由此可见", "换句话说", "也就是说", "这意味着",
+        )
+        summary_marker = next(
+            (marker for marker in summary_markers if marker in last["text"]),
+            "",
+        )
+        if summary_marker or re.match(r"^(?:通过|从).{1,24}(?:可以|足以|能够)(?:看到|说明|证明|判断)", last["text"]):
+            summary_sections.append({
+                "section": section.get("title", ""),
+                "section_id": section.get("section_id", ""),
+                "paragraph_id": last["paragraph_id"],
+                "line_start": last["line_start"],
+                "marker": summary_marker or "每章固定总结句",
+                "text": last["text"][:120],
+            })
+        for sentence in sec_sentences:
+            text = sentence["text"]
+            normalized = sentence["normalized"]
+            if _PURE_TRANSITION_RE.match(normalized) or (
+                _TRANSITION_START_RE.match(text) and len(_compact(text)) <= 12
+            ):
+                empty_transitions.append({
+                    "section": section.get("title", ""),
+                    "paragraph_id": sentence["paragraph_id"],
+                    "line_start": sentence["line_start"],
+                    "text": text[:120],
+                })
+            match = _TRANSITION_START_RE.match(text)
+            if match:
+                transition_start_counts[match.group(0)] += 1
+
+    for pattern, items in opening_groups.items():
+        if len(items) < 3 and not (len(items) >= 2 and pattern in {"本章将", "本节将", "值得注意的是", "综上所述", "总的来说"}):
+            continue
+        issues.append({
+            "issue_type": "repeated_section_opening",
+            "dimension": "ai_template_expressions",
+            "severity": "major" if len(items) >= 3 else "minor",
+            "section": items[-1]["section"],
+            "paragraph_id": items[-1]["paragraph_id"],
+            "line_start": items[-1]["line_start"],
+            "excerpt": items[-1]["text"],
+            "message": f"多个章节机械使用相同开头模板「{pattern}」（{len(items)} 处）",
+            "reason": "章节开头重复使用模板化过渡，会削弱结构变化与信息密度",
+            "suggestion": "删除重复过渡句，直接从该章特有的问题或新增信息切入；禁止只换同义词",
+            "action": "delete",
+            "must_fix": len(items) >= 3,
+        })
+
+    # 重复转折/过渡句：同一过渡词在同段或多个段落开头出现多次
+    for marker, count in transition_start_counts.items():
+        if count < 3:
+            continue
+        if any(issue["issue_type"] == "repeated_section_opening" and marker in issue["message"] for issue in issues):
+            continue
+        issues.append({
+            "issue_type": "repeated_transition",
+            "dimension": "ai_template_expressions",
+            "severity": "major",
+            "section": "",
+            "paragraph_id": "",
+            "line_start": None,
+            "excerpt": f"{marker}（{count} 次）",
+            "message": f"过渡句模板「{marker}」重复使用 {count} 次",
+            "reason": "大量段落以相同过渡词开头，属于 AI 模板化表达",
+            "suggestion": "删除无信息价值的过渡句，或用具体技术细节直接衔接；禁止仅替换同义词",
+            "action": "delete",
+            "must_fix": True,
+        })
+
+    for marker, count in expression_counts.items():
+        if count < 3:
+            continue
+        if any(issue["issue_type"] == "repeated_transition" and marker in issue["message"] for issue in issues):
+            continue
+        issues.append({
+            "issue_type": "fixed_expression_overuse",
+            "dimension": "ai_template_expressions",
+            "severity": "major",
+            "section": "",
+            "paragraph_id": "",
+            "line_start": None,
+            "excerpt": f"{marker}（{count} 次）",
+            "message": f"模板化表达「{marker}」过度使用（{count} 次）",
+            "reason": "重复的转折/总结/开头句式会形成机械的 AI 文风",
+            "suggestion": "删除无信息量的模板句，保留真正推进论证的句子；禁止仅做同义词替换",
+            "action": "delete",
+            "must_fix": True,
+        })
+
+    if len(summary_sections) >= 2 and (
+        len(summary_sections) >= max(2, len(sections) // 2 + 1)
+        or len({item["marker"] for item in summary_sections}) <= 2
+    ):
+        last_item = summary_sections[-1]
+        issues.append({
+            "issue_type": "mechanical_section_summary",
+            "dimension": "ai_template_expressions",
+            "severity": "major",
+            "section": last_item["section"],
+            "paragraph_id": last_item["paragraph_id"],
+            "line_start": last_item["line_start"],
+            "excerpt": " / ".join(item["text"][:40] for item in summary_sections[:3]),
+            "message": f"{len(summary_sections)} 个章节机械使用固定的观点总结结构",
+            "reason": "多章结尾都以总结/升华句收束，形成固定模板，且部分总结没有新增信息",
+            "suggestion": "删除空泛总结句，章节结尾改为具体结论、限制条件或未决问题",
+            "action": "delete",
+            "must_fix": True,
+        })
+
+    for item in empty_transitions:
+        issues.append({
+            "issue_type": "empty_transition",
+            "dimension": "ai_template_expressions",
+            "severity": "minor",
+            "section": item["section"],
+            "paragraph_id": item["paragraph_id"],
+            "line_start": item["line_start"],
+            "excerpt": item["text"],
+            "message": f"存在没有信息价值的过渡句：{item['text'][:50]}",
+            "reason": "句子只承担过渡功能，没有事实、源码发现或判断",
+            "suggestion": "删除该过渡句，或补充具体信息后与相邻段落直接衔接",
+            "action": "delete",
+            "must_fix": False,
+        })
+
+    unique_issues: list[dict] = []
+    seen: set[tuple] = set()
+    for issue in issues:
+        key = (issue["issue_type"], issue.get("paragraph_id", ""), issue.get("excerpt", "")[:40])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_issues.append(issue)
+    penalties = sum(12 if item["severity"] == "major" else 4 for item in unique_issues)
+    return {
+        "score": max(0, 100 - penalties),
+        "issues": unique_issues[:30],
+        "expression_counts": expression_counts,
+        "opening_template_counts": {key: len(value) for key, value in opening_groups.items()},
+        "repeated_opening_patterns": [
+            {"pattern": key, "count": len(value), "sections": [item["section"] for item in value]}
+            for key, value in opening_groups.items()
+            if len(value) >= 2
+        ],
+        "mechanical_summary_sections": summary_sections,
+        "empty_transitions": empty_transitions[:12],
+        "metrics": {
+            "issues": len(unique_issues),
+            "repeated_section_openings": len([i for i in unique_issues if i["issue_type"] == "repeated_section_opening"]),
+            "repeated_transitions": len([i for i in unique_issues if i["issue_type"] == "repeated_transition"]),
+            "fixed_expression_overuse": len([i for i in unique_issues if i["issue_type"] == "fixed_expression_overuse"]),
+            "mechanical_summary": len([i for i in unique_issues if i["issue_type"] == "mechanical_section_summary"]),
+            "empty_transitions": len(empty_transitions),
+        },
+    }, unique_issues
+
+
+def _build_required_revisions(issues: list[dict]) -> list[dict]:
+    revisions: list[dict] = []
+    seen: set[tuple] = set()
+    for issue in sorted(
+        issues,
+        key=lambda item: (
+            0 if item.get("must_fix") else 1,
+            0 if item.get("severity") in ("critical", "major") else 1,
+            item.get("line_start") or 999999,
+        ),
+    ):
+        key = (issue.get("dimension"), issue.get("issue_type"), issue.get("paragraph_id"), issue.get("excerpt", "")[:40])
+        if key in seen:
+            continue
+        seen.add(key)
+        must_fix = bool(issue.get("must_fix") or issue.get("severity") in ("critical", "major"))
+        action = issue.get("action") or "add_info"
+        revision = {
+            "revision_id": f"eq-rev-{len(revisions) + 1}",
+            "issue_type": issue.get("issue_type", ""),
+            "dimension": issue.get("dimension", ""),
+            "section": issue.get("section", ""),
+            "paragraph_id": issue.get("paragraph_id", ""),
+            "line_start": issue.get("line_start"),
+            "excerpt": issue.get("excerpt", ""),
+            "message": issue.get("message", ""),
+            "reason": issue.get("reason", ""),
+            "action": action,
+            "priority": "must_fix" if must_fix else "should_fix",
+            "must_fix": must_fix,
+            "suggestion": issue.get("suggestion", ""),
+            "forbid_synonym_rewrite": True,
+            "preserve_technical_accuracy": True,
+        }
+        revisions.append(revision)
+    return revisions
+
+
+def _all_issues(
+    repetition_issues: list[dict],
+    increment: dict,
+    argumentation_issues: list[dict],
+    completeness_issues: list[dict],
+    template_issues: list[dict],
+    sections: list[dict],
+) -> list[dict]:
+    issues: list[dict] = []
+    issues.extend(repetition_issues)
+    issues.extend(argumentation_issues)
+    issues.extend(completeness_issues)
+    issues.extend(template_issues)
+    # 低信息增量章节 -> 定位到首段；无新增信息时优先合并/删除，有主题但缺证据则补信息
+    section_by_id = {section.get("section_id"): section for section in sections}
+    for low in increment.get("low_increment_sections") or []:
+        section = section_by_id.get(low.get("section_id")) or {}
+        paragraphs = section.get("paragraphs") or []
+        paragraph = paragraphs[0] if paragraphs else None
+        pids = low.get("paragraph_ids") or []
+        if paragraph is None:
+            continue
+        no_new_content = not low.get("reasons") or all(
+            "改写" in reason or "没有新增" in reason for reason in low.get("reasons") or []
+        )
+        action = "delete" if no_new_content and len(paragraphs) <= 1 else "merge"
+        if any("没有新增事实" in reason for reason in low.get("reasons") or []) and len(paragraphs) > 1:
+            action = "merge"
+        issues.append({
+            "issue_type": "low_information_increment",
+            "dimension": "information_increment",
+            "severity": "major",
+            "section": low.get("title", ""),
+            "paragraph_id": paragraph["paragraph_id"],
+            "line_start": paragraph["line_start"],
+            "excerpt": paragraph["text"][:140],
+            "message": (
+                f"章节「{low.get('title', '')}」信息增量过低（{low.get('score')} 分）："
+                + "；".join(low.get("reasons") or [])
+            ),
+            "reason": "；".join(low.get("reasons") or []) or "没有新增事实、源码发现、技术分析或独立判断",
+            "suggestion": "补充新的源码发现、可核对事实或独立判断；若无法补充，与相邻章节合并或删除该段",
+            "action": action,
+            "must_fix": True,
+            "section_paragraph_ids": pids,
+        })
+    return issues
+
+
+def render_editorial_quality_report(report: dict, limit: int = 8) -> str:
+    """把独立编辑质量报告渲染成给日志/告警/人工阅读的简短摘要。"""
+    lines = [
+        f"编辑质量审查：{report.get('summary', '')}",
+        f"- 章节重复度：{report.get('chapter_repetition_degree', 0)}%（"
+        f"{report.get('repetition', {}).get('level', 'low')}）",
+        f"- 信息增量评分：{report.get('information_increment', {}).get('score', 0)}/100",
+        f"- 论证质量：{report.get('argumentation', {}).get('score', 100)}/100，"
+        f"问题 {len(report.get('argumentation', {}).get('issues') or [])} 处",
+        f"- AI 模板化表达：{report.get('ai_template_expressions', {}).get('score', 100)}/100，"
+        f"问题 {len(report.get('ai_template_expressions', {}).get('issues') or [])} 处",
+        f"- 文章完整性：{'通过' if report.get('completeness', {}).get('ok') else '存在问题'}",
+    ]
+    revisions = report.get("must_fix_paragraphs") or []
+    if revisions:
+        lines.append(f"- 必须修改的段落（{len(revisions)} 处）：")
+        for item in revisions[:limit]:
+            lines.append(
+                f"  · [{item.get('action')}] {item.get('section') or '正文'}"
+                f" {item.get('paragraph_id') or ''}: {item.get('message', '')[:80]}"
+            )
+    return "\n".join(lines)
+
+
+def build_editorial_quality_review(
+    content: str,
+    *,
+    sections: list[dict] | None = None,
+    brief: dict | None = None,
+    facts: list[dict] | None = None,
+    claims: list[dict] | None = None,
+    references: list[dict] | None = None,
+    target_words: int = 0,
+    title: str = "",
+) -> dict:
+    """Independent Editorial Quality Review（不调用模型，不与事实审查混同）。"""
+    parsed = _parse_article(content or "")
+    article_sections = parsed["sections"]
+    _attach_outline(article_sections, sections)
+    fact_list = [fact for fact in (facts or []) if isinstance(fact, dict)]
+    claim_list = [claim for claim in (claims or []) if isinstance(claim, dict)]
+
+    increment = _analyze_information_increment(article_sections, fact_list, claim_list)
+    repetition, repetition_issues = _analyze_repetition(article_sections, increment)
+    argumentation, argumentation_issues = _analyze_argumentation(
+        article_sections, parsed["paragraphs"], fact_list, claim_list
+    )
+    completeness, completeness_issues = _analyze_completeness(
+        parsed,
+        parsed["body_text"],
+        parsed["references"],
+        parsed.get("reference_start"),
+        article_title=title,
+    )
+    template_expressions, template_issues = _analyze_template_expressions(
+        article_sections, parsed["paragraphs"]
+    )
+    all_issues = _all_issues(
+        repetition_issues,
+        increment,
+        argumentation_issues,
+        completeness_issues,
+        template_issues,
+        article_sections,
+    )
+    revisions = _build_required_revisions(all_issues)
+    must_fix = [item for item in revisions if item.get("must_fix")]
+    issue_messages = [item.get("message", "") for item in all_issues]
+    ok = not must_fix and not completeness_issues
+    counts = Counter(item.get("issue_type", "") for item in all_issues)
+    overall = round(
+        (
+            (100 - min(100, repetition["degree"]))
+            + float(increment.get("score") or 0)
+            + float(argumentation.get("score") or 0)
+            + float(template_expressions.get("score") or 0)
+            + (100 if completeness.get("ok") else max(0.0, 100 - len(completeness_issues) * 15))
+        )
+        / 5,
+        1,
+    )
+    summary = (
+        f"章节重复度 {repetition['degree']}%，信息增量 {increment['score']}/100，"
+        f"论证质量 {argumentation['score']}/100，AI 模板化问题 {len(template_issues)} 处，"
+        f"完整性错误 {len(completeness_issues)} 处，必须修改段落 {len(must_fix)} 处"
+    )
+    return {
+        "ok": ok,
+        "report_type": "editorial_quality_review",
+        "independent_from_fact_review": True,
+        "review_scope": "editorial_quality",
+        "summary": summary,
+        "overall_score": overall,
+        "chapter_repetition_degree": repetition["degree"],
+        "repetition": repetition,
+        "information_increment": increment,
+        "information_increment_score": increment["score"],
+        "argumentation": argumentation,
+        "argumentation_quality": argumentation,
+        "completeness": completeness,
+        "ai_template_expressions": template_expressions,
+        "template_expressions": template_expressions,
+        "required_revisions": revisions,
+        "must_fix_paragraphs": must_fix,
+        "issue_messages": issue_messages[:80],
+        "issues": all_issues[:80],
+        "issue_counts": dict(counts),
+        "revision_rules": [
+            "优先合并重复内容、删除无效段落、补充真正缺失的信息",
+            "不允许通过简单同义词替换来消除重复",
+            "不允许为了降低 AI 痕迹而破坏技术准确性",
+        ],
+        "metrics": {
+            "sections": len(article_sections),
+            "paragraphs": len(parsed["paragraphs"]),
+            "references": len(parsed["references"]),
+            "issues": len(all_issues),
+            "must_fix_paragraphs": len(must_fix),
+            "required_revisions": len(revisions),
+            "chapter_repetition_degree": repetition["degree"],
+            "information_increment_score": increment["score"],
+            "argumentation_score": argumentation["score"],
+            "template_score": template_expressions["score"],
+            "completeness_ok": bool(completeness.get("ok")),
+            "target_words": target_words,
+        },
+        "warnings": [
+            f"编辑质量：{item['message']}" for item in must_fix[:12]
+        ],
+        "brief_focus": _as_text((brief or {}).get("core_question")) if isinstance(brief, dict) else "",
+    }

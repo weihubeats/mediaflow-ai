@@ -229,13 +229,14 @@ async def test_full_pipeline_success(client, scripted_provider):
     run = await _wait_run_status(client, run_id)
 
     assert run["status"] == "SUCCESS", run.get("error_message")
-    # 16 阶段全部完成（含源码研究、文章策划、质量修订与最终技术审查）
-    assert len(run["completed_stages"]) == 16
+    # 17 阶段全部完成（含源码研究、编辑质量审查、文章策划、质量修订与最终技术审查）
+    assert len(run["completed_stages"]) == 17
     # AI 阶段有 StageRun 记录（含模板版本——第八节）；纯本地阶段无 AI 调用不记账
     local_stages = {
         "source_analysis",
         "source_research",
         "article_assembly",
+        "editorial_quality_review",
         "technical_review",
         "final_validation",
     }

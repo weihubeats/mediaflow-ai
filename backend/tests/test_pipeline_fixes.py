@@ -287,6 +287,33 @@ async def test_quality_revise_keeps_original_when_fact_guard_fails(
 
 
 async def test_quality_revise_skips_when_no_issues(client, scripted_provider):
+    def clean_writing(prompt: str) -> str:
+        title = (re.search(r"正在写：第 \d+/\d+ 章 —— (.+)", prompt) or [None, "章节"])[1].strip()
+        if "认识这个工具" in title:
+            return (
+                "### 认识这个工具\n\n"
+                "本章提出 42% 顺序写提升的可信度问题。源码中 `benchmark_data.py` 的记录显示，"
+                "单次演示无法覆盖随机写场景，因此需要先核对测量口径。"
+            )
+        if "核心设计" in title:
+            return (
+                "### 核心设计\n\n"
+                "WAL 模式下，`sqlite3` 先把日志写入 `wal` 文件再合并，因此事务提交路径更短。"
+                "代价是随机写与大事务检查点开销。"
+            )
+        if "上手实践" in title:
+            return (
+                "### 上手实践\n\n"
+                "验证时运行 `pip install demo` 并用 `wrk` 测试 1000 次写入。"
+                "根据测试结果，如果随机写延迟超过 5ms，应谨慎采用。"
+            )
+        return (
+            "### 适合谁用\n\n"
+            "后端开发者可以先核对 `write_pattern` 与 42% 数据的适用条件。"
+            "我的判断是：单机低并发场景可先试用，高随机写场景应观望。"
+        )
+
+    scripted_provider.hooks["writing"] = clean_writing
     resp = await client.post(
         "/api/v1/pipeline/runs",
         json={
