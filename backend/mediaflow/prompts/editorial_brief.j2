@@ -10,9 +10,17 @@
 目标读者：{{ target_audience }}
 可用事实清单（key_evidence 只能来自这里；带 fact_id 便于绑定）：{{ facts | tojson }}
 目标字数：{{ target_words }} 字左右
+{% if narrative_guidance %}
+【文章叙述类型与叙述目标（决定核心问题、作者洞察与内容取舍，不套固定模板）】
+{{ narrative_guidance }}
+{% endif %}
 {% if writing_context %}
-【作者身份与表达习惯（仅用于视角与洞察，不改变事实）】
+【作者身份与表达习惯（用于视角、选题角度、技术关注点与观点形成，不改变事实）】
 {{ writing_context }}
+{% endif %}
+{% if style_context %}
+【作者历史表达习惯（只模仿模式，禁止照抄原句）】
+{{ style_context }}
 {% endif %}
 {% if style_rules %}
 个人风格规则（必须遵守）：
@@ -51,3 +59,5 @@
 - excluded_topics 至少列出 1 项；不能为了凑文章把素材全部写进去
 - competing_view 要能站得住脚，用来约束全文不要一边倒
 - article_value 要具体到读者可以拿去用的判断依据或检查项
+- 叙述类型影响作者洞察与核心判断：项目介绍偏适用边界与取舍，开源深挖偏源码证据与设计代价，技术原理解释偏机制与失效条件，产品对比偏维度/成本/选择条件，行业趋势偏信号/情景/不确定性，个人观点偏论点/推理/反方/改变条件
+- 作者风格必须影响 central_thesis、author_insight、article_angle 与 excluded_topics，而不是只影响措辞；不得把没有证据的观点写成事实

@@ -169,6 +169,43 @@ cd frontend && npm run test && npx tsc -b && npm run build
   无证据推断/因果/矛盾、未完成结尾/未闭合 Markdown/错误链接/参考来源失配、AI 模板化表达、
   必须修改段落与管线级独立审查/修订 Prompt 注入。
 
+## 动态叙述类型、作者风格决策与整体阅读编辑（pipeline/narrative.py）
+
+- **六种叙述类型**：`project_intro`（技术项目介绍）、`github_deep_dive`（GitHub 开源项目深度分析）、
+  `technical_explainer`（技术原理解释）、`product_comparison`（产品和竞品对比）、
+  `industry_trend`（行业趋势分析）、`personal_opinion`（个人观点文章）；`resolve_narrative_type` 支持
+  article_type、历史类型（`tech_analysis`/`deep_review`/`news_brief`/`tutorial`/`opinion` 等）、
+  用户要求关键词、GitHub 素材与 mode 推断。`create_run` 固化 `config_snapshot["narrative_type"]`，
+  runner 传入 `GenerationContext.narrative_type`，`generate/regenerate/resume` 保持同步。
+- **不再强制固定章节结构**：`build_narrative_plan` / `render_narrative_guidance` 为每种类型提供不同的
+  读者目标、叙述流向、开头/结尾策略、论证方式、观点规则、技术关注点与章节可选动作；显式标记
+  `fixed_section_template=False`，不要求每章使用「开头 → 论证 → opinion 总结」。angle/editorial_brief/
+  outline/writing/quality_review/quality_revise 均注入叙述指引；`editorial_brief.j2`、`outline.j2`、
+  `article.j2`、`technical.j2` 与各阶段同步修改后必须 PUT `/api/v1/prompts/{key}`。
+- **作者风格影响生成决策**：`AUTHOR_BRAND_DEFAULTS` 新增 `topic_angle_preference / technical_focus /
+  opinion_formation / organization_style`（同步前端 `types.ts`/`authorBrand.ts`/品牌面板），
+  `WritingContext.render` 输出「作者风格决策」块，明确影响选题角度、关注技术细节、观点形成方式、
+  事实与观点组织、开头结尾；`render` 增加 `narrative_type` 并允许论文类型差异，不把一种模板套所有文章。
+  作者风格字段仍只在已配置时输出，faithful 模式不注入身份/风格决策。
+- **稳定表达习惯**：`style/expression_habits.py` 的 `extract_stable_expression_habits` 从至少两篇历史终稿
+  归纳开头/结尾/句段节奏/第一人称/判断与限定/证据密度/小标题等抽象模式；`CorpusService.stable_expression_habits`
+  经平台/文章类型过滤后接入 `StyleContextBuilder`（`include_corpus` 时），`StyleContext.render` 追加
+  「稳定表达习惯」块并明确禁止照抄原句；单篇终稿不输出稳定习惯。
+- **整体阅读与编辑**：`pipeline/whole_article.py` 的 `build_whole_article_review` 在生成完成后做跨章节检查
+  （模板化开头、章节承接、篇幅失衡、叙述类型特征、作者独立观点）；`pipeline/author_voice.py` 的
+  `analyze_author_voice` 保留作者观点检测，同时标记「绝对化无证据观点包装成事实」。
+  `quality_review` Prompt 注入整体阅读报告并给出整体编辑项；`quality_revise` 接收 whole must_edit 与
+  `whole_article_guidance`，要求先通读全文再修订；`final_validation` 输出 `checks.narrative`、
+  `checks.whole_article`、`checks.author_voice` 与 `whole_article_report / author_voice` 字段。
+- **DeAI 技术内容保护**：`pipeline/deai_guard.py` 的 `check_deai_preservation` 在 `compare_snapshots`
+  之外保护关键论证句、数字/版本/URL/命令/代码/行内代码、:::opinion 作者观点块与长度骤降；
+  `stage_deai` 每块改写被拦截时回退原文并写 warning，全文残差检查失败回退去 AI 味前原文；
+  `deai.j2`/`deai_rewrite.j2` 明确禁止为去 AI 味删除技术细节、数据、代码、关键论证或作者观点。
+- **回归测试**：`tests/test_narrative_author_style.py` 覆盖六种类型解析/差异、章节策略可选、作者风格
+  决策渲染与类型差异、稳定表达习惯（单篇为空/不复制原句）、DeAI 删除拦截、整体阅读/观点边界，
+  以及同一素材用 `project_intro`/`github_deep_dive`/`personal_opinion` 生成三篇在结构、内容和表达上真实
+  不同的文章；`MockProvider` 同步按叙述类型生成不同大纲与正文，保持离线全链路可跑。
+
 ## 图片语义分类与智能配图（Prompt 05）
 
 - **分类单一来源**：`sources/github/images.py` 的 `ImageRole` + `classify_image_role` 规则优先判定

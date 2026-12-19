@@ -20,7 +20,19 @@ export const AUTHOR_BRAND_VARIABLES = [
 ] as const;
 
 export const AUTHOR_BRAND_PLATFORMS = ["wechat", "x", "wordpress", "local_markdown", "generic"];
-export const AUTHOR_BRAND_ARTICLE_TYPES = ["technical", "tutorial", "opinion", "story", "news"];
+export const AUTHOR_BRAND_ARTICLE_TYPES = [
+  "project_intro",
+  "github_deep_dive",
+  "technical_explainer",
+  "product_comparison",
+  "industry_trend",
+  "personal_opinion",
+  "technical",
+  "tutorial",
+  "opinion",
+  "story",
+  "news",
+];
 export const AUTHOR_BRAND_THEMES = ["default", "clean", "serif", "magazine", "minimal"];
 
 export const OPENING_PRESETS = [
@@ -64,6 +76,10 @@ export const AUTHOR_BRAND_DEFAULTS: AuthorBrandSettings = {
   opinion_style: "",
   technical_depth: "",
   judgment_tendency: "",
+  topic_angle_preference: "",
+  technical_focus: "",
+  opinion_formation: "",
+  organization_style: "",
   allow_colloquial: false,
   opening_habit: "",
   body_organization: "",

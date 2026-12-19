@@ -60,6 +60,12 @@ const PLATFORM_OPTIONS = [
   { value: "generic", label: "通用" },
 ];
 const ARTICLE_TYPES = [
+  { value: "project_intro", label: "技术项目介绍" },
+  { value: "github_deep_dive", label: "GitHub 开源项目深度分析" },
+  { value: "technical_explainer", label: "技术原理解释" },
+  { value: "product_comparison", label: "产品和竞品对比" },
+  { value: "industry_trend", label: "行业趋势分析" },
+  { value: "personal_opinion", label: "个人观点文章" },
   { value: "technical", label: "技术解析" },
   { value: "tutorial", label: "教程" },
   { value: "opinion", label: "观点" },

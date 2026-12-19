@@ -23,7 +23,12 @@ ALLOWED_VARIABLES: tuple[str, ...] = (
 )
 
 PLATFORMS: tuple[str, ...] = ("wechat", "x", "wordpress", "local_markdown", "generic")
-ARTICLE_TYPES: tuple[str, ...] = ("technical", "tutorial", "opinion", "story", "news")
+ARTICLE_TYPES: tuple[str, ...] = (
+    "project_intro", "github_deep_dive", "technical_explainer",
+    "product_comparison", "industry_trend", "personal_opinion",
+    # 兼容历史取值；解析层会映射到六种叙述类型
+    "technical", "tutorial", "opinion", "story", "news",
+)
 THEMES: tuple[str, ...] = ("default", "clean", "serif", "magazine", "minimal")
 
 # 可编辑的示例模板（初始默认值；用户可完全改写）
@@ -71,6 +76,11 @@ _TEXT_FIELDS: tuple[str, ...] = (
     "opinion_style",        # 观点表达方式
     "technical_depth",      # 技术解释深度
     "judgment_tendency",    # 个人判断倾向
+    # 作者风格对生成决策的影响（Prompt 02：不只影响措辞）
+    "topic_angle_preference",  # 选题角度偏好
+    "technical_focus",          # 关注的技术细节
+    "opinion_formation",        # 观点形成方式
+    "organization_style",       # 事实与观点组织方式
     # 文章习惯
     "opening_habit",        # 开头习惯
     "body_organization",    # 正文组织习惯
@@ -113,6 +123,10 @@ AUTHOR_BRAND_DEFAULTS: dict = {
     "opinion_style": "",
     "technical_depth": "",
     "judgment_tendency": "",
+    "topic_angle_preference": "",
+    "technical_focus": "",
+    "opinion_formation": "",
+    "organization_style": "",
     "allow_colloquial": False,
     # 文章习惯偏好
     "opening_habit": "",

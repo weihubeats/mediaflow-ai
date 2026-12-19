@@ -31,12 +31,19 @@ def _extract_title(text: str) -> str:
     match = re.search(r"素材标题：(.+)", text)
     if match:
         return match.group(1).strip()
-    match = re.search(r"文章主题：(.+)", text)
+    match = re.search(r"(?:文章主题|标题/主题)：(.+)", text)
     return match.group(1).strip() if match else "素材主题"
 
 
 def _extract_material(text: str) -> str:
     match = re.search(r"素材正文（前 \d+ 字）：\n([\s\S]*?)(?:\n\n请输出|\n\n要求|\Z)", text)
+    if match:
+        return match.group(1).strip()
+    # 写作阶段使用「素材节选」，截到下一个 Prompt 区块，避免把整段大纲当素材
+    match = re.search(
+        r"素材节选(?:（[^）]*）)?[：:]\n([\s\S]*?)(?=\n\n(?:【|可用事实|事实清单|素材正文|素材节选|本章|请输出|要求)|\Z)",
+        text,
+    )
     if match:
         return match.group(1).strip()
     return text.strip()[:1500]
@@ -175,134 +182,238 @@ class MockProvider(AIProvider):
             "numbers": numbers,
         }, ensure_ascii=False)
 
+    @staticmethod
+    def _narrative_type(prompt: str) -> str:
+        match = re.search(r"【文章叙述类型】[^\n（]*（([a-z_]+)）", prompt)
+        if match:
+            return match.group(1)
+        for key in (
+            "project_intro", "github_deep_dive", "technical_explainer",
+            "product_comparison", "industry_trend", "personal_opinion",
+        ):
+            if key in prompt:
+                return key
+        return "project_intro"
+
     def _angle(self, prompt: str) -> str:
+        narrative = self._narrative_type(prompt)
         title = _extract_title(prompt)
+        profiles = {
+            "project_intro": (
+                "从实际使用问题判断这个项目是否值得采用",
+                f"{title} 能解决什么问题、适合什么场景，采用前需要验证什么",
+                "从读者正在面对的具体问题切入，少写背景、多给适用边界",
+                ["行业背景铺陈", "按 README 功能逐项罗列"],
+            ),
+            "github_deep_dive": (
+                "从关键实现与设计代价判断这个开源项目",
+                f"{title} 的关键实现如何运作，架构取舍的代价和边界是什么",
+                "先看一个关键设计选择与源码证据，再解释代价",
+                ["只看 README 就下结论", "功能清单式介绍"],
+            ),
+            "technical_explainer": (
+                "从一个常见误解拆解核心机制",
+                f"{title} 的机制如何运作，在什么条件下会失效",
+                "从一个容易误解的现象或最小例子切入，再拆机制",
+                ["写成产品宣传", "只堆术语不解释"],
+            ),
+            "product_comparison": (
+                "按统一维度比较差异、成本与选择条件",
+                f"{title} 与竞品相比在哪些维度不同，什么场景该选哪一个",
+                "先明确比较对象与维度，再展开关键差异",
+                ["无维度功能罗列", "用营销词替代事实"],
+            ),
+            "industry_trend": (
+                "从可验证信号判断趋势与不确定性",
+                f"{title} 反映的趋势信号是什么，哪些条件可能让它不成立",
+                "先给出一个可核对的信号或变化，再讨论驱动因素",
+                ["用一个案例推导全行业", "把预测写成已发生事实"],
+            ),
+            "personal_opinion": (
+                "直接给出有边界的独立判断并回应反方",
+                f"{title} 应该怎么做，我的判断依据是什么，什么情况下会改变看法",
+                "先亮出核心判断，再用事实与推理支撑",
+                ["写成资料综述", "用情绪代替论证"],
+            ),
+        }
+        angle, question, hook, excluded = profiles[narrative]
         return json.dumps({
-            "angle": "数据驱动的务实解读",
-            "primary_question": f"{title} 的核心设计取舍是什么，适合什么场景",
-            "rationale": "素材包含具体数据，从数据切入最有说服力",
-            "hook": "从素材中最突出的数字说起",
-            "excluded_angles": ["全面功能罗列", "安装步骤教程"],
+            "angle": angle,
+            "primary_question": question,
+            "rationale": f"按「{narrative}」叙述类型选择最能体现差异的切入方式，其他角度本次不展开",
+            "hook": hook,
+            "excluded_angles": excluded,
         }, ensure_ascii=False)
 
     def _editorial_brief(self, prompt: str) -> str:
+        narrative = self._narrative_type(prompt)
         title = _extract_title(prompt)
         fact_ids = re.findall(r'"fact_id":\s*"(fact-\d+)"', prompt)
         evidence = [f"{fact_id}：素材可核验事实" for fact_id in fact_ids[:4]]
         if not evidence:
             evidence = ["素材正文提到的核心事实"]
+        profiles = {
+            "project_intro": (
+                f"{title} 解决什么问题，是否值得在自己的场景中采用？",
+                f"{title} 的价值取决于它是否匹配具体场景与使用成本，而不是功能清单的长度",
+                "从实际采用角度出发，先核对项目能力与部署/维护成本，再判断适用边界",
+                "数据驱动的务实解读：围绕适用场景、能力证据与采用边界",
+            ),
+            "github_deep_dive": (
+                f"{title} 的关键实现如何支撑其能力，设计代价是什么？",
+                f"{title} 的核心能力必须沿源码实现与测试证据核对，不能把 README 声称当成实测结论",
+                "从模块边界、调用链和性能/测试原始数据出发，区分实现事实、项目自述与推断",
+                "源码证据链：沿关键实现、性能数据与设计取舍展开",
+            ),
+            "technical_explainer": (
+                f"{title} 的机制如何运作，什么条件下会失效？",
+                f"理解 {title} 的关键是掌握机制步骤、最小例子与失效边界，而不是记住术语",
+                "把机制拆成输入、状态变化和输出，再用反例说明边界",
+                "从误解到机制：用最小例子解释原理、条件与边界",
+            ),
+            "product_comparison": (
+                f"{title} 与竞品在哪些维度不同，不同场景该如何选择？",
+                f"比较 {title} 不能只看功能数量，要按统一维度核对能力、成本与适用条件",
+                "先固定比较对象、版本/场景与维度，再并列事实并说明取舍",
+                "按维度对比：能力差异、成本与选择条件",
+            ),
+            "industry_trend": (
+                f"{title} 反映了什么趋势信号，哪些条件会让判断不成立？",
+                f"判断 {title} 的趋势需要区分已发生信号、驱动因素和情景推断，不能用单个事件代替全行业",
+                "把时间线、驱动因素与反例分开，给出可观察指标",
+                "从信号到情景：趋势驱动、反例与观察指标",
+            ),
+            "personal_opinion": (
+                f"关于 {title}，我的核心判断是什么，依据和反方是什么？",
+                f"我的判断是：{title} 值得关注的不是表面热度，而是它能否在具体约束下持续成立",
+                "先亮出判断，再交代推理依据、反方观点和会改变看法的条件",
+                "有边界的个人判断：论点、依据、反方与改变条件",
+            ),
+        }
+        question, thesis, insight, angle = profiles[narrative]
         return json.dumps({
-            "core_question": f"{title} 的核心设计取舍是什么，适合在什么场景下采用？",
-            "target_reader": "正在评估是否引入该方案的后端与平台开发者",
-            "reader_pain": "同类方案很多，难以判断该项目的适用边界与真实代价",
-            "central_thesis": (
-                f"{title} 的价值取决于它解决问题的边界，而不是功能清单的长度；"
-                "真正需要判断的是关键设计取舍带来的代价"
-            ),
+            "core_question": question,
+            "target_reader": "正在评估或学习该主题的技术开发者与内容创作者",
+            "reader_pain": "信息很多，但难以判断哪些结论有证据、哪些只是介绍或推测",
+            "central_thesis": thesis,
             "key_evidence": evidence,
-            "competing_view": (
-                "另一种看法是：团队规模小、需求简单时，引入该方案的维护成本可能高于收益，"
-                "现成的轻量方案更合适"
-            ),
-            "author_insight": (
-                "从现有实现来看，关键不在功能数量，而在于这些设计取舍带来的代价；"
-                "如果实际场景与设计前提不匹配，优势会变成负担，因此需要先验证自己的瓶颈"
-            ),
-            "article_angle": "数据驱动的务实解读：围绕核心问题拆解设计取舍与适用边界",
+            "competing_view": "另一种看法是：当前素材仍有限，过早下结论可能忽略使用成本、场景差异或反例",
+            "author_insight": insight,
+            "article_angle": angle,
             "excluded_topics": ["安装步骤与命令清单", "与核心问题无关的功能罗列", "赞助推广与社区活动"],
-            "article_value": "读者能判断该项目是否匹配自己的场景，并知道需要验证哪些前提",
+            "article_value": "读者能得到与本文叙述类型匹配的判断依据、证据边界或验证清单",
         }, ensure_ascii=False)
 
     def _outline(self, prompt: str) -> str:
         title = _extract_title(prompt)
+        narrative = self._narrative_type(prompt)
         target_match = re.search(r"目标字数：(\d+) 字", prompt)
         target = int(target_match.group(1)) if target_match else 3000
-        section_lengths = [int(target * w) for w in (0.2, 0.3, 0.3, 0.2)]
         fact_ids = re.findall(r'"fact_id":\s*"(fact-\d+)"', prompt)
-        per_section = max(1, len(fact_ids) // 4) if fact_ids else 0
+        templates = {
+            "project_intro": [
+                ("project_intro_problem", f"{title}：它解决什么问题", "background",
+                 "提出读者问题与采用判断标准", "它解决什么问题，适合谁", ["背景与定位"], "提出核心问题与适用边界"),
+                ("project_intro_capability", "核心能力与关键数据", "implementation",
+                 "给出可核对能力与关键数据", "核心能力是否有证据，关键数据口径是什么",
+                 ["关键能力", "关键数据"], "核对能力与数据口径"),
+                ("project_intro_tradeoff", "接入前提与使用代价", "comparison",
+                 "说明接入条件、维护成本与限制", "采用需要什么前提，代价是什么", ["接入条件", "使用成本"], "判断采用代价"),
+                ("project_intro_fit", "谁适合用，谁应该再等等", "evaluation",
+                 "给出适用人群与采用前检查项", "谁适合采用，采用前要验证什么", ["适用人群", "验证清单"], "给出适用边界"),
+            ],
+            "github_deep_dive": [
+                ("deep_dive_problem", "项目的问题与设计约束", "background",
+                 "说明项目要解决什么问题与关键约束", "项目在什么约束下做设计", ["问题与约束"], "提出待验证的设计问题"),
+                ("deep_dive_architecture", "核心模块与源码实现", "principle",
+                 "拆解核心模块、边界与调用链", "关键实现如何组织，模块边界在哪里", ["模块", "调用链"], "沿源码核对实现"),
+                ("deep_dive_evidence", "性能与测试证据", "implementation",
+                 "对照性能/测试数据与证据强度", "性能数据如何测量，证据能支持什么", ["测试", "基准"], "核对测试与数据"),
+                ("deep_dive_boundary", "架构代价与适用边界", "evaluation",
+                 "评估设计代价、风险与适用边界", "这种架构取舍的代价和边界是什么", ["代价", "适用边界"], "判断架构取舍"),
+            ],
+            "technical_explainer": [
+                ("explainer_concept", "先厘清概念与常见误解", "background",
+                 "界定概念、问题与常见误解", "这个概念解决什么矛盾，常见误解是什么", ["概念边界"], "提出问题与误解"),
+                ("explainer_mechanism", "机制如何运转", "principle",
+                 "拆解关键步骤、状态变化与条件", "机制按什么步骤运作", ["机制步骤"], "解释机制过程"),
+                ("explainer_edge", "例子、失效条件与误区", "evaluation",
+                 "用例子说明输入输出与失效边界", "什么条件下会失效，容易踩什么坑", ["例子", "失效条件"], "给出边界与反例"),
+            ],
+            "product_comparison": [
+                ("compare_basis", "比较前提与选择维度", "background",
+                 "明确比较对象、版本场景与维度", "比较什么，按哪些维度判断", ["比较前提"], "固定比较维度"),
+                ("compare_capability", "核心能力差异", "comparison",
+                 "按统一维度并列能力事实与限制", "双方能力差异在哪里", ["能力差异"], "并列事实对照"),
+                ("compare_cost", "成本、迁移与维护代价", "implementation",
+                 "说明使用、迁移和维护成本", "选择不同产品的代价是什么", ["成本", "迁移"], "核对成本差异"),
+                ("compare_choice", "不同场景的选择条件", "evaluation",
+                 "给出场景化选择建议与反例", "什么场景选哪一个，什么情况下不选", ["选择条件"], "给出选择边界"),
+            ],
+            "industry_trend": [
+                ("trend_signal", "先看可验证的趋势信号", "background",
+                 "列出时间线、数据或关键变化信号", "有哪些可验证的变化信号", ["趋势信号"], "提出可核对信号"),
+                ("trend_driver", "驱动因素与约束", "principle",
+                 "解释技术、产业与 adoption 条件", "哪些因素推动或限制趋势", ["驱动因素"], "解释驱动与约束"),
+                ("trend_scenario", "情景、反例与观察指标", "evaluation",
+                 "区分情景推断、反例与观察指标", "什么情况会让趋势不成立，接下来看什么",
+                 ["情景", "反例", "观察指标"], "给出情景与指标"),
+            ],
+            "personal_opinion": [
+                ("opinion_thesis", "我的核心判断", "background",
+                 "亮出有边界的核心判断", "我的判断是什么", ["核心判断"], "直接亮出判断"),
+                ("opinion_reasoning", "判断依据与推理", "principle",
+                 "交代事实依据、推理链与假设", "判断依据是什么，推理跳过了什么", ["依据", "推理"], "展开判断依据"),
+                ("opinion_response", "反方、边界与改变条件", "evaluation",
+                 "回应反方，说明边界与改变条件", "反方为什么可能成立，什么会改变我的看法", ["反方", "边界"], "回应反方与边界"),
+            ],
+        }
+        narrative_labels = {
+            "project_intro": "项目介绍", "github_deep_dive": "开源深挖",
+            "technical_explainer": "原理解释", "product_comparison": "产品对比",
+            "industry_trend": "趋势分析", "personal_opinion": "个人观点",
+        }
+        items = templates[narrative]
+        weights = [0.25] * len(items)
+        weights[-1] += 1.0 - sum(weights)
+        per_section = max(1, len(fact_ids) // len(items)) if fact_ids else 0
+
         def _slice(index: int) -> list[str]:
             if not fact_ids:
                 return []
             start = index * per_section
-            end = start + per_section if index < 3 else len(fact_ids)
+            end = start + per_section if index < len(items) - 1 else len(fact_ids)
             chunk = fact_ids[start:end]
             return chunk or [fact_ids[min(index, len(fact_ids) - 1)]]
-        return json.dumps({
-            "sections": [
-                {"section_id": "section-1", "title": f"{title}：它解决什么问题",
-                 "purpose": "建立认知", "key_points": ["背景与定位"],
-                 "section_purpose": "提出核心问题与判断标准，说明为什么值得验证",
-                 "section_role": "background",
-                 "research_question": f"{title} 试图解决什么问题，前提是什么",
-                 "main_question": f"{title} 试图解决什么问题，前提是什么",
-                 "key_claims": ["核心价值取决于问题边界而非功能数量"],
-                 "required_evidence": ["素材正文的问题描述"],
-                 "must_study": ["素材正文的问题描述"],
-                 "allowed_evidence": ["素材正文的问题描述"],
-                 "new_information": "给出全文要验证的核心问题与判断标准",
-                 "information_gain_target": "给出全文要验证的核心问题与判断标准",
-                 "previous_section_dependency": "无，开篇提出核心问题",
-                 "depends_on": [],
-                 "avoid_repeating": ["后续章节不要重复项目背景介绍"],
-                 "author_analysis": "结合素材判断该问题在什么前提下成立",
-                 "fact_ids": _slice(0), "source_references": ["素材正文"],
-                 "estimated_length": section_lengths[0]},
-                {"section_id": "section-2", "title": "核心机制拆解",
-                 "purpose": "讲清原理", "key_points": ["关键数据", "实现要点"],
-                 "section_purpose": "拆解核心机制与关键数据，解释设计取舍",
-                 "section_role": "principle",
-                 "research_question": "核心机制如何运作，关键数据说明了什么",
-                 "main_question": "核心机制如何运作，关键数据说明了什么",
-                 "key_claims": ["关键机制决定了性能与适用边界"],
-                 "required_evidence": ["素材正文的关键数据"],
-                 "must_study": ["素材正文的关键数据"],
-                 "allowed_evidence": ["素材正文的关键数据"],
-                 "new_information": "给出机制层面的实现要点与数据解释",
-                 "information_gain_target": "给出机制层面的实现要点与数据解释",
-                 "previous_section_dependency": "承接第一章提出的核心问题",
-                 "depends_on": ["section-1"],
-                 "avoid_repeating": ["不重复第一章的问题背景"],
-                 "author_analysis": "从实现机制推导代价与边界条件",
-                 "fact_ids": _slice(1), "source_references": ["素材正文"],
-                 "estimated_length": section_lengths[1]},
-                {"section_id": "section-3", "title": "实际使用体验",
-                 "purpose": "落地演示", "key_points": ["上手路径"],
-                 "section_purpose": "说明真实使用路径与落地条件",
-                 "section_role": "implementation",
-                 "research_question": "在什么条件下使用最有效，落地需要哪些前提",
-                 "main_question": "在什么条件下使用最有效，落地需要哪些前提",
-                 "key_claims": ["落地效果取决于场景与前提匹配度"],
-                 "required_evidence": ["素材正文的使用场景描述"],
-                 "must_study": ["素材正文的使用场景描述"],
-                 "allowed_evidence": ["素材正文的使用场景描述"],
-                 "new_information": "给出落地路径与适用前提",
-                 "information_gain_target": "给出落地路径与适用前提",
-                 "previous_section_dependency": "基于第二章的机制解释落地方式",
-                 "depends_on": ["section-2"],
-                 "avoid_repeating": ["不重复机制原理与数据"],
-                 "author_analysis": "判断哪些团队适合采用，哪些场景会踩坑",
-                 "fact_ids": _slice(2), "source_references": ["素材正文"],
-                 "estimated_length": section_lengths[2]},
-                {"section_id": "section-4", "title": "总结与建议",
-                 "purpose": "收束", "key_points": ["适合谁用"],
-                 "section_purpose": "给出适用边界与待验证问题",
-                 "section_role": "conclusion",
-                 "research_question": "谁应该采用，谁应该观望",
-                 "main_question": "谁应该采用，谁应该观望",
-                 "key_claims": ["采用前需要验证自身瓶颈与维护成本"],
-                 "required_evidence": ["素材正文的局限性说明"],
-                 "must_study": ["素材正文的局限性说明"],
-                 "allowed_evidence": ["素材正文的局限性说明"],
-                 "new_information": "给出明确的适用与不适用清单",
-                 "information_gain_target": "给出明确的适用与不适用清单",
-                 "previous_section_dependency": "收束前三章的分析结论",
-                 "depends_on": ["section-1", "section-2", "section-3"],
-                 "avoid_repeating": ["不重复前文论据，只给判断"],
-                 "author_analysis": "给出读者可以执行的判断依据",
-                 "fact_ids": _slice(3), "source_references": ["素材正文"],
-                 "estimated_length": section_lengths[3]},
-            ]
-        }, ensure_ascii=False)
+
+        sections = []
+        for index, (_, section_title, role, purpose, question, points, analysis) in enumerate(items):
+            depends = [f"section-{index}"] if index > 0 else []
+            previous = f"承接第 {index} 章提出的问题" if index > 0 else "无，开篇提出核心问题"
+            sections.append({
+                "section_id": f"section-{index + 1}",
+                "title": section_title,
+                "purpose": purpose,
+                "key_points": points,
+                "section_purpose": purpose,
+                "section_role": role,
+                "research_question": question,
+                "main_question": question,
+                "key_claims": [f"{narrative_labels[narrative]}：{analysis}"],
+                "required_evidence": ["素材正文与事实清单"],
+                "must_study": ["素材正文与事实清单"],
+                "allowed_evidence": ["素材正文与事实清单"],
+                "new_information": f"第 {index + 1} 节补充：{analysis}",
+                "information_gain_target": f"第 {index + 1} 节完成：{analysis}",
+                "previous_section_dependency": previous,
+                "depends_on": depends,
+                "avoid_repeating": ["不重复前文已给出的结论"] if index > 0 else ["后续章节不要重复项目背景介绍"],
+                "author_analysis": analysis,
+                "fact_ids": _slice(index),
+                "source_references": ["素材正文"],
+                "estimated_length": max(80, int(target * weights[index])),
+            })
+        return json.dumps({"sections": sections}, ensure_ascii=False)
 
     def _outline_review(self, prompt: str) -> str:
         return json.dumps({"ok": True, "issues": [], "revised_outline": None}, ensure_ascii=False)
@@ -318,17 +429,62 @@ class MockProvider(AIProvider):
         chunk_match = re.search(r"原文片段：\n([\s\S]*?)(?:\n\n规则|\Z)", prompt)
         if chunk_match and "忠实翻译" in prompt:
             return f"### 第 {index} 部分\n\n{chunk_match.group(1).strip()}"
+        narrative = self._narrative_type(prompt)
         material = _extract_material(prompt)
         numbers = _extract_numbers(material)
-        body = (
-            f"### {section_title}\n\n"
-            f"本节围绕「{section_title}」展开。"
-            + (f"素材给出的关键数据是 {numbers[0]}" if numbers else "素材内容已完整覆盖要点。")
-            + "这里展开该要点的背景与实际含义，结合上下文补充说明。"
-            * (2 if index % 2 == 0 else 1)
-        )
-        if index < total:
-            body += "\n\n下一节将继续拆解其余要点。"
+        evidence = f"素材给出的关键数据是 {numbers[0]}" if numbers else "素材内容已完整覆盖要点"
+        if narrative == "project_intro":
+            body = (
+                f"### {section_title}\n\n"
+                f"如果你正在处理类似问题，先看这个项目是否匹配自己的场景。{evidence}，"
+                "但它是否值得采用，还要看接入前提、适用边界与维护成本。"
+            )
+            if index == total:
+                body += "\n\n采用前建议先核对部署条件、数据口径与团队维护能力，再决定是否小范围试用。"
+        elif narrative == "github_deep_dive":
+            body = (
+                f"### {section_title}\n\n"
+                f"从源码实现看，这一节要核对具体模块边界与调用链，避免只复述项目介绍。{evidence}。"
+                "当前证据能支持实现方式，但不能自动推出性能或架构优势，仍需对照测试条件。"
+            )
+            if index == total:
+                body += "\n\n架构取舍的代价需要回到真实负载验证；未明确的基准与失败模式仍是待确认问题。"
+        elif narrative == "technical_explainer":
+            body = (
+                f"### {section_title}\n\n"
+                f"先把机制拆成输入、状态变化与输出三步来理解。{evidence}，"
+                "每一步都对应一个前提条件，忽略前提就容易把现象当成原因。"
+            )
+            if index == total:
+                body += "\n\n可以用一个最小例子复述机制，并检查失效条件与常见误区是否被忽略。"
+        elif narrative == "product_comparison":
+            body = (
+                f"### {section_title}\n\n"
+                f"比较时先固定版本、场景与维度。{evidence}，"
+                "能力差异需要和成本、迁移代价放在同一张表里看，才能得到有条件的选型判断。"
+            )
+            if index == total:
+                body += "\n\n如果场景变化，选择条件也会变化；先验证关键前提，再决定采用哪一方。"
+        elif narrative == "industry_trend":
+            body = (
+                f"### {section_title}\n\n"
+                f"先看可验证的变化信号，而不是直接给出宏大预测。{evidence}，"
+                "驱动因素和约束条件要分开讨论，单点案例只能作为线索。"
+            )
+            if index == total:
+                body += "\n\n接下来应跟踪可观察指标；如果关键条件不成立，当前趋势判断需要下调。"
+        else:  # personal_opinion
+            body = (
+                f"### {section_title}\n\n"
+                f"我的判断是：这件事的关键要看它能否在具体约束下持续成立，表面热度不足以说明价值。{evidence}，"
+                "这个判断建立在现有素材上，仍可能因使用成本或场景差异而调整。"
+            )
+            if index == total:
+                body += (
+                    "\n\n:::opinion\n"
+                    "从现有素材看，我更倾向先小范围验证，再决定是否扩大使用；"
+                    "如果后续出现维护成本或失败模式的反证，我会改变这个判断。\n:::"
+                )
         return body
 
     def _titles(self, prompt: str) -> str:

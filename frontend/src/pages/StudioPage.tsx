@@ -47,12 +47,13 @@ const MODE_OPTIONS: Array<{ value: GenerationMode; label: string; desc: string }
 ];
 
 const ARTICLE_TYPE_OPTIONS: Array<{ value: ArticleTypeKey; label: string }> = [
-  { value: "tech_analysis", label: "技术深度解析" },
-  { value: "tutorial", label: "实战上手教程" },
-  { value: "deep_review", label: "开源项目 / 工具测评" },
-  { value: "news_brief", label: "技术资讯解读" },
-  { value: "opinion", label: "行业观点评论" },
-  { value: "", label: "不限类型" },
+  { value: "project_intro", label: "技术项目介绍" },
+  { value: "github_deep_dive", label: "GitHub 开源项目深度分析" },
+  { value: "technical_explainer", label: "技术原理解释" },
+  { value: "product_comparison", label: "产品和竞品对比" },
+  { value: "industry_trend", label: "行业趋势分析" },
+  { value: "personal_opinion", label: "个人观点文章" },
+  { value: "", label: "自动判断类型" },
 ];
 
 const PLATFORM_OPTIONS: Array<{ value: PlatformKey; label: string }> = [
@@ -124,7 +125,7 @@ export function StudioPage() {
 
   // 创作配置项（Prompt 05 第二节全部 8 项）
   const [mode, setMode] = useState<GenerationMode>("creative");
-  const [articleType, setArticleType] = useState<ArticleTypeKey>("tech_analysis");
+  const [articleType, setArticleType] = useState<ArticleTypeKey>("project_intro");
   const [platform, setPlatform] = useState<PlatformKey>("wechat");
   const [instruction, setInstruction] = useState("");
   const [targetWords, setTargetWords] = useState(3000);

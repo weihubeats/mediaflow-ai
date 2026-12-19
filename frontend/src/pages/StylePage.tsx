@@ -1670,8 +1670,13 @@ function ImportTab() {
               aria-label="文章类型"
             >
               <option value="">全部类型</option>
+              <option value="project_intro">技术项目介绍</option>
+              <option value="github_deep_dive">GitHub 开源项目深度分析</option>
+              <option value="technical_explainer">技术原理解释</option>
+              <option value="product_comparison">产品和竞品对比</option>
+              <option value="industry_trend">行业趋势分析</option>
+              <option value="personal_opinion">个人观点文章</option>
               <option value="technical">技术文章</option>
-              <option value="project_intro">项目介绍</option>
               <option value="opinion">观点文章</option>
             </Select>
             <span className="self-center text-[11px] text-muted">

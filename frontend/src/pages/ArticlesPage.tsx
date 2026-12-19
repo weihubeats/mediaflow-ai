@@ -85,6 +85,12 @@ const STATUS_OPTIONS = [
 ];
 
 const TYPE_LABELS: Record<string, string> = {
+  project_intro: "技术项目介绍",
+  github_deep_dive: "GitHub 开源项目深度分析",
+  technical_explainer: "技术原理解释",
+  product_comparison: "产品和竞品对比",
+  industry_trend: "行业趋势分析",
+  personal_opinion: "个人观点文章",
   tech_analysis: "技术解析",
   tutorial: "实战教程",
   deep_review: "深度评测",

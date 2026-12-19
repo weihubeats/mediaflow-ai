@@ -20,6 +20,14 @@ from mediaflow.branding.template import TemplateVariableError, render_template, 
 
 WRITING_CONTEXT_VERSION = 1
 
+# 作者风格必须转化为选题/细节/观点/组织/首尾决策，而不是只影响措辞
+STYLE_DECISION_FIELDS: tuple[tuple[str, str], ...] = (
+    ("topic_angle_preference", "选题角度偏好"),
+    ("technical_focus", "关注的技术细节"),
+    ("opinion_formation", "观点形成方式"),
+    ("organization_style", "事实与观点组织方式"),
+)
+
 # (配置字段, 展示名)
 AUTHOR_PROFILE_FIELDS: tuple[tuple[str, str], ...] = (
     ("author_name", "作者名称"),
@@ -35,6 +43,10 @@ WRITING_PERSONALITY_FIELDS: tuple[tuple[str, str], ...] = (
     ("opinion_style", "观点表达方式"),
     ("technical_depth", "技术解释深度"),
     ("judgment_tendency", "个人判断倾向"),
+    ("topic_angle_preference", "选题角度偏好"),
+    ("technical_focus", "关注的技术细节"),
+    ("opinion_formation", "观点形成方式"),
+    ("organization_style", "事实与观点组织方式"),
 )
 
 ARTICLE_PREFERENCE_FIELDS: tuple[tuple[str, str], ...] = (
@@ -116,6 +128,7 @@ class WritingContext:
     mode: str = "creative"
     platform: str = "generic"
     article_type: str = ""
+    narrative_type: str = ""
     allow_colloquial: bool = False
 
     # ---- 序列化（生成记录快照；修改配置不会反向改变历史记录） ----
@@ -132,6 +145,7 @@ class WritingContext:
             "mode": self.mode,
             "platform": self.platform,
             "article_type": self.article_type,
+            "narrative_type": self.narrative_type,
             "allow_colloquial": bool(self.allow_colloquial),
         }
 
@@ -157,6 +171,7 @@ class WritingContext:
             mode=str(raw.get("mode") or "creative"),
             platform=str(raw.get("platform") or "generic"),
             article_type=str(raw.get("article_type") or ""),
+            narrative_type=str(raw.get("narrative_type") or ""),
             allow_colloquial=bool(raw.get("allow_colloquial")),
         )
 
@@ -201,6 +216,13 @@ class WritingContext:
         if preferences:
             parts.append("【文章习惯（结构偏好，不改变事实与大纲职责）】\n" + "\n".join(preferences))
 
+        decisions = self._render_style_decisions(article_category)
+        if decisions:
+            parts.append(
+                "【作者风格决策（必须影响选题、技术细节、观点形成、事实/观点组织与开头结尾，"
+                "不能只改措辞）】\n" + "\n".join(decisions)
+            )
+
         brand_lines = self._render_brand(
             article_title=article_title,
             article_category=article_category,
@@ -242,6 +264,68 @@ class WritingContext:
                 parts.append("【本章定位】\n" + "\n".join(positions))
 
         return "\n\n".join(part for part in parts if part.strip())
+
+    def _render_style_decisions(self, article_category: str) -> list[str]:
+        """把作者配置/历史习惯翻译成可执行的生成决策，避免风格只停留在措辞层。"""
+        custom = {
+            key: _clean_text(
+                self.writing_personality.get(key)
+                or self.author_brand.get(key)
+                or self.article_preferences.get(key)
+            )
+            for key, _label in STYLE_DECISION_FIELDS
+        }
+        profile = self.author_profile
+        personality = self.writing_personality
+        prefs = self.article_preferences
+
+        angle = custom.get("topic_angle_preference") or "；".join(
+            part for part in (
+                _clean_text(profile.get("author_positioning")),
+                _clean_text(profile.get("author_domains")),
+                _clean_text(profile.get("target_readers")),
+            ) if part
+        )
+        details = custom.get("technical_focus") or _clean_text(personality.get("technical_depth"))
+        opinion = custom.get("opinion_formation") or "；".join(
+            part for part in (
+                _clean_text(personality.get("opinion_style")),
+                _clean_text(personality.get("judgment_tendency")),
+            ) if part
+        )
+        organization = custom.get("organization_style") or _clean_text(prefs.get("body_organization"))
+        opening = _clean_text(prefs.get("opening_habit"))
+        ending = _clean_text(prefs.get("ending_habit"))
+        lines: list[str] = []
+        if angle:
+            lines.append(f"- 选题角度：优先从「{angle}」关注的问题切入，而不是套用通用选题")
+        if details:
+            lines.append(f"- 关注的技术细节：{details}")
+        if opinion:
+            lines.append(
+                f"- 观点形成方式：{opinion}；判断必须写出依据、代价与适用边界，"
+                "不得把没有证据的观点包装成事实"
+            )
+        if organization:
+            lines.append(
+                f"- 事实和观点的组织方式（事实与观点组织）：{organization}；按本文叙述类型调整章节推进，"
+                "不把一种组织方式强制套到所有文章"
+            )
+        if opening:
+            lines.append(
+                f"- 文章开头方式：{opening}（仅在无固定开头模板时采用；不同文章类型可调整，不必每篇相同）"
+            )
+        if ending:
+            lines.append(
+                f"- 文章结尾方式：{ending}（没有固定结尾模板时自然收束，不写空泛展望）"
+            )
+        current_type = self.narrative_type or self.article_type or article_category
+        if lines and current_type:
+            lines.append(
+                f"- 类型化表达：当前类型为「{current_type}」；允许作者在不同文章类型中使用不同表达方式，"
+                "不把某篇历史终稿的句式或结构复制到所有文章"
+            )
+        return lines
 
     def _render_faithful(self) -> str:
         """忠实模式：只用不影响技术含义的表达偏好，绝不注入身份/品牌。"""
@@ -315,6 +399,7 @@ def build_writing_context(
     mode: str = "creative",
     platform: str = "generic",
     article_type: str = "",
+    narrative_type: str = "",
 ) -> WritingContext:
     """从「已解析的有效作者品牌配置」构建写作上下文（不读数据库）。"""
     config = config if isinstance(config, dict) else {}
@@ -328,5 +413,6 @@ def build_writing_context(
         mode=mode,
         platform=platform or "generic",
         article_type=article_type or "",
+        narrative_type=narrative_type or "",
         allow_colloquial=bool(config.get("allow_colloquial")),
     )

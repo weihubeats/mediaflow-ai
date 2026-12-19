@@ -22,6 +22,7 @@ from mediaflow.branding.service import (
 )
 from mediaflow.core.errors import ValidationError
 from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCESS
+from mediaflow.pipeline.author_voice import analyze_author_voice
 from mediaflow.pipeline.claims import (
     build_claim_report,
     detect_risky_deai_introductions,
@@ -38,6 +39,7 @@ from mediaflow.pipeline.context_diagnostics import (
     summarize_github_collection,
 )
 from mediaflow.pipeline.cost import compute_cost
+from mediaflow.pipeline.deai_guard import check_deai_preservation
 from mediaflow.pipeline.editorial import (
     analyze_outline_quality,
     brief_quality_checks,
@@ -76,6 +78,12 @@ from mediaflow.pipeline.layered_analysis import (
     plan_chunks,
     summarize_chunk,
 )
+from mediaflow.pipeline.narrative import (
+    build_narrative_plan,
+    normalize_narrative_type,
+    render_narrative_guidance,
+    resolve_narrative_type,
+)
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.research import (
     build_research_facts,
@@ -103,6 +111,7 @@ from mediaflow.pipeline.validators import (
     validate_outline,
     validate_understanding,
 )
+from mediaflow.pipeline.whole_article import build_whole_article_review
 from mediaflow.sources.material_view import ArticleMaterialView, build_material_view
 from mediaflow.tasks.context import TaskCancelledError
 
@@ -641,6 +650,41 @@ def _writing_facts(ctx: GenerationContext, facts: list[dict]) -> list[dict]:
             continue
         result.append(fact)
     return result
+
+
+def _narrative_type_for_ctx(ctx: GenerationContext) -> str:
+    """优先使用运行快照里的叙述类型；旧运行/直接构造的上下文按素材与配置推断。"""
+    stored = normalize_narrative_type(ctx.narrative_type)
+    if stored:
+        return stored
+    material_text = str(ctx.material.get("material_text") or ctx.material.get("manual_text") or "")
+    return resolve_narrative_type(
+        article_type=ctx.article_type,
+        mode=ctx.mode,
+        instruction=ctx.instruction,
+        material_text=material_text,
+        has_github=bool(ctx.material.get("github_analysis")),
+    )
+
+
+def _narrative_plan_for_ctx(
+    ctx: GenerationContext,
+    *,
+    sections: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    # 延迟读取 brief，允许在写作/质量阶段使用已生成的 EditorialBrief
+    brief_output = ctx.outputs.get("editorial_brief") or {}
+    brief = (
+        {k: v for k, v in brief_output.items() if k not in ("quality", "tokens")}
+        if isinstance(brief_output, dict)
+        else {}
+    )
+    return build_narrative_plan(
+        _narrative_type_for_ctx(ctx),
+        sections=sections,
+        brief=brief,
+        author_brand=ctx.author_brand or {},
+    )
 
 
 def _writing_identity(
@@ -2850,6 +2894,7 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
     await deps.progress("angle_selection", "选择创作角度")
     understanding = ctx.output("understand")
     facts = ctx.output("fact_extraction")
+    narrative_plan = _narrative_plan_for_ctx(ctx)
     angle_facts, _ = _select_compact_facts(
         ctx, "angle_selection", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
     )
@@ -2865,7 +2910,14 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
             "mode": ctx.mode,
             "user_requirements": ctx.instruction or "无特殊要求",
             "research_findings": _research_findings_for_prompt(ctx, max_chars=1200),
+            "writing_context": _writing_identity(ctx, include_brand=False) or None,
+            "style_context": ctx.style_context or None,
+            "narrative_plan": narrative_plan,
+            "narrative_type": narrative_plan["narrative_type"],
+            "narrative_label": narrative_plan["label"],
+            "narrative_guidance": render_narrative_guidance(narrative_plan),
         },
+        style_rules=ctx.style_rules,
     )
     data, input_tokens, output_tokens = await _generate_json(
         deps,
@@ -2886,6 +2938,9 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
         "rationale": str(data.get("rationale") or ""),
         "hook": str(data.get("hook") or ""),
         "excluded_angles": excluded_angles,
+        "narrative_type": narrative_plan["narrative_type"],
+        "narrative_label": narrative_plan["label"],
+        "narrative_plan": narrative_plan,
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
 
@@ -2912,6 +2967,7 @@ async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict
     understanding = ctx.output("understand")
     facts = ctx.output("fact_extraction")
     angle = ctx.output("angle_selection")
+    narrative_plan = _narrative_plan_for_ctx(ctx)
     brief_facts, _ = _select_compact_facts(
         ctx, "editorial_brief", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
     )
@@ -2936,7 +2992,12 @@ async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict
             ),
             "user_requirements": ctx.instruction or "无特殊要求",
             "writing_context": _writing_identity(ctx, include_brand=False) or None,
+            "style_context": ctx.style_context or None,
             "research_findings": _research_findings_for_prompt(ctx, max_chars=1200),
+            "narrative_plan": narrative_plan,
+            "narrative_type": narrative_plan["narrative_type"],
+            "narrative_label": narrative_plan["label"],
+            "narrative_guidance": render_narrative_guidance(narrative_plan),
         },
         style_rules=ctx.style_rules,
     )
@@ -2960,6 +3021,8 @@ async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict
         _add_warning_once(ctx, f"文章策划：{warning}")
     return {
         **brief,
+        "narrative_type": narrative_plan["narrative_type"],
+        "narrative_label": narrative_plan["label"],
         "quality": quality,
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
@@ -2980,6 +3043,7 @@ async def _generate_outline(
     understanding = ctx.output("understand")
     facts = ctx.output("fact_extraction")
     angle = ctx.output("angle_selection")
+    narrative_plan = _narrative_plan_for_ctx(ctx)
     budget = ctx.budget("material_for_outline")
     outline_facts, _ = _select_compact_facts(
         ctx, "outline", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
@@ -3004,8 +3068,13 @@ async def _generate_outline(
             ),
             "user_requirements": ctx.instruction or "无特殊要求",
             "writing_context": _writing_identity(ctx, include_brand=False) or None,
+            "style_context": ctx.style_context or None,
             "review_issues": review_issues or None,
             "research_findings": _research_findings_for_prompt(ctx, max_chars=1500),
+            "narrative_plan": narrative_plan,
+            "narrative_type": narrative_plan["narrative_type"],
+            "narrative_label": narrative_plan["label"],
+            "narrative_guidance": render_narrative_guidance(narrative_plan),
         },
         style_rules=ctx.style_rules,
     )
@@ -3306,6 +3375,8 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
     outline_for_prompt = {"sections": _compact_outline(sections)}
     research_findings_text = _research_findings_for_prompt(ctx, max_chars=1800)
     editorial_brief = _brief_from_ctx(ctx)
+    narrative_plan = _narrative_plan_for_ctx(ctx, sections=sections)
+    narrative_guidance = render_narrative_guidance(narrative_plan)
     all_facts = _writing_facts(ctx, facts.get("facts", []))
     fact_index = _writing_facts(ctx, facts.get("fact_index") or [])
     # 每章写作前重新计算研究规划（人工编辑大纲后直接从 writing 恢复也能生效）
@@ -3602,6 +3673,13 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     "written_titles": written_titles,
                     "style_context": ctx.style_context or None,
                     "writing_context": section_writing_context or None,
+                    "narrative_plan": narrative_plan,
+                    "narrative_type": narrative_plan["narrative_type"],
+                    "narrative_label": narrative_plan["label"],
+                    "narrative_guidance": narrative_guidance,
+                    "section_narrative_guidance": render_narrative_guidance(
+                        narrative_plan, section_id=str(section_id)
+                    ),
                     "user_requirements": ctx.instruction or "无特殊要求",
                     "github_analysis": github_analysis or {},
                     "section_source_evidence": section_source_evidence_text,
@@ -3772,6 +3850,9 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
         "template_key": template_key,
         "prompts_used": prompts_used,
         "section_research_plan": section_research_plan,
+        "narrative_type": narrative_plan["narrative_type"],
+        "narrative_label": narrative_plan["label"],
+        "narrative_plan": narrative_plan,
         "tokens": {"input": tokens_in, "output": tokens_out},
         "regenerated_only": regen_section or None,
         "section_audits": section_audits_collected,
@@ -3951,15 +4032,35 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     review_facts, _ = _select_compact_facts(
         ctx, "quality_review", facts.get("facts", []), ctx.budget("facts_for_review"), "事实清单"
     )
+    outline_sections = ctx.output("outline").get("sections") or []
+    article_text = str(assembled["content"])
+    narrative_plan = _narrative_plan_for_ctx(ctx, sections=outline_sections)
+    # 生成完成后先做整体阅读：不是逐章打补丁，而是检查章节推进、叙述类型与作者观点边界
+    whole_article_pre = build_whole_article_review(
+        article_text,
+        narrative_plan=narrative_plan,
+        sections=outline_sections,
+        brief=_brief_from_ctx(ctx),
+    )
     prompt, version = await deps.prompts.render(
         "quality_review",
         {
             "article": _ctx_truncate(
-                ctx, "quality_review", str(assembled["content"]), budget, "文章"
+                ctx, "quality_review", article_text, budget, "文章"
             ),
             "brief": _brief_from_ctx(ctx),
             "facts": review_facts,
             "target_words": ctx.target_words,
+            "narrative_plan": narrative_plan,
+            "narrative_type": narrative_plan["narrative_type"],
+            "narrative_label": narrative_plan["label"],
+            "narrative_guidance": render_narrative_guidance(narrative_plan),
+            "whole_article_review": whole_article_pre,
+            "whole_article_prompt": {
+                key: whole_article_pre.get(key)
+                for key in ("summary", "must_edit", "edits", "warnings", "metrics", "narrative_fit")
+            },
+            "author_voice": whole_article_pre.get("author_voice") or {},
         },
     )
     try:
@@ -3981,10 +4082,14 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         return {
             "score": None, "issues": [], "suggestions": [], "failed": True,
             "claims": [], "claim_report": {}, "claim_coverage": {}, "repetition_report": {},
+            "narrative_type": narrative_plan["narrative_type"],
+            "narrative_label": narrative_plan["label"],
+            "narrative_plan": narrative_plan,
+            "whole_article_report": whole_article_pre,
+            "author_voice": whole_article_pre.get("author_voice") or {},
         }
 
     # Claim 检查：模型只给候选结论，类型/证据状态/冲突一律确定性重判。
-    article_text = str(assembled["content"])
     repetition_report = detect_article_repetition(
         article_text,
         sections=(ctx.output("outline").get("sections") or []),
@@ -4003,6 +4108,28 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         claims=claim_report["claims"],
     )
     issues = [str(i).strip() for i in (data.get("issues") or []) if str(i).strip()]
+    for item in data.get("whole_article_edits") or []:
+        if isinstance(item, dict) and str(item.get("message") or "").strip():
+            issues.append(
+                f"[whole-model:{item.get('issue_type') or 'editing'}] {str(item.get('message')).strip()}"
+            )
+    author_voice = analyze_author_voice(
+        article_text,
+        claims=claim_report.get("claims") or [],
+        narrative_plan=narrative_plan,
+    )
+    whole_article_report = build_whole_article_review(
+        article_text,
+        narrative_plan=narrative_plan,
+        sections=outline_sections,
+        brief=_brief_from_ctx(ctx),
+        claims=claim_report.get("claims") or [],
+        author_voice=author_voice,
+    )
+    for item in whole_article_report.get("must_edit") or []:
+        issues.append(f"[whole:{item['issue_type']}] {item['message']}")
+    for warning in whole_article_report.get("warnings") or []:
+        _add_warning_once(ctx, f"整体阅读：{warning}")
     for item in claim_report["unverified_claims"]:
         issues.append(
             f"[claim:{item['claim_id']}] 重要结论缺少明确证据：{str(item['claim_text'])[:60]}"
@@ -4043,6 +4170,11 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         },
         "repetition_report": repetition_report,
         "increment_report": increment_report,
+        "narrative_type": narrative_plan["narrative_type"],
+        "narrative_label": narrative_plan["label"],
+        "narrative_plan": narrative_plan,
+        "whole_article_report": whole_article_report,
+        "author_voice": author_voice,
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
 
@@ -4067,8 +4199,13 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
     )
     for warning in report.get("warnings") or []:
         _add_warning_once(ctx, warning)
+    narrative_plan = _narrative_plan_for_ctx(
+        ctx, sections=(ctx.output("outline").get("sections") or [])
+    )
     return {
         "ok": report["ok"],
+        "narrative_type": narrative_plan["narrative_type"],
+        "narrative_label": narrative_plan["label"],
         "summary": report["summary"],
         "overall_score": report["overall_score"],
         "chapter_repetition_degree": report["chapter_repetition_degree"],
@@ -4103,9 +4240,14 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         item for item in (editorial.get("required_revisions") or [])
         if isinstance(item, dict) and item.get("must_fix")
     ]
+    whole_review = review.get("whole_article_report") or {}
+    whole_edits = [
+        item for item in (whole_review.get("must_edit") or [])
+        if isinstance(item, dict)
+    ]
     if ctx.mode == "faithful":
         return {"content": original, "skipped": True, "reason": "faithful"}
-    if not issues and not editorial_revisions:
+    if not issues and not editorial_revisions and not whole_edits:
         return {"content": original, "skipped": True, "reason": "no_issues"}
 
     await deps.progress("quality_revise", "按质量检查问题清单修订正文")
@@ -4134,6 +4276,18 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "forbid_synonym_rewrite": True,
             "preserve_technical_accuracy": True,
         })
+    for edit in whole_edits:
+        issues_payload.append({
+            "issue_id": edit.get("issue_id") or f"whole-{len(issues_payload) + 1}",
+            "issue_type": "whole_article_edit",
+            "message": edit.get("message", ""),
+            "excerpt": edit.get("excerpt", ""),
+            "action": edit.get("action", ""),
+            "suggestion": edit.get("suggestion", ""),
+            "preserve_technical_accuracy": True,
+        })
+    outline_sections = ctx.output("outline").get("sections") or []
+    narrative_plan = _narrative_plan_for_ctx(ctx, sections=outline_sections)
     prompt, version = await deps.prompts.render(
         "quality_revise",
         {
@@ -4151,6 +4305,16 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ensure_ascii=False,
             ),
             "editorial_revisions": editorial_revisions,
+            "narrative_plan": narrative_plan,
+            "narrative_type": narrative_plan["narrative_type"],
+            "narrative_label": narrative_plan["label"],
+            "narrative_guidance": render_narrative_guidance(narrative_plan),
+            "whole_article_review": whole_review,
+            "whole_article_prompt": {
+                key: whole_review.get(key)
+                for key in ("summary", "must_edit", "edits", "warnings", "metrics", "narrative_fit")
+            },
+            "author_voice": review.get("author_voice") or whole_review.get("author_voice") or {},
             "content": _ctx_truncate(
                 ctx, "quality_revise", original, ctx.budget("article_for_review"), "文章"
             ),
@@ -4358,8 +4522,13 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     failed_chunks = 0
     guarded_chunks = 0
     guard_details: list[dict] = []
+    preservation_guards: list[dict] = []
     tokens_in = tokens_out = 0
     version = ""
+    pre_review = ctx.outputs.get("quality_review") or {}
+    deai_key_claims = [
+        dict(item) for item in (pre_review.get("claims") or []) if isinstance(item, dict)
+    ]
     for index, chunk in enumerate(chunks, start=1):
         prompt, version = await deps.prompts.render(
             "deai",
@@ -4451,6 +4620,28 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 f"（{risk_preview}），已保留原文"
             )
             continue
+        # 技术细节/数据/关键论证保护：去 AI 味只改表达，不得删除技术内容或作者观点块。
+        preservation = check_deai_preservation(chunk, revised, key_claims=deai_key_claims)
+        if preservation["blocked"]:
+            guarded_chunks += 1
+            outputs.append(soften_ai_cliches(chunk))
+            preservation_guards.append({"chunk_index": index, **preservation})
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_SUCCESS,
+                output={"kept_original": True, "preservation_guard": True, **preservation},
+                input_tokens=inp,
+                output_tokens=outp,
+            )
+            detail_preview = "；".join(preservation["failures"][:2])
+            ctx.warnings.append(
+                f"去 AI 味第 {index}/{total_chunks} 段删除了技术细节、数据或关键论证"
+                f"（{detail_preview}），已保留原文"
+            )
+            continue
+        if preservation.get("warnings"):
+            for warning in preservation["warnings"][:2]:
+                _add_warning_once(ctx, f"去 AI 味第 {index}/{total_chunks} 段：{warning}")
         outputs.append(revised)
         await deps.end_ai(
             stage_run_id,
@@ -4470,6 +4661,20 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     brand_report = _apply_author_brand(ctx, base_content)
     final_content = brand_report["content"]
     brand_summary = _brand_report_summary(brand_report)
+
+    # 全文残差保护：若跨块拼接/兜底仍造成技术细节或关键论证丢失，回退到去 AI 味前原文
+    residual_preservation = check_deai_preservation(
+        clipped, final_content, key_claims=deai_key_claims
+    )
+    if residual_preservation["blocked"]:
+        preservation_guards.append({"chunk_index": 0, "residual": True, **residual_preservation})
+        ctx.warnings.append(
+            "去 AI 味全文校验发现技术细节、数据或关键论证丢失，已保留去 AI 味前原文："
+            + "；".join(residual_preservation["failures"][:3])
+        )
+        final_content = original
+        brand_report = _apply_author_brand(ctx, final_content)
+        final_content = brand_report["content"]
 
     # 去 AI 味后重跑 Claim 检查：以「去 AI 味前」的重要结论为基线，重新锚定到
     # 去 AI 味后的正文并核查，防止改写过程把已验证结论改坏或引入新未验证结论。
@@ -4507,6 +4712,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         "introduced_causal": residual_guard.get("introduced_causal", []),
         "guarded_chunks": guarded_chunks,
         "guard_details": guard_details,
+        "preservation_guards": preservation_guards,
     }
 
     if all_failed:
@@ -4776,6 +4982,52 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "metrics": editorial_quality["metrics"],
         "required_revisions": editorial_quality["must_fix_paragraphs"][:10],
     }
+    # 整体阅读与编辑 + 作者独立观点/证据边界：对最终成稿再复核一次
+    outline_sections = ctx.output("outline").get("sections") or []
+    narrative_plan = _narrative_plan_for_ctx(ctx, sections=outline_sections)
+    author_voice = analyze_author_voice(
+        content,
+        claims=claim_report.get("claims") or [],
+        narrative_plan=narrative_plan,
+    )
+    whole_article_report = build_whole_article_review(
+        content,
+        narrative_plan=narrative_plan,
+        sections=outline_sections,
+        brief=brief,
+        claims=claim_report.get("claims") or [],
+        author_voice=author_voice,
+    )
+    report["narrative"] = {
+        "narrative_type": narrative_plan["narrative_type"],
+        "label": narrative_plan["label"],
+        "fixed_section_template": False,
+        "reader_goal": narrative_plan.get("reader_goal", ""),
+        "technical_focus": narrative_plan.get("technical_focus", []),
+        "opinion_policy": narrative_plan.get("opinion_policy", ""),
+    }
+    report["whole_article"] = {
+        "ok": whole_article_report["ok"],
+        "summary": whole_article_report["summary"],
+        "must_edit": whole_article_report["must_edit"],
+        "edits": whole_article_report["edits"],
+        "warnings": whole_article_report["warnings"],
+        "metrics": whole_article_report["metrics"],
+        "narrative_fit": whole_article_report["narrative_fit"],
+        "whole_article_guidance": whole_article_report["whole_article_guidance"],
+    }
+    report["author_voice"] = {
+        "ok": author_voice["ok"],
+        "independent_view_present": author_voice["independent_view_present"],
+        "unsupported_opinion_as_fact": author_voice["unsupported_opinion_as_fact"],
+        "metrics": author_voice["metrics"],
+    }
+    for item in whole_article_report.get("must_edit") or []:
+        _add_warning_once(ctx, f"最终校验（整体阅读）：{item.get('message', '')}")
+    for item in whole_article_report.get("edits") or []:
+        _add_warning_once(ctx, f"最终阅读建议：{item.get('message', '')}")
+    for warning in whole_article_report.get("warnings") or []:
+        _add_warning_once(ctx, f"最终阅读：{warning}")
     tech_review = ctx.outputs.get("technical_review") or {}
     report["technical_review"] = {
         "ok": tech_review.get("ok", True),
@@ -4821,6 +5073,11 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "repetition_report": repetition_report,
         "increment_report": increment_report,
         "editorial_quality_report": editorial_quality,
+        "narrative_plan": narrative_plan,
+        "narrative_type": narrative_plan["narrative_type"],
+        "narrative_label": narrative_plan["label"],
+        "whole_article_report": whole_article_report,
+        "author_voice": author_voice,
         "technical_review": tech_review,
         "claim_recheck": {
             "rerun": bool(claim_recheck.get("rerun")),

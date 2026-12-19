@@ -37,6 +37,7 @@ class GenerationContext:
     author_brand: dict[str, Any] = field(default_factory=dict)  # 作者品牌有效配置快照（确定性注入用）
     platform: str = "generic"
     article_type: str = ""
+    narrative_type: str = ""
     provider_name: str = ""
     provider_id: str = ""
     model: str = ""

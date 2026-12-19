@@ -128,6 +128,7 @@ class PipelineService:
 
         # 校验素材可用（短事务）
         source_row_id: str | None = normalized_source_ids[0] if normalized_source_ids else None
+        source_type_hint = ""
         if article_id:
             from mediaflow.services.article_service import ArticleService
 
@@ -135,6 +136,8 @@ class PipelineService:
             if not (article.content or "").strip():
                 raise ValidationError("关联文章正文为空，不能作为素材")
             source_row_id = None
+            if not article_type:
+                source_type_hint = str(article.article_type or "")
         elif normalized_source_ids:
             async with self._factory() as session:
                 from mediaflow.models.source import SOURCE_FETCHED
@@ -150,6 +153,19 @@ class PipelineService:
                         raise ValidationError(
                             f"来源素材未抓取成功（{source.title or source.url or sid}），请先完成抓取或粘贴正文"
                         )
+                    source_type_hint = source_type_hint or str(source.source_type or "")
+
+        # 动态叙述类型：六种文章类型使用不同叙述方式（可由 article_type/素材/用户要求推断）
+        from mediaflow.pipeline.narrative import resolve_narrative_type
+
+        narrative_type = resolve_narrative_type(
+            article_type=article_type or source_type_hint,
+            mode=mode,
+            instruction=instruction,
+            material_text=manual_text or "",
+            has_github="github" in source_type_hint.lower(),
+            source_type=source_type_hint,
+        )
 
         enable_style = (body_style_context is not False) and (use_style is not False)
 
@@ -165,19 +181,23 @@ class PipelineService:
         style_rule_snapshots: list[dict] = []
         style_context_sources: list[str] = []
         style_corpus_samples: list[dict] = []
+        style_stable_habits: list[dict] = []
         if enable_style:
             try:
                 from mediaflow.style.context_builder import StyleContextBuilder
 
                 builder = StyleContextBuilder(self._factory)
                 context = await builder.build(
-                    platform=platform, article_type=article_type, keywords=instruction
+                    platform=platform,
+                    article_type=article_type or narrative_type,
+                    keywords=instruction,
                 )
                 style_context = context.render()
                 style_rule_ids = list(context.rule_ids)
                 style_rule_snapshots = list(context.rule_snapshots)
                 style_context_sources = list(context.sources)
                 style_corpus_samples = list(context.corpus_samples)
+                style_stable_habits = list(context.stable_habits)
             except Exception as exc:  # noqa: BLE001 风格画像构建失败不阻断生成
                 logger.warning("风格画像构建失败（继续无风格上下文生成）：%s", exc)
 
@@ -192,12 +212,16 @@ class PipelineService:
             effective_brand = await load_effective_brand(
                 SettingsService(self._factory),
                 platform=platform,
-                article_type=article_type,
+                article_type=article_type or narrative_type,
                 article_id=article_id,
             )
             author_brand_snapshot = effective_brand
             writing_context_snapshot = build_writing_context(
-                effective_brand, mode=mode, platform=platform, article_type=article_type
+                effective_brand,
+                mode=mode,
+                platform=platform,
+                article_type=article_type,
+                narrative_type=narrative_type,
             ).to_dict()
         except Exception as exc:  # noqa: BLE001 作者配置失败不阻断生成（沿用无作者上下文）
             logger.warning("作者写作上下文构建失败（继续无作者上下文生成）：%s", exc)
@@ -210,6 +234,7 @@ class PipelineService:
             "target_words": target_words,
             "platform": platform,
             "article_type": article_type,
+            "narrative_type": narrative_type,
             "use_style": enable_style,
             "auto_deai": bool(auto_deai),
             "auto_title": bool(auto_title),
@@ -220,6 +245,7 @@ class PipelineService:
             "style_rule_snapshots": style_rule_snapshots,
             "style_context_sources": style_context_sources,
             "style_corpus_samples": style_corpus_samples,
+            "style_stable_habits": style_stable_habits,
             "author_brand_snapshot": author_brand_snapshot,
             "writing_context": writing_context_snapshot,
             "budgets": budgets or {},
@@ -679,17 +705,27 @@ class PipelineService:
         try:
             from mediaflow.branding.service import load_effective_brand
             from mediaflow.branding.writing_context import build_writing_context
+            from mediaflow.pipeline.narrative import resolve_narrative_type
 
+            narrative_type = str(snapshot.get("narrative_type") or "") or resolve_narrative_type(
+                article_type=article_type or "",
+                mode=mode,
+            )
             effective = await load_effective_brand(
                 SettingsService(self._factory),
                 platform=platform or None,
-                article_type=article_type or None,
+                article_type=article_type or narrative_type or None,
                 article_id=article_id,
             )
             updated = dict(snapshot or {})
+            updated["narrative_type"] = narrative_type
             updated["author_brand_snapshot"] = effective
             updated["writing_context"] = build_writing_context(
-                effective, mode=mode, platform=platform or "generic", article_type=article_type or ""
+                effective,
+                mode=mode,
+                platform=platform or "generic",
+                article_type=article_type or "",
+                narrative_type=narrative_type,
             ).to_dict()
             return updated
         except Exception as exc:  # noqa: BLE001 刷新失败沿用旧快照

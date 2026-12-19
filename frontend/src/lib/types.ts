@@ -388,6 +388,10 @@ export interface AuthorBrandSettings {
   opinion_style: string;
   technical_depth: string;
   judgment_tendency: string;
+  topic_angle_preference?: string;
+  technical_focus?: string;
+  opinion_formation?: string;
+  organization_style?: string;
   allow_colloquial: boolean;
   opening_habit: string;
   body_organization: string;
@@ -1194,6 +1198,13 @@ export type RunStatus = "PENDING" | "RUNNING" | "SUCCESS" | "FAILED" | "CANCELLE
 
 export type PlatformKey = "wechat" | "blog" | "zhihu" | "juejin" | "x" | "generic";
 export type ArticleTypeKey =
+  | "project_intro"
+  | "github_deep_dive"
+  | "technical_explainer"
+  | "product_comparison"
+  | "industry_trend"
+  | "personal_opinion"
+  // 兼容历史文章/测试数据
   | "tech_analysis"
   | "tutorial"
   | "deep_review"

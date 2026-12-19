@@ -55,6 +55,12 @@ const THEME_LABELS: Record<string, string> = {
   minimal: "极简",
 };
 const TYPE_LABELS: Record<string, string> = {
+  project_intro: "技术项目介绍",
+  github_deep_dive: "GitHub 开源项目深度分析",
+  technical_explainer: "技术原理解释",
+  product_comparison: "产品和竞品对比",
+  industry_trend: "行业趋势分析",
+  personal_opinion: "个人观点文章",
   technical: "技术解析",
   tutorial: "教程",
   opinion: "观点",
@@ -312,6 +318,42 @@ export function AuthorBrandingPanel({
               value={value.judgment_tendency}
               placeholder="例如：明确说适用与不适用，不回避局限"
               onChange={(e) => set("judgment_tendency", e.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[12px] font-medium">选题角度偏好</span>
+            <Input
+              aria-label="选题角度偏好"
+              value={value.topic_angle_preference ?? ""}
+              placeholder="例如：从真实使用问题与适用边界切入"
+              onChange={(e) => set("topic_angle_preference", e.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[12px] font-medium">关注的技术细节</span>
+            <Input
+              aria-label="关注的技术细节"
+              value={value.technical_focus ?? ""}
+              placeholder="例如：架构取舍、性能口径、失败模式"
+              onChange={(e) => set("technical_focus", e.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[12px] font-medium">观点形成方式</span>
+            <Input
+              aria-label="观点形成方式"
+              value={value.opinion_formation ?? ""}
+              placeholder="例如：先证据后判断，交代反方与边界"
+              onChange={(e) => set("opinion_formation", e.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[12px] font-medium">事实与观点组织方式</span>
+            <Input
+              aria-label="事实与观点组织方式"
+              value={value.organization_style ?? ""}
+              placeholder="例如：问题 → 证据 → 取舍 → 选择条件"
+              onChange={(e) => set("organization_style", e.target.value)}
             />
           </label>
           <label className="flex items-center gap-1.5 self-end pb-2 text-[12px]">

@@ -197,6 +197,44 @@ class CorpusService:
                 break
         return hits
 
+    async def stable_expression_habits(
+        self,
+        *,
+        platform: str | None = None,
+        article_type: str | None = None,
+        max_drafts: int = 20,
+    ) -> list[dict]:
+        """从多篇同平台/同类型历史终稿归纳稳定表达习惯（不返回原句）。"""
+        from mediaflow.style.expression_habits import extract_stable_expression_habits
+        from mediaflow.style.models import FinalDraft
+
+        conditions = []
+        target_platform = normalize_platform(platform) if platform else ""
+        if target_platform:
+            allowed = ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
+            conditions.append(FinalDraft.platform.in_(allowed))
+        if article_type:
+            conditions.append(FinalDraft.article_type.in_(("", article_type)))
+        stmt = (
+            select(FinalDraft)
+            .where(*conditions)
+            .order_by(FinalDraft.confirmed_at.desc())
+            .limit(max_drafts)
+        )
+        async with self._factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        drafts = [
+            {
+                "title": row.title,
+                "content": row.content,
+                "platform": row.platform,
+                "article_type": row.article_type,
+            }
+            for row in rows
+            if str(row.content or "").strip()
+        ]
+        return extract_stable_expression_habits(drafts)
+
     async def representative_examples(
         self,
         *,

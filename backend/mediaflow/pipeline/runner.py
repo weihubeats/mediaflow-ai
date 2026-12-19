@@ -816,6 +816,7 @@ class PipelineRunner:
             author_brand=dict(config.get("author_brand_snapshot") or {}),
             platform=str(config.get("platform") or "generic"),
             article_type=str(config.get("article_type") or ""),
+            narrative_type=str(config.get("narrative_type") or ""),
             provider_name=str(config.get("provider_name") or ""),
             provider_id=str(config.get("provider_id") or ""),
             model=str(config.get("model") or ""),

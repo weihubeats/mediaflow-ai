@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from mediaflow.style.common import MIN_INJECT_CONFIDENCE, is_injectable
 from mediaflow.style.corpus_service import CorpusHit, CorpusService
+from mediaflow.style.expression_habits import render_stable_habits
 from mediaflow.style.rule_service import RuleService
 
 MAX_RULES = 12
@@ -45,6 +46,7 @@ class StyleContext:
     # Prompt 02：按用途分组的作者示例与可追溯的语料样本
     examples: dict[str, list[dict]] = field(default_factory=dict)
     corpus_samples: list[dict] = field(default_factory=list)
+    stable_habits: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -59,6 +61,7 @@ class StyleContext:
             "skipped_low_confidence": self.skipped_low_confidence,
             "examples": self.examples,
             "corpus_samples": self.corpus_samples,
+            "stable_habits": self.stable_habits,
         }
 
     def render(self) -> str:
@@ -82,6 +85,9 @@ class StyleContext:
             )
         elif self.corpus_text:
             parts.append("【你的历史终稿片段（模仿其表达方式，不要抄袭内容）】\n" + self.corpus_text)
+        habits_text = render_stable_habits(self.stable_habits)
+        if habits_text:
+            parts.append(habits_text)
         return "\n\n".join(parts)
 
 
@@ -237,6 +243,15 @@ class StyleContextBuilder:
             if hit.title not in sources:
                 sources.append(hit.title)
 
+        stable_habits: list[dict] = []
+        if include_corpus:
+            try:
+                stable_habits = await self._corpus.stable_expression_habits(
+                    platform=platform, article_type=article_type
+                )
+            except Exception:  # noqa: BLE001 终稿习惯提取失败不阻断生成
+                stable_habits = []
+
         context = StyleContext(
             rules_text="\n".join(rules_lines),
             corpus_text="\n".join(corpus_lines),
@@ -248,6 +263,7 @@ class StyleContextBuilder:
             skipped_low_confidence=len(low_confidence),
             examples=examples,
             corpus_samples=corpus_samples,
+            stable_habits=stable_habits,
         )
         context.total_chars = rules_chars + corpus_chars
         return context

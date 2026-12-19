@@ -9,6 +9,18 @@
 素材已知局限：{{ limitations | default([]) | tojson }}
 可用关键事实（数字/结论只能来自这里）：{{ facts | default([]) | tojson }}
 生成模式：{{ mode }}（creative=二次创作 / faithful=忠实翻译 / technical=技术解析 / summary=摘要解读）
+{% if narrative_guidance %}
+【文章叙述类型与选题方式（决定本文从什么角度切入、关注什么技术细节、形成什么判断，不是套模板）】
+{{ narrative_guidance }}
+{% endif %}
+{% if writing_context %}
+【作者身份与风格决策（选题角度、关注细节、观点形成必须体现作者风格，不能只影响措辞）】
+{{ writing_context }}
+{% endif %}
+{% if style_context %}
+【作者历史表达习惯（只模仿模式，禁止照抄原句）】
+{{ style_context }}
+{% endif %}
 {% if user_requirements != "无特殊要求" %}
 用户要求（优先级最高）：{{ user_requirements }}
 {% endif %}
@@ -41,3 +53,5 @@
 - 只选一个主要问题；angle / primary_question / hook 不要出现「全面介绍」「一文读懂全部功能」这类 README 式定位
 - angle/rationale/hook 中的数字、规模、百分比只能来自关键点或事实清单，禁止补充素材未提供的数字（例如代码行数、代码量级、Star 数）
 - 角度必须能支撑独立分析（取舍、边界、证据、判断），不能只是重新描述 README
+- 角度、核心问题与 hook 必须符合当前文章叙述类型的读者目标；不同叙述类型应产生不同的切入方式、技术关注点与判断方式，而不是只换措辞
+- 若写作上下文给出作者风格决策/历史表达习惯，选题角度与 hook 必须能看出作者关注的问题和判断方式；但不得编造个人经历或素材外事实
