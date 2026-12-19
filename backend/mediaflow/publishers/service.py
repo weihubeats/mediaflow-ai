@@ -50,7 +50,12 @@ from mediaflow.publishers.formatting import (
     render_plain_text,
     render_standalone_html,
 )
+from mediaflow.publishers.image_context import (
+    apply_local_image_checks,
+    build_article_image_context,
+)
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
+from mediaflow.publishers.markdown_validation import analyze_markdown
 from mediaflow.publishers.platforms import (
     PLATFORM_SECRET_KEYS,
     build_publisher,
@@ -208,33 +213,47 @@ class PublishService:
             article_id=article.id,
         )
         theme_snap = theme_snapshot(theme)
+        image_ctx = await build_article_image_context(
+            self._factory,
+            article.id,
+            article_type=getattr(article, "article_type", "") or "",
+        )
+        await apply_local_image_checks(article.content, image_ctx, self._storage)
         if platform == "local_markdown":
             fmt = str(options.get("format") or "markdown").lower()
             if fmt not in EXPORT_FORMATS:
                 raise ValidationError(f"不支持的导出格式: {fmt}")
             preview = format_for_platform(
-                "local_markdown", article.title, article.content, theme=theme
+                "local_markdown",
+                article.title,
+                article.content,
+                theme=theme,
+                image_context=image_ctx,
             )
             preview["theme"] = theme.key
             preview["theme_snapshot"] = theme_snap
             preview["format"] = fmt
             preview["export_format_label"] = fmt
+            render_markdown = str(preview.get("render_markdown") or article.content)
             if fmt == "html":
                 preview["html"] = render_standalone_html(
-                    article.title, article.content, theme=theme
+                    article.title, render_markdown, theme=theme
                 )
                 preview["preview_html"] = preview["html"]
             elif fmt == "txt":
-                preview["content"] = render_plain_text(article.title, article.content)
+                preview["content"] = render_plain_text(article.title, render_markdown)
             elif fmt in ("pdf", "docx", "zip"):
-                preview["text"] = render_plain_text(article.title, article.content)
+                preview["text"] = render_plain_text(article.title, render_markdown)
             preview["warnings"] = list(preview.get("warnings") or [])
             if fmt in ("pdf", "docx"):
                 preview["warnings"].append("导出时图片会读取本地存储并嵌入文档；缺失图片会以文字占位")
         else:
             # 发布中心与编辑器预览共用同一个 ArticleRenderer（同一主题/同一套块级解析）
             rendered = get_renderer(platform).render(
-                article.content, title=article.title, theme=theme
+                article.content,
+                title=article.title,
+                theme=theme,
+                image_context=image_ctx,
             ).to_dict()
             html_mode = rendered["capabilities"]["html_mode"]
             content = rendered["text"] if html_mode == "plain_text" else rendered["platform_html"]
@@ -248,6 +267,10 @@ class PublishService:
                 "preview_html": rendered["preview_html"],
                 "text": rendered["text"],
                 "markdown": rendered["markdown"],
+                "markdown_original": rendered.get("markdown_original") or rendered["markdown"],
+                "normalization": rendered.get("normalization"),
+                "structure": rendered.get("structure"),
+                "image_report": rendered.get("image_report"),
                 "theme": rendered["theme"],
                 "theme_snapshot": rendered.get("theme_snapshot") or theme_snap,
                 "char_count": rendered["char_count"],
@@ -277,6 +300,15 @@ class PublishService:
             "capability": cap,
             "publishable": bool(cap["can_publish"]) and not preview.get("errors"),
             "title": preview.get("title") if preview.get("title") is not None else article.title,
+            "markdown": preview.get("markdown")
+            or preview.get("normalized_markdown")
+            or article.content,
+            "markdown_original": preview.get("markdown_original")
+            if preview.get("markdown_original") is not None
+            else article.content,
+            "normalization": preview.get("normalization"),
+            "structure": preview.get("structure"),
+            "image_report": preview.get("image_report"),
         })
         return preview
 
@@ -425,6 +457,9 @@ class PublishService:
         config = await self._settings.get(SETTING_PUBLISH)
         self._ensure_capability(platform, config)
         article = await self._articles.get(article_id)
+        pre_errors = await self._pre_publish_errors(article)
+        if pre_errors:
+            raise ValidationError("发布前 Markdown 校验未通过：" + "；".join(pre_errors))
 
         if platform == "twitter":
             return await self._publish_twitter_single(
@@ -521,6 +556,16 @@ class PublishService:
         }
 
     # ---- X / Twitter 单条推文（一致性流程） ----
+
+    async def _pre_publish_errors(self, article) -> list[str]:  # noqa: ANN001
+        """发布前与预览共用同一套 Markdown 规范化/结构/图片校验，非法内容不得发出。"""
+        image_ctx = await build_article_image_context(
+            self._factory,
+            article.id,
+            article_type=getattr(article, "article_type", "") or "",
+        )
+        await apply_local_image_checks(article.content, image_ctx, self._storage)
+        return list(analyze_markdown(article.content, image_context=image_ctx)["errors"])
 
     async def _publish_twitter_single(
         self,

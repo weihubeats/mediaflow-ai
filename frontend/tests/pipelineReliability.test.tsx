@@ -128,6 +128,7 @@ const ALL_STAGES = [
   "understand",
   "fact_extraction",
   "angle_selection",
+  "editorial_brief",
   "outline",
   "outline_review",
   "writing",
@@ -280,13 +281,13 @@ describe("RunPipelineSidebar 可观测性", () => {
       ],
     });
     const { container } = renderSidebar(run);
-    expect(screen.getByText("已完成 2/13 阶段")).toBeInTheDocument();
+    expect(screen.getByText("已完成 2/14 阶段")).toBeInTheDocument();
     expect(screen.getByText("正在执行：提取关键事实")).toBeInTheDocument();
     expect(screen.getByText("1200/300 tk")).toBeInTheDocument();
     expect(screen.getAllByText(/耗时 1m 5s/).length).toBeGreaterThan(0);
     expect(screen.getByText("未配置模型价格（仅显示 Token）")).toBeInTheDocument();
     expect(screen.getByText(/累计重试 2 次（当前阶段 1 次）/)).toBeInTheDocument();
-    expect(screen.getByText(/剩余 11 个阶段：/)).toBeInTheDocument();
+    expect(screen.getByText(/剩余 12 个阶段：/)).toBeInTheDocument();
     expect(screen.getByText(/单篇累计：1200\/300 tk/)).toBeInTheDocument();
     // 阶段明细：Token/耗时/重试/调用次数/Provider/错误码
     expect(screen.getByText("输入 1,200 tk")).toBeInTheDocument();

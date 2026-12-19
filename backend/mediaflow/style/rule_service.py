@@ -45,6 +45,8 @@ def _normalize_examples(evidence: list | None) -> list[dict]:
             for key in (
                 "article_id", "article_title", "title", "platform", "article_type",
                 "excerpt", "note", "before", "after", "source", "topic", "test_id",
+                "imported_article_id", "evidence_id", "usage", "position", "line",
+                "dimension", "trait", "source_url", "author",
             ):
                 value = item.get(key)
                 if value in (None, ""):
@@ -148,10 +150,11 @@ class RuleService:
         if source not in SOURCES:
             raise ValidationError(f"未知规则来源: {source}")
         platform = rule_platform(platform)
+        article_type = (article_type or "").strip()[:32]
         confidence = max(0.0, min(1.0, float(confidence)))
         examples = _normalize_examples(evidence)
 
-        fingerprint = rule_fingerprint(rule)
+        fingerprint = rule_fingerprint(rule, platform=platform, article_type=article_type)
         async with self._factory() as session:
             existing = (await session.execute(
                 select(StyleRule).where(StyleRule.fingerprint == fingerprint)
@@ -204,7 +207,9 @@ class RuleService:
                 if not rule:
                     raise ValidationError("规则内容不能为空")
                 row.rule = rule
-                row.fingerprint = rule_fingerprint(rule)
+                row.fingerprint = rule_fingerprint(
+                    rule, platform=row.platform, article_type=row.article_type
+                )
                 row.last_confirmed_at = utcnow()
             if enabled is not None:
                 if enabled and not row.enabled:

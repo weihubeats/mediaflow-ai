@@ -481,7 +481,7 @@ async def test_scenario_d_service_restart_recovery(settings, scripted_provider):
             assert observed["task"]["status"] == "RUNNING"
             completed_before = set(observed["run"]["completed_stages"])
             assert {"source_analysis", "understand", "fact_extraction",
-                    "angle_selection", "outline", "outline_review"} <= completed_before
+                    "angle_selection", "editorial_brief", "outline", "outline_review"} <= completed_before
             understand_before = len(scripted_provider.prompts.get("understand", []))
             # 任务确实处于 RUNNING 且 AI 调用挂起
             # 2. 模拟任务运行过程中停止服务
@@ -511,7 +511,7 @@ async def test_scenario_d_service_restart_recovery(settings, scripted_provider):
             assert final_task["status"] == "SUCCESS", final_task
             assert final_task["attempts"] == 2, "重启后应重新入队执行一次"
             assert final_run["status"] == "SUCCESS", final_run.get("error_message")
-            assert len(final_run["completed_stages"]) == 13
+            assert len(final_run["completed_stages"]) == 14
 
             logs = (await client2.get(f"/api/v1/tasks/{task_id}/logs")).json()
             log_text = json.dumps(logs, ensure_ascii=False)

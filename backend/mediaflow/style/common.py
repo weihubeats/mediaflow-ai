@@ -14,10 +14,58 @@ MIN_INJECT_CONFIDENCE = 0.6
 _SPECIFIC_PLATFORMS = ("wechat", "x", "blog")
 
 
-def rule_fingerprint(rule: str) -> str:
-    """规则指纹：归一化文本哈希（合并检测与证据聚合的 key）。"""
+def rule_fingerprint(rule: str, *, platform: str = "", article_type: str = "") -> str:
+    """规则指纹：归一化文本哈希（合并检测与证据聚合的 key）。
+
+    带平台/文章类型作用域时把作用域并入指纹，避免同一写法在不同平台/文章类型间
+    错误合并（不同文章类型隔离、不同平台可有不同规则）。
+    """
     normalized = re.sub(r"[\s。，、；：！？（）\"'）(.]+", "", (rule or "").lower())
-    return hashlib.sha256(normalized.encode()).hexdigest()[:16]
+    base = hashlib.sha256(normalized.encode()).hexdigest()[:16]
+    scope_platform = rule_platform(platform)
+    scope_type = normalize_article_type(article_type)
+    if not scope_platform and not scope_type:
+        return base
+    scoped = f"{base}|{scope_platform}|{scope_type}"
+    return hashlib.sha256(scoped.encode()).hexdigest()[:16]
+
+
+# 文章类型（范文分类 / 规则作用域）：技术文章 / 项目介绍 / 观点文章
+ARTICLE_TYPE_TECHNICAL = "technical"
+ARTICLE_TYPE_PROJECT_INTRO = "project_intro"
+ARTICLE_TYPE_OPINION = "opinion"
+ARTICLE_TYPES = ("", ARTICLE_TYPE_TECHNICAL, ARTICLE_TYPE_PROJECT_INTRO, ARTICLE_TYPE_OPINION)
+
+_ARTICLE_TYPE_ALIASES = {
+    "technical": ARTICLE_TYPE_TECHNICAL,
+    "tech": ARTICLE_TYPE_TECHNICAL,
+    "技术文章": ARTICLE_TYPE_TECHNICAL,
+    "技术": ARTICLE_TYPE_TECHNICAL,
+    "project_intro": ARTICLE_TYPE_PROJECT_INTRO,
+    "project": ARTICLE_TYPE_PROJECT_INTRO,
+    "项目介绍": ARTICLE_TYPE_PROJECT_INTRO,
+    "项目": ARTICLE_TYPE_PROJECT_INTRO,
+    "opinion": ARTICLE_TYPE_OPINION,
+    "观点文章": ARTICLE_TYPE_OPINION,
+    "观点": ARTICLE_TYPE_OPINION,
+    "commentary": ARTICLE_TYPE_OPINION,
+}
+
+
+def normalize_article_type(raw: str) -> str:
+    """文章类型归一化：未知值保留原文（最长 32 字符），空值返回空串（全类型）。"""
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    lowered = value.lower()
+    if lowered in ("", "generic", "all", "通用", "全部"):
+        return ""
+    return _ARTICLE_TYPE_ALIASES.get(lowered, _ARTICLE_TYPE_ALIASES.get(value, value[:32]))
+
+
+def reference_confidence(occurrences: int) -> float:
+    """范文规则置信度：单篇 0.45（低于注入阈值 0.60），多篇重复出现逐次提高，封顶 0.90。"""
+    return round(min(0.90, 0.45 + 0.15 * max(0, occurrences - 1)), 2)
 
 
 def normalize_category(raw: str) -> str:

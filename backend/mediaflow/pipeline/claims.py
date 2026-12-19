@@ -1,0 +1,861 @@
+"""文章 Claim（重要结论）模型与事实/推断分离检查。
+
+设计目标（文章事实证据链增强）：
+- 每条文章重要结论建立 Claim，并显式区分「已证实事实 / 作者声称 / AI 推断 /
+  作者观点 / 未知 / 证据冲突」；
+- DIRECT_FACT 与 MEASURED_RESULT 必须有可定位的明确证据；关键词命中不等于
+  整条结论被证明（「支持手机端连接」≠「手机端完整开发」，
+  「使用 Rust」也不能单独证明性能提升完全来自 Rust）；
+- 检测整篇文章的前后矛盾：先未知后确定、同一功能不同状态、数值/单位/对象
+  不一致、计划写成已实现、协议能力写成产品能力、相关性写成因果；
+- 质量修订后必须重跑 Claim 检查；证据不足优先删除/降调，禁止新增无来源事实。
+
+本模块全部为确定性规则，不调用模型，可离线单测。模型输出（quality_review /
+quality_revise 的 claims 字段）只作为「候选结论」，类型/状态一律由这里重判。
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from mediaflow.deai.snapshot import compare_snapshots, extract_snapshot
+from mediaflow.pipeline.fact_evidence import (
+    UNCERTAINTY_MARKERS,
+    claim_supported_by_text,
+    fact_claim_type_hint,
+    fact_evidence_provenance,
+    fact_has_benchmark_provenance,
+    normalize_status,
+)
+from mediaflow.pipeline.fact_evidence import (
+    _keywords as _extract_keywords,
+)
+
+CLAIM_TYPES = (
+    "DIRECT_FACT",
+    "MEASURED_RESULT",
+    "SOURCE_CLAIM",
+    "INFERENCE",
+    "OPINION",
+    "UNKNOWN",
+    "CONFLICT",
+)
+
+# 必须由明确证据支撑的结论类型（改型后以 declared_claim_type 判定，避免漏检）
+EVIDENCE_REQUIRED_TYPES = ("DIRECT_FACT", "MEASURED_RESULT")
+
+_CLAIM_TYPE_ALIASES = {
+    "fact": "DIRECT_FACT", "direct": "DIRECT_FACT", "direct_fact": "DIRECT_FACT",
+    "直接事实": "DIRECT_FACT", "确证事实": "DIRECT_FACT",
+    "measured": "MEASURED_RESULT", "measured_result": "MEASURED_RESULT",
+    "benchmark": "MEASURED_RESULT", "实测结果": "MEASURED_RESULT", "实测": "MEASURED_RESULT",
+    "source_claim": "SOURCE_CLAIM", "author_claim": "SOURCE_CLAIM",
+    "项目作者声称": "SOURCE_CLAIM", "作者声称": "SOURCE_CLAIM", "声称": "SOURCE_CLAIM",
+    "inference": "INFERENCE", "infer": "INFERENCE", "推断": "INFERENCE", "推测": "INFERENCE",
+    "opinion": "OPINION", "judgment": "OPINION", "观点": "OPINION", "判断": "OPINION",
+    "unknown": "UNKNOWN", "未知": "UNKNOWN", "不确定": "UNKNOWN",
+    "conflict": "CONFLICT", "冲突": "CONFLICT", "证据冲突": "CONFLICT",
+}
+
+# 不确定性措辞：推断/观点/未知必须使用其中之一，否则属于「把不确定写成确定」
+HEDGE_MARKERS = (
+    "从现有实现来看", "从现有素材来看", "这可能意味着", "这可能说明", "这可能是",
+    "如果", "若", "按设计", "设计上", "理论上", "预计", "推测", "推断", "或许",
+    "大概", "可能", "未必", "尚", "未核实", "尚未核实", "待验证", "待核实",
+    "不足以确认", "尚不能确定", "仍然是一个待验证", "据称", "据报道", "据项目文档",
+    "作者认为", "项目文档称", "README 称", "不同来源", "存在冲突", "当前素材",
+)
+
+CERTAINTY_MARKERS = (
+    "已经", "已实现", "已支持", "支持", "能够", "可以", "完全", "必然", "确定",
+    "显著", "流畅", "稳定运行", "开箱即用", "无疑是", "一定会", "导致", "保证",
+)
+
+CAUSAL_MARKERS = (
+    "因此", "所以", "由于", "导致", "得益于", "归功于", "带来", "因而", "从而",
+    "原因是", "提升源于", "归因为", "这使得", "这让", "使得",
+)
+
+PROTOCOL_MARKERS = (
+    "协议", "规范", "标准", "RFC", "HTTP", "WebSocket", "gRPC", "MCP",
+    "接口定义", "设计上", "理论上", "概念上",
+)
+
+PRODUCT_MARKERS = (
+    "支持", "能够", "提供", "实现", "可用", "上线", "流畅", "完整", "已经", "已",
+)
+
+ROADMAP_MARKERS = (
+    "计划", "规划", "路线图", "未来", "将支持", "即将", "预计", "roadmap",
+    "待实现", "尚未实现", "后续会", "后续将", "打算",
+)
+
+IMPLEMENTED_MARKERS = (
+    "已实现", "已经实现", "已支持", "已经支持", "支持", "可用", "上线", "完成",
+    "能够", "流畅", "稳定运行",
+)
+
+# 证据只支持基础能力时，不能升级为这些强限定结论
+OVERREACH_MARKERS = (
+    "完整", "流畅", "稳定", "所有", "全部", "任何", "完全", "无缝", "原生",
+    "开箱即用", "生产级", "深度集成", "一站式",
+)
+
+NEGATIVE_STATUS_MARKERS = (
+    "不支持", "尚未支持", "未实现", "尚未实现", "计划", "待实现", "无法", "不能",
+    "尚未核实", "未核实", "尚不确定", "不足以确认", "仍待验证",
+)
+
+_SUBJECT_STOPWORDS = {
+    "支持", "实现", "能够", "可以", "已经", "目前", "这个", "一个", "该", "我们",
+    "文章", "项目", "因此", "所以", "可能", "推断", "观点", "事实", "结论", "能力",
+    "具体", "本文", "通过", "使用", "以及", "并且", "并没有", "而是",
+}
+
+_NUM_TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?(?:%|％|倍|万|亿|ms|QPS|GB|MB|KB|个|条|次|人|倍)?", re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
+
+
+@dataclass
+class Claim:
+    """文章重要结论（用户要求的 9 个字段为必选，其余为确定性核查附加信息）。"""
+
+    claim_id: str = ""
+    claim_text: str = ""
+    claim_type: str = "UNKNOWN"
+    evidence_ids: list[str] = field(default_factory=list)   # 关联 FactEvidence.fact_id
+    source_ids: list[str] = field(default_factory=list)
+    source_paths: list[str] = field(default_factory=list)
+    verification_status: str = "UNVERIFIED"
+    confidence: float = 0.0
+    reasoning: str = ""
+    uncertainty_note: str = ""
+    # ---- 附加字段 ----
+    excerpt: str = ""                 # 正文中的原文片段（用于定位与质量报告）
+    position: int = -1                # 在正文中的字符位置（-1 表示未定位）
+    declared_claim_type: str = ""     # 模型声明的类型（重判前，用于覆盖率口径）
+    evidence_gaps: list[str] = field(default_factory=list)
+    hedging_required: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Claim:
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in (data or {}).items() if k in known})
+
+
+def normalize_claim_type(value: Any, *, claim_text: str = "") -> str:
+    key = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if key in _CLAIM_TYPE_ALIASES:
+        return _CLAIM_TYPE_ALIASES[key]
+    if key in CLAIM_TYPES:
+        return key
+    text = str(claim_text or "")
+    if any(marker in text for marker in CAUSAL_MARKERS) or any(m in text for m in ("推断", "推测", "可能")):
+        return "INFERENCE"
+    if any(marker in text for marker in UNCERTAINTY_MARKERS):
+        return "UNKNOWN"
+    return "UNKNOWN"
+
+
+def _as_list(value: Any) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if value is None:
+        return []
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def _numbers(text: str) -> set[str]:
+    return {m.group(0) for m in _NUM_TOKEN_RE.finditer(text or "")}
+
+
+def _has_hedge(text: str) -> bool:
+    return any(marker in (text or "") for marker in HEDGE_MARKERS)
+
+
+def _subject_keywords(text: str) -> set[str]:
+    keywords = _extract_keywords([text or ""])
+    return {k for k in keywords if k not in _SUBJECT_STOPWORDS and len(k) >= 2}
+
+
+def _same_subject(left: dict, right: dict) -> bool:
+    a = _subject_keywords(str(left.get("claim_text") or ""))
+    b = _subject_keywords(str(right.get("claim_text") or ""))
+    if not a or not b:
+        return False
+    overlap = a & b
+    return len(overlap) >= 2 and len(overlap) / min(len(a), len(b)) >= 0.25
+
+
+def _is_uncertain(claim: dict) -> bool:
+    text = f"{claim.get('claim_text') or ''} {claim.get('uncertainty_note') or ''}"
+    declared = claim.get("declared_claim_type") or claim.get("claim_type")
+    return (
+        claim.get("claim_type") in ("UNKNOWN", "INFERENCE")
+        or declared in ("UNKNOWN", "INFERENCE")
+        or any(marker in text for marker in UNCERTAINTY_MARKERS)
+    )
+
+
+def _is_certain(claim: dict) -> bool:
+    text = str(claim.get("claim_text") or "")
+    declared = claim.get("declared_claim_type") or claim.get("claim_type")
+    # 用声明类型判定「后文把它写成确定结论」，避免核查降调后漏检原文本的表述问题
+    is_fact_claim = (
+        claim.get("claim_type") in ("DIRECT_FACT", "MEASURED_RESULT")
+        or declared in ("DIRECT_FACT", "MEASURED_RESULT")
+    )
+    return (
+        is_fact_claim
+        and not _has_hedge(text)
+        and any(marker in text for marker in CERTAINTY_MARKERS)
+    )
+
+
+def coerce_claim(raw: Any, index: int, content: str = "") -> dict:
+    """把模型/调用方给出的 Claim 片段归一化为 Claim 字典。"""
+    raw = raw if isinstance(raw, dict) else {"claim_text": str(raw)}
+    claim_text = str(
+        raw.get("claim_text") or raw.get("claim") or raw.get("text") or raw.get("conclusion") or ""
+    ).strip()
+    evidence_raw = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
+    evidence_ids = _as_list(
+        raw.get("evidence_ids") or raw.get("fact_ids") or raw.get("evidence_id")
+        or evidence_raw.get("fact_id") or evidence_raw.get("id")
+    )
+    excerpt = str(raw.get("excerpt") or raw.get("quote") or claim_text).strip()
+    position = int(raw.get("position") or -1)
+    if position < 0 and content and excerpt:
+        position = content.find(excerpt)
+    declared = normalize_claim_type(
+        raw.get("claim_type") or raw.get("type") or evidence_raw.get("claim_type"),
+        claim_text=claim_text,
+    )
+    claim = Claim(
+        claim_id=str(raw.get("claim_id") or raw.get("id") or f"claim-{index}"),
+        claim_text=claim_text,
+        claim_type=declared,
+        evidence_ids=evidence_ids,
+        source_ids=_as_list(raw.get("source_ids") or evidence_raw.get("source_ids")),
+        source_paths=_as_list(
+            raw.get("source_paths") or raw.get("source_path") or evidence_raw.get("source_paths")
+        ),
+        verification_status=normalize_status(raw.get("verification_status"), "UNVERIFIED"),
+        confidence=float(raw.get("confidence") or 0.0),
+        reasoning=str(raw.get("reasoning") or raw.get("reason") or ""),
+        uncertainty_note=str(raw.get("uncertainty_note") or raw.get("note") or ""),
+        excerpt=excerpt,
+        position=position,
+        declared_claim_type=declared,
+        evidence_gaps=_as_list(raw.get("evidence_gaps")),
+        hedging_required=bool(raw.get("hedging_required", False)),
+    )
+    return claim.to_dict()
+
+
+def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None = None) -> dict:
+    """确定性核查单条 Claim：重判类型/状态，补齐证据来源，记录证据缺口。"""
+    result = dict(claim or {})
+    claim_text = str(result.get("claim_text") or "")
+    declared = str(result.get("declared_claim_type") or result.get("claim_type") or "UNKNOWN")
+    ctype = normalize_claim_type(result.get("claim_type") or declared, claim_text=claim_text)
+    result["claim_type"] = ctype
+    result["declared_claim_type"] = declared
+    gaps = list(result.get("evidence_gaps") or [])
+
+    by_id = {str(f.get("fact_id") or ""): f for f in (facts or []) if isinstance(f, dict)}
+    matched: list[dict] = []
+    for evidence_id in result.get("evidence_ids") or []:
+        eid = str(evidence_id)
+        fact = by_id.get(eid)
+        if fact is None:
+            gaps.append(f"证据 {eid} 不在已核验事实清单中")
+            continue
+        matched.append(fact)
+
+    source_ids = list(result.get("source_ids") or [])
+    source_paths = list(result.get("source_paths") or [])
+    reasoning_parts: list[str] = []
+    for fact in matched:
+        prov = fact_evidence_provenance(fact)
+        if prov["source_id"] and prov["source_id"] not in source_ids:
+            source_ids.append(prov["source_id"])
+        for path in prov["source_paths"]:
+            if path not in source_paths:
+                source_paths.append(path)
+        locator = (
+            prov["source_path_lines"] or prov["readme_lines"] or prov["release"]
+            or prov["api_data"] or prov["doc_url"] or prov["location"]
+        )
+        if locator:
+            reasoning_parts.append(f"{prov['evidence_type']} {locator}")
+    result["source_ids"] = source_ids
+    result["source_paths"] = source_paths
+
+    supported: list[dict] = []
+    partial: list[dict] = []
+    for fact in matched:
+        fact_text = str(fact.get("fact_text") or "")
+        ok, ratio = claim_supported_by_text(claim_text, fact_text)
+        fact_status = str(fact.get("verification_status") or "UNVERIFIED")
+        if ok and fact_status in ("VERIFIED", "PARTIALLY_VERIFIED"):
+            supported.append(fact)
+        elif ratio >= 0.4 and fact_status in ("VERIFIED", "PARTIALLY_VERIFIED"):
+            partial.append(fact)
+
+    conflicted = [f for f in matched if f.get("verification_status") == "CONFLICTED"]
+    status = "UNVERIFIED"
+    confidence = 0.0
+    note = str(result.get("uncertainty_note") or "")
+    reasoning = str(result.get("reasoning") or "")
+
+    if conflicted:
+        result["claim_type"] = "CONFLICT"
+        status = "CONFLICTED"
+        confidence = 0.5
+        note = note or "不同来源存在冲突，不能作为确定结论"
+        reasoning = f"关联事实存在来源冲突：{conflicted[0].get('fact_text', '')[:60]}"
+    elif supported and ctype in ("DIRECT_FACT", "MEASURED_RESULT"):
+        strong = [f for f in supported if f.get("verification_status") == "VERIFIED"]
+        if ctype == "MEASURED_RESULT":
+            benchmark = [f for f in strong if fact_has_benchmark_provenance(f)]
+            if not benchmark:
+                result["claim_type"] = "SOURCE_CLAIM"
+                status = "PARTIALLY_VERIFIED" if strong else "UNVERIFIED"
+                confidence = 0.5 if strong else 0.2
+                note = note or "当前素材不足以确认实测结论：缺少 Benchmark 原始出处或可定位测量条件"
+                gaps.append("MEASURED_RESULT 缺少 Benchmark 原始出处")
+                reasoning = "模型声明为实测结果，但证据无可追溯的基准出处，降级为项目/作者声称"
+            else:
+                status = "VERIFIED"
+                confidence = 0.85
+                reasoning = "实测结论有可定位的 Benchmark 出处：" + "；".join(reasoning_parts[:2])
+        elif not strong:
+            result["claim_type"] = "UNKNOWN"
+            note = note or "当前素材不足以确认这条直接事实"
+            gaps.append("DIRECT_FACT 没有 VERIFIED 级直接证据")
+            reasoning = "仅部分证据命中，不能按直接事实陈述"
+        else:
+            direct = [
+                f for f in strong
+                if fact_claim_type_hint(f) in ("DIRECT_FACT", "MEASURED_RESULT")
+            ]
+            if not direct:
+                result["claim_type"] = "SOURCE_CLAIM"
+                status = "PARTIALLY_VERIFIED"
+                confidence = 0.55
+                note = note or "证据来自 README/文档/作者文章，属于项目作者自己的描述"
+                reasoning = "证据仅为项目自述，降级为 SOURCE_CLAIM：" + "；".join(reasoning_parts[:2])
+            else:
+                status = "VERIFIED"
+                confidence = 0.9
+                reasoning = "直接证据：" + "；".join(reasoning_parts[:2])
+    elif ctype in ("INFERENCE", "OPINION"):
+        result["hedging_required"] = True
+        status = "UNVERIFIED"
+        confidence = min(max(float(result.get("confidence") or 0), 0.2), 0.4)
+        reasoning = reasoning or "推断/观点不属于已验证事实，必须明确标注为推断或作者判断"
+        if partial:
+            reasoning += "；存在部分证据支持但不足以证实"
+        if not _has_hedge(f"{claim_text} {note}"):
+            gaps.append("推断/观点缺少不确定性措辞")
+    else:
+        result["claim_type"] = "UNKNOWN"
+        status = "UNVERIFIED"
+        confidence = min(float(result.get("confidence") or 0), 0.2)
+        note = note or "当前素材不足以确认"
+        reasoning = reasoning or "没有可定位的明确证据支撑该结论"
+
+    # 证据范围越界：基础能力证据不能证明「完整/流畅/所有」等更强结论
+    if declared in EVIDENCE_REQUIRED_TYPES:
+        evidence_text = " ".join(str(f.get("source_excerpt") or "") for f in matched)
+        overreach = [m for m in OVERREACH_MARKERS if m in claim_text and m not in evidence_text]
+        if overreach:
+            gaps.append("结论范围超出证据（证据未提及：" + "、".join(overreach[:3]) + "）")
+            if status == "VERIFIED":
+                result["claim_type"] = "SOURCE_CLAIM"
+                status = "PARTIALLY_VERIFIED"
+                confidence = min(confidence, 0.55)
+                note = note or "证据仅支持基础能力，不足以证明完整/流畅等更强结论"
+
+    # 相关性/归因未经核实：不得把因果写成确定事实
+    if any(marker in claim_text for marker in CAUSAL_MARKERS):
+        has_causal_evidence = any(
+            f.get("fact_type") in ("performance", "numeric")
+            and fact_has_benchmark_provenance(f)
+            for f in matched
+        )
+        if not has_causal_evidence:
+            gaps.append("相关性/归因缺少 Benchmark 证据，不能写成确定因果")
+            if result["claim_type"] == "DIRECT_FACT":
+                result["claim_type"] = "INFERENCE"
+                status = "UNVERIFIED"
+                confidence = min(confidence, 0.4)
+                note = note or "从现有素材只能看到相关性，因果归因仍待验证"
+                result["hedging_required"] = True
+
+    result["verification_status"] = status
+    result["confidence"] = round(float(confidence), 2)
+    result["uncertainty_note"] = note
+    result["reasoning"] = reasoning
+    result["evidence_gaps"] = list(dict.fromkeys(gaps))
+    return result
+
+
+def _template(text: str) -> str:
+    return _NUM_TOKEN_RE.sub("{N}", re.sub(r"\s+", "", text or ""))
+
+
+def detect_claim_conflicts(
+    claims: list[dict], content: str = "", *, facts: list[dict] | None = None
+) -> list[dict]:
+    """整篇 Claim 矛盾检测：返回带 kind/位置/建议的冲突列表。"""
+    ordered = list(claims or [])
+
+    def _position(claim: dict) -> int:
+        try:
+            value = int(claim.get("position", -1))
+        except (TypeError, ValueError):
+            return 10**9
+        return value if value >= 0 else 10**9
+
+    ordered.sort(key=_position)
+    conflicts: list[dict] = []
+    seen: set[str] = set()
+
+    def add(kind: str, ids: list[str], message: str, suggestion: str, excerpt: str = "") -> None:
+        key = f"{kind}|{'|'.join(ids)}|{message[:40]}"
+        if key in seen:
+            return
+        seen.add(key)
+        conflicts.append({
+            "kind": kind,
+            "claim_ids": ids,
+            "message": message,
+            "suggestion": suggestion,
+            "excerpt": excerpt[:160],
+        })
+
+    # 1) 前后结论冲突：先说未知/推断，后面又写成确定；或同一功能不同状态
+    for index, earlier in enumerate(ordered):
+        for later in ordered[index + 1:]:
+            if not _same_subject(earlier, later):
+                continue
+            ids = [str(earlier.get("claim_id") or ""), str(later.get("claim_id") or "")]
+            if _is_uncertain(earlier) and _is_certain(later):
+                add(
+                    "uncertainty_then_certainty", ids,
+                    f"前文「{str(earlier.get('claim_text') or '')[:40]}」标注尚未确认，后文却作为确定结论陈述",
+                    "删除后文的具体结论，或降级为「从现有实现来看…仍待验证」",
+                    str(later.get("claim_text") or ""),
+                )
+            e_text = str(earlier.get("claim_text") or "")
+            l_text = str(later.get("claim_text") or "")
+            e_positive = any(m in e_text for m in IMPLEMENTED_MARKERS)
+            e_negative = any(m in e_text for m in NEGATIVE_STATUS_MARKERS)
+            l_positive = any(m in l_text for m in IMPLEMENTED_MARKERS)
+            l_negative = any(m in l_text for m in NEGATIVE_STATUS_MARKERS)
+            if (e_positive and l_negative) or (e_negative and l_positive):
+                add(
+                    "status_conflict", ids,
+                    f"同一对象前后状态描述冲突：{e_text[:36]} / {l_text[:36]}",
+                    "统一为同一状态；未核实的能力不得写成已实现",
+                    l_text,
+                )
+
+    # 2) 数值/单位/对象不一致（同一句式模板但数值不同）
+    groups: dict[str, list[dict]] = {}
+    for claim in ordered:
+        text = str(claim.get("claim_text") or "")
+        template = _template(text)
+        if "{N}" not in template:
+            continue
+        groups.setdefault(template, []).append(claim)
+    for _template_key, items in groups.items():
+        seen_values: dict[str, dict] = {}
+        for item in items:
+            values = tuple(sorted(_numbers(str(item.get("claim_text") or ""))))
+            signature = "|".join(values)
+            if not signature:
+                continue
+            other = seen_values.get(signature)
+            if other is None:
+                seen_values[signature] = item
+                continue
+            if str(other.get("claim_id")) == str(item.get("claim_id")):
+                continue
+            add(
+                "value_inconsistency",
+                [str(other.get("claim_id") or ""), str(item.get("claim_id") or "")],
+                f"同一指标的数值不一致：{str(other.get('claim_text') or '')[:36]} / {str(item.get('claim_text') or '')[:36]}",
+                "核对单位与原始出处，统一数值或标注来源差异",
+                str(item.get("claim_text") or ""),
+            )
+
+    by_id = {str(f.get("fact_id") or ""): f for f in (facts or []) if isinstance(f, dict)}
+    for claim in ordered:
+        text = str(claim.get("claim_text") or "")
+        cid = str(claim.get("claim_id") or "")
+        evidence_text = " ".join(
+            str(by_id[e].get("source_excerpt") or "")
+            for e in (claim.get("evidence_ids") or []) if e in by_id
+        )
+        evidence_text += " " + " ".join(
+            str(by_id[e].get("fact_text") or "")
+            for e in (claim.get("evidence_ids") or []) if e in by_id
+        )
+
+        # 3) 计划/路线图写成已实现
+        if any(m in text for m in ROADMAP_MARKERS) and any(m in text for m in IMPLEMENTED_MARKERS):
+            add(
+                "roadmap_as_done", [cid],
+                f"把计划/路线图内容写成已实现：{text[:50]}",
+                "改为「计划支持/尚在路线图中」，不要写成已实现功能",
+                text,
+            )
+        elif any(m in evidence_text for m in ROADMAP_MARKERS) and claim.get("declared_claim_type") in EVIDENCE_REQUIRED_TYPES:
+            add(
+                "roadmap_as_done", [cid],
+                f"证据来自路线图/计划描述，却写成确定结论：{text[:50]}",
+                "标注为项目计划，或删除该结论",
+                text,
+            )
+
+        # 4) 协议/理论能力写成产品能力
+        if (
+            any(m in text for m in PROTOCOL_MARKERS)
+            and any(m in text for m in PRODUCT_MARKERS)
+            and not any(str(p).endswith((".py", ".ts", ".tsx", ".js", ".go", ".rs", ".java"))
+                        for p in (claim.get("source_paths") or []))
+        ):
+            add(
+                "protocol_as_product", [cid],
+                f"把协议/设计能力写成产品已实现能力：{text[:50]}",
+                "改写成「协议允许…但当前素材不足以确认产品已实现」，或提供源码证据",
+                text,
+            )
+
+        # 5) 相关性写成因果；性能解释无出处
+        if any(m in text for m in CAUSAL_MARKERS) and not any(
+            by_id[e].get("fact_type") in ("performance", "numeric")
+            and fact_has_benchmark_provenance(by_id[e])
+            for e in (claim.get("evidence_ids") or []) if e in by_id
+        ):
+            add(
+                "correlation_as_causation", [cid],
+                f"相关性/归因被写成确定因果，且缺少 Benchmark 原始出处：{text[:50]}",
+                "改为「可能相关/仍需验证」，不要给出确定归因",
+                text,
+            )
+
+        # 6) 推断/观点写成确定结论
+        if claim.get("claim_type") in ("INFERENCE", "OPINION", "UNKNOWN") and any(
+            m in text for m in CERTAINTY_MARKERS
+        ) and not _has_hedge(text):
+            add(
+                "uncertainty_then_certainty", [cid],
+                f"推断/观点缺少不确定性措辞：{text[:50]}",
+                "使用「从现有实现来看」「这可能意味着」「仍待验证」等措辞",
+                text,
+            )
+
+    # 内容未提供 Claim 标注时，仍可对正文做兜底矛盾检测（供质量服务使用）
+    if not ordered and content:
+        # 兜底只扫前 80 句：长文不在这里做 O(n²) 关键词比对
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(content) if s.strip()][:80]
+        for index, earlier in enumerate(sentences):
+            for later in sentences[index + 1:]:
+                if not any(m in earlier for m in UNCERTAINTY_MARKERS):
+                    continue
+                if not _same_subject({"claim_text": earlier}, {"claim_text": later}):
+                    continue
+                if any(m in later for m in CERTAINTY_MARKERS) and not _has_hedge(later):
+                    add(
+                        "uncertainty_then_certainty", [],
+                        f"前文标注未核实，后文却给出确定结论：{later[:50]}",
+                        "删除后文具体结论或改为不确定性措辞",
+                        later,
+                    )
+                    break
+    return conflicts[:40]
+
+
+def derive_claims_from_content(content: str, facts: list[dict] | None = None) -> list[dict]:
+    """无模型 Claim 标注时的确定性兜底：从正文句子生成候选 Claim。"""
+    claims: list[dict] = []
+    facts = facts or []
+    for line_no, line in enumerate((content or "").split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "```", ">", "- [")):
+            continue
+        for sentence in _SENTENCE_SPLIT_RE.split(stripped):
+            sentence = sentence.strip()
+            if len(sentence) < 10 or sentence.startswith("```"):
+                continue
+            has_number = bool(_numbers(sentence))
+            has_capability = any(m in sentence for m in CERTAINTY_MARKERS)
+            if not (has_number or has_capability):
+                continue
+            matched: list[dict] = []
+            for fact in facts:
+                fact_text = str(fact.get("fact_text") or "")
+                supported, ratio = claim_supported_by_text(sentence, fact_text)
+                if supported or ratio >= 0.6:
+                    matched.append(fact)
+            best = max(
+                matched,
+                key=lambda f: (f.get("verification_status") == "VERIFIED", len(str(f.get("fact_text") or ""))),
+                default=None,
+            )
+            declared = fact_claim_type_hint(best) if best else "UNKNOWN"
+            claims.append(
+                coerce_claim(
+                    {
+                        "claim_id": f"claim-derived-{len(claims) + 1}",
+                        "claim_text": sentence,
+                        "claim_type": declared,
+                        "evidence_ids": [str(best.get("fact_id") or "")] if best else [],
+                        "excerpt": sentence[:120],
+                        "reasoning": f"确定性从正文第 {line_no} 行提取（heuristic）",
+                    },
+                    0,
+                    content,
+                )
+            )
+            if len(claims) >= 30:
+                return claims
+    return claims
+
+
+def build_claim_report(
+    content: str,
+    raw_claims: list[dict] | None,
+    facts: list[dict] | None = None,
+    sources: list[dict] | None = None,
+    *,
+    derived: bool = False,
+) -> dict:
+    """核查全部 Claim：覆盖率、未验证结论、冲突检测、措辞违规、告警。"""
+    facts = facts or []
+    raw = raw_claims or []
+    if not raw and derived:
+        raw = derive_claims_from_content(content, facts)
+    claims = [
+        verify_claim(coerce_claim(item, index, content), facts, sources=sources)
+        for index, item in enumerate(raw, start=1)
+        if isinstance(item, (dict, str))
+    ]
+    conflicts = detect_claim_conflicts(claims, content, facts=facts)
+
+    important = [c for c in claims if c.get("declared_claim_type") in EVIDENCE_REQUIRED_TYPES]
+    evidence_ok = [c for c in important if c.get("verification_status") == "VERIFIED"]
+    evidence_coverage = round(len(evidence_ok) / len(important), 3) if important else 1.0
+    with_evidence = [
+        c for c in claims if c.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED")
+    ]
+    coverage_ratio = round(len(with_evidence) / len(claims), 3) if claims else 1.0
+
+    unverified: list[dict] = []
+    for claim in claims:
+        needs = claim.get("declared_claim_type") in EVIDENCE_REQUIRED_TYPES
+        insufficient = claim.get("verification_status") != "VERIFIED" and (
+            needs or claim.get("claim_type") in ("UNKNOWN", "CONFLICT")
+        )
+        if not insufficient:
+            continue
+        reason = "；".join(claim.get("evidence_gaps") or []) or claim.get("reasoning") or "证据不足"
+        unverified.append({
+            "claim_id": claim.get("claim_id"),
+            "claim_text": claim.get("claim_text"),
+            "claim_type": claim.get("claim_type"),
+            "declared_claim_type": claim.get("declared_claim_type"),
+            "verification_status": claim.get("verification_status"),
+            "reason": reason[:240],
+            "source_paths": claim.get("source_paths"),
+            "line": (str(claim.get("excerpt") or "")[:80] or claim.get("claim_text") or ""),
+        })
+
+    certainty_violations = [
+        {
+            "claim_id": c.get("claim_id"),
+            "claim_text": c.get("claim_text"),
+            "claim_type": c.get("claim_type"),
+            "reason": "推断/观点/未知结论使用了确定性措辞，或缺少不确定性措辞",
+        }
+        for c in claims
+        if c.get("claim_type") in ("INFERENCE", "OPINION", "UNKNOWN")
+        and any(m in str(c.get("claim_text") or "") for m in CERTAINTY_MARKERS)
+        and not _has_hedge(str(c.get("claim_text") or ""))
+    ]
+
+    type_counts = Counter(str(c.get("claim_type")) for c in claims)
+    status_counts = Counter(str(c.get("verification_status")) for c in claims)
+    warnings: list[str] = []
+    if important and len(evidence_ok) < len(important):
+        warnings.append(
+            f"Claim 检查：{len(important) - len(evidence_ok)}/{len(important)} 条重要结论缺少明确证据"
+        )
+    if conflicts:
+        warnings.append(f"Claim 冲突检测：发现 {len(conflicts)} 处前后矛盾/归因问题")
+    if certainty_violations:
+        warnings.append(f"Claim 表述：{len(certainty_violations)} 处推断或观点未使用不确定性措辞")
+
+    return {
+        "claims": claims,
+        "claims_total": len(claims),
+        "important_claims": len(important),
+        "evidence_confirmed_claims": len(evidence_ok),
+        "evidence_coverage_ratio": evidence_coverage,
+        "coverage_ratio": coverage_ratio,
+        "claim_type_counts": dict(type_counts),
+        "verification_status_counts": dict(status_counts),
+        "unverified_claims": unverified,
+        "conflicts": conflicts,
+        "certainty_violations": certainty_violations,
+        "warnings": warnings,
+        "heuristic": bool(derived),
+        "summary": (
+            f"Claim {len(claims)} 条，重要结论 {len(important)} 条，"
+            f"证据覆盖 {len(evidence_ok)}/{len(important)}，"
+            f"冲突 {len(conflicts)} 处，未验证重要结论 {len(unverified)} 条"
+        ),
+    }
+
+
+def claim_aware_snapshot_check(
+    original: str,
+    revised: str,
+    facts: list[dict],
+    claim_report: dict,
+) -> tuple[bool, list[str], list[str]]:
+    """修订事实保护：放行「证据不足结论」的删除/降调，严格禁止新增无来源事实。
+
+    返回 (是否通过, 失败列表, 警告列表)。
+    """
+    passed, failures, warnings = compare_snapshots(
+        extract_snapshot(original), extract_snapshot(revised)
+    )
+    droppable: set[str] = set()
+    for item in claim_report.get("unverified_claims") or []:
+        droppable |= _numbers(str(item.get("claim_text") or ""))
+    for fact in facts or []:
+        if fact.get("verification_status") in ("UNVERIFIED", "CONFLICTED"):
+            droppable |= _numbers(str(fact.get("fact_text") or ""))
+
+    new_failures: list[str] = []
+    new_warnings: list[str] = list(warnings)
+    for failure in failures:
+        if not failure.startswith("数字丢失:"):
+            new_failures.append(failure)
+            continue
+        token = failure.split(":", 1)[-1].strip()
+        if token in droppable:
+            new_warnings.append(f"按 Claim 检查放行删除无依据数字：{token}")
+        else:
+            new_failures.append(failure)
+
+    allowed_new: set[str] = set()
+    for fact in facts or []:
+        allowed_new |= _numbers(
+            f"{fact.get('fact_text') or ''} {fact.get('source_excerpt') or ''}"
+        )
+    allowed_new |= _numbers(original)
+    for warning in new_warnings:
+        if not warning.startswith("新增数字（请人工确认）:"):
+            continue
+        added = [t for t in warning.split(":", 1)[-1].split("、") if t.strip()]
+        unexpected = [t for t in added if t not in allowed_new]
+        # 该条警告整体升级/降级
+        new_warnings.remove(warning)
+        if unexpected:
+            new_failures.append("修订新增无来源事实（数字）：" + "、".join(unexpected[:8]))
+        else:
+            new_warnings.append("修订新增数字已由事实清单/原文支持：" + "、".join(added[:8]))
+    return (not new_failures), new_failures, new_warnings
+
+
+def recheck_revision_claims(
+    *,
+    original_content: str,
+    revised_content: str,
+    before_claims: list[dict] | None,
+    revised_claims_raw: list[dict] | None,
+    facts: list[dict] | None,
+    sources: list[dict] | None,
+    before_report: dict | None = None,
+) -> dict:
+    """质量修订后重跑 Claim 检查：禁止新事实，检测回归，返回是否放行。"""
+    facts = facts or []
+    before_report = before_report or {}
+    if revised_claims_raw:
+        after_claims = [coerce_claim(item, i, revised_content) for i, item in enumerate(revised_claims_raw, 1)]
+    else:
+        # 模型未提供修订后 Claim：按原文片段重新锚定，仍可检测删除/降调与回归
+        after_claims = []
+        for item in before_claims or []:
+            excerpt = str(item.get("excerpt") or item.get("claim_text") or "")
+            if excerpt and excerpt in revised_content:
+                anchored = coerce_claim(item, len(after_claims) + 1, revised_content)
+                anchored["declared_claim_type"] = str(
+                    item.get("declared_claim_type") or item.get("claim_type") or "UNKNOWN"
+                )
+                after_claims.append(anchored)
+
+    report = build_claim_report(revised_content, after_claims, facts, sources)
+    original_numbers = _numbers(original_content)
+    allowed_numbers = original_numbers.copy()
+    for fact in facts:
+        allowed_numbers |= _numbers(f"{fact.get('fact_text') or ''} {fact.get('source_excerpt') or ''}")
+    introduced_numbers = sorted(_numbers(revised_content) - allowed_numbers)
+
+    introduced_claims: list[dict] = []
+    original_sentences = set(re.sub(r"\s+", "", original_content).split("。"))
+    for claim in report["claims"]:
+        text = str(claim.get("claim_text") or "")
+        if not text or re.sub(r"\s+", "", text) in original_sentences:
+            continue
+        if claim.get("verification_status") not in ("VERIFIED", "PARTIALLY_VERIFIED"):
+            introduced_claims.append({
+                "claim_id": claim.get("claim_id"),
+                "claim_text": text[:160],
+                "reason": "修订后新增的结论未在原文/事实清单中出现",
+            })
+
+    # 修订中被删除的「证据不足」结论：before 报告里已标记为未验证，必须放行删除
+    guard_report = dict(report)
+    guard_report["unverified_claims"] = list(report.get("unverified_claims") or []) + list(
+        before_report.get("unverified_claims") or []
+    )
+    passed, guard_failures, guard_warnings = claim_aware_snapshot_check(
+        original_content, revised_content, facts, guard_report
+    )
+    before_conflicts = len(before_report.get("conflicts") or [])
+    before_unverified = len(before_report.get("unverified_claims") or [])
+    regressions: list[str] = []
+    if guard_failures:
+        regressions.append("事实保护：" + "；".join(guard_failures[:3]))
+    if introduced_numbers:
+        regressions.append("修订引入新数字：" + "、".join(introduced_numbers[:8]))
+    if len(report["conflicts"]) > before_conflicts:
+        regressions.append(f"冲突数由 {before_conflicts} 增至 {len(report['conflicts'])}")
+    if len(report["unverified_claims"]) > before_unverified:
+        regressions.append(f"未验证结论由 {before_unverified} 增至 {len(report['unverified_claims'])}")
+
+    return {
+        "rerun": True,
+        "report": report,
+        "introduced_claims": introduced_claims[:10],
+        "introduced_numbers": introduced_numbers[:20],
+        "fact_guard_failures": guard_failures,
+        "fact_guard_warnings": guard_warnings,
+        "regressions": regressions,
+        "passed": not regressions,
+        "blocked": bool(regressions),
+    }

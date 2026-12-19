@@ -21,7 +21,17 @@ from mediaflow.sources.base import (
 from mediaflow.sources.github.analysis import RepositoryAnalysisBuilder
 from mediaflow.sources.github.analyzer import RepositoryAnalyzer, SampledFile
 from mediaflow.sources.github.client import GitHubClient, GitHubNotFoundError
-from mediaflow.sources.github.images import extract_github_images
+from mediaflow.sources.github.images import (
+    classify_image_role,
+    extract_github_images,
+    is_junk_github_image,
+    is_junk_github_image_by_alt,
+    resolve_github_image_url,
+)
+from mediaflow.sources.github.markdown_sections import (
+    collect_excluded_sections,
+    parse_markdown_sections,
+)
 from mediaflow.sources.github.urls import GitHubTarget, parse_github_url
 from mediaflow.sources.urls import normalize_url
 
@@ -145,6 +155,41 @@ class GitHubProvider(SourceProvider):
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"README 获取失败: {exc}")
 
+        # README 章节语义识别：只做标注，原文与图片清单完整保留
+        readme_sections = parse_markdown_sections(readme_text) if readme_text else []
+        readme_section_dicts = [section.to_dict() for section in readme_sections]
+        for section in readme_section_dicts:
+            for image in section.get("images") or []:
+                raw_src = str(image.get("url") or "")
+                resolved = resolve_github_image_url(
+                    raw_src, owner=target.owner, repo=target.repo,
+                    branch=branch, source_file="README.md",
+                )
+                image["resolved_url"] = resolved or ""
+                image["junk"] = bool(
+                    not resolved
+                    or is_junk_github_image(resolved)
+                    or is_junk_github_image_by_alt(str(image.get("alt") or ""))
+                )
+                # 图片语义标注：章节上下文优先，规则分类结果随 SourceDocument 元数据保留
+                role, confidence = classify_image_role(
+                    alt=str(image.get("alt") or ""),
+                    source_path="README.md",
+                    url=resolved or raw_src,
+                    section_heading=str(section.get("heading") or ""),
+                    content_role=str(section.get("content_role") or ""),
+                    section_text=str(section.get("raw_content") or ""),
+                )
+                image["image_role"] = role.value
+                image["role_confidence"] = round(confidence, 2)
+        excluded_sections = collect_excluded_sections(readme_sections)
+        if excluded_sections:
+            warnings.append(
+                f"README 章节语义识别：共 {len(readme_sections)} 个章节，"
+                f"{len(excluded_sections)} 个赞助/推广章节按技术解读默认策略排除"
+                "（原文完整保留，可在素材中心手动恢复）"
+            )
+
         # 采样文件内容
         sampled: list[SampledFile] = []
         analyzer.reset_budget()
@@ -211,6 +256,7 @@ class GitHubProvider(SourceProvider):
             languages=languages, releases=releases, commits=commits,
             issues=issues, doc_files=[f for f in sampled if f.category == "doc"],
             images=images, tree_stats=analyzer.tree_stats,
+            sections=readme_section_dicts,
             commit_sha=commit_sha,
             repo_url=f"https://github.com/{repo.get('full_name') or target.slug}",
             branch=branch,
@@ -245,6 +291,13 @@ class GitHubProvider(SourceProvider):
                 "tree_stats": analyzer.tree_stats,
                 "sampling_limits": analyzer.limits,
                 "analysis": analysis,  # RepositoryAnalysis 报告（事实可追溯）
+                # 章节语义标注与默认过滤结果（均不删改原始 SourceDocument）
+                "markdown_sections": readme_section_dicts,
+                "material_filter": {
+                    "strategy": "auto",
+                    "overrides": [],
+                    "excluded_sections": excluded_sections,
+                },
             },
             fetch_status="fetched",
             warnings=warnings,

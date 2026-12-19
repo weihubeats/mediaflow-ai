@@ -1319,3 +1319,91 @@ def retrieve_facts_for_query(
         scored.append((score, position, fact))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [fact for _, _, fact in scored[:limit]]
+
+
+# ---------------------------------------------------------------------------
+# Claim 证据充分性助手（供 pipeline/claims.py 使用）
+#
+# 关键原则：某个关键词/数字出现在素材里，不等于整条结论已被证明。
+# 证据必须能定位到「来源 + 位置 + 原文摘录」，且语义单位/对象一致。
+# ---------------------------------------------------------------------------
+
+BENCHMARK_MARKERS = (
+    "benchmark", "基准测试", "基准", "实测数据", "原始数据", "跑分", "压测",
+    "吞吐测试", "延迟测试", "性能对比", "测量方法", "测试环境",
+)
+
+
+def fact_evidence_provenance(fact: dict) -> dict:
+    """把 FactEvidence 拆成 Claim 可直接引用的证据出处。
+
+    GitHub 项目至少支持 README 行号 / 源码文件路径+行号 / 官方文档链接 /
+    Release 信息 / API 数据 / Benchmark 原始出处；这里全部结构化返回，
+    缺失的维度显式为空，避免「有关键词就算证明」。
+    """
+    fact = fact or {}
+    evidence_type = str(fact.get("evidence_type") or "MANUAL_INPUT")
+    path = str(fact.get("source_file_path") or "")
+    line_start = fact.get("source_line_start")
+    line_end = fact.get("source_line_end")
+    url = str(fact.get("source_url") or "")
+    location = str(fact.get("source_location") or "")
+    excerpt = str(fact.get("source_excerpt") or "")
+    line_part = ""
+    if line_start:
+        line_part = f":{line_start}"
+        if line_end and str(line_end) != str(line_start):
+            line_part += f"-{line_end}"
+    doc_like = evidence_type in ("DOCUMENTATION", "BLOG", "RELEASE", "ISSUE")
+    benchmark = (
+        any(marker in f"{excerpt} {location} {fact.get('source_title') or ''}".lower()
+            for marker in BENCHMARK_MARKERS)
+        or evidence_type in ("SOURCE_CODE", "RELEASE") and bool(path)
+    )
+    return {
+        "evidence_id": str(fact.get("fact_id") or ""),
+        "evidence_type": evidence_type,
+        "source_id": str(fact.get("source_id") or ""),
+        "source_paths": [path] if path else [],
+        "source_path_lines": f"{path}{line_part}" if path else "",
+        "readme_lines": line_part.lstrip(":") if evidence_type == "README" else "",
+        "doc_url": url if doc_like else "",
+        "release": url or location if evidence_type == "RELEASE" else "",
+        "api_data": location if location.startswith("/repos") or "/repos/" in location else "",
+        "benchmark_source": (url or path or location) if benchmark else "",
+        "commit_sha": str(fact.get("commit_sha") or ""),
+        "location": location,
+        "excerpt": excerpt,
+    }
+
+
+def fact_has_benchmark_provenance(fact: dict) -> bool:
+    """是否具备 Benchmark 原始出处（性能/实测结论的硬门槛）。"""
+    fact = fact or {}
+    if str(fact.get("fact_type") or "") not in ("performance", "numeric"):
+        return False
+    return bool(fact_evidence_provenance(fact)["benchmark_source"])
+
+
+def fact_claim_type_hint(fact: dict) -> str:
+    """根据证据类型推断事实在文章里应被表述为哪种 Claim。
+
+    - API / Release / Issue / 可定位源码 → 已验证的直接事实；
+    - README / 文档 / 博客中的描述 → 项目作者声称（SOURCE_CLAIM）；
+    - 有 Benchmark 原始出处 → MEASURED_RESULT；
+    - heuristic / 无定位信息 → UNKNOWN。
+    """
+    fact = fact or {}
+    if fact.get("verification_status") == "CONFLICTED":
+        return "CONFLICT"
+    evidence_type = str(fact.get("evidence_type") or "")
+    prov = fact_evidence_provenance(fact)
+    if evidence_type in ("RELEASE", "ISSUE") or prov["api_data"]:
+        return "DIRECT_FACT"
+    if evidence_type == "SOURCE_CODE" and prov["source_path_lines"]:
+        return "MEASURED_RESULT" if fact_has_benchmark_provenance(fact) else "DIRECT_FACT"
+    if fact_has_benchmark_provenance(fact):
+        return "MEASURED_RESULT"
+    if evidence_type in ("README", "DOCUMENTATION", "BLOG", "MANUAL_INPUT"):
+        return "SOURCE_CLAIM"
+    return "UNKNOWN"

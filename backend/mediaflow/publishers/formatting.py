@@ -13,6 +13,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from mediaflow.publishers.markdown_normalizer import (
+    REFERENCE_HEADINGS,
+    normalize_markdown,
+)
+from mediaflow.publishers.markdown_validation import (
+    ImageValidationContext,
+    analyze_markdown,
+    is_meaningful_alt,
+)
 from mediaflow.publishers.themes import (
     BLOCK_LABELS,
     BLOCK_VARIANTS,
@@ -123,7 +132,17 @@ def _merge_parsed(
 
 
 def parse_markdown(markdown: str) -> ParsedMarkdown:
-    """确定性解析 Markdown 为块级结构，同时收集图片、链接与降级告警。"""
+    """确定性解析 Markdown 为块级结构，同时收集图片、链接与降级告警。
+
+    解析前先做确定性规范化（修复错误转义/多余空行/重复参考来源；代码块、行内代码、
+    数学公式与合法 Markdown 原样保留），因此所有平台渲染、导出与发布看到的是同一份
+    规范化结果。
+    """
+    normalized = normalize_markdown(markdown or "").normalized
+    return _parse_markdown_normalized(normalized)
+
+
+def _parse_markdown_normalized(markdown: str) -> ParsedMarkdown:
     lines = (markdown or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     blocks: list[Block] = []
     images: list[dict[str, str]] = []
@@ -208,7 +227,7 @@ def parse_markdown(markdown: str) -> ParsedMarkdown:
                     index += 1
                     continue
                 inner_text = "\n".join(lines[index + 1 : cursor])
-                inner = parse_markdown(inner_text)
+                inner = _parse_markdown_normalized(inner_text)
                 _merge_parsed(images, links, seen_images, seen_links, inner)
                 warnings.extend(inner.warnings)
                 variant = _resolve_block_variant(name, attrs)
@@ -254,7 +273,7 @@ def parse_markdown(markdown: str) -> ParsedMarkdown:
             while index < total and lines[index].strip().startswith(">"):
                 quote_lines.append(re.sub(r"^\s*>\s?", "", lines[index]))
                 index += 1
-            inner = parse_markdown("\n".join(quote_lines))
+            inner = _parse_markdown_normalized("\n".join(quote_lines))
             blocks.append(Block(kind="quote", text="\n".join(quote_lines), rows=[]))
             # quote 内部块暂存为 items 的渲染文本（用 html/text 渲染器递归处理）
             blocks[-1].items = [inner]
@@ -471,6 +490,8 @@ padding:.15em .35em;border-radius:4px;font-size:.9em}
 pre code{background:transparent;padding:0;color:inherit}
 blockquote{margin:1em 0;padding:.4em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
 img{max-width:100%;height:auto;border-radius:6px;display:block;margin:1em auto}
+figure{margin:1em 0}
+figcaption{font-size:13px;line-height:1.6;color:#8c8c8c;text-align:center;margin-top:.5em}
 ul,ol{padding-left:1.7em;margin:.8em 0}
 li{margin:.35em 0}
 hr{border:0;border-top:1px solid #e5e7eb;margin:2em 0}
@@ -484,9 +505,9 @@ _WECHAT_STYLES = {
         "font-size:16px;line-height:1.9;color:#3f3f3f;letter-spacing:.5px;word-break:break-word;"
         "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;"
     ),
-    "h1": "font-size:22px;font-weight:700;line-height:1.4;color:#1f2937;text-align:center;margin:0 0 24px;",
+    "h1": "font-size:24px;font-weight:700;line-height:1.4;color:#1f2937;text-align:center;letter-spacing:.5px;margin:0 0 28px;",
     "h2": (
-        "font-size:19px;font-weight:700;line-height:1.5;color:#1f2937;"
+        "font-size:20px;font-weight:700;line-height:1.5;color:#1f2937;"
         "margin:32px 0 16px;padding:2px 0 2px 12px;border-left:4px solid #07c160;"
     ),
     "h3": "font-size:17px;font-weight:700;line-height:1.5;color:#2c3e50;margin:24px 0 12px;padding-left:2px;",
@@ -495,17 +516,18 @@ _WECHAT_STYLES = {
     "pre": (
         "background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;"
         "padding:14px 16px;overflow-x:auto;font-size:13px;line-height:1.7;color:#24292e;"
-        "font-family:Menlo,Consolas,monospace;margin:18px 0;"
+        "font-family:Menlo,Consolas,monospace;margin:18px 0;white-space:pre;"
     ),
     "code": (
-        "font-family:Menlo,Consolas,monospace;background:#f2f3f5;color:#d6336c;"
-        "padding:2px 5px;border-radius:4px;font-size:14px;"
+        "font-family:Menlo,Consolas,monospace;background:#f2f3f5;color:#c7254e;"
+        "padding:2px 6px;border-radius:4px;font-size:14px;"
     ),
     "blockquote": (
-        "margin:20px 0;padding:12px 16px;border-left:4px solid #07c160;background:#f7f7f7;"
-        "color:#666;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;"
+        "margin:20px 0;padding:12px 16px;border-left:4px solid #c9cdd4;background:#f7f7f7;"
+        "color:#595959;font-size:15px;line-height:1.8;border-radius:0 6px 6px 0;"
     ),
     "img": "max-width:100%;height:auto;display:block;margin:0 auto;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.08);",
+    "figcaption": "font-size:13px;line-height:1.6;color:#8c8c8c;text-align:center;margin:8px 0 18px;letter-spacing:.2px;",
     "ul": "margin:16px 0;padding-left:24px;color:#3f3f3f;",
     "ol": "margin:16px 0;padding-left:24px;color:#3f3f3f;",
     "li": "font-size:16px;line-height:1.9;margin:8px 0;color:#3f3f3f;",
@@ -548,6 +570,7 @@ _ZHIHU_STYLES = {
         "background:#f6f6f6;color:#646464;font-size:15px;"
     ),
     "img": "max-width:100%;height:auto;display:block;margin:16px auto;border-radius:4px;",
+    "figcaption": "font-size:13px;line-height:1.6;color:#8c8c8c;text-align:center;margin:6px 0 14px;",
     "ul": "margin:12px 0;padding-left:22px;",
     "ol": "margin:12px 0;padding-left:22px;",
     "li": "font-size:15px;line-height:1.8;margin:6px 0;color:#121212;",
@@ -607,8 +630,10 @@ def render_blocks_html(
             theme=theme,
         )
 
+    reference_mode = False
     for block in blocks:
         if block.kind == "heading":
+            reference_mode = block.level == 2 and block.text.strip() in REFERENCE_HEADINGS
             tag = f"h{max(1, min(6, block.level + heading_offset))}"
             inner = inline_html(
                 block.text,
@@ -648,6 +673,12 @@ def render_blocks_html(
             parts.append(f"<blockquote{styled('blockquote')}>{inner_html}</blockquote>")
         elif block.kind == "list":
             tag = "ol" if block.ordered else "ul"
+            ref_attr = ' data-mf-ref="1"' if reference_mode else ""
+            ref_extra = (
+                "font-size:14px;line-height:1.75;color:#6b7280;margin:6px 0;"
+                if reference_mode
+                else ""
+            )
             items_html = []
             for item in block.items:
                 inner = inline_html(
@@ -655,25 +686,43 @@ def render_blocks_html(
                     image_map=image_map,
                     image_style=styles["img"] if inline_mode else "",
                 )
-                items_html.append(f"<li{styled('li')}>{inner}</li>")
-            parts.append(f"<{tag}{styled(tag)}>" + "".join(items_html) + f"</{tag}>")
+                items_html.append(f"<li{styled('li', ref_extra)}>{inner}</li>")
+            parts.append(
+                f"<{tag}{styled(tag, 'margin:12px 0;' if reference_mode else '')}{ref_attr}>"
+                + "".join(items_html)
+                + f"</{tag}>"
+            )
         elif block.kind == "image":
             src = _image_src(block.url, image_map)
             alt = html_lib.escape(block.alt, quote=True)
             src_escaped = html_lib.escape(src, quote=True)
+            caption = block.alt.strip() if is_meaningful_alt(block.alt) else ""
+            caption_html = ""
+            if caption:
+                if inline_mode:
+                    caption_html = (
+                        f'<figcaption{_inline_style("figcaption", styles=styles)}>'
+                        f"{html_lib.escape(caption)}</figcaption>"
+                    )
+                else:
+                    caption_html = f"<figcaption>{html_lib.escape(caption)}</figcaption>"
             if inline_mode:
                 img_style = _inline_style("img", styles=styles)
                 margin = "20px 0" if wechat else "16px 0"
                 parts.append(
-                    f'<p style="text-align:center;margin:{margin};">'
-                    f'<img src="{src_escaped}" alt="{alt}"{img_style}></p>'
+                    f'<figure style="margin:{margin};text-align:center;">'
+                    f'<img src="{src_escaped}" alt="{alt}"{img_style}/>{caption_html}</figure>'
                 )
             elif wp:
                 parts.append(
-                    f'<figure class="wp-block-image"><img src="{src_escaped}" alt="{alt}" class="wp-image"/></figure>'
+                    '<figure class="wp-block-image">'
+                    f'<img src="{src_escaped}" alt="{alt}" class="wp-image"/>'
+                    f"{caption_html}</figure>"
                 )
             else:
-                parts.append(f'<p class="image"><img src="{src_escaped}" alt="{alt}"></p>')
+                parts.append(
+                    f'<figure class="image"><img src="{src_escaped}" alt="{alt}"/>{caption_html}</figure>'
+                )
         elif block.kind == "block":
             # 结构化扩展块：预览/通用/公众号/知乎/WordPress 均支持，变体来自解析白名单
             variant = block.variant if block.variant in BLOCK_VARIANTS else "info"
@@ -1119,6 +1168,18 @@ def render_twitter_text(title: str, markdown: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _with_markdown_report(result: dict[str, Any], analysis: dict[str, Any]) -> dict[str, Any]:
+    """把规范化/结构校验/图片校验报告附加到平台格式化结果（预览与发布共用）。"""
+    normalization = analysis["normalization"]
+    result["markdown_original"] = normalization["original"]
+    result["normalized_markdown"] = analysis["normalized_markdown"]
+    result["render_markdown"] = analysis["render_markdown"]
+    result["normalization"] = normalization
+    result["structure"] = analysis["structure"]
+    result["image_report"] = analysis["image_report"]
+    return result
+
+
 def format_for_platform(
     platform: str,
     title: str,
@@ -1127,6 +1188,8 @@ def format_for_platform(
     image_map: dict[str, str] | None = None,
     options: dict | None = None,
     theme: Theme | str = DEFAULT_THEME,
+    image_context: ImageValidationContext | None = None,
+    analysis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """按平台约束转换标题与正文，返回统一预览结构。
 
@@ -1134,21 +1197,33 @@ def format_for_platform(
     - content: 平台要发送的正文（HTML 或纯文本）
     - title: 平台标题（可能截断？不，超限给出 error 不偷偷截断）
     - format, char_count, max_length, length_unit
-    - warnings: 非阻断提示（图片、本地链接等）
-    - errors: 阻断发布的超限/缺失问题
+    - warnings: 非阻断提示（图片、本地链接、排版校验等）
+    - errors: 阻断发布的超限/缺失/非法图片/结构错误问题
     - theme / preview_html: 主题与 iframe 预览文档（与发布 HTML 同源）
+    - normalization / structure / image_report: 规范化前后 Diff、结构校验与图片校验报告
     """
     options = options or {}
     theme_obj = resolve_theme(theme)
     theme_key = theme_obj.key
     warnings: list[str] = []
     errors: list[str] = []
-    parsed = parse_markdown(markdown or "")
-    warnings.extend(parsed.warnings)
+    analysis = analysis or analyze_markdown(markdown or "", image_context=image_context)
+    normalized_markdown = str(analysis["normalized_markdown"])
+    render_markdown = str(analysis["render_markdown"])
+    parsed = parse_markdown(render_markdown)
+    for message in parsed.warnings:
+        if message not in warnings:
+            warnings.append(message)
+    for message in analysis["warnings"]:
+        if message not in warnings:
+            warnings.append(message)
+    for message in analysis["errors"]:
+        if message not in errors:
+            errors.append(message)
     html_image_map = image_map or {}
 
     if platform == "local_markdown":
-        content = f"# {title.strip()}\n\n{(markdown or '').strip()}\n"
+        content = f"# {title.strip()}\n\n{normalized_markdown.strip()}\n"
         result = {
             "platform": platform,
             "format": "markdown",
@@ -1164,11 +1239,12 @@ def format_for_platform(
             "images": [i["url"] for i in parsed.images],
             "links": parsed.links,
         }
-        return result
+        return _with_markdown_report(result, analysis)
 
     if platform == "wechat":
-        html = render_wechat_html(markdown, image_map=html_image_map, theme=theme_obj)
-        text_len = len(render_plain_text(title, markdown))
+        html = render_wechat_html(render_markdown, image_map=html_image_map, theme=theme_obj)
+        text = render_plain_text(title, render_markdown)
+        text_len = len(text)
         title_max = 64
         content_max = 20000
         if len(title.strip()) > title_max:
@@ -1179,7 +1255,7 @@ def format_for_platform(
             warnings.append("存在本地图片：发布时将依次上传到微信素材接口并替换链接")
         if parsed.links:
             warnings.append("微信公众号正文中的外部链接可能无法点击，建议在文末以文字列出参考来源")
-        return {
+        return _with_markdown_report({
             "platform": platform,
             "format": "wechat_html",
             "title": title.strip(),
@@ -1188,7 +1264,7 @@ def format_for_platform(
             "preview_html": render_preview_document(title, "wechat", html, theme=theme_obj),
             "theme": theme_key,
             "theme_snapshot": theme_snapshot(theme_obj),
-            "text": render_plain_text(title, markdown),
+            "text": text,
             "char_count": text_len,
             "max_length": content_max,
             "title_max_length": title_max,
@@ -1197,11 +1273,11 @@ def format_for_platform(
             "errors": errors,
             "images": [i["url"] for i in parsed.images],
             "links": parsed.links,
-        }
+        }, analysis)
 
     if platform == "wordpress":
-        html = render_wordpress_html(markdown, image_map=html_image_map, theme=theme_obj)
-        text_len = len(markdown or "")
+        html = render_wordpress_html(render_markdown, image_map=html_image_map, theme=theme_obj)
+        text_len = len(normalized_markdown)
         content_max = 100000
         if len(title) > 200:
             errors.append(f"标题超过 WordPress 建议长度（{len(title)}/200）")
@@ -1210,7 +1286,7 @@ def format_for_platform(
         local_images = [i["url"] for i in parsed.images if i["url"].startswith("/files/")]
         if local_images:
             warnings.append(f"有 {len(local_images)} 张本地图片：发布时将上传到 WordPress 媒体库并替换为媒体 URL")
-        return {
+        return _with_markdown_report({
             "platform": platform,
             "format": "wordpress_html",
             "title": title.strip(),
@@ -1219,7 +1295,7 @@ def format_for_platform(
             "preview_html": render_preview_document(title, "wordpress", html, theme=theme_obj),
             "theme": theme_key,
             "theme_snapshot": theme_snapshot(theme_obj),
-            "text": render_plain_text(title, markdown),
+            "text": render_plain_text(title, render_markdown),
             "char_count": len(html),
             "max_length": content_max,
             "length_unit": "chars",
@@ -1227,10 +1303,10 @@ def format_for_platform(
             "errors": errors,
             "images": [i["url"] for i in parsed.images],
             "links": parsed.links,
-        }
+        }, analysis)
 
     if platform == "twitter":
-        text = render_twitter_text(title, markdown)
+        text = render_twitter_text(title, render_markdown)
         weighted = twitter_weighted_length(text)
         max_len = 280
         if weighted > max_len:
@@ -1243,7 +1319,7 @@ def format_for_platform(
             warnings.append("X 发布当前仅发送文本，图片请在客户端补充或使用媒体上传")
         if parsed.links:
             warnings.append("链接会按 X 的 t.co 规则计为 23 字符")
-        return {
+        return _with_markdown_report({
             "platform": platform,
             "format": "plain_text",
             "title": "",
@@ -1262,11 +1338,11 @@ def format_for_platform(
             "errors": errors,
             "images": [i["url"] for i in parsed.images],
             "links": parsed.links,
-        }
+        }, analysis)
 
     # 不支持 API 的平台（知乎/小红书）→ 仅提供手动导出预览
     if platform in ("zhihu", "xiaohongshu"):
-        text = render_plain_text(title, markdown)
+        text = render_plain_text(title, render_markdown)
         warnings.append("当前平台未开放直接发布 API，仅支持导出后手动发布")
         if len(parsed.images) > 9:
             warnings.append("图片超过 9 张时部分平台会折叠，请手动筛选")
@@ -1288,12 +1364,12 @@ def format_for_platform(
         }
         html = ""
         if platform == "zhihu":
-            html = render_zhihu_html(markdown, image_map=html_image_map, theme=theme_obj)
+            html = render_zhihu_html(render_markdown, image_map=html_image_map, theme=theme_obj)
             result["html"] = html
         result["preview_html"] = render_preview_document(
             title, platform, html, theme=theme_obj, text=text
         )
-        return result
+        return _with_markdown_report(result, analysis)
 
     raise ValueError(f"未知发布平台: {platform}")
 

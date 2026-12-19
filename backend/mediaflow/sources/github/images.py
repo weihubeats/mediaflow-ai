@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 from urllib.parse import unquote, urlparse
 
 from mediaflow.sources.base import SourceImage
@@ -140,3 +141,167 @@ def extract_github_images(
         result.append(SourceImage(url=url, source_path=source_path, kind=_kind(url)))
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# 图片语义分类（规则优先；文件名只是弱信号，不单独决定图片用途）
+# ---------------------------------------------------------------------------
+
+
+class ImageRole(StrEnum):
+    """图片在来源文章中的真实用途。"""
+
+    HERO = "HERO"
+    SCREENSHOT = "SCREENSHOT"
+    ARCHITECTURE = "ARCHITECTURE"
+    PERFORMANCE = "PERFORMANCE"
+    DEMO = "DEMO"
+    DIAGRAM = "DIAGRAM"
+    LOGO = "LOGO"
+    BADGE = "BADGE"
+    SPONSOR = "SPONSOR"
+    PROMOTION = "PROMOTION"
+    AVATAR = "AVATAR"
+    UNKNOWN = "UNKNOWN"
+
+
+IMAGE_ROLE_VALUES = tuple(role.value for role in ImageRole)
+IMAGE_ROLE_LABELS = {
+    ImageRole.HERO: "项目主视觉",
+    ImageRole.SCREENSHOT: "软件截图",
+    ImageRole.ARCHITECTURE: "架构图",
+    ImageRole.PERFORMANCE: "性能图",
+    ImageRole.DEMO: "演示图片",
+    ImageRole.DIAGRAM: "技术流程图",
+    ImageRole.LOGO: "项目 Logo",
+    ImageRole.BADGE: "状态徽章",
+    ImageRole.SPONSOR: "赞助商图片",
+    ImageRole.PROMOTION: "推广图片",
+    ImageRole.AVATAR: "头像",
+    ImageRole.UNKNOWN: "未知图片",
+}
+
+_BADGE_HOSTS = {
+    "img.shields.io", "shields.io", "badgen.net", "flat.badgen.net",
+    "github.githubassets.com", "contrib.rocks", "api.star-history.com",
+    "ghchart.rshah.org", "camo.githubusercontent.com",
+}
+_AVATAR_HOSTS = {"avatars.githubusercontent.com", "api.dicebear.com"}
+_BADGE_TOKENS = (
+    "badge", "shields", "workflows/status", "actions/workflows", "coverage",
+    "visitor", "hits.svg", "star-history", "contributors", "开源码力榜",
+)
+_AVATAR_TOKENS = ("avatar", "gravatar", "favicon")
+_LOGO_TOKENS = ("logo", "/icon", "icon.", "brand")
+_SPONSOR_TOKENS = (
+    "sponsor", "sponsors", "sponsoring", "patreon", "opencollective", "buy me a coffee",
+    "ko-fi", "affiliate", "referral", "ref=", "promo", "coupon", "discount",
+    "赞助", "资助", "支持我们", "捐赠", "返利", "优惠码", "推广", "注册送",
+)
+_ARCH_TOKENS = ("architecture", "arch ", "架构", "体系架构", "模块图", "拓扑", "系统设计")
+_DIAGRAM_TOKENS = ("diagram", "flowchart", "flow chart", "mermaid", "流程图", "流程图", "流程", "调用链")
+_PERF_TOKENS = (
+    "performance", "benchmark", "throughput", "latency", "qps", "tps", "fps",
+    "性能", "跑分", "吞吐", "延迟", "基准测试", "压测",
+)
+_SHOT_TOKENS = (
+    "screenshot", "ui ", "editor", "dashboard", "console", "interface",
+    "截图", "界面", "控制台", "编辑器", "工作台", "首页预览",
+)
+_DEMO_TOKENS = ("demo", "演示", "动图", "录屏", "preview gif")
+_HERO_TOKENS = ("hero", "banner", "主视觉", "首图", "宣传图", "封面")
+
+
+def _host_path(url: str) -> tuple[str, str]:
+    try:
+        parsed = urlparse((url or "").strip())
+        return parsed.netloc.lower(), unquote(parsed.path).lower()
+    except ValueError:
+        return "", ""
+
+
+def _hit(text: str, tokens: tuple[str, ...] | set[str]) -> bool:
+    return any(str(token) in text for token in tokens)
+
+
+def classify_image_role(
+    *,
+    alt: str = "",
+    caption: str = "",
+    source_path: str = "",
+    url: str = "",
+    section_heading: str = "",
+    content_role: str = "",
+    section_text: str = "",
+    width: int | None = None,
+    height: int | None = None,
+    kind: str = "",
+) -> tuple[ImageRole, float]:
+    """规则优先判定图片用途，返回 (role, confidence)。
+
+    优先级：来源章节角色 → 徽章/头像域名 → alt/caption 明确语义 → 章节上下文 →
+    路径/文件名弱信号（绝不单独作为有内容价值的角色依据）→ UNKNOWN。
+    """
+    host, path = _host_path(url)
+    heading = (section_heading or "").strip().lower()
+    words = " ".join(filter(None, (alt, caption, heading))).lower()
+    # URL 里的 https（含 tps）等片段不能充当正文语义信号
+    clean_section_text = re.sub(r"https?://\S+", " ", section_text[:1200] or "")
+    context = " ".join(filter(None, (words, clean_section_text))).lower()
+    weak = f"{path} {source_path}".lower().strip()
+
+    # 章节语义优先：Sponsors / 推广章节里的图片一律按推广处理
+    section_role = (content_role or "").strip().upper()
+    if section_role in ("SPONSOR", "PROMOTION"):
+        role = ImageRole.SPONSOR if section_role == "SPONSOR" else ImageRole.PROMOTION
+        return role, 0.95
+    if section_role == "BADGE":
+        return ImageRole.BADGE, 0.95
+    if section_role == "COMMUNITY" and _hit(words, ("qr", "二维码", "群", "discord", "qq")):
+        return ImageRole.PROMOTION, 0.85
+
+    # 域名与 URL 明确信号：徽章 / 头像
+    if host in _BADGE_HOSTS or host.endswith(tuple("." + h for h in _BADGE_HOSTS)):
+        return ImageRole.BADGE, 0.98
+    if host in _AVATAR_HOSTS or host.endswith(tuple("." + h for h in _AVATAR_HOSTS)):
+        return ImageRole.AVATAR, 0.98
+    if _hit(path, _BADGE_TOKENS) or _hit(words, ("badge", "徽章", "build passing", "coverage")):
+        return ImageRole.BADGE, 0.95
+    if _hit(path, _AVATAR_TOKENS) or _hit(words, ("avatar", "头像")):
+        return ImageRole.AVATAR, 0.95
+
+    # alt / caption / 章节标题的明确语义
+    if _hit(words, _SPONSOR_TOKENS):
+        role = ImageRole.SPONSOR if _hit(words, ("sponsor", "赞助", "资助", "支持我们", "捐赠")) else ImageRole.PROMOTION
+        return role, 0.92
+    if _hit(words, _ARCH_TOKENS):
+        return ImageRole.ARCHITECTURE, 0.9
+    if _hit(words, ("architecture", "架构")) and _hit(context, _DIAGRAM_TOKENS):
+        return ImageRole.ARCHITECTURE, 0.85
+    if _hit(words, _PERF_TOKENS):
+        return ImageRole.PERFORMANCE, 0.9
+    if _hit(words, _DIAGRAM_TOKENS):
+        return ImageRole.DIAGRAM, 0.85
+    if _hit(words, _SHOT_TOKENS):
+        return ImageRole.SCREENSHOT, 0.85
+    if _hit(words, _DEMO_TOKENS) or (kind or "").lower() == "demo":
+        return ImageRole.DEMO, 0.8
+    if _hit(words, ("logo", "标志")) or (_hit(weak, _LOGO_TOKENS) and not _hit(words, _SHOT_TOKENS)):
+        return ImageRole.LOGO, 0.8 if _hit(words, ("logo", "标志")) else 0.55
+    if _hit(words, _HERO_TOKENS):
+        return ImageRole.HERO, 0.8
+    if isinstance(width, int) and isinstance(height, int) and width >= 1000 and height <= 480 and width / max(height, 1) >= 3:
+        # 宽幅图只有在项目介绍语境下才视为主视觉，避免把性能长图误判为 HERO
+        if section_role == "PROJECT_OVERVIEW" or _hit(heading, ("openidea", "overview", "项目")):
+            return ImageRole.HERO, 0.7
+
+    # 章节正文上下文（图片本身缺少描述时的次级信号）
+    if _hit(context, _ARCH_TOKENS):
+        return ImageRole.ARCHITECTURE, 0.7
+    if _hit(context, _PERF_TOKENS):
+        return ImageRole.PERFORMANCE, 0.7
+    if _hit(context, _SHOT_TOKENS):
+        return ImageRole.SCREENSHOT, 0.65
+    if _hit(context, _DEMO_TOKENS):
+        return ImageRole.DEMO, 0.6
+    return ImageRole.UNKNOWN, 0.3

@@ -272,3 +272,39 @@ def image_http_server(png_bytes):
         server.shutdown()
         server.server_close()
 
+
+class FakeClock:
+    """可推进的 UTC epoch 时钟；调度器用它模拟时间流逝与系统时间跳变。"""
+
+    def __init__(self, now: float | None = None):
+        from mediaflow.scheduler import _utc_epoch
+
+        self.now = now if now is not None else _utc_epoch()
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+async def reset_scheduler_state(app) -> None:
+    """把两个定时任务恢复到「从未执行」，避免测试间的设置变更监听副作用。"""
+    from mediaflow.scheduler import _default_state
+
+    await app.state.container.settings_service.mutate_scheduler_state(lambda _: _default_state())
+
+
+async def set_schedule_setting(app, key: str, patch: dict) -> None:
+    """改配置但暂不触发调度器的即时监听，用于精确控制测试时间线。"""
+    container = app.state.container
+    scheduler = getattr(container, "scheduler", None)
+    listener = getattr(scheduler, "_on_settings_changed", None)
+    if listener is not None:
+        container.settings_service.remove_change_listener(listener)
+    try:
+        await container.settings_service.update(key, patch)
+    finally:
+        if listener is not None:
+            container.settings_service.add_change_listener(listener)
+

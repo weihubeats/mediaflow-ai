@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { RenderDocumentFrame } from "@/components/markdown/ArticleRendererPreview";
+import { MarkdownQualityPanel } from "@/components/markdown/MarkdownQualityPanel";
 import { Button } from "@/components/ui/Button";
 import { PublishRequestsPanel } from "@/components/publish/PublishRequestsPanel";
 import { ThreadComposer } from "@/components/publish/ThreadComposer";
@@ -1194,6 +1195,22 @@ export function PublishPage() {
                 )}
 
                 {renderPreviewBody()}
+                <MarkdownQualityPanel
+                  markdown={detail.markdown_original ?? articleDetail.data?.content ?? ""}
+                  renderMarkdown={detail.markdown}
+                  title={previewTitle}
+                  platform={platform}
+                  articleId={selectedId}
+                  articleType={articleDetail.data?.article_type ?? null}
+                  errors={detail.errors}
+                  warnings={detail.warnings}
+                  normalization={detail.normalization}
+                  structure={detail.structure}
+                  imageReport={detail.image_report}
+                  previewHtml={
+                    platform === "wechat" ? detail.preview_html ?? detail.html : undefined
+                  }
+                />
               </div>
             ) : null}
           </div>

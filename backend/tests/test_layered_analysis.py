@@ -20,8 +20,13 @@ from mediaflow.pipeline.fact_evidence import (
     retrieve_facts_for_query,
 )
 from mediaflow.pipeline.layered_analysis import (
+    TRUNCATE_BUDGET,
+    TRUNCATE_CONTEXT,
+    budget_fingerprint,
     build_coverage_report,
     chunk_cache_key,
+    chunk_input_tokens,
+    chunk_token_cost,
     coverage_warning,
     detect_uncovered_sources,
     estimate_tokens,
@@ -372,3 +377,264 @@ async def test_token_budget_exhaustion_warns_and_continues(client, scripted_prov
     assert any("覆盖不完整" in w for w in warnings), warnings
     # 模型调用次数受预算约束，远小于全量块数
     assert out["chunks"] > cov["done_chunks"]
+
+
+# ===========================================================================
+# Token 预算绕过修复：单块同样校验，逐块估算，覆盖率/缓存可追溯
+# ===========================================================================
+
+
+def _chunk_cfg(plan) -> dict:
+    """从 plan 还原逐块成本所需的配置（避免测试重复硬编码默认值）。"""
+    return {
+        "prompt_reserved": plan.prompt_reserved,
+        "output_reserved": plan.output_reserved,
+        "context_window": plan.context_window,
+    }
+
+
+def test_short_text_below_chunk_chars_but_over_context_window_is_split():
+    """1. 文本短于 chunk_chars 但 Token 超上下文：不得走单块快速路径。"""
+    text = "中文段落内容与详细说明文字。" * 120  # 字符数远小于 chunk_chars
+    ctx = _ctx(
+        material_for_fact_extraction=10000,
+        fact_context_window=2000,
+        fact_prompt_reserved=200,
+        fact_output_reserved=200,
+    )
+    plan = plan_chunks(ctx, text)
+    assert plan.original_chars <= 10000
+    assert plan.total_chunks > 1, "字符未超限但 Token 超窗口，必须继续拆分"
+    assert plan.processed_chars == plan.original_chars
+    assert not plan.truncated and plan.unprocessed_chunks == 0
+    cfg = _chunk_cfg(plan)
+    assert all(chunk_token_cost(chunk, cfg) <= 2000 for chunk in plan.chunks)
+    assert plan.budget_consumed_tokens == sum(chunk_token_cost(c, cfg) for c in plan.chunks)
+
+    # 预留本身已超过上下文窗口：全部素材明确未处理，不发起注定失败的请求
+    blocked_ctx = _ctx(
+        material_for_fact_extraction=10000,
+        fact_context_window=2000,
+        fact_prompt_reserved=20000,
+        fact_output_reserved=200,
+    )
+    blocked = plan_chunks(blocked_ctx, text)
+    assert blocked.truncated and blocked.processed_chars == 0
+    assert blocked.truncation_reasons == [TRUNCATE_CONTEXT]
+
+
+def test_single_chunk_over_token_budget_is_marked_unprocessed():
+    """2. 单块输入超过 token_budget：明确标记未处理，不静默截断。"""
+    text = "关键结论" * 100
+    ctx = _ctx(material_for_fact_extraction=10000, fact_token_budget=3000)
+    plan = plan_chunks(ctx, text)
+    assert plan.total_chunks == 1
+    assert plan.chunks == []
+    assert plan.planned_chunks == 0
+    assert plan.unprocessed_chunks == 1
+    assert plan.truncation_reasons == [TRUNCATE_BUDGET]
+    assert plan.processed_chars == 0 and plan.omitted_chars == plan.original_chars
+    report = build_coverage_report(
+        plan, done_chunks=0, failed_chunks=0, cached_chunks=0,
+        raw_fact_count=0, merged_fact_count=0,
+    )
+    assert "未处理" in coverage_warning(report)
+
+
+def test_multi_chunk_token_density_estimated_independently():
+    """3. 多块 Token 密度差异大：每块单独估算，不用首块成本代替全部。"""
+    dense = "高密度中文内容" * 300
+    sparse = "a" * 2100
+    text = f"## 段一\n\n{dense}\n\n## 段二\n\n{sparse}\n\n## 段三\n\n{dense}"
+    ctx = _ctx(
+        material_for_fact_extraction=2200,
+        fact_context_window=2600,
+        fact_prompt_reserved=100,
+        fact_output_reserved=100,
+    )
+    plan = plan_chunks(ctx, text)
+    costs = [chunk_input_tokens(chunk) for chunk in plan.chunks]
+    assert len(plan.chunks) >= 3
+    assert max(costs) - min(costs) > 100, costs
+    cfg = _chunk_cfg(plan)
+    assert all(chunk_token_cost(chunk, cfg) <= 2600 for chunk in plan.chunks)
+    assert plan.budget_consumed_tokens == sum(chunk_token_cost(c, cfg) for c in plan.chunks)
+    assert not plan.truncated
+
+
+def test_long_code_block_hard_split_keeps_line_structure():
+    """4. 超长代码块：允许硬切但尽量落在换行边界，覆盖率仍为 100%。"""
+    lines = [f"def function_{i}(x): return x + {i}" for i in range(1500)]
+    code = "```python\n" + "\n".join(lines) + "\n```"
+    ctx = _ctx(
+        material_for_fact_extraction=1000,
+        fact_context_window=2000,
+        fact_prompt_reserved=200,
+        fact_output_reserved=200,
+        fact_max_chunks=100,
+    )
+    plan = plan_chunks(ctx, code)
+    assert plan.total_chunks > 1
+    assert not plan.truncated and plan.unprocessed_chunks == 0
+    assert plan.processed_chars == plan.original_chars
+    for chunk in plan.chunks:
+        body = [line for line in chunk.splitlines() if line.strip()]
+        assert all(
+            line in ("```python", "```") or line.startswith("def function_")
+            for line in body
+        ), body[:3]
+
+
+def test_multi_source_uncovered_source_is_reported():
+    """5. 多来源素材：预算不足导致整段未覆盖的来源必须进入质量报告。"""
+    parts = [
+        f"## 素材来源 {i}：来源标题{i}\n\n" + ("技术细节内容。" * 120)
+        for i in range(1, 4)
+    ]
+    text = "\n\n".join(parts)
+    sources = [{"id": f"s{i}", "title": f"来源标题{i}"} for i in range(1, 4)]
+    ctx = _ctx(
+        material_for_fact_extraction=500,
+        fact_token_budget=4000,
+        fact_prompt_reserved=200,
+        fact_output_reserved=200,
+    )
+    plan = plan_chunks(ctx, text)
+    assert plan.truncated
+    uncovered = detect_uncovered_sources(text, plan, sources)
+    report = build_coverage_report(
+        plan, done_chunks=plan.planned_chunks, failed_chunks=0, cached_chunks=0,
+        raw_fact_count=0, merged_fact_count=0, uncovered_sources=uncovered,
+    )
+    assert report["uncovered_sources"]
+    assert "未覆盖来源" in coverage_warning(report)
+    assert report["coverage_ratio"] < 1
+
+
+def test_token_budget_exact_boundary_is_accepted():
+    """6. 预算刚好等于逐块成本时接受；差 1 且无法再拆时明确拒绝。"""
+    text = "中"  # 保守估算 2 token
+    reserved = 1800 + 200
+    ctx = _ctx(
+        material_for_fact_extraction=10000,
+        fact_prompt_reserved=1800,
+        fact_output_reserved=200,
+    )
+    exact = chunk_input_tokens(text) + reserved
+    ctx.budgets["fact_token_budget"] = exact
+    plan = plan_chunks(ctx, text)
+    assert plan.planned_chunks == 1
+    assert plan.budget_consumed_tokens == exact
+    assert not plan.truncated
+
+    ctx.budgets["fact_token_budget"] = exact - 1
+    plan2 = plan_chunks(ctx, text)
+    assert plan2.planned_chunks == 0
+    assert plan2.truncation_reasons == [TRUNCATE_BUDGET]
+
+
+def test_coverage_after_budget_exhaustion_is_explicit_and_consistent():
+    """7. 预算不足后覆盖率字段完整、口径自洽、原因可见。"""
+    text = "\n\n".join(f"## 第{i}节\n\n" + ("数据内容。" * 100) for i in range(1, 11))
+    ctx = _ctx(
+        material_for_fact_extraction=500,
+        fact_token_budget=6000,
+        fact_prompt_reserved=200,
+        fact_output_reserved=200,
+    )
+    plan = plan_chunks(ctx, text)
+    report = build_coverage_report(
+        plan, done_chunks=plan.planned_chunks, failed_chunks=0, cached_chunks=0,
+        raw_fact_count=0, merged_fact_count=0,
+    )
+    assert report["unprocessed_chunks"] > 0
+    assert report["truncated_chunks"] == report["unprocessed_chunks"]
+    assert report["original_estimated_tokens"] > report["processed_tokens"]
+    assert 0 < report["budget_consumed_tokens"] <= report["token_budget"]
+    assert report["truncation_reasons"] == [TRUNCATE_BUDGET]
+    assert report["coverage_ratio"] < 1
+    assert "截断原因" in coverage_warning(report)
+
+
+def test_chunk_cache_key_hits_when_budget_config_unchanged():
+    """8. 素材/提示词版本/预算配置相同 → 缓存命中，不重复调用。"""
+    ctx = _ctx(fact_token_budget=12000, fact_context_window=64000)
+    config_key = plan_chunks(ctx, "素材").budget_fingerprint
+    key1 = chunk_cache_key("素材", "fact_extraction@v1", "ctx", config_key=config_key)
+    key2 = chunk_cache_key("素材", "fact_extraction@v1", "ctx", config_key=config_key)
+    assert key1 == key2
+
+
+def test_budget_or_context_change_invalidates_cache_key():
+    """9. 预算或模型上下文变化 → 缓存 Key 变化，绝不复用旧预算分析结果。"""
+    fp_budget = plan_chunks(_ctx(fact_token_budget=12000), "素材").budget_fingerprint
+    fp_larger = plan_chunks(_ctx(fact_token_budget=24000), "素材").budget_fingerprint
+    fp_context = plan_chunks(_ctx(fact_context_window=64000), "素材").budget_fingerprint
+    assert len({fp_budget, fp_larger, fp_context}) == 3
+    base = chunk_cache_key("素材", "v1", "ctx", config_key=fp_budget)
+    assert base != chunk_cache_key("素材", "v1", "ctx", config_key=fp_larger)
+    assert base != chunk_cache_key("素材", "v1", "ctx", config_key=fp_context)
+    # 预算指纹必须覆盖全部影响分析结果的配置项
+    assert budget_fingerprint(
+        {"context_window": 128000, "token_budget": 400000, "prompt_reserved": 2500,
+         "output_reserved": 2048, "max_chunks": 48, "chunk_chars": 14000}
+    ) != budget_fingerprint(
+        {"context_window": 128000, "token_budget": 400000, "prompt_reserved": 2500,
+         "output_reserved": 4096, "max_chunks": 48, "chunk_chars": 14000}
+    )
+
+
+async def test_failed_chunk_resume_does_not_reprocess_cached():
+    """10. 失败恢复：带 _layered.done 再次进入阶段时，成功分块不重复调用模型。"""
+    from mediaflow.pipeline.stages import StageDeps, stage_fact_extraction
+    from tests.test_pipeline import ScriptedProvider
+
+    material = "\n\n".join(
+        f"## 章节{i}\n\nMARK-{i}。" + ("内容。" * 60) for i in range(1, 9)
+    )
+    ctx = _ctx(
+        material_for_fact_extraction=300, fact_max_chunks=8,
+        fact_prompt_reserved=200, fact_output_reserved=200,
+    )
+    ctx.material["material_text"] = material
+    ctx.set_output("understand", {"key_data": []})
+    assert len(plan_chunks(ctx, material).chunks) == 4
+
+    prompts: list[str] = []
+
+    def hook(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps({"facts": [], "commands": [], "code_snippets": [], "numbers": []})
+
+    class _Prompts:
+        async def render(self, key, variables, *, style_rules: str = ""):
+            return (
+                "[mediaflow-stage:fact_extraction]\n"
+                + json.dumps(variables, ensure_ascii=False, sort_keys=True),
+                "fact_extraction@v1",
+            )
+
+    class _Recorder:
+        async def start_stage(self, *args, **kwargs):
+            return "stage-run-1"
+
+        async def finish_stage(self, *args, **kwargs):
+            return None
+
+    deps = StageDeps(
+        ScriptedProvider(hooks={"fact_extraction": hook}),
+        _Prompts(), _Recorder(), "run-cache", call_timeout_seconds=None,
+    )
+
+    first = await stage_fact_extraction(ctx, deps)
+    assert len(prompts) == 4
+    assert first["coverage"]["cached_chunks"] == 0
+    assert len(first["_layered"]["done"]) == 4
+
+    # 模拟失败后恢复：阶段输出带着已完成分块缓存重新进入
+    ctx.set_output("fact_extraction", first)
+    prompts.clear()
+    second = await stage_fact_extraction(ctx, deps)
+    assert prompts == [], "缓存命中时不应再调用模型"
+    assert second["coverage"]["cached_chunks"] == 4
+    assert second["coverage"]["done_chunks"] == 4

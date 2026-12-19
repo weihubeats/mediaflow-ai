@@ -110,8 +110,46 @@ def validate_facts(data: dict) -> dict:
     }
 
 
+def validate_claims(data: Any) -> list[dict]:
+    """Claim 列表结构校验（与 validate_facts 同层）。
+
+    模型只提供候选结论：这里负责把 JSON 产物归一化为 Claim 字典并限制数量，
+    类型重判、证据充分性与矛盾检测一律由 pipeline.claims 确定性执行。
+    """
+    from mediaflow.pipeline.claims import coerce_claim
+
+    raw = data if isinstance(data, list) else []
+    return [
+        coerce_claim(item, index)
+        for index, item in enumerate(raw, start=1)
+        if isinstance(item, (dict, str))
+    ][:30]
+
+
+def validate_editorial_brief(data: dict) -> dict:
+    """EditorialBrief 校验与归一化（与 validate_outline 同层）。"""
+    from mediaflow.pipeline.editorial import validate_editorial_brief as _validate
+
+    return _validate(data)
+
+
+def _as_text_list(value: object, limit: int = 6) -> list[str]:
+    if isinstance(value, str):
+        parts = re.split(r"[\n；;]+", value)
+    elif isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value]
+    else:
+        parts = []
+    result: list[str] = []
+    for part in parts:
+        text = str(part).strip()
+        if text and text not in result:
+            result.append(text[:300])
+    return result[:limit]
+
+
 def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) -> dict:
-    """大纲校验与归一化：唯一 section_id、必备字段、估算字数与目标对齐。"""
+    """大纲校验与归一化：唯一 section_id、章节职责字段、估算字数与目标对齐。"""
     if not isinstance(data, dict):
         raise ValueError("大纲输出不是 JSON 对象")
     sections = data.get("sections")
@@ -140,22 +178,33 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) ->
             for fid in (raw.get("fact_ids") or raw.get("required_fact_ids") or [])
             if str(fid).strip()
         ]
+        section_purpose = str(raw.get("section_purpose") or raw.get("purpose") or "").strip()
         normalized.append({
             "section_id": section_id,
             "title": title,
-            "purpose": str(raw.get("purpose") or ""),
+            # purpose 保留兼容旧调用/前端；section_purpose 是章节职责的正式字段
+            "purpose": section_purpose,
+            "section_purpose": section_purpose,
+            "main_question": str(raw.get("main_question") or "").strip(),
+            "key_claims": _as_text_list(raw.get("key_claims"), limit=6),
+            "required_evidence": _as_text_list(raw.get("required_evidence"), limit=6),
+            "new_information": str(raw.get("new_information") or "").strip(),
+            "previous_section_dependency": str(raw.get("previous_section_dependency") or "").strip(),
+            "avoid_repeating": _as_text_list(raw.get("avoid_repeating"), limit=6),
+            "author_analysis": str(raw.get("author_analysis") or "").strip(),
             "key_points": [str(k) for k in (raw.get("key_points") or []) if str(k).strip()],
             "fact_ids": fact_ids,
             "source_references": [str(s) for s in (raw.get("source_references") or [])],
             "estimated_length": estimated,
         })
 
-    # 与目标字数的偏差处理：偏差过大时按比例缩放每章 estimated_length，
-    # 避免错误的大纲估算一路传导到写作（如目标 800 字却每章写 700 字）。
+    # 与目标字数的偏差处理：
+    # - 估算明显超出（>2 倍）：按比例缩放，避免目标 800 字却每章写 700 字；
+    # - 估算明显偏低（<0.5 倍）：不强行放大估算、不逼模型凑字数，只给出告警。
     drift = ""
     if target_words > 0 and total > 0:
         ratio = total / target_words
-        if ratio < 0.5 or ratio > 2.0:
+        if ratio > 2.0:
             original_total = total
             scaled_total = 0
             for index, section in enumerate(normalized):
@@ -172,6 +221,11 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) ->
             drift = (
                 f"大纲估算总字数 {original_total} 与目标 {target_words} 偏差较大，"
                 f"已按比例缩放为 {total} 字"
+            )
+        elif ratio < 0.5:
+            drift = (
+                f"大纲估算总字数 {total} 低于目标 {target_words}；"
+                "不强制扩写凑字数，请保持章节信息增量与观点密度"
             )
     return {"sections": normalized, "estimated_total": total, "drift_warning": drift}
 
@@ -238,6 +292,20 @@ def section_overlap_warning(new_content: str, previous_contents: list[str], thre
         if samples and hits / samples >= threshold:
             return "检测到与前文大段重复，已保留后写版本并记录告警"
     return None
+
+
+def normalize_markdown_output(content: str) -> dict[str, Any]:
+    """规范化模型输出的 Markdown（修复错误转义/空行/重复参考来源，保留代码/行内代码/公式）。"""
+    from mediaflow.publishers.markdown_normalizer import normalize_markdown
+
+    return normalize_markdown(content).to_dict()
+
+
+def validate_markdown_output(content: str, *, image_context: Any = None) -> dict[str, Any]:
+    """规范化 + 结构校验 + 图片校验（与发布预览/渲染/导出共用同一实现）。"""
+    from mediaflow.publishers.markdown_validation import analyze_markdown
+
+    return analyze_markdown(content, image_context=image_context)
 
 
 def final_checks(

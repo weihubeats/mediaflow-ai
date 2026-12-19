@@ -362,10 +362,21 @@ class PipelineRunner:
         return default_referer
 
     @staticmethod
-    def _localized_ref(ref: dict, local_url: str, original_url: str) -> dict:
+    def _localized_ref(
+        ref: dict,
+        local_url: str,
+        original_url: str,
+        image_meta: dict | None = None,
+    ) -> dict:
+        """本地化引用：保留原图结构，同时附带分类所需的图片元数据。"""
         new_ref = dict(ref)
         new_ref["url"] = local_url
         new_ref["source_url"] = original_url
+        new_ref["local_asset_url"] = local_url
+        for field in ("width", "height", "mime_type"):
+            value = (image_meta or {}).get(field)
+            if value is not None:
+                new_ref[field] = value
         return new_ref
 
     async def _localize_source_images(
@@ -398,9 +409,9 @@ class PipelineRunner:
 
         from mediaflow.models.asset import Asset
         from mediaflow.pipeline.image_budget import (
-            DEFAULT_IMAGE_BUDGET,
             budget_to_dict,
             human_bytes,
+            sanitize_image_budget,
         )
         from mediaflow.pipeline.images import normalize_image_url
         from mediaflow.services.asset_service import (
@@ -412,7 +423,9 @@ class PipelineRunner:
         from mediaflow.tasks.context import TaskCancelledError
         from mediaflow.tasks.handlers.deps import get_services
 
-        budget = budget or DEFAULT_IMAGE_BUDGET
+        # 运行时再次收敛：旧运行快照 / 手工构造的预算对象也不能越过硬上限，
+        # 单图、总量、数量、并发、耗时限制在下载阶段一律以这里的结果为依据。
+        budget = sanitize_image_budget(budget)
         warnings: list[str] = []
         skip_reasons: list[dict] = []
         stats: dict = {
@@ -494,7 +507,8 @@ class PipelineRunner:
         stats["unique"] = len(pending)
 
         # 2) 一次性查出已下载过的 Asset（按归一化 URL 复用，不再重复下载）
-        existing: dict[str, str] = {}
+        #    同时带出尺寸/MIME：图片语义分类需要宽高比识别 HERO，也供前端展示
+        existing: dict[str, dict] = {}
         raw_urls: set[str] = set()
         for item in pending:
             raw_urls.update({item["url"], item["original"], item["normalized"], item["original_norm"]})
@@ -505,15 +519,22 @@ class PipelineRunner:
                 ).scalars().all()
                 for asset in rows:
                     if asset.relative_path:
-                        existing[normalize_image_url(asset.url)] = f"/files/{asset.relative_path}"
+                        existing[normalize_image_url(asset.url)] = {
+                            "url": f"/files/{asset.relative_path}",
+                            "width": asset.width,
+                            "height": asset.height,
+                            "mime_type": asset.mime,
+                        }
 
         results: dict[int, dict] = dict(localized_by_index)
         to_download: list[dict] = []
         for item in pending:
-            local_url = existing.get(item["normalized"]) or existing.get(item["original_norm"])
-            if local_url:
+            hit = existing.get(item["normalized"]) or existing.get(item["original_norm"])
+            if hit:
                 stats["reused"] += 1
-                results[item["index"]] = self._localized_ref(item["ref"], local_url, item["original"])
+                results[item["index"]] = self._localized_ref(
+                    item["ref"], hit["url"], item["original"], hit
+                )
             else:
                 to_download.append(item)
 
@@ -611,9 +632,15 @@ class PipelineRunner:
                             )
                             persisted = True
                             stats["downloaded"] += 1
-                            existing[item["normalized"]] = saved.file_url
+                            image_meta = {
+                                "url": saved.file_url,
+                                "width": saved.image.width,
+                                "height": saved.image.height,
+                                "mime_type": saved.image.mime,
+                            }
+                            existing[item["normalized"]] = image_meta
                             results[item["index"]] = self._localized_ref(
-                                item["ref"], saved.file_url, item["original"]
+                                item["ref"], saved.file_url, item["original"], image_meta
                             )
                     except (TaskCancelledError, asyncio.CancelledError):
                         raise
@@ -786,6 +813,13 @@ class PipelineRunner:
         ctx.material["source_row"] = source_data
         # 证据链核验所需的完整来源列表（多来源时保留每个来源的独立元数据/分析报告）
         ctx.material["sources"] = loaded_sources
+        # 图片准入偏好：来源级为默认，单篇 run 级逐字段覆盖（用户可在单篇文章恢复被排除图片）
+        from mediaflow.pipeline.image_semantics import merge_image_preferences
+
+        source_filter = (source_data.get("metadata") or {}).get("material_filter") or {}
+        source_image_prefs = source_filter.get("image_preferences") if isinstance(source_filter, dict) else None
+        run_prefs = config.get("image_preferences") or extra_dict.get("image_preferences")
+        ctx.material["image_preferences"] = merge_image_preferences(source_image_prefs, run_prefs)
         # 来源原图清单：正文配图只允许使用这些图片（已下载 Asset 优先，原图兜底）
         source_images: list[dict] = []
         seen_image_urls: set[str] = set()
@@ -823,7 +857,8 @@ class PipelineRunner:
         # 图片本地化：来源原图先下载到本地 Asset 再写入正文，避免直链触发源站防盗链。
         # 受取消控制与资源预算约束：失败/超预算的图片剔除（只告警、不把原始 http URL
         # 写进正文），不阻断整条管线。
-        image_budget = resolve_image_budget(config.get("image_budget"))
+        # 旧版本快照可能含非法字段：这里容错解析，下载阶段再 sanitize 保证硬上限。
+        image_budget = resolve_image_budget(config.get("image_budget"), strict=False)
 
         async def _image_progress(message: str, _stats: dict) -> None:
             if progress_hook is not None:

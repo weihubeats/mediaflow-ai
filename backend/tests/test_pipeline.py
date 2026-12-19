@@ -78,20 +78,73 @@ class ScriptedProvider(AIProvider):
         if stage == "angle_selection":
             return json.dumps({
                 "angle": "性能数据驱动的工具解读",
+                "primary_question": "42% 的性能提升来自哪里，可信度如何",
                 "rationale": "素材数据具体可信",
                 "hook": "从 42% 这个数字说起",
+                "excluded_angles": ["安装步骤教程", "全面功能罗列"],
+            }, ensure_ascii=False)
+        if stage == "editorial_brief":
+            return json.dumps({
+                "core_question": "42% 的性能提升来自哪里，这样的数据可信吗？",
+                "target_reader": "正在评估是否引入该性能优化工具的后端开发者",
+                "reader_pain": "性能数字很多，但难以判断测量口径与真实收益",
+                "central_thesis": (
+                    "性能提升的可信度取决于测量口径与实现机制，而不是单次演示结果；"
+                    "真正需要判断的是 WAL 模式带来的代价与边界"
+                ),
+                "key_evidence": ["顺序写速度提升 42%", "默认开启 WAL 模式"],
+                "competing_view": "另一种看法是：在单机低并发场景下，这些性能差异可能不足以抵消引入成本",
+                "author_insight": (
+                    "从现有实现来看，顺序写提升 42% 与 WAL 模式密切相关；"
+                    "如果负载以随机写为主，这一优势可能缩小，因此需要先确认自己的写入模式"
+                ),
+                "article_angle": "性能数据驱动的工具解读：从 42% 这个数字拆解机制与适用边界",
+                "excluded_topics": ["pip install 安装步骤", "与性能无关的功能罗列"],
+                "article_value": "读者能判断该工具是否匹配自己的写入场景，并知道如何核对性能数据",
             }, ensure_ascii=False)
         if stage == "outline":
             return json.dumps({
                 "sections": [
                     {"section_id": "section-1", "title": "认识这个工具", "purpose": "建立认知",
-                     "key_points": ["性能提升 42%"], "source_references": ["第一章"], "estimated_length": 700},
+                     "key_points": ["性能提升 42%"], "source_references": ["第一章"], "estimated_length": 700,
+                     "section_purpose": "提出性能数据的可信度问题",
+                     "main_question": "42% 的提升来自哪里，可信度如何",
+                     "key_claims": ["性能提升需要结合测量口径判断"],
+                     "required_evidence": ["顺序写速度提升 42%"],
+                     "new_information": "提出判断性能数据可信度的标准",
+                     "previous_section_dependency": "无，开篇提出问题",
+                     "avoid_repeating": ["后续章节不重复介绍工具背景"],
+                     "author_analysis": "说明为什么单次演示数据不足以证明性能优势"},
                     {"section_id": "section-2", "title": "核心设计", "purpose": "讲清原理",
-                     "key_points": ["WAL 模式"], "source_references": ["第二章"], "estimated_length": 900},
+                     "key_points": ["WAL 模式"], "source_references": ["第二章"], "estimated_length": 900,
+                     "section_purpose": "拆解 WAL 模式与顺序写性能的关系",
+                     "main_question": "WAL 模式如何影响顺序写性能",
+                     "key_claims": ["WAL 模式是顺序写提升的关键机制"],
+                     "required_evidence": ["默认开启 WAL 模式"],
+                     "new_information": "给出机制层面的实现解释与代价",
+                     "previous_section_dependency": "承接第一章提出的可信度问题",
+                     "avoid_repeating": ["不重复第一章的问题背景"],
+                     "author_analysis": "分析 WAL 模式在随机写场景下的代价与边界"},
                     {"section_id": "section-3", "title": "上手实践", "purpose": "给行动路径",
-                     "key_points": ["pip install demo"], "source_references": ["命令"], "estimated_length": 700},
+                     "key_points": ["pip install demo"], "source_references": ["命令"], "estimated_length": 700,
+                     "section_purpose": "说明如何在自己的场景验证收益",
+                     "main_question": "怎样验证该工具在自己的写入场景是否有效",
+                     "key_claims": ["验证收益需要匹配自己的写入模式"],
+                     "required_evidence": ["pip install demo"],
+                     "new_information": "给出可执行的验证路径与前提",
+                     "previous_section_dependency": "基于第二章的机制选择验证指标",
+                     "avoid_repeating": ["不重复机制原理与性能数字"],
+                     "author_analysis": "判断哪些场景验证成本低、哪些场景容易误判"},
                     {"section_id": "section-4", "title": "适合谁用", "purpose": "收束人群",
-                     "key_points": ["后端开发者"], "source_references": ["第一章"], "estimated_length": 500},
+                     "key_points": ["后端开发者"], "source_references": ["第一章"], "estimated_length": 500,
+                     "section_purpose": "给出适用与不适用的判断清单",
+                     "main_question": "哪些团队适合采用，哪些应该观望",
+                     "key_claims": ["采用前需要确认写入模式与维护成本"],
+                     "required_evidence": ["后端开发者"],
+                     "new_information": "给出明确的适用边界与待验证问题",
+                     "previous_section_dependency": "收束前三章的分析结论",
+                     "avoid_repeating": ["不重复前文论据，只给判断"],
+                     "author_analysis": "给出读者可以直接执行的判断依据"},
                 ]
             }, ensure_ascii=False)
         if stage == "outline_review":
@@ -145,8 +198,8 @@ async def test_full_pipeline_success(client, scripted_provider):
     run = await _wait_run_status(client, run_id)
 
     assert run["status"] == "SUCCESS", run.get("error_message")
-    # 13 阶段全部完成（含质量修订）
-    assert len(run["completed_stages"]) == 13
+    # 14 阶段全部完成（含文章策划与质量修订）
+    assert len(run["completed_stages"]) == 14
     # AI 阶段有 StageRun 记录（含模板版本——第八节）；纯本地阶段无 AI 调用不记账
     local_stages = {"source_analysis", "article_assembly", "final_validation"}
     if (run["stage_outputs"].get("quality_revise") or {}).get("skipped"):
@@ -186,7 +239,8 @@ async def test_stage_failure_preserves_progress_and_resume(client, scripted_prov
     assert "阶段 writing 失败" in run["error_message"]
     # 已成功阶段保留（第二节：不要每次失败都重新抓取/重来）
     assert set(run["completed_stages"]) == {"source_analysis", "understand", "fact_extraction",
-                                            "angle_selection", "outline", "outline_review"}
+                                            "angle_selection", "editorial_brief", "outline",
+                                            "outline_review"}
     understand_calls_before = scripted_provider.prompts.get("understand", []).__len__()
 
     # 恢复：从失败阶段继续
@@ -269,7 +323,9 @@ async def test_cancel_preserves_completed_stages(client, scripted_provider, fast
                 break
         assert run["status"] == "CANCELLED"
         assert {"source_analysis", "understand", "fact_extraction",
-                "angle_selection", "outline", "outline_review"} <= set(run["completed_stages"])
+                "angle_selection", "editorial_brief", "outline", "outline_review"} <= set(
+            run["completed_stages"]
+        )
         # 取消后恢复跑完
         resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/resume")
         run = await _wait_run_status(client, run_id)

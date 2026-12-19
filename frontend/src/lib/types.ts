@@ -680,6 +680,67 @@ export interface RenderPreviewImage {
   src: string;
 }
 
+/** Markdown 规范化 / 校验报告（与后端 publishers.markdown_* 输出一致）。 */
+export interface MarkdownNormalizationChange {
+  kind: string;
+  line: number;
+  before: string;
+  after: string;
+  message: string;
+}
+
+export interface MarkdownIssue {
+  code: string;
+  severity: "error" | "warning";
+  message: string;
+  line: number;
+  category: string;
+}
+
+export interface MarkdownNormalizationReport {
+  original: string;
+  normalized: string;
+  changed: boolean;
+  changes: MarkdownNormalizationChange[];
+  issues: MarkdownIssue[];
+  diff: Array<{ op: string; before: string[]; after: string[] }>;
+}
+
+export interface MarkdownHeading {
+  level: number;
+  text: string;
+  line: number;
+}
+
+export interface MarkdownStructureReport {
+  ok: boolean;
+  issues: MarkdownIssue[];
+  headings: MarkdownHeading[];
+  counts: Record<string, number>;
+}
+
+export interface MarkdownImageFinding {
+  url: string;
+  src: string;
+  alt: string;
+  line: number;
+  start: number;
+  end: number;
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  blocked: boolean;
+}
+
+export interface MarkdownImageReport {
+  ok: boolean;
+  total: number;
+  valid: number;
+  invalid: number;
+  blocked_urls: string[];
+  findings: MarkdownImageFinding[];
+}
+
 export interface RenderPreviewResult {
   platform: RenderPlatformKey;
   theme: string;
@@ -689,6 +750,11 @@ export interface RenderPreviewResult {
   platform_html: string;
   text: string;
   markdown: string;
+  /** 规范化前的原始 Markdown（后端修复错误转义等后仍保留原文） */
+  markdown_original?: string;
+  normalization?: MarkdownNormalizationReport | null;
+  structure?: MarkdownStructureReport | null;
+  image_report?: MarkdownImageReport | null;
   capabilities: RenderPlatformCapability;
   degradations: string[];
   warnings: string[];
@@ -737,6 +803,10 @@ export interface PublishPreviewResponse {
   preview_html?: string;
   text?: string;
   markdown?: string;
+  markdown_original?: string;
+  normalization?: MarkdownNormalizationReport | null;
+  structure?: MarkdownStructureReport | null;
+  image_report?: MarkdownImageReport | null;
   theme?: string;
   degradations?: string[];
   capabilities?: RenderPlatformCapability;
@@ -895,8 +965,149 @@ export interface SourceImage {
   kind: string;
 }
 
+// ---- README 章节语义分类与素材过滤 ----
+export type ContentRole =
+  | "PROJECT_OVERVIEW"
+  | "FEATURE"
+  | "ARCHITECTURE"
+  | "PERFORMANCE"
+  | "INSTALLATION"
+  | "DEMO"
+  | "SCREENSHOT"
+  | "DOCUMENTATION"
+  | "COMMUNITY"
+  | "SPONSOR"
+  | "PROMOTION"
+  | "BADGE"
+  | "AUTHOR_NOTICE"
+  | "UNKNOWN";
+
+export type MaterialFilterStrategy = "auto" | "technical" | "business" | "include_all";
+
+export interface MarkdownSectionImage {
+  url: string;
+  alt: string;
+  line: number;
+  source: string;
+  resolved_url?: string;
+  junk?: boolean;
+}
+
+export interface MarkdownSectionLink {
+  text: string;
+  url: string;
+  line: number;
+}
+
+export interface MarkdownSection {
+  key: string;
+  heading: string;
+  heading_level: number;
+  start_line: number;
+  end_line: number;
+  raw_content: string;
+  images: MarkdownSectionImage[];
+  links: MarkdownSectionLink[];
+  parent_section: string;
+  content_role: ContentRole;
+  relevance: "high" | "medium" | "low" | "excluded";
+  exclusion_reason: string;
+  excluded: boolean;
+  score: number;
+  source_path: string;
+}
+
+export interface MaterialFilterOverride {
+  section_key: string;
+  included?: boolean;
+  role?: ContentRole;
+}
+
+export type ImageRole =
+  | "HERO" | "SCREENSHOT" | "ARCHITECTURE" | "PERFORMANCE" | "DEMO" | "DIAGRAM"
+  | "LOGO" | "BADGE" | "SPONSOR" | "PROMOTION" | "AVATAR" | "UNKNOWN";
+
+export interface ImagePreference {
+  enabled?: boolean;
+  role?: ImageRole;
+  target_section_id?: string;
+  position?: "section_start" | "after_point" | "after_feature" | "after_performance" | "after_architecture";
+}
+
+export interface ImagePreferences {
+  strategy?: MaterialFilterStrategy;
+  images?: Record<string, ImagePreference>;
+}
+
+export interface MaterialFilterPreferences {
+  strategy: MaterialFilterStrategy;
+  overrides?: MaterialFilterOverride[];
+  excluded_sections?: Array<Record<string, unknown>>;
+  image_preferences?: ImagePreferences;
+}
+
+export interface SourceImageMeta {
+  image_id: string;
+  source_url: string;
+  local_asset_url: string;
+  source_id: string;
+  source_path: string;
+  source_section: string;
+  source_line: number;
+  alt: string;
+  caption: string;
+  image_role: ImageRole;
+  content_role: string;
+  relevance_score: number;
+  confidence: number;
+  exclusion_reason: string;
+  allowed: boolean;
+  width: number | null;
+  height: number | null;
+  mime_type: string;
+  suggested_section_id: string;
+  suggested_section_title?: string;
+  placement_reason: string;
+}
+
+export interface ArticleMaterialView {
+  strategy: MaterialFilterStrategy;
+  project_overview: string;
+  features: string[];
+  architecture: string;
+  performance_evidence: string[];
+  key_implementation: string;
+  limitations: string[];
+  available_images: Array<Record<string, string>>;
+  fact_citations: Array<Record<string, string>>;
+  excluded_content: Array<{
+    key: string;
+    heading: string;
+    role: ContentRole;
+    reason: string;
+    preview: string;
+    image_urls: string[];
+    link_urls: string[];
+  }>;
+  excluded_images: Array<Record<string, string>>;
+  included_sections: Array<Record<string, unknown>>;
+  business_context: string[];
+  restored_content: string[];
+  warnings: string[];
+}
+
+export interface SourceSectionsResponse {
+  source_id: string;
+  markdown_sections: MarkdownSection[];
+  material_filter: MaterialFilterPreferences;
+  material_view: ArticleMaterialView;
+  image_metadata: SourceImageMeta[];
+}
+
 export interface SourceItem {
   id: string;
+  markdown_sections?: MarkdownSection[];
+  material_filter?: MaterialFilterPreferences;
   url: string;
   source_type: SourceType;
   target_kind: string;
@@ -1110,6 +1321,14 @@ export interface OutlineSection {
   fact_ids?: string[];
   source_references: string[];
   estimated_length: number;
+  section_purpose?: string;
+  main_question?: string;
+  key_claims?: string[];
+  required_evidence?: string[];
+  new_information?: string;
+  previous_section_dependency?: string;
+  avoid_repeating?: string[];
+  author_analysis?: string;
 }
 
 export interface WrittenSection {
@@ -1267,6 +1486,7 @@ export interface CreateRunRequest {
   use_style?: boolean;
   auto_deai?: boolean;
   auto_title?: boolean;
+  image_preferences?: ImagePreferences;
 }
 
 export interface PipelineStage {
@@ -1708,6 +1928,35 @@ export interface StyleABComparison {
   };
 }
 
+export interface StyleTrialRule {
+  rule_id?: string | null;
+  rule: string;
+  category: string;
+  confidence: number;
+  source: string;
+  fingerprint?: string;
+  dimension?: string;
+  matched?: boolean;
+  evidence?: string;
+}
+
+export interface StyleTrialUnappliedRule {
+  rule_id?: string | null;
+  rule: string;
+  category: string;
+  confidence: number;
+  source: string;
+  reason: string;
+  fingerprint?: string;
+}
+
+export interface StyleTrialDiffExplanation {
+  summary: string[];
+  applied_count: number;
+  unapplied_count: number;
+  rule_hits?: StyleRuleHit[];
+}
+
 export interface StyleABTestItem {
   id: string;
   test_id?: string;
@@ -1728,6 +1977,217 @@ export interface StyleABTestItem {
   disclaimer?: string;
   prompt_version?: string;
   warning?: string;
+  /** 风格试写（基于历史范文）：mode=reference 时返回以下字段 */
+  mode?: string;
+  reference_article_id?: string | null;
+  reference_title?: string;
+  applied_rules?: StyleTrialRule[];
+  unapplied_rules?: StyleTrialUnappliedRule[];
+  diff_explanation?: StyleTrialDiffExplanation;
+}
+
+export interface StyleReferenceEvidence {
+  evidence_id?: string;
+  imported_article_id?: string;
+  article_id?: string;
+  article_title?: string;
+  dimension?: string;
+  trait?: string;
+  excerpt: string;
+  position?: number;
+  line?: number;
+  source?: string;
+  usage?: string;
+  source_url?: string;
+}
+
+export interface StyleReferenceTrait {
+  trait: string;
+  category: string;
+  rule: string;
+  summary: string;
+  excerpts: string[];
+  apply_eligible?: boolean;
+  strength?: number;
+}
+
+export interface StyleReferenceDimensionItem {
+  trait: string;
+  dimension: string;
+  category: string;
+  rule: string;
+  summary: string;
+  occurrences: number;
+  confidence: number;
+  low_confidence: boolean;
+  apply_eligible?: boolean;
+  article_ids: string[];
+  article_titles?: string[];
+  evidence: StyleReferenceEvidence[];
+}
+
+export interface StyleReferenceDimension {
+  key: string;
+  label: string;
+  summary: string;
+  article_count?: number;
+  traits?: StyleReferenceTrait[];
+  evidence?: StyleReferenceEvidence[];
+  items?: StyleReferenceDimensionItem[];
+}
+
+export interface StyleReferenceSample {
+  text: string;
+  position?: number;
+  line?: number;
+  article_id?: string;
+  article_title?: string;
+  reason?: string;
+  kind?: string;
+  level?: number;
+}
+
+export interface StyleReferenceRuleProposal {
+  rule: string;
+  category: string;
+  dimension: string;
+  trait: string;
+  confidence: number;
+  low_confidence: boolean;
+  apply_eligible?: boolean;
+  strength?: number;
+  summary?: string;
+  suggested_action: string;
+  evidence: StyleReferenceEvidence[];
+  fingerprint: string;
+}
+
+export interface StyleReferenceProfileRule {
+  fingerprint: string;
+  rule: string;
+  category: string;
+  dimension: string;
+  trait: string;
+  occurrences: number;
+  confidence: number;
+  low_confidence: boolean;
+  injectable: boolean;
+  apply_eligible?: boolean;
+  article_ids: string[];
+  evidence: StyleReferenceEvidence[];
+  proposal_id?: string | null;
+  proposal_status?: string | null;
+}
+
+export interface StyleReferenceProfile {
+  scope?: { platform: string; article_type: string };
+  total_articles: number;
+  total_rules: number;
+  high_confidence_rules: number;
+  low_confidence_rules: number;
+  by_article_type: Record<string, number>;
+  by_platform: Record<string, number>;
+  metrics: Record<string, number>;
+  dimensions: Record<string, StyleReferenceDimension>;
+  rules: StyleReferenceProfileRule[];
+  representative_samples: Record<string, StyleReferenceSample[]>;
+  evidence: StyleReferenceEvidence[];
+  articles: Array<Record<string, unknown>>;
+  summary: string;
+  generated_at?: string;
+}
+
+export interface StyleReferenceAnalysis {
+  title?: string;
+  author?: string;
+  source_url?: string;
+  source_kind?: string;
+  platform?: string;
+  article_type?: string;
+  content_hash?: string;
+  structure?: Record<string, unknown>;
+  metrics: Record<string, number>;
+  dimensions: Record<string, StyleReferenceDimension>;
+  profile?: Record<string, unknown>;
+  rule_proposals: StyleReferenceRuleProposal[];
+  evidence: StyleReferenceEvidence[];
+  representative_samples: Record<string, StyleReferenceSample[]>;
+  style_rules?: string[];
+}
+
+export interface StyleReferenceArticle {
+  id: string;
+  title: string;
+  author: string;
+  url: string;
+  platform: string;
+  article_type: string;
+  source_kind: string;
+  content_hash: string;
+  usage: string;
+  markdown_preview?: string;
+  content?: string;
+  analysis: StyleReferenceAnalysis;
+  profile?: Record<string, unknown>;
+  dimensions?: Record<string, StyleReferenceDimension>;
+  rule_proposals?: StyleReferenceRuleProposal[];
+  evidence?: StyleReferenceEvidence[];
+  representative_samples?: Record<string, StyleReferenceSample[]>;
+}
+
+export interface StyleReferenceImportResult {
+  imported_count: number;
+  imported_ids: string[];
+  duplicates: Array<{
+    title: string;
+    reason: string;
+    existing_id?: string | null;
+    existing_title?: string;
+    content_hash?: string;
+  }>;
+  fetch_errors: Array<{
+    url: string;
+    source_kind?: string;
+    error: string;
+    attempts?: string[];
+    manual_required?: boolean;
+    guidance?: string;
+  }>;
+  manual_required?: boolean;
+  proposals_created: number;
+  proposals_updated: number;
+  proposals_skipped?: number;
+  proposal_ids: string[];
+  style_rules: string[];
+  low_confidence_proposals?: number;
+  articles: StyleReferenceArticle[];
+  profile: StyleReferenceProfile;
+  representative_samples: Record<string, StyleReferenceSample[]>;
+}
+
+export interface StyleImportedSummary {
+  id: string;
+  url: string;
+  title: string;
+  author: string;
+  platform: string;
+  article_type: string;
+  usage: string;
+  source_kind: string;
+  content_hash: string;
+  style_rules: string[];
+  content_preview: string;
+  created_at: string | null;
+  analysis_summary?: {
+    summary: string;
+    dimensions: Record<string, string>;
+    rule_count: number;
+    image_count: number;
+    subheading_count: number;
+    quote_count: number;
+    block_count: number;
+    low_confidence: boolean;
+  };
 }
 
 export interface StyleArticleRuleUsage {

@@ -8,6 +8,10 @@ from starlette.concurrency import run_in_threadpool
 from mediaflow.api.deps import get_container
 from mediaflow.branding.service import load_effective_brand
 from mediaflow.core.errors import ValidationError
+from mediaflow.publishers.image_context import (
+    apply_local_image_checks,
+    build_article_image_context,
+)
 from mediaflow.publishers.renderers import get_renderer, render_catalog
 from mediaflow.publishers.themes import DEFAULT_THEME, theme_from_snapshot
 
@@ -114,6 +118,18 @@ async def preview(request: Request, body: dict) -> dict:
         return {}
 
     image_map_values = {str(k): str(v) for k, v in (image_map or {}).items()} or None
+    # 图片校验上下文与发布中心一致：文章关联来源的允许/排除图片 + 本地图片存在性
+    image_context = await build_article_image_context(
+        container.session_factory,
+        article_id,
+        image_map=image_map_values,
+        article_type=article_type,
+    )
+    await apply_local_image_checks(
+        markdown, image_context, container.storage, image_map=image_map_values
+    )
+    if await request.is_disconnected():
+        return {}
     result = await run_in_threadpool(
         renderer.render,
         markdown,
@@ -121,6 +137,7 @@ async def preview(request: Request, body: dict) -> dict:
         theme=theme_obj,
         image_map=image_map_values,
         author_brand=merged_brand,
+        image_context=image_context,
     )
     if await request.is_disconnected():
         return {}

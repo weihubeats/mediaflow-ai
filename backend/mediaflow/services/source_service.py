@@ -245,6 +245,42 @@ class SourceService:
                 status=status, source_type=source_type, limit=limit, offset=offset
             )
 
+    async def update_material_filter(self, source_id: str, payload: dict) -> dict:
+        """保存素材过滤偏好（策略/手动分类/恢复开关）；只改 metadata_json，原文与 document 不变。"""
+        from mediaflow.pipeline.image_semantics import normalize_image_preferences
+        from mediaflow.sources.material_view import STRATEGIES, normalize_overrides
+
+        body = payload if isinstance(payload, dict) else {}
+        async with self._factory() as session:
+            source = await self._repo(session).get(source_id)
+            if source is None:
+                raise NotFoundError(f"来源不存在: {source_id}")
+            metadata = dict(source.metadata_json or {})
+            current = dict(metadata.get("material_filter") or {})
+            strategy = body.get("strategy")
+            if strategy is not None:
+                strategy = str(strategy).strip().lower()
+                if strategy not in STRATEGIES:
+                    raise ValidationError(f"未知过滤策略: {strategy}（可选 {', '.join(STRATEGIES)}）")
+                current["strategy"] = strategy
+            if "overrides" in body:
+                overrides = normalize_overrides(body.get("overrides"))
+                merged: dict[str, dict] = {
+                    str(item.get("section_key")): dict(item)
+                    for item in (current.get("overrides") or [])
+                    if isinstance(item, dict) and item.get("section_key")
+                }
+                for item in overrides:
+                    merged[str(item["section_key"])] = item
+                current["overrides"] = list(merged.values())
+            if "image_preferences" in body:
+                # 图片准入偏好：角色、启用/禁用、目标章节、插入位置；非法字段过滤后持久化
+                current["image_preferences"] = normalize_image_preferences(body.get("image_preferences"))
+            metadata["material_filter"] = current
+            source.metadata_json = metadata
+            await session.commit()
+            return current
+
     async def delete(self, source_id: str) -> None:
         async with self._factory() as session:
             ok = await self._repo(session).delete(source_id)

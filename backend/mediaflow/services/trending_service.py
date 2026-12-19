@@ -165,6 +165,17 @@ class TrendingService:
             TASK_TYPE_TRENDING_COLLECT, {"source": source}, timeout_seconds=180, dedup=True
         )
 
+    async def active_collect_task(self) -> object | None:
+        """已有同类型活跃采集任务时返回它（调度器复用/跳过，避免重复入队）。"""
+        return await self._tasks.find_active_by_type(TASK_TYPE_TRENDING_COLLECT)
+
+    async def get_collect_task(self, task_id: str) -> object:
+        """调度器恢复/观察采集任务终态用；非采集任务拒绝。"""
+        task = await self._tasks.get(task_id)
+        if task.type != TASK_TYPE_TRENDING_COLLECT:
+            raise ValidationError("只能查询热点采集任务")
+        return task
+
     async def enqueue_analyze(self, topic_id: str) -> object:
         await self._require(topic_id)
         return await self._tasks.create(

@@ -89,6 +89,7 @@ class PipelineService:
         style_rules: str = "",
         budgets: dict | None = None,
         image_budget: dict | None = None,
+        image_preferences: dict | None = None,
         platform: str = "generic",
         article_type: str = "",
         use_style: bool | None = None,
@@ -115,6 +116,14 @@ class PipelineService:
             raise ValidationError("必须提供 source_id(s)、article_id 或手动粘贴素材之一")
         if target_words < 300 or target_words > 20000:
             raise ValidationError("目标字数必须在 300-20000 之间")
+
+        # 图片预算严格校验：非法配置返回 422，不创建任务、不静默使用不合理预算
+        from mediaflow.pipeline.image_budget import budget_to_dict, resolve_image_budget
+        from mediaflow.pipeline.image_semantics import normalize_image_preferences
+
+        effective_image_budget = resolve_image_budget(image_budget)
+        # 单篇图片准入偏好（角色/启用/插入章节）只保留合法字段，非法值忽略而非污染快照
+        effective_image_preferences = normalize_image_preferences(image_preferences)
 
         # 校验素材可用（短事务）
         source_row_id: str | None = normalized_source_ids[0] if normalized_source_ids else None
@@ -193,8 +202,6 @@ class PipelineService:
             logger.warning("作者写作上下文构建失败（继续无作者上下文生成）：%s", exc)
 
         # 生成配置快照（第八节：记录本次生成的完整配置）
-        from mediaflow.pipeline.image_budget import budget_to_dict, resolve_image_budget
-
         ai_settings = await self._ai_config()
         config_snapshot = {
             "mode": mode,
@@ -215,7 +222,8 @@ class PipelineService:
             "author_brand_snapshot": author_brand_snapshot,
             "writing_context": writing_context_snapshot,
             "budgets": budgets or {},
-            "image_budget": budget_to_dict(resolve_image_budget(image_budget)),
+            "image_budget": budget_to_dict(effective_image_budget),
+            "image_preferences": effective_image_preferences,
             "provider_name": ai_settings.get("provider_name", ""),
             "provider_id": ai_settings.get("provider_id", ""),
             "provider_label": ai_settings.get("provider_label", ""),
@@ -937,6 +945,14 @@ class PipelineService:
         manual_title = str(extra.get("manual_title") or "")
         # article_id 作为更新目标复用（产出写回同一篇）；原 run 若以文章为素材也会继续用它
         article_id = str(run.article_id or "") or None
+        # 旧运行快照里的预算可能含废弃字段/非法值：容错解析后再交给严格校验的 create_run
+        from mediaflow.pipeline.image_budget import budget_to_dict, sanitize_image_budget
+
+        safe_image_budget = (
+            budget_to_dict(sanitize_image_budget(snapshot.get("image_budget")))
+            if isinstance(snapshot.get("image_budget"), dict)
+            else None
+        )
 
         result = await self.create_run(
             mode=run.mode,
@@ -949,11 +965,7 @@ class PipelineService:
             manual_title=manual_title,
             style_rules=str(snapshot.get("style_rules") or ""),
             budgets=snapshot.get("budgets") if isinstance(snapshot.get("budgets"), dict) else None,
-            image_budget=(
-                snapshot.get("image_budget")
-                if isinstance(snapshot.get("image_budget"), dict)
-                else None
-            ),
+            image_budget=safe_image_budget,
             platform=str(snapshot.get("platform") or "generic"),
             article_type=str(snapshot.get("article_type") or ""),
             body_style_context=snapshot.get("use_style"),
@@ -1324,11 +1336,20 @@ class PipelineService:
                 fact["manual_override"] = overrides[fid]
         final = outputs.get("final_validation") or {}
         coverage = final.get("fact_coverage") or {}
+        review = outputs.get("quality_review") or {}
+        claim_report = final.get("claim_report") or review.get("claim_report") or {}
+        if not claim_report.get("claims") and review.get("claims"):
+            claim_report = {**claim_report, "claims": review["claims"]}
         return {
             "run_id": run_id,
             "facts": facts,
             "summary": extraction.get("verification_summary") or _summarize_facts(facts),
             "coverage": coverage,
+            "claims": final.get("claims") or claim_report.get("claims") or [],
+            "claim_coverage": final.get("claim_coverage")
+            or (final.get("checks") or {}).get("claim_coverage") or {},
+            "unverified_claims": claim_report.get("unverified_claims") or [],
+            "claim_conflicts": claim_report.get("conflicts") or [],
             "unsupported_claims": coverage.get("unsupported_claims") or [],
             "uncertain_claims": coverage.get("uncertain_claims") or [],
             "unverified_facts": coverage.get("unverified_facts") or [],

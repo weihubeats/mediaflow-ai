@@ -14,6 +14,8 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
+import { SourceImagesPanel } from "@/components/source/SourceImagesPanel";
+import { SourceSectionsPanel } from "@/components/source/SourceSectionsPanel";
 import {
   Badge,
   Card,
@@ -255,56 +257,6 @@ function SampledFiles({ analysis }: { analysis: RepositoryAnalysis }) {
   );
 }
 
-function SourceImages({ sourceId }: { sourceId: string }) {
-  const analysis = useQuery({
-    queryKey: ["source-analysis", sourceId],
-    queryFn: () => api.getSourceAnalysis(sourceId),
-    retry: false,
-  });
-  const assets = useQuery({
-    queryKey: ["assets", { source_id: sourceId }],
-    queryFn: () => api.listAssets({ source_id: sourceId }),
-    refetchInterval: 3000,
-  });
-
-  if (analysis.isError || !analysis.data?.extracted_images.length) return null;
-  const assetByUrl = new Map(
-    (assets.data?.items ?? []).map((asset) => [asset.url, asset.file_url]),
-  );
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>
-          提取图片（{analysis.data.extracted_images.length}，已下载 {assets.data?.items.length ?? 0}）
-        </CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className="grid grid-cols-4 gap-2">
-          {analysis.data.extracted_images.map((image) => {
-            const assetUrl = assetByUrl.get(image.url);
-            return (
-              <div key={image.url} className="overflow-hidden rounded-md border border-border">
-                <div className="flex h-24 items-center justify-center bg-muted-bg">
-                  {assetUrl ? (
-                    <img src={assetUrl} alt={image.alt || "source image"} className="max-h-full max-w-full object-contain" />
-                  ) : (
-                    <CloudDownload size={20} className="text-muted" />
-                  )}
-                </div>
-                <div className="truncate px-1.5 py-1 text-[10px] text-muted" title={image.url}>
-                  {truncate(image.source_path, 24)}
-                  {assetUrl ? " · 已入库" : " · 下载中"}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
 function ManualPastePanel({
   sourceUrl,
   onSubmitted,
@@ -448,9 +400,17 @@ function SourceDetail({ sourceId }: { sourceId: string }) {
 
       {data.has_analysis && data.source_type === "github" && (
         <>
-          <SourceImages sourceId={data.id} />
+          <SourceImagesPanel sourceId={data.id} />
           <AnalysisView sourceId={data.id} />
         </>
+      )}
+
+      {(data.markdown_sections?.length ?? 0) > 0 && (
+        <SourceSectionsPanel
+          sourceId={data.id}
+          markdownContent={data.markdown_content || data.content}
+          onPreferencesChanged={() => queryClient.invalidateQueries({ queryKey: ["source", data.id] })}
+        />
       )}
 
       {data.fetch_status === "FETCHED" && (data.markdown_content || data.content) && (

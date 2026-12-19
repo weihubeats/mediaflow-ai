@@ -27,6 +27,7 @@
       "fact_id": "fact-1",
       "fact_text": "一句可独立引用的事实（保留原文数值与单位，如「支持 100 个节点」）",
       "fact_type": "numeric | performance | version | feature | architecture | claim | command | quote | other",
+      "claim_type_hint": "DIRECT_FACT | MEASURED_RESULT | SOURCE_CLAIM | INFERENCE | UNKNOWN（可选，证据类型提示）",
       "evidence": {
         "evidence_type": "README | SOURCE_CODE | DOCUMENTATION | BLOG | RELEASE | ISSUE | MANUAL_INPUT",
         "source_id": "来源列表中的 source_id（手动粘贴素材留空字符串）",
@@ -50,6 +51,8 @@
 - 每条事实必须给出 evidence：source_excerpt 必须逐字摘录素材原文（不要概括改写），source_location 指出定位
 - GitHub 来源的源码/README 事实必须填 source_file_path（只能使用上面列出的采样文件路径或 README.md）与行号；无法确定行号可省略
 - 数值/性能/版本类事实必须保留原文单位与限定语（例如「100 个节点」不能写成「100 个用户」）
+- claim_type_hint 按证据来源填：源码/API/Release 可定位 → DIRECT_FACT；有 Benchmark 原始出处 → MEASURED_RESULT；README/文档/作者自述 → SOURCE_CLAIM；仅启发式推断 → INFERENCE；无证据 → UNKNOWN。后续文章 Claim 检查会按此区分事实与作者声称，不要把自述标成 DIRECT_FACT
+- 只提取证据能完整支撑的最小结论：原文写「支持手机端连接」就只记这一条，不要扩写成「完整支持手机端开发」；关键词出现不等于整条结论被证明
 - fact_id 唯一（fact-1、fact-2…），facts 按「写文章时最可能引用」排序，最多 30 条（覆盖本段各个主要观点/作者/章节，不要只挑数字）
 - 每条事实优先带上 source_id（来自来源列表）与 source_location（段落/行号定位）；GitHub 源码事实填 source_file_path 与行号
 - 素材包含多个作者/章节/观点时，每个主要观点至少提取 1 条 claim 类事实；不要只覆盖开头部分

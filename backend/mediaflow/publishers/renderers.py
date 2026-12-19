@@ -20,6 +20,7 @@ from mediaflow.publishers.formatting import (
     render_preview_document,
     render_standalone_html,
 )
+from mediaflow.publishers.markdown_validation import ImageValidationContext
 from mediaflow.publishers.themes import (
     BLOCK_LABELS,
     BLOCK_SYNTAX,
@@ -82,6 +83,10 @@ class RenderResult:
     long_form_supported: bool | None = None
     author_brand: dict[str, Any] | None = None
     theme_snapshot: dict[str, Any] | None = None
+    markdown_original: str = ""
+    normalization: dict[str, Any] | None = None
+    structure: dict[str, Any] | None = None
+    image_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -94,6 +99,10 @@ class RenderResult:
             "platform_html": self.platform_html,
             "text": self.text,
             "markdown": self.markdown,
+            "markdown_original": self.markdown_original or self.markdown,
+            "normalization": self.normalization,
+            "structure": self.structure,
+            "image_report": self.image_report,
             "capabilities": self.capabilities.to_dict(),
             "degradations": list(self.capabilities.degradations),
             "warnings": list(self.warnings),
@@ -176,9 +185,15 @@ class ArticleRenderer:
         title: str = "",
         theme: Theme | str = DEFAULT_THEME,
         image_map: dict[str, str] | None = None,
+        image_context: ImageValidationContext | None = None,
     ) -> str:
         data = format_for_platform(
-            self.format_key, title, markdown, image_map=image_map, theme=theme
+            self.format_key,
+            title,
+            markdown,
+            image_map=image_map,
+            theme=theme,
+            image_context=image_context,
         )
         return str(data.get("html") or "")
 
@@ -190,10 +205,16 @@ class ArticleRenderer:
         theme: Theme | str | None = None,
         image_map: dict[str, str] | None = None,
         author_brand: dict[str, Any] | None = None,
+        image_context: ImageValidationContext | None = None,
     ) -> RenderResult:
         resolved = self._resolve_theme(theme, author_brand)
         data = format_for_platform(
-            self.format_key, title, markdown, image_map=image_map, theme=resolved
+            self.format_key,
+            title,
+            markdown,
+            image_map=image_map,
+            theme=resolved,
+            image_context=image_context,
         )
         html = str(data.get("html") or "")
         text = str(data.get("text") or ("" if html else data.get("content") or ""))
@@ -202,7 +223,9 @@ class ArticleRenderer:
             preview_html = render_preview_document(
                 title, self.platform, html, theme=resolved, text=text
             )
-        images, links = _collect_assets(markdown, image_map)
+        normalized_markdown = str(data.get("normalized_markdown") or markdown)
+        render_markdown = str(data.get("render_markdown") or normalized_markdown)
+        images, links = _collect_assets(render_markdown, image_map)
         return RenderResult(
             platform=self.platform,
             theme=resolved.key,
@@ -212,7 +235,11 @@ class ArticleRenderer:
             preview_html=preview_html,
             platform_html=html,
             text=text,
-            markdown=markdown,
+            markdown=normalized_markdown,
+            markdown_original=str(data.get("markdown_original") or markdown),
+            normalization=data.get("normalization"),
+            structure=data.get("structure"),
+            image_report=data.get("image_report"),
             capabilities=self.capabilities(),
             warnings=list(data.get("warnings") or []),
             errors=list(data.get("errors") or []),
@@ -256,14 +283,22 @@ class GenericRenderer(ArticleRenderer):
         theme: Theme | str | None = None,
         image_map: dict[str, str] | None = None,
         author_brand: dict[str, Any] | None = None,
+        image_context: ImageValidationContext | None = None,
     ) -> RenderResult:
         resolved = self._resolve_theme(theme, author_brand)
-        html = render_standalone_html(title, markdown, image_map=image_map, theme=resolved)
         data = format_for_platform(
-            self.format_key, title, markdown, image_map=image_map, theme=resolved
+            self.format_key,
+            title,
+            markdown,
+            image_map=image_map,
+            theme=resolved,
+            image_context=image_context,
         )
-        images, links = _collect_assets(markdown, image_map)
-        text = render_plain_text(title, markdown)
+        normalized_markdown = str(data.get("normalized_markdown") or markdown)
+        render_markdown = str(data.get("render_markdown") or normalized_markdown)
+        html = render_standalone_html(title, render_markdown, image_map=image_map, theme=resolved)
+        images, links = _collect_assets(render_markdown, image_map)
+        text = render_plain_text(title, render_markdown)
         return RenderResult(
             platform=self.platform,
             theme=resolved.key,
@@ -273,7 +308,11 @@ class GenericRenderer(ArticleRenderer):
             preview_html=html,
             platform_html=html,
             text=text,
-            markdown=markdown,
+            markdown=normalized_markdown,
+            markdown_original=str(data.get("markdown_original") or markdown),
+            normalization=data.get("normalization"),
+            structure=data.get("structure"),
+            image_report=data.get("image_report"),
             capabilities=self.capabilities(),
             warnings=list(data.get("warnings") or []),
             errors=list(data.get("errors") or []),

@@ -3,15 +3,23 @@
 你是苛刻的文章审稿人。审查这份大纲的完整性与逻辑性。
 
 写作角度：{{ angle }}
+文章策划报告 EditorialBrief：{{ brief | default({}) | tojson }}
 大纲：{{ outline | tojson }}
 事实清单：{{ facts | tojson }}
 目标字数：{{ target_words }}
+{% if outline_quality %}
+确定性检查已发现的问题（JSON，请逐条确认并修正）：
+{{ outline_quality | tojson }}
+{% endif %}
 
 检查项：
-1. 每章 key_points 是否都能在事实清单或素材中找到依据（防编造）
-2. 章节顺序是否形成合理叙事（不要求三段式）
-3. 是否覆盖了角度承诺的核心价值；有没有凑数章节
-4. estimated_length 分布是否合理
+1. 每章 key_points / key_claims / required_evidence 是否都能在事实清单或素材中找到依据（防编造）
+2. 章节顺序是否形成合理叙事（不要求三段式），是否只服务 core_question 与 central_thesis，是否把 excluded_topics 写进了大纲
+3. 是否覆盖了角度承诺的核心价值；有没有凑数章节、空泛总结章、README 目录式章节
+4. 章节职责是否唯一且逐章有信息增量：main_question 是否重复、key_claims 是否大段重合、new_information 是否为空或只是复述前文；重复的章节应合并或调整职责
+5. 每章是否有作者独立分析（author_analysis），是否全是事实罗列或 README 翻译
+6. 标题句式是否重复（例如连续多章都用「为什么…」或冒号结构）
+7. estimated_length 分布是否合理，是否存在为了凑字数而虚增章节/字数
 
 请输出严格 JSON：
 {
@@ -20,4 +28,4 @@
   "revised_outline": null 或 修订后的完整大纲 JSON（格式同输入，有问题才给）
 }
 
-规则：小问题（措辞/顺序）直接给 revised_outline（ok=true）；结构性缺陷（编造要点、章节缺失核心价值）ok=false。
+规则：小问题（措辞/顺序）直接给 revised_outline（ok=true）；结构性缺陷（编造要点、章节职责重复、无信息增量、偏离核心问题、缺少核心价值）ok=false。修订大纲必须保留每章的职责字段（section_purpose/main_question/key_claims/required_evidence/new_information/previous_section_dependency/avoid_repeating/author_analysis）。

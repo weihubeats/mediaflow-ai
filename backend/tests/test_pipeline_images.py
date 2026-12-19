@@ -152,7 +152,14 @@ async def test_pipeline_localizes_remote_image_to_local_asset(
 
     resp = await client.post(
         "/api/v1/pipeline/runs",
-        json={"mode": "technical", "source_id": source_id, "target_words": 1200},
+        json={
+            "mode": "technical", "source_id": source_id, "target_words": 1200,
+            # 旧测试素材无章节语义：用单篇偏好显式启用并指定插入章节
+            "image_preferences": {"images": [{
+                "source_url": remote_url, "enabled": True,
+                "target_section_id": "section-1", "position": "after_point",
+            }]},
+        },
     )
     assert resp.status_code == 200, resp.text
     run_id = resp.json()["run"]["id"]
@@ -240,6 +247,12 @@ async def test_pipeline_article_uses_source_images_only_and_clean_ending(
             "source_id": source_id,
             "target_words": 1200,
             "instruction": "面向后端开发者解读",
+            # 显式指定来源图插入章节（旧夹具没有可语义匹配的章节标题）
+            "image_preferences": {"images": [{
+                "source_url": "https://cdn.example.com/source-demo.png",
+                "enabled": True, "target_section_id": "section-1",
+                "position": "after_point",
+            }]},
         },
     )
     assert resp.status_code == 200, resp.text
@@ -699,6 +712,11 @@ async def test_pipeline_image_budget_exhausted_still_generates_article(
                 "max_total_bytes": len(png_bytes) + 10,
                 "max_concurrency": 1,
             },
+            # 旧夹具图片无语义章节：指定第一张图进入首章，验证预算耗尽仍保留已下载图
+            "image_preferences": {"images": [{
+                "source_url": urls[0], "enabled": True,
+                "target_section_id": "section-1", "position": "after_point",
+            }]},
         },
     )
     assert resp.status_code == 200, resp.text
@@ -809,9 +827,14 @@ async def test_localize_hard_cancel_asyncio_error_propagates_and_cleans(
 
 
 def test_image_budget_defaults_and_override_parsing():
-    """预算集中定义：保守默认值、字段别名解析与非法值回退。"""
+    """预算集中定义：保守默认值、字段别名解析与合法配置兼容。"""
     from mediaflow.pipeline.image_budget import (
         DEFAULT_IMAGE_BUDGET,
+        MAX_BYTES_PER_IMAGE,
+        MAX_CONCURRENCY,
+        MAX_DURATION_SECONDS,
+        MAX_IMAGES,
+        MAX_TOTAL_BYTES,
         budget_to_dict,
         resolve_image_budget,
     )
@@ -822,6 +845,12 @@ def test_image_budget_defaults_and_override_parsing():
     assert DEFAULT_IMAGE_BUDGET.max_duration_seconds == 45.0
     assert DEFAULT_IMAGE_BUDGET.max_concurrency == 3
     assert budget_to_dict()["max_concurrency"] == 3
+    # 默认值必须在硬上限内
+    assert 0 < DEFAULT_IMAGE_BUDGET.max_images <= MAX_IMAGES
+    assert 0 < DEFAULT_IMAGE_BUDGET.max_bytes_per_image <= MAX_BYTES_PER_IMAGE
+    assert 0 < DEFAULT_IMAGE_BUDGET.max_total_bytes <= MAX_TOTAL_BYTES
+    assert 0 < DEFAULT_IMAGE_BUDGET.max_duration_seconds <= MAX_DURATION_SECONDS
+    assert 0 < DEFAULT_IMAGE_BUDGET.max_concurrency <= MAX_CONCURRENCY
 
     parsed = resolve_image_budget(
         {
@@ -838,16 +867,205 @@ def test_image_budget_defaults_and_override_parsing():
     assert parsed.max_duration_seconds == 5.0
     assert parsed.max_concurrency == 2
 
-    # 非法值忽略、并发至少 1、耗时必须为正
-    fallback = resolve_image_budget(
+    # 刚好等于硬上限是合法配置（边界可通过）
+    at_cap = resolve_image_budget(
         {
-            "max_images": -1,
-            "max_bytes_per_image": "oops",
-            "max_duration_seconds": 0,
-            "max_concurrency": 0,
+            "max_images": MAX_IMAGES,
+            "max_bytes_per_image": MAX_BYTES_PER_IMAGE,
+            "max_total_bytes": MAX_TOTAL_BYTES,
+            "max_duration_seconds": MAX_DURATION_SECONDS,
+            "max_concurrency": MAX_CONCURRENCY,
         }
     )
-    assert fallback.max_images == DEFAULT_IMAGE_BUDGET.max_images
-    assert fallback.max_bytes_per_image == DEFAULT_IMAGE_BUDGET.max_bytes_per_image
-    assert fallback.max_duration_seconds == DEFAULT_IMAGE_BUDGET.max_duration_seconds
-    assert fallback.max_concurrency == 1
+    assert budget_to_dict(at_cap) == {
+        "max_images": MAX_IMAGES,
+        "max_bytes_per_image": MAX_BYTES_PER_IMAGE,
+        "max_total_bytes": MAX_TOTAL_BYTES,
+        "max_duration_seconds": MAX_DURATION_SECONDS,
+        "max_concurrency": MAX_CONCURRENCY,
+    }
+
+
+def test_image_budget_illegal_values_are_rejected_and_sanitized():
+    """0 / -1 / 极大整数 / Infinity / NaN / bool / 非数字 都不能影响预算或导致 500。"""
+    import pytest
+
+    from mediaflow.core.errors import ValidationError
+    from mediaflow.pipeline.image_budget import (
+        DEFAULT_IMAGE_BUDGET,
+        MAX_IMAGES,
+        resolve_image_budget,
+        sanitize_image_budget,
+    )
+
+    cases = [
+        ("max_images", 0, "必须至少为 1", True),
+        ("max_images", -1, "不能为负数", True),
+        ("max_images", 10**100, "超出硬上限", False),
+        ("max_duration_seconds", float("inf"), "必须是有限数字", True),
+        ("max_duration_seconds", float("nan"), "必须是有限数字", True),
+        ("max_duration_seconds", "Infinity", "必须是有限数字", True),
+        ("max_images", True, "必须是有限数字", True),
+        ("max_bytes_per_image", "oops", "必须是有限数字", True),
+        ("max_images", [], "必须是有限数字", True),
+    ]
+    for field, value, fragment, expect_default in cases:
+        with pytest.raises(ValidationError, match=re.escape(fragment)):
+            resolve_image_budget({field: value})
+        # 容错路径永不抛异常：非法值回退默认，越界值钳制到硬上限
+        safe = sanitize_image_budget({field: value})
+        expected = getattr(DEFAULT_IMAGE_BUDGET, field) if expect_default else MAX_IMAGES
+        assert getattr(safe, field) == expected
+
+    with pytest.raises(ValidationError):
+        resolve_image_budget(["max_images", 4])  # 非对象配置明确报错
+    assert sanitize_image_budget(["broken"]) == DEFAULT_IMAGE_BUDGET
+
+
+def test_image_budget_string_decimals_unknown_fields_and_alias_conflicts():
+    """字符串数字接受、小数向零取整、未知字段忽略、别名冲突确定性处理。"""
+    import pytest
+
+    from mediaflow.core.errors import ValidationError
+    from mediaflow.pipeline.image_budget import (
+        budget_to_dict,
+        resolve_image_budget,
+    )
+
+    parsed = resolve_image_budget(
+        {
+            "max_images": "4",
+            "max_bytes_per_image": "2048.9",
+            "max_duration_seconds": "5.5",
+        }
+    )
+    assert parsed.max_images == 4
+    assert parsed.max_bytes_per_image == 2048  # 向零取整，而非四舍五入
+    assert parsed.max_duration_seconds == 5.5  # 耗时保留浮点
+
+    plain = budget_to_dict(resolve_image_budget({"max_images": 3}))
+    assert plain == budget_to_dict(
+        resolve_image_budget({"max_images": 3, "unknown_field": 10**100})
+    )
+
+    # 严格模式：别名冲突报错；容错模式：规范字段名优先，与插入顺序无关
+    for raw in (
+        {"max_images": 3, "max_image_count": 4},
+        {"max_image_count": 4, "max_images": 3},
+        {"max_seconds": 5, "max_duration_seconds": 8},
+    ):
+        with pytest.raises(ValidationError, match="别名字段冲突"):
+            resolve_image_budget(raw)
+        safe = resolve_image_budget(raw, strict=False)
+        field = "max_duration_seconds" if "max_seconds" in raw else "max_images"
+        expected = 8 if field == "max_duration_seconds" else 3
+        assert getattr(safe, field) == expected
+
+
+def test_image_budget_old_snapshot_and_handmade_budget_cannot_bypass_caps():
+    """旧版本运行快照 / 手工构造对象都在下载阶段收敛到硬上限内。"""
+    from mediaflow.pipeline.image_budget import (
+        DEFAULT_IMAGE_BUDGET,
+        MAX_BYTES_PER_IMAGE,
+        MAX_CONCURRENCY,
+        MAX_DURATION_SECONDS,
+        MAX_IMAGES,
+        MAX_TOTAL_BYTES,
+        ImageLocalizationBudget,
+        budget_to_dict,
+        resolve_image_budget,
+        sanitize_image_budget,
+    )
+
+    old_snapshot = {
+        "max_images": -1,
+        "max_concurrency": 10**9,
+        "max_seconds": None,
+        "legacy_unknown": "whatever",
+    }
+    safe = resolve_image_budget(old_snapshot, strict=False)
+    assert safe.max_images == DEFAULT_IMAGE_BUDGET.max_images
+    assert safe.max_concurrency == MAX_CONCURRENCY
+    assert safe.max_duration_seconds == DEFAULT_IMAGE_BUDGET.max_duration_seconds
+    assert budget_to_dict(safe) == budget_to_dict(sanitize_image_budget(safe))
+
+    handmade = ImageLocalizationBudget(
+        max_images=10**9,
+        max_bytes_per_image=10**12,
+        max_total_bytes=10**15,
+        max_duration_seconds=1e12,
+        max_concurrency=10**6,
+    )
+    assert budget_to_dict(sanitize_image_budget(handmade)) == {
+        "max_images": MAX_IMAGES,
+        "max_bytes_per_image": MAX_BYTES_PER_IMAGE,
+        "max_total_bytes": MAX_TOTAL_BYTES,
+        "max_duration_seconds": MAX_DURATION_SECONDS,
+        "max_concurrency": MAX_CONCURRENCY,
+    }
+
+
+async def test_localize_runtime_rechecks_hard_caps_on_oversized_budget(
+    app, image_http_server, monkeypatch
+):
+    """下载阶段再次验证预算：单图/总量/数量/并发/耗时硬上限都不可绕过。"""
+    import mediaflow.services.asset_service as asset_module
+    from mediaflow.pipeline.image_budget import (
+        MAX_BYTES_PER_IMAGE,
+        MAX_CONCURRENCY,
+        ImageLocalizationBudget,
+    )
+
+    captured: dict = {}
+    original = asset_module.download_and_save_image
+
+    async def spy(*args, **kwargs):
+        captured["max_bytes"] = kwargs.get("max_bytes")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(asset_module, "download_and_save_image", spy)
+    for path in ("/img.png", "/img2.png", "/img3.png", "/img4.png"):
+        image_http_server.routes[path] = {
+            "body": image_http_server.routes[path]["body"],
+            "ctype": "image/png",
+            "delay": 0.05,
+        }
+
+    handmade = ImageLocalizationBudget(
+        max_images=10**9,
+        max_bytes_per_image=10**12,
+        max_total_bytes=10**12,
+        max_duration_seconds=1e12,
+        max_concurrency=10**6,
+    )
+    runner = _runner(app)
+    localized, _warnings, stats = await runner._localize_source_images(
+        _refs(image_http_server.url, ["/img.png", "/img2.png", "/img3.png", "/img4.png"]),
+        source_row={"url": "https://blog.example.com/post"},
+        budget=handmade,
+    )
+
+    assert len(localized) == 4 and stats["downloaded"] == 4
+    assert stats["budget"]["max_images"] <= 32
+    assert stats["budget"]["max_bytes_per_image"] == MAX_BYTES_PER_IMAGE
+    assert stats["budget"]["max_total_bytes"] <= 100 * 1024 * 1024
+    assert stats["budget"]["max_duration_seconds"] <= 300.0
+    assert stats["budget"]["max_concurrency"] == MAX_CONCURRENCY
+    assert captured["max_bytes"] <= MAX_BYTES_PER_IMAGE  # 单图限制真实传递到下载器
+    assert image_http_server.max_active <= MAX_CONCURRENCY  # 并发限制真实生效
+
+
+async def test_create_run_rejects_invalid_image_budget_with_422(client):
+    """非法图片预算返回明确配置校验错误（422），不是 500，也不创建任务。"""
+    resp = await client.post(
+        "/api/v1/pipeline/runs",
+        json={
+            "mode": "creative",
+            "manual_text": "测试正文素材",
+            "image_budget": {"max_images": True},
+        },
+    )
+    assert resp.status_code == 422, resp.text
+    body = resp.json()
+    assert body["code"] == "validation_error"
+    assert "max_images" in body["message"]

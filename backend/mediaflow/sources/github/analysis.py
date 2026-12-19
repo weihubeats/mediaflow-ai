@@ -11,7 +11,15 @@ import logging
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from mediaflow.sources.github.markdown_sections import DEFAULT_EXCLUDED_ROLES
+
 logger = logging.getLogger(__name__)
+
+# 路线图/计划措辞：这些内容的证据是「打算做」，不能支撑「已经实现」的结论。
+ROADMAP_MARKERS = (
+    "计划", "规划", "路线图", "未来", "将支持", "即将", "预计", "roadmap",
+    "待实现", "尚未实现", "后续会", "后续将", "打算",
+)
 
 
 @dataclass
@@ -62,7 +70,8 @@ class RepositoryAnalysisBuilder:
 
     def __init__(self, repo_info: dict, readme_text: str, sampled_files: list,
                  languages: dict, releases: list, commits: list, issues: list,
-                 doc_files: list, images: list, tree_stats: dict,
+                 doc_files: list,                  images: list, tree_stats: dict,
+                 sections: list[dict] | None = None,
                  commit_sha: str = "", repo_url: str = "", branch: str = ""):  # noqa: ANN001
         self.repo = repo_info
         self.readme = readme_text or ""
@@ -74,6 +83,7 @@ class RepositoryAnalysisBuilder:
         self.doc_files = doc_files or []
         self.images = images or []
         self.tree_stats = tree_stats or {}
+        self.sections = sections or []  # README 章节语义标注（可选，旧调用方无需传）
         full_name = repo_info.get("full_name", "")
         self.repo_url = repo_url or (f"https://github.com/{full_name}" if full_name else "")
         self.branch = branch or repo_info.get("default_branch") or "main"
@@ -107,13 +117,40 @@ class RepositoryAnalysisBuilder:
                 return text[:max_chars]
         return ""
 
+    def _allowed_readme_text(self) -> str:
+        """排除赞助/推广章节后的 README 文本（仅用于报告摘录，原文不删改）。"""
+        if not self.sections:
+            return self.readme
+        parts = [
+            str(sec.get("raw_content") or "").strip()
+            for sec in self.sections
+            if isinstance(sec, dict)
+            and not sec.get("exclusion_reason")
+            and str(sec.get("content_role") or "") not in DEFAULT_EXCLUDED_ROLES
+        ]
+        return "\n\n".join(part for part in parts if part)
+
     def _features_from_readme(self) -> str:
+        if self.sections:
+            pieces: list[str] = []
+            for sec in self.sections:
+                if not isinstance(sec, dict) or sec.get("exclusion_reason") \
+                        or str(sec.get("content_role") or "") in DEFAULT_EXCLUDED_ROLES:
+                    continue
+                if str(sec.get("content_role") or "") not in ("FEATURE", "PROJECT_OVERVIEW"):
+                    continue
+                text = str(sec.get("raw_content") or "").strip()
+                if text:
+                    pieces.append(text)
+                if sum(len(p) for p in pieces) >= 1200:
+                    break
+            if pieces:
+                return "\n\n".join(pieces)[:1200]
         section = self._readme_section(self.readme, ("features", "功能", "特性", "what it does", "功能一览"))
         if section:
             return section
-        # 退路：README 开头 800 字
-        intro = self.readme.strip()[:800]
-        return intro
+        # 退路：排除推广章节后的开头 800 字
+        return self._allowed_readme_text().strip()[:800]
 
     @staticmethod
     def _deps_summary(sampled: list) -> dict:
@@ -352,6 +389,39 @@ class RepositoryAnalysisBuilder:
                     "commit_sha": self.commit_sha,
                 })
 
+        # Claim 断言目录（确定性）：每条报告断言标注证据类型与可表述的结论类型。
+        # API/Release/可定位源码 = 直接事实；README/文档自述 = 项目作者声称；
+        # heuristic/无定位信息 = 未知。供文章 Claim 检查复用，避免把推断写成事实。
+        assertion_catalog: list[dict] = []
+        roadmap_notes: list[dict] = []
+        for report_section in sections:
+            for evidence in report_section.evidence:
+                if evidence.kind == "api":
+                    hint = "DIRECT_FACT"
+                elif evidence.kind == "readme":
+                    hint = "SOURCE_CLAIM"
+                elif evidence.kind == "file" and evidence.path and evidence.excerpt:
+                    hint = "DIRECT_FACT"
+                else:
+                    hint = "UNKNOWN"
+                assertion_catalog.append({
+                    "section_key": report_section.key,
+                    "claim_type_hint": hint,
+                    "evidence_kind": evidence.kind,
+                    "path": evidence.path,
+                    "line_start": evidence.line_start,
+                    "line_end": evidence.line_end,
+                    "excerpt": evidence.excerpt[:160],
+                    "verified": hint in ("DIRECT_FACT", "MEASURED_RESULT"),
+                })
+            section_text = str(report_section.content or "")
+            if any(marker in section_text for marker in ROADMAP_MARKERS):
+                roadmap_notes.append({
+                    "section_key": report_section.key,
+                    "excerpt": section_text[:200],
+                    "note": "计划/路线图内容，不得写成已实现功能",
+                })
+
         return {
             "project": full_name,
             "generated_at": "",   # provider 填充
@@ -372,8 +442,11 @@ class RepositoryAnalysisBuilder:
                 "files": sampling_files,
             },
             "evidence_index": evidence_index,
+            "assertion_catalog": assertion_catalog,
+            "roadmap_notes": roadmap_notes,
             "note": "本报告全部为确定性事实提取（README/API/文件摘录），未包含 AI 推断；"
-                    "标注 heuristic 的内容为启发式判断，不作为已验证事实。",
+                    "标注 heuristic 的内容为启发式判断，不作为已验证事实。"
+                    "assertion_catalog 区分直接事实与项目作者自述，roadmap_notes 标记计划内容。",
         }
 
     def _top_dirs(self) -> list[str]:

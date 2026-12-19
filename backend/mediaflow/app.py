@@ -46,6 +46,7 @@ from mediaflow.style.corpus_service import CorpusService
 from mediaflow.style.evolution_service import EvolutionService
 from mediaflow.style.feedback_service import FeedbackService
 from mediaflow.style.import_service import ImportService
+from mediaflow.style.reference_importer import StyleReferenceImporter
 from mediaflow.style.rule_service import RuleService
 from mediaflow.tasks.handlers.deps import set_services
 from mediaflow.tasks.service import CancelHub, TaskDefaults, TaskService
@@ -116,6 +117,7 @@ class Container:
         self.feedback_service: FeedbackService | None = None
         self.evolution_service: EvolutionService | None = None
         self.import_service: ImportService | None = None
+        self.style_reference_importer: StyleReferenceImporter | None = None
         self.corpus_service: CorpusService | None = None
         self.style_context_builder: StyleContextBuilder | None = None
         self.ab_test_service: ABTestService | None = None
@@ -189,6 +191,7 @@ class Container:
         self.feedback_service = FeedbackService(self.session_factory)
         self.evolution_service = EvolutionService(self.session_factory)
         self.import_service = ImportService(self.session_factory)
+        self.style_reference_importer = StyleReferenceImporter(self.session_factory)
         self.corpus_service = CorpusService(self.session_factory)
         self.style_context_builder = StyleContextBuilder(self.session_factory)
         self.ab_test_service = ABTestService(self.session_factory)
@@ -217,7 +220,7 @@ class Container:
             trending_service=self.trending_service,
             backup_service=self.backup_service,
         )
-        self.scheduler.start()
+        await self.scheduler.start()  # 启动前先从 SQLite 恢复调度状态
         logger.info("MediaFlow AI 就绪：http://%s:%d", s.host, s.port)
 
     async def shutdown(self) -> None:

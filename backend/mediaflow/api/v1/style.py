@@ -190,25 +190,66 @@ async def undo_evolution(evolution_id: str, request: Request) -> dict:
     return await container.evolution_service.undo(evolution_id)
 
 
-# ---- 范文导入（第七节） ----
+# ---- 范文导入（第七节 / Prompt：公众号文章范文导入与个人写作风格提取） ----
 
 
 @router.post("/import")
 async def import_articles(request: Request, body: dict) -> dict:
+    """导入范文（公众号 URL / 普通 URL / Markdown / TXT / 粘贴全文）并提取写作风格。
+
+    抓取失败不伪造成功：fetch_errors 带 manual_required/guidance，引导粘贴或上传文件。
+    """
     container = get_container(request)
     body = body or {}
-    return await container.import_service.import_articles(
+    return await container.style_reference_importer.import_references(
         urls=[str(u) for u in (body.get("urls") or [])],
         markdowns=body.get("markdowns") or [],
-        platform=str(body.get("platform") or "generic"),
+        texts=body.get("texts") or [],
+        articles=body.get("articles") or [],
+        files=body.get("files") or [],
+        platform=str(body.get("platform") or ""),
         article_type=str(body.get("article_type") or ""),
     )
 
 
 @router.get("/imported")
-async def list_imported(request: Request, limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:
+async def list_imported(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    platform: str | None = Query(default=None),
+    article_type: str | None = Query(default=None),
+) -> list[dict]:
     container = get_container(request)
-    return await container.import_service.list_imported(limit=limit)
+    return await container.style_reference_importer.list_imported(
+        limit=limit, platform=platform, article_type=article_type
+    )
+
+
+@router.get("/imported/{article_id}")
+async def get_imported(article_id: str, request: Request) -> dict:
+    """查看单篇范文的完整风格画像、规则建议、证据与代表样本。"""
+    container = get_container(request)
+    return await container.style_reference_importer.get_imported(article_id)
+
+
+@router.delete("/imported/{article_id}")
+async def delete_imported(article_id: str, request: Request) -> dict:
+    """删除引用样本：清理其证据关系（PENDING 提案与 imported_article 来源规则），不动历史记录。"""
+    container = get_container(request)
+    return await container.style_reference_importer.delete_reference(article_id)
+
+
+@router.get("/reference-profile")
+async def reference_profile(
+    request: Request,
+    platform: str | None = Query(default=None),
+    article_type: str | None = Query(default=None),
+) -> dict:
+    """历史范文聚合风格画像（StyleProfile，按平台/文章类型作用域隔离）。"""
+    container = get_container(request)
+    return await container.style_reference_importer.build_profile(
+        platform=platform, article_type=article_type
+    )
 
 
 # ---- 语料检索（第八节） ----
@@ -270,9 +311,23 @@ async def article_style_rules(article_id: str, request: Request) -> dict:
 
 @router.post("/ab/run")
 async def ab_run(request: Request, body: dict) -> dict:
-    """A/B 试写：A 不注入个人风格，B 注入个人风格，并对比差异。"""
+    """A/B 试写：A 不注入个人风格，B 注入个人风格，并对比差异。
+
+    传入 reference_article_id 时走「风格试写」：选择一篇历史范文 + 新主题，
+    返回原始版本、风格化版本、差异说明、实际应用规则与未应用规则及原因。
+    """
     container = get_container(request)
     body = body or {}
+    reference_article_id = str(
+        body.get("reference_article_id") or body.get("reference_id") or ""
+    ).strip()
+    if reference_article_id:
+        return await container.ab_test_service.run_with_reference(
+            topic=str(body.get("topic") or ""),
+            reference_article_id=reference_article_id,
+            platform=str(body.get("platform") or ""),
+            article_type=str(body.get("article_type") or ""),
+        )
     return await container.ab_test_service.run(
         topic=str(body.get("topic") or ""),
         platform=str(body.get("platform") or "generic"),

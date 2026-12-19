@@ -120,7 +120,9 @@ class EvolutionService:
             from mediaflow.style.rule_service import RuleService
 
             for pref in extraction["preferences"]:
-                fingerprint = pref.get("fingerprint") or rule_fingerprint(pref.get("rule", ""))
+                fingerprint = pref.get("fingerprint") or rule_fingerprint(
+                    pref.get("rule", ""), platform=draft.platform, article_type=draft.article_type
+                )
 
                 # 已有生效规则 → 提升置信度并累积支持示例（多篇持续出现相同行为）
                 existing = await self._find_rule(fingerprint)

@@ -112,6 +112,42 @@ function isFenceLine(line: string): boolean {
 }
 
 /**
+ * 检测未闭合的 ::: 结构化块（与后端 markdown_normalizer 的栈语义一致）。
+ * 代码围栏内的 ::: 不计入；结果用于生成完成后提示，不改写正文。
+ */
+export function findUnclosedBlocks(markdown: string): string[] {
+  const stack: string[] = [];
+  let fenceChar = "";
+  let fenceLength = 0;
+  for (const line of (markdown || "").replace(/\r\n?/g, "\n").split("\n")) {
+    if (fenceChar) {
+      const trimmed = line.trim();
+      if (
+        trimmed.length >= Math.max(3, fenceLength) &&
+        [...trimmed].every((char) => char === fenceChar)
+      ) {
+        fenceChar = "";
+        fenceLength = 0;
+      }
+      continue;
+    }
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      fenceChar = fence[1][0];
+      fenceLength = fence[1].length;
+      continue;
+    }
+    if (/^ {0,3}:::\s*$/.test(line)) {
+      stack.pop();
+      continue;
+    }
+    const named = /^ {0,3}:::\s*([A-Za-z][\w-]*)/.exec(line);
+    if (named) stack.push(named[1]);
+  }
+  return stack;
+}
+
+/**
  * 把 Markdown 拆分为普通段落与结构化块（供 MarkdownPreview 渲染）。
  * - 代码围栏内的 ::: 不会误判为块边界；
  * - 支持嵌套块计数；

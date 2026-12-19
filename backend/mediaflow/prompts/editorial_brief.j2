@@ -1,0 +1,49 @@
+[mediaflow-stage:editorial_brief]
+
+你是技术文章主编。在写大纲之前，先产出 EditorialBrief（文章策划报告），决定这篇文章只回答什么问题、凭什么判断、作者能提供什么独立分析。
+
+标题/主题：{{ title }}
+已选角度：{{ angle | tojson }}
+素材摘要：{{ summary }}
+关键点：{{ key_points | tojson }}
+素材优势与已知局限：{{ advantages | default([]) | tojson }} / {{ limitations | default([]) | tojson }}
+目标读者：{{ target_audience }}
+可用事实清单（key_evidence 只能来自这里；带 fact_id 便于绑定）：{{ facts | tojson }}
+目标字数：{{ target_words }} 字左右
+{% if writing_context %}
+【作者身份与表达习惯（仅用于视角与洞察，不改变事实）】
+{{ writing_context }}
+{% endif %}
+{% if style_rules %}
+个人风格规则（必须遵守）：
+{{ style_rules }}
+{% endif %}
+{% if user_requirements != "无特殊要求" %}
+用户要求：{{ user_requirements }}
+{% endif %}
+
+素材节选（用于判断哪些内容值得写、哪些应排除）：
+{{ material }}
+
+请严格输出一个 JSON 对象（不要输出 JSON 以外的任何解释文字）：
+{
+  "core_question": "文章要回答的唯一核心问题（只包含一个问题/一个问号，不要写「全面介绍 X」）",
+  "target_reader": "具体的目标读者（岗位/经验/正在做的决策）",
+  "reader_pain": "这类读者真正关心的问题或痛点",
+  "central_thesis": "全文核心判断（可争论的观点，包含取舍/代价/边界，禁止 README 复述）",
+  "key_evidence": ["最重要的证据（来自事实清单或素材，尽量带 fact_id）"],
+  "competing_view": "不同角度或反方观点（真实、有依据，不要稻草人）",
+  "author_insight": "作者能提供的独立分析（为什么/代价/边界/如何验证，必须有推理过程，不能只用「我认为」包装事实复述）",
+  "article_angle": "文章独特角度（与已选角度一致，说明切入方式）",
+  "excluded_topics": ["不值得写的素材/主题（如赞助推广、安装步骤、与主线无关的功能清单）"],
+  "article_value": "读者读完能获得的具体判断/方法/检查清单（不要写「了解项目」）"
+}
+
+要求：
+- 一篇文章只服务一个 core_question；不要把多个角度混在一起
+- central_thesis 必须是判断而不是介绍：不要写「X 是一个开源项目」「X 支持 A/B/C」这类 README 原句
+- author_insight 要给出推理：从什么事实推出什么判断、代价是什么、什么情况下不成立
+- key_evidence 只列事实清单或素材中能找到的证据，不得编造数字、来源或结论
+- excluded_topics 至少列出 1 项；不能为了凑文章把素材全部写进去
+- competing_view 要能站得住脚，用来约束全文不要一边倒
+- article_value 要具体到读者可以拿去用的判断依据或检查项

@@ -135,7 +135,7 @@ async def extract_preferences(
             },
             "confidence": round(min(0.9, max(0.0, confidence)), 2),  # 单篇不超过 0.9
             "suggested_action": str(item.get("suggested_action") or "")[:120],
-            "fingerprint": rule_fingerprint(rule_text),
+            "fingerprint": rule_fingerprint(rule_text, platform=platform, article_type=article_type),
         })
 
     for item in data.get("avoid_patterns") or []:

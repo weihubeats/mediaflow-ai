@@ -18,11 +18,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mediaflow.ai.base import GenerateRequest
 from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
 from mediaflow.db.base import utcnow
+from mediaflow.style.common import (
+    MIN_INJECT_CONFIDENCE,
+    normalize_article_type,
+    normalize_platform,
+    rule_fingerprint,
+)
 from mediaflow.style.context_builder import StyleContextBuilder
 from mediaflow.style.models import StyleABTest
 from mediaflow.style.rule_service import RuleService
 
 logger = logging.getLogger(__name__)
+
+MAX_REFERENCE_TRIAL_RULES = 6
 
 _MECHANICAL_PHRASES = (
     "首先", "其次", "综上所述", "总而言之", "值得注意的是", "不难发现", "由此可见",
@@ -386,6 +394,318 @@ class ABTestService:
         })
         return result
 
+    async def run_with_reference(
+        self,
+        *,
+        topic: str,
+        reference_article_id: str,
+        platform: str = "",
+        article_type: str = "",
+    ) -> dict:
+        """风格试写：选择一篇历史范文 + 新主题 → 原始版本 / 风格化版本 / 差异说明 / 规则应用情况。"""
+        topic = (topic or "").strip()
+        if not topic:
+            raise ValidationError("试写主题不能为空")
+        reference_id = (reference_article_id or "").strip()
+        if not reference_id:
+            raise ValidationError("请选择一篇历史范文")
+        from mediaflow.style.models import ImportedArticle
+        from mediaflow.style.reference_analyzer import (
+            analyze_reference_article,
+            parse_reference_markdown,
+        )
+
+        async with self._factory() as session:
+            ref = await session.get(ImportedArticle, reference_id)
+            if ref is None:
+                raise NotFoundError(f"参考范文不存在: {reference_id}")
+            ref_data = {
+                "id": ref.id,
+                "title": ref.title,
+                "author": ref.author,
+                "url": ref.url,
+                "content": ref.content,
+                "platform": ref.platform,
+                "article_type": ref.article_type,
+                "source_kind": ref.source_kind,
+                "analysis": ref.analysis or {},
+            }
+        analysis = ref_data["analysis"]
+        if not (analysis.get("dimensions") and analysis.get("rule_proposals") is not None):
+            structure = parse_reference_markdown(
+                ref_data["content"],
+                title=ref_data["title"],
+                author=ref_data["author"],
+                source_url=ref_data["url"],
+                source_kind=ref_data["source_kind"],
+            )
+            analysis = analyze_reference_article(
+                structure,
+                article_id=ref_data["id"],
+                platform=ref_data["platform"],
+                article_type=ref_data["article_type"],
+            )
+
+        platform_value = (platform or "").strip().lower()
+        if platform_value and platform_value not in ("auto", "generic"):
+            resolved_platform = normalize_platform(platform)
+        else:
+            resolved_platform = normalize_platform(ref_data["platform"] or "generic")
+        resolved_type = (
+            normalize_article_type(article_type)
+            if article_type
+            else (ref_data["article_type"] or "")
+        )
+
+        from mediaflow.pipeline.prompts import PromptManager
+
+        provider, provider_name, model = await self._provider()
+        context = await StyleContextBuilder(self._factory).build(
+            platform=resolved_platform, article_type=resolved_type, keywords=topic
+        )
+        confirmed_rules = list(context.rule_snapshots)
+        all_rules = await self._rules.list_rules(
+            platform=resolved_platform, article_type=resolved_type, enabled=None
+        )
+
+        confirmed_fps = {
+            rule_fingerprint(
+                str(rule.get("rule") or ""),
+                platform=resolved_platform,
+                article_type=resolved_type,
+            )
+            for rule in confirmed_rules
+        }
+        applied_rules: list[dict] = []
+        unapplied_rules: list[dict] = []
+        context_rule_ids = set(context.rule_ids)
+        for rule in all_rules:
+            if rule.id in context_rule_ids:
+                continue
+            fp = rule_fingerprint(
+                rule.rule,
+                platform=rule.platform or resolved_platform,
+                article_type=rule.article_type or resolved_type,
+            )
+            if not rule.enabled:
+                reason = "规则已禁用"
+            elif rule.confidence < MIN_INJECT_CONFIDENCE:
+                reason = f"置信度 {rule.confidence:.2f} 低于自动注入阈值 {MIN_INJECT_CONFIDENCE:.2f}"
+            else:
+                reason = "超出本次风格上下文条数或长度上限"
+            unapplied_rules.append({
+                "rule_id": rule.id,
+                "rule": rule.rule,
+                "category": rule.category,
+                "confidence": round(rule.confidence, 2),
+                "source": "style_rule",
+                "reason": reason,
+                "fingerprint": fp,
+            })
+        for rule in confirmed_rules:
+            applied_rules.append({
+                "rule_id": rule.get("id"),
+                "rule": rule.get("rule", ""),
+                "category": rule.get("category", ""),
+                "confidence": rule.get("confidence", 0),
+                "source": "style_rule",
+                "fingerprint": rule_fingerprint(
+                    str(rule.get("rule") or ""),
+                    platform=resolved_platform,
+                    article_type=resolved_type,
+                ),
+                "matched": False,
+                "evidence": "",
+            })
+
+        reference_candidates = list(analysis.get("rule_proposals") or [])
+        eligible: list[dict] = []
+        for candidate in reference_candidates:
+            fp = candidate.get("fingerprint") or rule_fingerprint(
+                str(candidate.get("rule") or ""),
+                platform=resolved_platform,
+                article_type=resolved_type,
+            )
+            if fp in confirmed_fps:
+                continue  # 已有同指纹已确认规则，已计入 applied_rules
+            if not candidate.get("apply_eligible", True):
+                unapplied_rules.append({
+                    "rule": candidate.get("rule", ""),
+                    "category": candidate.get("category", ""),
+                    "confidence": round(float(candidate.get("confidence", 0)), 2),
+                    "source": "reference_sample",
+                    "reason": "固定签名/关注引导属于作者个人模板，新主题试写不套用",
+                    "fingerprint": fp,
+                })
+                continue
+            eligible.append({**candidate, "fingerprint": fp})
+        eligible.sort(
+            key=lambda item: (float(item.get("strength", 0.5)), float(item.get("confidence", 0))),
+            reverse=True,
+        )
+        applied_reference = eligible[:MAX_REFERENCE_TRIAL_RULES]
+        applied_reference_fps = {item["fingerprint"] for item in applied_reference}
+        for candidate in eligible:
+            if candidate["fingerprint"] in applied_reference_fps:
+                continue
+            unapplied_rules.append({
+                "rule": candidate.get("rule", ""),
+                "category": candidate.get("category", ""),
+                "confidence": round(float(candidate.get("confidence", 0)), 2),
+                "source": "reference_sample",
+                "reason": f"超过单次试写最多注入 {MAX_REFERENCE_TRIAL_RULES} 条参考规则的上限",
+                "fingerprint": candidate["fingerprint"],
+            })
+        for candidate in applied_reference:
+            applied_rules.append({
+                "rule_id": None,
+                "rule": candidate.get("rule", ""),
+                "category": candidate.get("category", ""),
+                "confidence": round(float(candidate.get("confidence", 0)), 2),
+                "source": "reference_sample",
+                "fingerprint": candidate["fingerprint"],
+                "dimension": candidate.get("dimension", ""),
+                "matched": False,
+                "evidence": "",
+            })
+
+        reference_block = self._render_reference_block(
+            ref_data["title"], applied_reference, analysis
+        )
+        combined_context = "\n\n".join(
+            part for part in [context.render(), reference_block] if part
+        )
+        writing_context_text = await self._writing_context(
+            resolved_platform, resolved_type, topic
+        )
+        prompts = PromptManager(self._factory)
+        plain_prompt, prompt_version = await prompts.render(
+            "style_test", {"topic": topic, "platform": resolved_platform, "style_context": None}
+        )
+        styled_prompt, _ = await prompts.render(
+            "style_test",
+            {
+                "topic": topic,
+                "platform": resolved_platform,
+                "style_context": combined_context or None,
+                "writing_context": writing_context_text or None,
+            },
+            style_rules="",
+        )
+
+        async def _generate(prompt: str) -> str:
+            result = await provider.generate(
+                GenerateRequest(prompt=prompt, max_tokens=800, temperature=0.7)
+            )
+            return (result.text or "").strip()
+
+        plain, styled = await asyncio.gather(_generate(plain_prompt), _generate(styled_prompt))
+        rule_hits = match_rules(styled, applied_rules) if applied_rules else []
+        hits_by_rule = {hit.get("rule"): hit for hit in rule_hits}
+        for rule in applied_rules:
+            hit = hits_by_rule.get(rule["rule"]) or {}
+            rule["matched"] = bool(hit.get("hit"))
+            rule["evidence"] = str(hit.get("evidence") or "")
+        comparison = compare_versions(plain, styled, rule_hits, applied_rules)
+        hit_count = len([hit for hit in rule_hits if hit.get("hit")])
+        diff_summary = [
+            f"原始版本（A）不注入任何风格；风格化版本（B）参考历史范文《{ref_data['title']}》"
+            f"的写作画像与 {len(applied_rules)} 条规则生成。",
+            *comparison.get("highlights", []),
+            f"规则命中：{hit_count}/{len(applied_rules)} 条；未应用规则 "
+            f"{len(unapplied_rules)} 条（原因见 unapplied_rules）。",
+        ]
+        diff_explanation = {
+            "summary": diff_summary,
+            "applied_count": len(applied_rules),
+            "unapplied_count": len(unapplied_rules),
+            "rule_hits": rule_hits,
+        }
+        comparison.update({
+            "mode": "reference",
+            "reference_article_id": ref_data["id"],
+            "reference_title": ref_data["title"],
+            "applied_rules": applied_rules,
+            "unapplied_rules": unapplied_rules,
+            "diff_explanation": diff_explanation,
+            "style_context_text": combined_context,
+        })
+        style_context_snapshot = {
+            **context.to_dict(),
+            "reference": {
+                "article_id": ref_data["id"],
+                "title": ref_data["title"],
+                "platform": ref_data["platform"],
+                "article_type": ref_data["article_type"],
+                "profile": analysis.get("profile"),
+                "representative_samples": analysis.get("representative_samples"),
+                "applied_rules": applied_rules,
+                "unapplied_rules": unapplied_rules,
+            },
+            "style_context_text": combined_context,
+        }
+        async with self._factory() as session:
+            row = StyleABTest(
+                topic=topic[:255],
+                platform=resolved_platform,
+                article_type=resolved_type,
+                plain_text=plain,
+                styled_text=styled,
+                comparison=comparison,
+                style_context=style_context_snapshot,
+                rule_snapshots=applied_rules,
+                model=model,
+                provider_name=provider_name,
+            )
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            session.expunge(row)
+
+        result = self._serialize(row)
+        result.update({
+            "plain": row.plain_text,
+            "styled": row.styled_text,
+            "prompt_version": prompt_version,
+            "warning": "" if applied_rules else "参考范文未提取到可注入的规则，B 版本仅包含通用风格基线",
+            "disclaimer": DISCLAIMER,
+        })
+        return result
+
+    async def _writing_context(self, platform: str, article_type: str, topic: str) -> str:
+        try:
+            from mediaflow.branding.service import load_effective_brand
+            from mediaflow.branding.writing_context import build_writing_context
+            from mediaflow.services.settings_service import SettingsService
+
+            effective_brand = await load_effective_brand(
+                SettingsService(self._factory), platform=platform, article_type=article_type
+            )
+            return build_writing_context(
+                effective_brand, mode="creative", platform=platform, article_type=article_type
+            ).render(article_title=topic, article_category=article_type)
+        except Exception:  # noqa: BLE001 作者上下文缺失不影响试写主体
+            return ""
+
+    @staticmethod
+    def _render_reference_block(title: str, applied_reference: list[dict], analysis: dict) -> str:
+        lines = [f"【参考范文风格画像（来自历史范文《{title}》，只模仿写法，禁止照抄内容与事实）】"]
+        for candidate in applied_reference:
+            lines.append(f"- [{candidate.get('category', '')}] {candidate.get('rule', '')}")
+        samples = analysis.get("representative_samples") or {}
+        for key, label in (
+            ("opening", "开头示例"),
+            ("opinion", "观点表达示例"),
+            ("ending", "结尾示例"),
+        ):
+            items = samples.get(key) or []
+            if not items:
+                continue
+            snippet = re.sub(r"\s+", " ", str(items[0].get("text") or "")).strip()[:160]
+            if snippet:
+                lines.append(f"- {label}：{snippet}")
+        return "\n".join(lines)
+
     async def pick(self, test_id: str, choice: str) -> dict:
         chosen = (choice or "").strip().upper()
         if chosen not in ("A", "B"):
@@ -466,6 +786,12 @@ class ABTestService:
             "chosen_at": row.chosen_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.chosen_at else None,
             "created_at": row.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.created_at else None,
             "disclaimer": DISCLAIMER,
+            "mode": (row.comparison or {}).get("mode") or "ab",
+            "reference_article_id": (row.comparison or {}).get("reference_article_id"),
+            "reference_title": (row.comparison or {}).get("reference_title", ""),
+            "applied_rules": (row.comparison or {}).get("applied_rules") or [],
+            "unapplied_rules": (row.comparison or {}).get("unapplied_rules") or [],
+            "diff_explanation": (row.comparison or {}).get("diff_explanation") or {},
         }
 
 

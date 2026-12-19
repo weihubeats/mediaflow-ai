@@ -22,8 +22,14 @@ from mediaflow.branding.service import (
 )
 from mediaflow.core.errors import ValidationError
 from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCESS
+from mediaflow.pipeline.claims import build_claim_report, recheck_revision_claims
 from mediaflow.pipeline.context import GenerationContext, safe_truncate, split_markdown_blocks
 from mediaflow.pipeline.cost import compute_cost
+from mediaflow.pipeline.editorial import (
+    analyze_outline_quality,
+    brief_quality_checks,
+    detect_article_repetition,
+)
 from mediaflow.pipeline.fact_evidence import (
     build_fact_index,
     build_fact_references,
@@ -37,10 +43,12 @@ from mediaflow.pipeline.fact_evidence import (
     retrieve_facts_for_query,
     verify_facts,
 )
+from mediaflow.pipeline.image_semantics import build_image_metadata
 from mediaflow.pipeline.images import (
     allowed_image_urls,
     filter_unknown_images,
-    inject_images_into_sections,
+    inject_semantic_images,
+    match_images_to_sections,
 )
 from mediaflow.pipeline.layered_analysis import (
     build_coverage_report,
@@ -61,10 +69,14 @@ from mediaflow.pipeline.validators import (
     section_overlap_warning,
     soften_ai_cliches,
     strip_trailing_punctuation,
+    validate_claims,
+    validate_editorial_brief,
     validate_facts,
+    validate_markdown_output,
     validate_outline,
     validate_understanding,
 )
+from mediaflow.sources.material_view import ArticleMaterialView, build_material_view
 from mediaflow.tasks.context import TaskCancelledError
 
 logger = logging.getLogger(__name__)
@@ -77,6 +89,7 @@ STAGE_SEQUENCE: list[str] = [
     "understand",
     "fact_extraction",
     "angle_selection",
+    "editorial_brief",
     "outline",
     "outline_review",
     "writing",
@@ -93,6 +106,7 @@ STAGE_LABELS: dict[str, str] = {
     "understand": "AI 理解素材",
     "fact_extraction": "提取关键事实",
     "angle_selection": "选择创作角度",
+    "editorial_brief": "生成文章策划",
     "outline": "生成大纲",
     "outline_review": "大纲审查",
     "writing": "分章节写作",
@@ -368,6 +382,98 @@ def _material_kwargs(ctx: GenerationContext) -> dict:
     }
 
 
+def _writing_material_text(ctx: GenerationContext) -> str:
+    """写作阶段专用素材：优先使用筛选后的 ArticleMaterialView。
+
+    完整原文仍保留在 ctx.material["material_text"]，供 fact_extraction 等核查阶段使用。
+    """
+    view_data = ctx.material.get("material_view")
+    full_text = str(ctx.material.get("material_text") or "")
+    if not isinstance(view_data, dict) or not view_data:
+        return full_text
+    view = ArticleMaterialView.from_dict(view_data)
+    # 没有可识别章节且没有排除项：手动素材/非 GitHub 来源，退回完整原文，
+    # 避免把筛选视图的空壳当成素材（历史行为保持兼容）。
+    if not view.included_sections and not view.excluded_content:
+        return full_text
+    return view.to_prompt_text(max_chars=40000) or full_text
+
+
+def _collect_source_sections(ctx: GenerationContext) -> list[dict]:
+    """汇总所有来源的 README 章节语义标注（多来源合并时按 key 去重）。"""
+    sections: list[dict] = []
+    seen: set[str] = set()
+    sources = ctx.material.get("sources")
+    if not isinstance(sources, list) or not sources:
+        meta = ctx.material.get("source_row") or {}
+        sources = [meta] if isinstance(meta, dict) else []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        metadata = source.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            continue
+        for section in metadata.get("markdown_sections") or []:
+            if not isinstance(section, dict):
+                continue
+            key = str(section.get("key") or "")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            sections.append(dict(section))
+    return sections
+
+
+def _writing_facts(ctx: GenerationContext, facts: list[dict]) -> list[dict]:
+    """写作阶段的事实过滤：排除落在被过滤章节（行号/推广链接）内的事实。
+
+    事实核查阶段仍可用完整原文；这里只限制进入写作 Prompt 的事实清单。
+    """
+    view = ctx.material.get("material_view") or {}
+    excluded = view.get("excluded_content") or []
+    if not excluded or not isinstance(excluded, list):
+        return facts
+    ranges: list[tuple[int, int]] = []
+    promo_urls: set[str] = set()
+    for item in excluded:
+        if not isinstance(item, dict):
+            continue
+        start, end = item.get("start_line"), item.get("end_line")
+        if isinstance(start, int) and isinstance(end, int) and start > 0:
+            ranges.append((start, end))
+        for url in item.get("link_urls") or []:
+            if len(str(url)) > 12:
+                promo_urls.add(str(url).lower())
+    if not ranges and not promo_urls:
+        return facts
+
+    def _as_int(value: Any) -> int | None:
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    result: list[dict] = []
+    for fact in facts or []:
+        if not isinstance(fact, dict):
+            continue
+        ref = str(fact.get("source_file_path") or fact.get("source_ref") or "")
+        start = _as_int(fact.get("source_line_start"))
+        end = _as_int(fact.get("source_line_end"))
+        if (start is None or end is None) and ("README" in ref.upper() or not ref):
+            match = re.search(r"第\s*(\d+)\s*[-–]\s*(\d+)\s*行", str(fact.get("source_location") or ""))
+            if match:
+                start, end = int(match.group(1)), int(match.group(2))
+        if start is not None and end is not None and ("README" in ref.upper() or not ref):
+            if any(start <= excluded_end and end >= excluded_start for excluded_start, excluded_end in ranges):
+                continue
+        blob = json.dumps(fact, ensure_ascii=False).lower()
+        if any(url in blob for url in promo_urls):
+            continue
+        result.append(fact)
+    return result
+
+
 def _writing_identity(
     ctx: GenerationContext,
     *,
@@ -531,7 +637,7 @@ def _select_compact_facts(
     label: str,
 ) -> tuple[list[dict], int]:
     """按预算选择完整事实条目（绝不切半条事实/证据），超出时明确告警。"""
-    compact = compact_facts_for_prompt(facts or [], limit=60, excerpt_chars=160)
+    compact = compact_facts_for_prompt(_writing_facts(ctx, facts), limit=60, excerpt_chars=160)
     if not compact:
         return [], 0
     selected: list[dict] = []
@@ -896,14 +1002,15 @@ def _select_material_for_section(
 
 
 def _compact_outline(sections: list[dict]) -> list[dict]:
-    """精简大纲视图：只保留章节标题/目的/预估字数（当前章节要点另行传递，避免每章重复）。"""
+    """精简大纲视图：保留章节标题/目的/本章问题/预估字数（当前章节要点另行传递，避免每章重复）。"""
     compact: list[dict] = []
     for sec in sections or []:
         compact.append(
             {
                 "section_id": sec.get("section_id"),
                 "title": sec.get("title"),
-                "purpose": sec.get("purpose"),
+                "purpose": sec.get("purpose") or sec.get("section_purpose"),
+                "main_question": sec.get("main_question"),
                 "estimated_length": sec.get("estimated_length"),
             }
         )
@@ -997,6 +1104,36 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
     if not title:
         title = material_text.split("\n", 1)[0][:60] or "未命名素材"
 
+    # 生成筛选后的写作素材视图（原始 content/document 不改动，事实核查仍可用完整原文）
+    preferences = source_meta.get("material_filter") or {}
+    if not isinstance(preferences, dict):
+        preferences = {}
+    material_view = build_material_view(
+        _collect_source_sections(ctx),
+        images=ctx.material.get("source_images") or [],
+        analysis=github_analysis,
+        strategy=str(preferences.get("strategy") or "auto"),
+        article_type=ctx.article_type,
+        instruction=ctx.instruction,
+        overrides=preferences.get("overrides") or [],
+    )
+    ctx.material["material_view"] = material_view.to_dict()
+    ctx.material["material_filter_preferences"] = preferences
+
+    # 图片语义元数据：原始图片清单不删改，只标注角色/准入/原因；run 级偏好可覆盖来源级
+    source_sections = _collect_source_sections(ctx)
+    image_meta = build_image_metadata(
+        ctx.material.get("source_images") or [],
+        source_sections,
+        source_id=str((ctx.material.get("source_row") or {}).get("id") or ""),
+        source_title=str((ctx.material.get("source_row") or {}).get("title") or title),
+        strategy=str(preferences.get("strategy") or "auto"),
+        article_type=ctx.article_type,
+        instruction=ctx.instruction,
+        preferences=ctx.material.get("image_preferences") or {},
+    )
+    ctx.material["image_metadata"] = [item.to_dict() for item in image_meta]
+
     budget = ctx.budget("material_for_understand")
     output = {
         "title": title,
@@ -1009,6 +1146,19 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
         "sources_count": len(_sources_summary(ctx)),
         "source_images_count": len(ctx.material.get("source_images") or []),
         "image_localization": ctx.material.get("image_localization") or {},
+        "image_semantics": {
+            "total": len(image_meta),
+            "allowed": sum(1 for item in image_meta if item.allowed),
+            "excluded": sum(1 for item in image_meta if not item.allowed),
+        },
+        "material_view": {
+            "strategy": material_view.strategy,
+            "included_sections": len(material_view.included_sections),
+            "excluded_sections": len(material_view.excluded_content),
+            "excluded_images": len(material_view.excluded_images),
+            "available_images": len(material_view.available_images),
+            "warnings": material_view.warnings,
+        },
     }
     # 素材本体放入 ctx（不落 stage_outputs 全文，run.stage_outputs 只存结构化摘要）
     ctx.material["material_text"] = material_text
@@ -1042,7 +1192,7 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
             "content": _ctx_truncate(
                 ctx,
                 "understand",
-                str(ctx.material.get("material_text", "")),
+                _writing_material_text(ctx),
                 budget,
                 "素材",
             ),
@@ -1059,7 +1209,7 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
     understanding = validate_understanding(data)
 
     # 反编造过滤：key_data 数值必须出现在素材原文
-    kept, dropped = filter_fabricated_data(understanding["key_data"], ctx.material.get("material_text", ""))
+    kept, dropped = filter_fabricated_data(understanding["key_data"], _writing_material_text(ctx))
     understanding["key_data"] = kept
     if dropped:
         ctx.warnings.append(f"理解阶段剔除 {len(dropped)} 条疑似编造数据")
@@ -1110,6 +1260,20 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
         "source_files": _github_source_files(ctx),
     }
     prompt_context_key = json.dumps(prompt_context, ensure_ascii=False, sort_keys=True, default=str)
+    # 缓存键必须用「当前」Prompt 版本：上次运行留下的版本只能作参考，
+    # 否则模板更新后 resume 仍用旧版本作 key，会错误复用旧分析结果。
+    _, current_prompt_version = await deps.prompts.render(
+        "fact_extraction",
+        {
+            "content": "",
+            "budget": 0,
+            "key_data": [],
+            "sources": [],
+            "source_files": [],
+            "chunk_index": 0,
+            "chunk_total": 1,
+        },
+    )
 
     total_chunks = max(1, plan.total_chunks or len(plan.chunks) or 1)
     if plan.truncated or total_chunks > 1:
@@ -1133,6 +1297,11 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
                 "budget": plan.chunk_chars,
                 "token_budget": plan.token_budget,
                 "estimated_input_tokens": plan.estimated_input_tokens,
+                "context_window": plan.context_window,
+                "prompt_reserved": plan.prompt_reserved,
+                "output_reserved": plan.output_reserved,
+                "budget_fingerprint": plan.budget_fingerprint,
+                "truncation_reasons": list(plan.truncation_reasons),
             },
         )
 
@@ -1148,7 +1317,12 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
 
     for index, chunk in enumerate(chunks_to_process, start=1):
         deps.check_cancel()  # 取消在每个分块边界检查，绝不吞成普通失败
-        cache_key = chunk_cache_key(chunk, str(layered_cache.get("prompt_version", "")), prompt_context_key)
+        cache_key = chunk_cache_key(
+            chunk,
+            current_prompt_version,
+            prompt_context_key,
+            config_key=plan.budget_fingerprint,
+        )
         cached = done.get(cache_key)
         if cached is not None:
             chunk_facts = list(cached.get("facts") or [])
@@ -1304,7 +1478,8 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
         "duplicates_merged": duplicates,
         "tokens": {"input": tokens_in, "output": tokens_out},
         "_layered": {
-            "prompt_version": version,
+            "prompt_version": current_prompt_version,
+            "budget_fingerprint": plan.budget_fingerprint,
             "done": done,
         },
     }
@@ -1318,6 +1493,10 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
 async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict:
     await deps.progress("angle_selection", "选择创作角度")
     understanding = ctx.output("understand")
+    facts = ctx.output("fact_extraction")
+    angle_facts, _ = _select_compact_facts(
+        ctx, "angle_selection", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
+    )
     prompt, version = await deps.prompts.render(
         "angle",
         {
@@ -1325,6 +1504,8 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
             "key_points": understanding.get("key_points", []),
             "recommended_angles": understanding.get("recommended_angles", []),
             "target_audience": understanding.get("target_audience", ""),
+            "limitations": understanding.get("limitations", []),
+            "facts": angle_facts,
             "mode": ctx.mode,
             "user_requirements": ctx.instruction or "无特殊要求",
         },
@@ -1332,16 +1513,88 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
     data, input_tokens, output_tokens = await _generate_json(
         deps, "angle_selection", prompt, "angle", version
     )
+    excluded_angles = [
+        str(item).strip() for item in (data.get("excluded_angles") or []) if str(item).strip()
+    ][:6]
     return {
         "angle": str(data.get("angle") or "技术解读"),
+        "primary_question": str(data.get("primary_question") or ""),
         "rationale": str(data.get("rationale") or ""),
         "hook": str(data.get("hook") or ""),
+        "excluded_angles": excluded_angles,
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
 
 
 # ---------------------------------------------------------------------------
-# 5. outline：生成大纲（第四节字段）
+# 4b. editorial_brief：写作前的文章策划报告（EditorialBrief）
+# ---------------------------------------------------------------------------
+
+def _brief_from_ctx(ctx: GenerationContext) -> dict:
+    """读取策划报告（stage 输出本身即 brief 字段 + quality/tokens 附加信息）。"""
+    output = ctx.outputs.get("editorial_brief") or {}
+    if not isinstance(output, dict):
+        return {}
+    return {
+        key: value
+        for key, value in output.items()
+        if key not in ("quality", "tokens")
+    }
+
+
+async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """生成 EditorialBrief：核心问题/核心判断/证据/反方观点/作者洞察/排除素材。"""
+    await deps.progress("editorial_brief", "生成文章策划报告")
+    understanding = ctx.output("understand")
+    facts = ctx.output("fact_extraction")
+    angle = ctx.output("angle_selection")
+    brief_facts, _ = _select_compact_facts(
+        ctx, "editorial_brief", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
+    )
+    prompt, version = await deps.prompts.render(
+        "editorial_brief",
+        {
+            "title": ctx.material.get("title", ""),
+            "angle": angle,
+            "summary": understanding.get("summary", ""),
+            "key_points": understanding.get("key_points", []),
+            "advantages": understanding.get("advantages", []),
+            "limitations": understanding.get("limitations", []),
+            "target_audience": understanding.get("target_audience", ""),
+            "facts": brief_facts,
+            "target_words": ctx.target_words,
+            "material": _ctx_truncate(
+                ctx,
+                "editorial_brief",
+                _writing_material_text(ctx),
+                ctx.budget("material_for_outline"),
+                "素材",
+            ),
+            "user_requirements": ctx.instruction or "无特殊要求",
+            "writing_context": _writing_identity(ctx, include_brand=False) or None,
+        },
+        style_rules=ctx.style_rules,
+    )
+    data, input_tokens, output_tokens = await _generate_json(
+        deps, "editorial_brief", prompt, "editorial_brief", version
+    )
+    brief = validate_editorial_brief(data)
+    quality = brief_quality_checks(
+        brief,
+        facts.get("facts", []),
+        material_text=str(ctx.material.get("material_text", "")),
+    )
+    for warning in quality["warnings"]:
+        _add_warning_once(ctx, f"文章策划：{warning}")
+    return {
+        **brief,
+        "quality": quality,
+        "tokens": {"input": input_tokens, "output": output_tokens},
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. outline：生成大纲（第四节字段 + 章节职责）
 # ---------------------------------------------------------------------------
 
 async def _generate_outline(
@@ -1365,6 +1618,7 @@ async def _generate_outline(
             "title": ctx.material.get("title", ""),
             "angle": angle.get("angle", ""),
             "hook": angle.get("hook", ""),
+            "brief": _brief_from_ctx(ctx),
             "summary": understanding.get("summary", ""),
             "key_points": understanding.get("key_points", []),
             "facts": outline_facts,
@@ -1372,7 +1626,7 @@ async def _generate_outline(
             "material": _ctx_truncate(
                 ctx,
                 "outline",
-                str(ctx.material.get("material_text", "")),
+                _writing_material_text(ctx),
                 budget,
                 "素材",
             ),
@@ -1407,27 +1661,49 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     facts = ctx.output("fact_extraction")
     angle = ctx.output("angle_selection")
     outline = ctx.output("outline")
+    brief = _brief_from_ctx(ctx)
+    facts_list = facts.get("facts", [])
+    material_text = str(ctx.material.get("material_text", ""))
+    outline_quality = analyze_outline_quality(
+        outline.get("sections", []), brief, facts_list, material_text
+    )
     review_facts, _ = _select_compact_facts(
-        ctx, "outline_review", facts.get("facts", []), ctx.budget("facts_for_outline"), "事实清单"
+        ctx, "outline_review", facts_list, ctx.budget("facts_for_outline"), "事实清单"
     )
     prompt, version = await deps.prompts.render(
         "outline_review",
         {
             "angle": angle.get("angle", ""),
+            "brief": brief,
             "outline": outline.get("sections", []),
             "facts": review_facts,
+            "outline_quality": {
+                "ok": outline_quality["ok"],
+                "issues": outline_quality["issues"],
+                "warnings": outline_quality["warnings"],
+                "duplicate_pairs": outline_quality["duplicate_pairs"],
+                "title_pattern_repeats": outline_quality["title_pattern_repeats"],
+                "readme_paraphrase": outline_quality["readme_paraphrase"],
+                "off_brief": outline_quality["off_brief"],
+            },
             "target_words": ctx.target_words,
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
         deps, "outline_review", prompt, "outline_review", version
     )
-    issues = [str(i) for i in (data.get("issues") or [])]
+    deterministic_issues = list(outline_quality.get("issues") or [])
+    issues: list[str] = []
+    for raw in deterministic_issues + [str(i) for i in (data.get("issues") or [])]:
+        text = raw.strip()
+        if text and text not in issues:
+            issues.append(text)
     revised = data.get("revised_outline")
     result: dict[str, Any] = {
-        "ok": bool(data.get("ok")),
+        "ok": bool(data.get("ok")) and not deterministic_issues,
         "issues": issues,
         "revised": False,
+        "outline_quality": outline_quality,
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
     if revised:
@@ -1435,6 +1711,14 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             new_outline = validate_outline(revised, ctx.target_words)
             ctx.set_output("outline", new_outline)
             result["revised"] = True
+            new_quality = analyze_outline_quality(
+                new_outline.get("sections", []), brief, facts_list, material_text
+            )
+            result["outline_quality"] = new_quality
+            if new_quality.get("issues"):
+                result["issues"] = list(dict.fromkeys(issues + list(new_quality["issues"])))
+            else:
+                result["ok"] = bool(data.get("ok"))
         except ValueError as exc:
             result["issues"] = issues + [f"修订大纲无效（保留原大纲）：{exc}"]
     if not result["ok"] and not result["revised"] and issues:
@@ -1493,13 +1777,15 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
         ctx.material.get("github_analysis"),
         ctx.budget("github_analysis_for_writing"),
     )
-    material_text = str(ctx.material.get("material_text") or "")
+    # 写作只用筛选后的素材视图；完整 README 原文仅供 fact_extraction 核查阶段使用
+    material_text = _writing_material_text(ctx)
 
     tokens_in = tokens_out = 0
     prompts_used: list[str] = []
     outline_for_prompt = {"sections": _compact_outline(sections)}
-    all_facts = facts.get("facts", [])
-    fact_index = facts.get("fact_index") or []
+    editorial_brief = _brief_from_ctx(ctx)
+    all_facts = _writing_facts(ctx, facts.get("facts", []))
+    fact_index = _writing_facts(ctx, facts.get("fact_index") or [])
 
     try:
         for index, section in enumerate(sections, start=1):
@@ -1590,6 +1876,15 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     "section_length": section["estimated_length"],
                     "target_words": ctx.target_words,
                     "section_key_points": section["key_points"],
+                    "editorial_brief": editorial_brief,
+                    "section_purpose": section.get("section_purpose") or section.get("purpose") or "",
+                    "main_question": section.get("main_question", ""),
+                    "section_key_claims": section.get("key_claims", []),
+                    "required_evidence": section.get("required_evidence", []),
+                    "new_information": section.get("new_information", ""),
+                    "previous_section_dependency": section.get("previous_section_dependency", ""),
+                    "avoid_repeating": section.get("avoid_repeating", []),
+                    "author_analysis": section.get("author_analysis", ""),
                     "section_fact_ids": requested_fact_ids,
                     "facts": facts_text,
                     "material": material_excerpt,
@@ -1722,13 +2017,38 @@ def _split_chunks(text: str, max_chars: int) -> list[str]:
 async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dict:
     await deps.progress("article_assembly", "组装全文")
     writing = ctx.output("writing")
-    raw_sections = [str(section.get("content") or "").strip() for section in writing["sections"]]
+    written_sections = [dict(section) for section in writing["sections"] if isinstance(section, dict)]
     # 配图只用来源原图（优先已下载 Asset）；模型自行写入的未知图片地址一律移除
     source_images = list(ctx.material.get("source_images") or [])
     allowed = allowed_image_urls(source_images)
-    sections = [filter_unknown_images(section, allowed) for section in raw_sections]
-    sections, used_images, skipped_images = inject_images_into_sections(sections, source_images)
-    parts = [section for section in sections if section]
+    for section in written_sections:
+        section["content"] = filter_unknown_images(str(section.get("content") or "").strip(), allowed)
+
+    # 语义配图：断点续跑可能跳过 source_analysis，此时按已加载素材重建元数据
+    metadata = list(ctx.material.get("image_metadata") or [])
+    if not metadata and source_images:
+        metadata = [
+            item.to_dict()
+            for item in build_image_metadata(
+                source_images,
+                _collect_source_sections(ctx),
+                source_id=str((ctx.material.get("source_row") or {}).get("id") or ""),
+                source_title=str(ctx.material.get("title") or ""),
+                strategy=str((ctx.material.get("material_filter_preferences") or {}).get("strategy") or "auto"),
+                article_type=ctx.article_type,
+                instruction=ctx.instruction,
+                preferences=ctx.material.get("image_preferences") or {},
+            )
+        ]
+    placements, match_skipped = match_images_to_sections(written_sections, metadata)
+    sections, used_images, inject_skipped = inject_semantic_images(
+        written_sections,
+        placements,
+        metadata,
+        repo_title=str(ctx.material.get("title") or ""),
+    )
+    skipped_images = match_skipped + inject_skipped
+    parts = [str(section.get("content") or "").strip() for section in sections if str(section.get("content") or "").strip()]
     assembled = "\n\n".join(parts)
     # 组装后由程序确定性应用固定开头/结尾/签名（不依赖 AI 遵守 Prompt；faithful 跳过）
     brand_report = _apply_author_brand(ctx, assembled)
@@ -1829,6 +2149,7 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             "article": _ctx_truncate(
                 ctx, "quality_review", str(assembled["content"]), budget, "文章"
             ),
+            "brief": _brief_from_ctx(ctx),
             "facts": review_facts,
             "target_words": ctx.target_words,
         },
@@ -1840,11 +2161,47 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     except Exception as exc:  # noqa: BLE001 质量检查失败不阻断主流程
         ctx.warnings.append(f"质量检查阶段失败（保留原文）：{exc}")
         await deps.progress("quality_review", "质量检查失败，保留原文")
-        return {"score": None, "issues": [], "suggestions": [], "failed": True}
+        return {
+            "score": None, "issues": [], "suggestions": [], "failed": True,
+            "claims": [], "claim_report": {}, "claim_coverage": {}, "repetition_report": {},
+        }
+
+    # Claim 检查：模型只给候选结论，类型/证据状态/冲突一律确定性重判。
+    article_text = str(assembled["content"])
+    repetition_report = detect_article_repetition(
+        article_text,
+        sections=(ctx.output("outline").get("sections") or []),
+        brief=_brief_from_ctx(ctx),
+    )
+    for warning in repetition_report["issues"][:5]:
+        _add_warning_once(ctx, f"重复检测：{warning}")
+    claim_report = build_claim_report(
+        article_text, validate_claims(data.get("claims")), facts.get("facts", []), _ctx_sources(ctx)
+    )
+    issues = [str(i).strip() for i in (data.get("issues") or []) if str(i).strip()]
+    for item in claim_report["unverified_claims"]:
+        issues.append(
+            f"[claim:{item['claim_id']}] 重要结论缺少明确证据：{str(item['claim_text'])[:60]}"
+            f"（{item['reason']}）"
+        )
+    for item in claim_report["conflicts"][:6]:
+        issues.append(f"[claim-conflict:{item['kind']}] {item['message']}")
+    for warning in claim_report["warnings"]:
+        if warning not in ctx.warnings:
+            ctx.warnings.append(warning)
     return {
         "score": data.get("score"),
-        "issues": [str(i) for i in (data.get("issues") or [])][:10],
+        "issues": issues[:12],
         "suggestions": [str(s) for s in (data.get("suggestions") or [])][:5],
+        "claims": claim_report["claims"],
+        "claim_report": {k: v for k, v in claim_report.items() if k != "claims"},
+        "claim_coverage": {
+            "claims_total": claim_report["claims_total"],
+            "important_claims": claim_report["important_claims"],
+            "evidence_confirmed_claims": claim_report["evidence_confirmed_claims"],
+            "evidence_coverage_ratio": claim_report["evidence_coverage_ratio"],
+        },
+        "repetition_report": repetition_report,
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
 
@@ -1885,6 +2242,15 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "instructions": ctx.instruction or "（无）",
             "issues_json": json.dumps(issues_payload, ensure_ascii=False),
             "facts_json": json.dumps(review_facts, ensure_ascii=False),
+            "claims_json": json.dumps(
+                (review.get("claim_report") or {}).get("unverified_claims", [])
+                + [
+                    {"issue": "claim_conflict", "message": c.get("message", ""),
+                     "suggestion": c.get("suggestion", "")}
+                    for c in (review.get("claim_report") or {}).get("conflicts", [])
+                ][:10],
+                ensure_ascii=False,
+            ),
             "content": _ctx_truncate(
                 ctx, "quality_revise", original, ctx.budget("article_for_review"), "文章"
             ),
@@ -1929,31 +2295,40 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "tokens": tokens,
         }
 
-    # 事实保护：数字/版本/日期/链接/图片/代码/引用/标题结构不得丢失或改变
-    from mediaflow.deai.snapshot import compare_snapshots, extract_snapshot
-
-    passed, failures, guard_warnings = compare_snapshots(
-        extract_snapshot(original), extract_snapshot(revised)
+    # 事实保护 + Claim 重检：允许删除/降调「证据不足」的结论，但禁止新增无来源事实，
+    # 且修订后冲突/未验证结论不得回归。回归时保留原文，不让修订把问题变得更糟。
+    claim_recheck = recheck_revision_claims(
+        original_content=original,
+        revised_content=revised,
+        before_claims=review.get("claims") or [],
+        revised_claims_raw=validate_claims(data.get("claims")),
+        facts=facts.get("facts", []),
+        sources=_ctx_sources(ctx),
+        before_report=review.get("claim_report") or {},
     )
-    if not passed:
-        ctx.warnings.append(
-            "质量修订未通过事实保护检查（保留原文）：" + "；".join(failures[:3])
-        )
+    if claim_recheck["blocked"]:
+        # 兼容旧调用方：事实保护失败沿用既有 reason/告警文案，Claim 回归用新文案
+        guard_only = bool(claim_recheck["fact_guard_failures"])
+        prefix = "质量修订未通过事实保护检查" if guard_only else "质量修订未通过 Claim 重检"
+        ctx.warnings.append(prefix + "（保留原文）：" + "；".join(claim_recheck["regressions"][:3]))
+        reason = "fact_guard_failed" if guard_only else "claim_guard_failed"
         return {
             "content": original,
             "skipped": True,
-            "reason": "fact_guard_failed",
-            "fact_failures": failures,
+            "reason": reason,
+            "fact_failures": claim_recheck["fact_guard_failures"],
+            "claim_recheck": claim_recheck,
             "tokens": tokens,
         }
-    for item in guard_warnings:
+    for item in claim_recheck["fact_guard_warnings"]:
         ctx.warnings.append(f"质量修订：{item}")
     return {
         "content": revised,
         "skipped": False,
         "summary": str(data.get("summary") or ""),
         "applied_issue_ids": [str(i) for i in (data.get("applied_issue_ids") or [])],
-        "fact_guard_warnings": guard_warnings,
+        "fact_guard_warnings": claim_recheck["fact_guard_warnings"],
+        "claim_recheck": claim_recheck,
         "template_version": version,
         "tokens": tokens,
     }
@@ -2177,6 +2552,13 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     understanding = ctx.output("understand")
     titles = ctx.output("title_generation")
     review = ctx.outputs.get("quality_review", {})
+    revise = ctx.outputs.get("quality_revise") or {}
+    # 修订后已重跑 Claim 检查；优先展示修订后的口径，未修订则用质检口径
+    claim_recheck = revise.get("claim_recheck") or {}
+    claim_report = claim_recheck.get("report") or (review.get("claim_report") or {})
+    if not claim_report.get("claims") and review.get("claims"):
+        # 质检阶段把 claims 单独存，claim_report 只存统计；合并后再对外展示
+        claim_report = {**claim_report, "claims": review["claims"]}
 
     brand_config = _brand_config_for_ctx(ctx)
     brand_title = _brand_article_title(ctx)
@@ -2208,6 +2590,8 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         ctx.warnings.append(
             f"最终校验：发现 {len(coverage['unsupported_claims'])} 处缺少来源的数字断言，建议核对或改写为不确定性措辞"
         )
+    for warning in claim_report.get("warnings") or []:
+        _add_warning_once(ctx, f"最终校验：{warning}")
     fact_refs = build_fact_references(all_facts, sources)
     source_refs = _merge_references(_collect_source_references(ctx), fact_refs)
     if source_refs:
@@ -2219,6 +2603,14 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
             content = content.rstrip() + "\n\n" + "\n".join(ref_lines)
     # 文章末尾不要残留句读标点（包括参考来源之前的正文末句），标题行同步去尾标点
     content = normalize_article_punctuation(content)
+    # Markdown 输出规范化 + 结构/图片校验：修复错误转义（\### / \[...\]\(...\) 等）、
+    # 合并重复参考来源、压缩多余空行；代码块/行内代码/数学公式与普通文本原样保留。
+    markdown_analysis = validate_markdown_output(content)
+    content = markdown_analysis["normalized_markdown"]
+    for message in markdown_analysis["warnings"]:
+        _add_warning_once(ctx, message)
+    for message in markdown_analysis["errors"]:
+        _add_warning_once(ctx, f"最终校验：{message}")
     # 标题默认取评分最高者（用户选择可在前端改）；品牌模板里的 {{article_title}} 使用最终标题
     candidates = titles.get("titles", [])
     best_title = max(candidates, key=lambda t: t.get("score", 0), default=None)
@@ -2259,12 +2651,45 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "uncertain_claims_count": len(coverage["uncertain_claims"]),
         "unverified_facts_count": len(coverage["unverified_facts"]),
     }
+    # 重要结论必须有证据：质量报告必须显式展示 Claim 覆盖率/未验证结论/冲突检测
+    report["claim_coverage"] = {
+        "claims_total": claim_report.get("claims_total", 0),
+        "important_claims": claim_report.get("important_claims", 0),
+        "evidence_confirmed_claims": claim_report.get("evidence_confirmed_claims", 0),
+        "evidence_coverage_ratio": claim_report.get("evidence_coverage_ratio", 1.0),
+        "unverified_claims_count": len(claim_report.get("unverified_claims") or []),
+        "conflicts_count": len(claim_report.get("conflicts") or []),
+        "certainty_violations_count": len(claim_report.get("certainty_violations") or []),
+        "summary": claim_report.get("summary", ""),
+    }
+    # 重复检测：章节主题重复 / 语义重复 / 同一结论多次出现 / 段落无信息增量 / 标题句式重复
+    brief = _brief_from_ctx(ctx)
+    repetition_report = detect_article_repetition(
+        content,
+        sections=(ctx.output("outline").get("sections") or []),
+        brief=brief,
+    )
+    report["repetition"] = {
+        "ok": repetition_report["ok"],
+        "issues_count": len(repetition_report["issues"]),
+        "metrics": repetition_report["metrics"],
+    }
+    for issue in repetition_report["issues"][:5]:
+        _add_warning_once(ctx, f"最终校验：{issue}")
+    report["markdown"] = {
+        "normalization": markdown_analysis["normalization"],
+        "structure": markdown_analysis["structure"],
+        "image_report": markdown_analysis["image_report"],
+        "errors": markdown_analysis["errors"],
+        "warnings": markdown_analysis["warnings"],
+    }
 
     return {
         "content": content,
         "title": final_title,
         "word_count": report["word_count"],
         "checks": report,
+        "markdown_validation": report["markdown"],
         "quality_review_score": review.get("score"),
         "quality_issues": review.get("issues", []),
         "warnings": list(ctx.warnings),
@@ -2273,6 +2698,17 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "source_references": source_refs,
         "fact_references": fact_refs,
         "fact_coverage": coverage,
+        "claims": claim_report.get("claims", []),
+        "claim_coverage": report["claim_coverage"],
+        "claim_report": {k: v for k, v in claim_report.items() if k != "claims"},
+        "editorial_brief": brief,
+        "repetition_report": repetition_report,
+        "claim_recheck": {
+            "rerun": bool(claim_recheck.get("rerun")),
+            "passed": claim_recheck.get("passed"),
+            "regressions": claim_recheck.get("regressions", []),
+            "introduced_numbers": claim_recheck.get("introduced_numbers", []),
+        } if claim_recheck else {},
         "context_report": list(ctx.context_report),
         "material_source": {
             "source_id": ctx.source_id,
@@ -2339,6 +2775,7 @@ STAGE_FUNCTIONS: dict[str, Callable[[GenerationContext, StageDeps], Awaitable[di
     "understand": stage_understand,
     "fact_extraction": stage_fact_extraction,
     "angle_selection": stage_angle_selection,
+    "editorial_brief": stage_editorial_brief,
     "outline": stage_outline,
     "outline_review": stage_outline_review,
     "writing": stage_writing,

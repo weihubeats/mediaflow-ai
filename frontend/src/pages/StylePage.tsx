@@ -14,9 +14,10 @@ import {
   Sparkles,
   ThumbsUp,
   Trash2,
+  Upload,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { type ChangeEvent, useState } from "react";
 
 import {
   Badge,
@@ -42,6 +43,9 @@ import type {
   StyleCategory,
   StyleConflict,
   StyleProfile,
+  StyleReferenceArticle,
+  StyleReferenceImportResult,
+  StyleReferenceProfile,
   StyleRuleExample,
   StyleRuleItem,
   StyleRuleHit,
@@ -70,6 +74,30 @@ const PLATFORM_LABELS: Record<string, string> = {
   wechat: "公众号",
   x: "X",
   blog: "博客",
+};
+
+const ARTICLE_TYPE_LABELS: Record<string, string> = {
+  "": "全部类型",
+  technical: "技术文章",
+  project_intro: "项目介绍",
+  opinion: "观点文章",
+};
+
+const REFERENCE_DIMENSION_LABELS: Record<string, string> = {
+  opening: "开头",
+  body: "正文",
+  subheadings: "小标题",
+  opinion: "观点",
+  ending: "结尾",
+  formatting: "排版",
+};
+
+const REFERENCE_SAMPLE_LABELS: Record<string, string> = {
+  opening: "开头样本",
+  subheadings: "小标题样本",
+  opinion: "观点表达样本",
+  ending: "结尾样本",
+  formatting: "排版样本",
 };
 
 /** Prompt 02：作者示例片段的用途标签（与后端 EXAMPLE_SECTIONS 对齐）。 */
@@ -806,6 +834,250 @@ function ABComparisonView({ test }: { test: StyleABTestItem }) {
   );
 }
 
+function ReferenceTrialDetails({ test }: { test: StyleABTestItem }) {
+  const applied = test.applied_rules ?? [];
+  const unapplied = test.unapplied_rules ?? [];
+  const summary = test.diff_explanation?.summary ?? [];
+  return (
+    <div className="space-y-2">
+      {test.reference_title && (
+        <div className="text-[11px] text-muted">
+          参考范文：《{test.reference_title}》
+          {test.reference_article_id ? `（样本 ${test.reference_article_id.slice(0, 8)}）` : ""}
+        </div>
+      )}
+      {summary.length > 0 && (
+        <div className="rounded-md bg-muted/40 p-2 text-[11px]">
+          <div className="font-medium">差异说明</div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+            {summary.map((line, idx) => (
+              <li key={idx}>{line}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+        <div className="rounded-md border border-border p-2 text-[11px]">
+          <div className="font-medium">实际应用的规则（{applied.length}）</div>
+          {applied.length ? (
+            applied.map((rule, idx) => (
+              <div key={idx} className="mt-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  <Badge tone={rule.source === "style_rule" ? "primary" : "muted"}>
+                    {rule.source === "style_rule" ? "已确认规则" : "范文规则"}
+                  </Badge>
+                  <span>{rule.rule}</span>
+                  {rule.matched && <Badge tone="success">命中</Badge>}
+                </div>
+                {rule.evidence && <div className="mt-0.5 text-muted">{rule.evidence}</div>}
+              </div>
+            ))
+          ) : (
+            <div className="mt-1 text-muted">无</div>
+          )}
+        </div>
+        <div className="rounded-md border border-border p-2 text-[11px]">
+          <div className="font-medium">未应用的规则及原因（{unapplied.length}）</div>
+          {unapplied.length ? (
+            unapplied.map((rule, idx) => (
+              <div key={idx} className="mt-1">
+                <div>{rule.rule}</div>
+                <div className="mt-0.5 text-muted">原因：{rule.reason}</div>
+              </div>
+            ))
+          ) : (
+            <div className="mt-1 text-muted">无</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ReferenceProfileView({ profile }: { profile: StyleReferenceProfile }) {
+  const dimensions = Object.entries(profile.dimensions ?? {});
+  const samples = Object.entries(profile.representative_samples ?? {}).filter(
+    ([, list]) => (list?.length ?? 0) > 0,
+  );
+  const rules = profile.rules ?? [];
+  return (
+    <div className="space-y-2.5">
+      <div className="text-[12px] leading-relaxed">{profile.summary}</div>
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <Badge tone="muted">范文 {profile.total_articles} 篇</Badge>
+        <Badge tone="muted">规则 {profile.total_rules} 条</Badge>
+        <Badge tone="success">达到阈值 {profile.high_confidence_rules} 条</Badge>
+        <Badge tone="warning">低置信度 {profile.low_confidence_rules} 条</Badge>
+        {Object.entries(profile.by_article_type ?? {}).map(([type, count]) => (
+          <Badge key={type} tone="muted">
+            {ARTICLE_TYPE_LABELS[type] ?? (type || "未分类")} {count}
+          </Badge>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+        {dimensions.map(([key, dim]) => (
+          <div key={key} className="rounded-md border border-border p-2.5 text-[12px]">
+            <div className="font-medium">
+              {dim.label || REFERENCE_DIMENSION_LABELS[key] || key}
+            </div>
+            <div className="mt-1 text-[11px] text-muted">{dim.summary}</div>
+            {(dim.items ?? []).slice(0, 4).map((item) => (
+              <div key={item.trait} className="mt-1.5 rounded bg-muted/40 px-2 py-1 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1">
+                  <span>{item.rule}</span>
+                  <Badge tone={item.low_confidence ? "warning" : "success"}>
+                    {item.occurrences} 篇 · {item.confidence.toFixed(2)}
+                  </Badge>
+                </div>
+                {item.evidence?.[0]?.excerpt && (
+                  <div className="mt-0.5 text-muted">
+                    证据：{item.evidence[0].excerpt.slice(0, 90)}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+      {rules.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[12px] font-medium">风格规则建议（每条带证据与置信度）</div>
+          {rules.slice(0, 12).map((rule) => (
+            <div
+              key={rule.fingerprint}
+              className="rounded-md border border-border px-2.5 py-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center gap-1">
+                <Badge tone="muted">{CATEGORY_LABELS[rule.category] ?? rule.category}</Badge>
+                <span>{rule.rule}</span>
+                <Badge tone={rule.low_confidence ? "warning" : "success"}>
+                  {rule.occurrences} 篇 · 置信度 {rule.confidence.toFixed(2)}
+                </Badge>
+                {rule.proposal_status && <Badge tone="muted">{rule.proposal_status}</Badge>}
+              </div>
+              {rule.evidence?.[0]?.excerpt && (
+                <div className="mt-0.5 text-muted">
+                  证据：{rule.evidence[0].excerpt.slice(0, 110)}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {samples.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-[12px] font-medium">RepresentativeSamples（代表样本）</div>
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+            {samples.map(([key, list]) => (
+              <div key={key} className="rounded-md border border-border p-2 text-[11px]">
+                <div className="font-medium">{REFERENCE_SAMPLE_LABELS[key] ?? key}</div>
+                {list.slice(0, 3).map((sample, idx) => (
+                  <div key={idx} className="mt-1 text-muted">
+                    {sample.reason ? `${sample.reason}：` : ""}
+                    {sample.text}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReferenceDetailView({ article }: { article: StyleReferenceArticle }) {
+  const analysis = article.analysis;
+  const structure = analysis.structure ?? {};
+  const images = (structure.images as unknown[]) ?? [];
+  const subheadings = (structure.subheadings as unknown[]) ?? [];
+  const quotes = (structure.quotes as unknown[]) ?? [];
+  const blocks = (structure.blocks as unknown[]) ?? [];
+  return (
+    <div className="space-y-2">
+      <div className="text-[12px] font-medium">
+        {article.title}
+        {article.author ? ` · ${article.author}` : ""}
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <Badge tone="muted">{PLATFORM_LABELS[article.platform] ?? article.platform}</Badge>
+        <Badge tone="muted">
+          {ARTICLE_TYPE_LABELS[article.article_type] ?? (article.article_type || "未分类")}
+        </Badge>
+        <Badge tone="muted">{article.source_kind || "paste"}</Badge>
+        <Badge tone="muted">{article.usage}</Badge>
+        {article.url && <span className="break-all text-muted">{article.url}</span>}
+      </div>
+      <div className="text-[11px] text-muted">
+        结构保留：图片 {images.length} 张 · 小标题 {subheadings.length} 个 · 引用 {quotes.length} 处 ·
+        特殊排版块 {blocks.length} 个 · 代码块 {Number(structure.code_blocks ?? 0)} 个 · 列表项{" "}
+        {Number(structure.list_items ?? 0)} 处
+      </div>
+      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+        {Object.entries(analysis.dimensions ?? {}).map(([key, dim]) => (
+          <div key={key} className="rounded-md border border-border p-2.5 text-[12px]">
+            <div className="font-medium">
+              {dim.label || REFERENCE_DIMENSION_LABELS[key] || key}
+            </div>
+            <div className="mt-1 text-[11px] text-muted">{dim.summary}</div>
+            {(dim.traits ?? []).map((trait) => (
+              <div key={trait.trait} className="mt-1.5 rounded bg-muted/40 px-2 py-1 text-[11px]">
+                <div>{trait.rule}</div>
+                {trait.excerpts?.[0] && (
+                  <div className="mt-0.5 text-muted">
+                    证据：{trait.excerpts[0].slice(0, 90)}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+      <div className="space-y-1">
+        <div className="text-[12px] font-medium">
+          StyleRuleProposal（{analysis.rule_proposals?.length ?? 0} 条，单篇低置信度建议）
+        </div>
+        {(analysis.rule_proposals ?? []).map((proposal) => (
+          <div
+            key={proposal.fingerprint}
+            className="rounded-md border border-border px-2.5 py-1.5 text-[11px]"
+          >
+            <div className="flex flex-wrap items-center gap-1">
+              <Badge tone="muted">{CATEGORY_LABELS[proposal.category] ?? proposal.category}</Badge>
+              <span>{proposal.rule}</span>
+              <Badge tone={proposal.low_confidence ? "warning" : "success"}>
+                置信度 {proposal.confidence.toFixed(2)}
+              </Badge>
+            </div>
+            {proposal.evidence?.[0]?.excerpt && (
+              <div className="mt-0.5 text-muted">
+                证据片段：{proposal.evidence[0].excerpt.slice(0, 110)}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      {analysis.representative_samples && (
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+          {Object.entries(analysis.representative_samples)
+            .filter(([, list]) => (list?.length ?? 0) > 0)
+            .map(([key, list]) => (
+              <div key={key} className="rounded-md border border-border p-2 text-[11px]">
+                <div className="font-medium">{REFERENCE_SAMPLE_LABELS[key] ?? key}</div>
+                {list.slice(0, 3).map((sample, idx) => (
+                  <div key={idx} className="mt-1 text-muted">
+                    {sample.reason ? `${sample.reason}：` : ""}
+                    {sample.text}
+                  </div>
+                ))}
+              </div>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ABTestTab() {
   const queryClient = useQueryClient();
   const [topic, setTopic] = useState("");
@@ -903,6 +1175,7 @@ function ABTestTab() {
                 </div>
               </div>
               <ABComparisonView test={current} />
+              {current.mode === "reference" && <ReferenceTrialDetails test={current} />}
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   size="sm"
@@ -1265,83 +1538,428 @@ function EvolutionTab() {
 
 function ImportTab() {
   const queryClient = useQueryClient();
+  const [platform, setPlatform] = useState("wechat");
+  const [articleType, setArticleType] = useState("");
   const [urls, setUrls] = useState("");
-  const [markdown, setMarkdown] = useState("");
-  const [result, setResult] = useState<string | null>(null);
+  const [pasteTitle, setPasteTitle] = useState("");
+  const [pasteAuthor, setPasteAuthor] = useState("");
+  const [pasteUrl, setPasteUrl] = useState("");
+  const [pasteContent, setPasteContent] = useState("");
+  const [files, setFiles] = useState<Array<{ filename: string; content: string }>>([]);
+  const [result, setResult] = useState<StyleReferenceImportResult | null>(null);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [selectedId, setSelectedId] = useState("");
+  const [trialReferenceId, setTrialReferenceId] = useState("");
+  const [trialTopic, setTrialTopic] = useState("");
+  const [trialResult, setTrialResult] = useState<StyleABTestItem | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+
   const imported = useQuery({ queryKey: ["style", "imported"], queryFn: api.listImported });
+  const referenceProfile = useQuery({
+    queryKey: ["style", "reference-profile", platform, articleType],
+    queryFn: () =>
+      api.referenceProfile({
+        platform: platform || undefined,
+        article_type: articleType || undefined,
+      }),
+  });
+  const detail = useQuery({
+    queryKey: ["style", "imported-detail", selectedId],
+    queryFn: () => api.getImportedReference(selectedId),
+    enabled: Boolean(selectedId),
+  });
 
   const importMutation = useMutation({
-    mutationFn: () =>
-      api.importArticles({
+    mutationFn: () => {
+      const body: Parameters<typeof api.importArticles>[0] = {
         urls: urls.split("\n").map((u) => u.trim()).filter(Boolean),
-        markdowns: markdown.trim()
-          ? [{ title: "粘贴的范文", content: markdown.trim() }]
-          : [],
-        platform: "blog",
-      }),
+        platform,
+        article_type: articleType || undefined,
+      };
+      if (pasteContent.trim()) {
+        body.articles = [
+          {
+            title: pasteTitle.trim() || "粘贴的范文",
+            author: pasteAuthor.trim() || undefined,
+            url: pasteUrl.trim() || undefined,
+            content: pasteContent.trim(),
+            source_kind: "paste",
+          },
+        ];
+      }
+      if (files.length) {
+        body.files = files.map((file) => ({ filename: file.filename, content: file.content }));
+      }
+      return api.importArticles(body);
+    },
     onSuccess: (data) => {
-      setResult(
-        `已导入 ${data.imported_count} 篇范文，提炼出 ${data.style_rules.length} 条规则提案（待审核）` +
-          (data.fetch_errors.length ? `；${data.fetch_errors.length} 个 URL 失败` : ""),
-      );
+      setResult(data);
+      setErrorMessage("");
+      setSelectedId(data.imported_ids[0] ?? "");
+      if (data.imported_ids[0] && !trialReferenceId) {
+        setTrialReferenceId(data.imported_ids[0]);
+      }
+      setUrls("");
+      setPasteContent("");
+      setPasteTitle("");
+      setFiles([]);
       queryClient.invalidateQueries({ queryKey: ["style"] });
     },
-    onError: (err) => setResult(`导入失败：${(err as ApiError).message}`),
+    onError: (err) => setErrorMessage((err as ApiError).message),
   });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => api.deleteImportedReference(id),
+    onSuccess: (_data, id) => {
+      setDeleteTarget(null);
+      if (selectedId === id) setSelectedId("");
+      if (trialReferenceId === id) setTrialReferenceId("");
+      setResult(null);
+      queryClient.invalidateQueries({ queryKey: ["style"] });
+    },
+    onError: (err) => setErrorMessage((err as ApiError).message),
+  });
+
+  const trialMutation = useMutation({
+    mutationFn: () =>
+      api.styleABRun({
+        topic: trialTopic.trim(),
+        reference_article_id: trialReferenceId,
+      }),
+    onSuccess: (data) => {
+      setTrialResult(data);
+      queryClient.invalidateQueries({ queryKey: ["style", "ab"] });
+    },
+  });
+
+  async function handleFiles(event: ChangeEvent<HTMLInputElement>) {
+    const list = Array.from(event.target.files ?? []);
+    const loaded = await Promise.all(
+      list.map(async (file) => ({ filename: file.name, content: await file.text() })),
+    );
+    setFiles((prev) => [...prev, ...loaded]);
+    event.target.value = "";
+  }
+
+  const canImport = Boolean(urls.trim() || pasteContent.trim() || files.length);
+  const importedItems = imported.data ?? [];
 
   return (
     <div className="space-y-3">
       <Card>
         <CardHeader>
-          <CardTitle>范文风格导入</CardTitle>
+          <CardTitle>公众号范文导入与个人写作风格提取</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2">
+          <div className="flex flex-wrap gap-1.5">
+            <Select
+              className="w-32"
+              value={platform}
+              onChange={(e) => setPlatform(e.target.value)}
+              aria-label="范文平台"
+            >
+              <option value="wechat">公众号</option>
+              <option value="generic">通用</option>
+              <option value="blog">博客</option>
+              <option value="x">X</option>
+            </Select>
+            <Select
+              className="w-32"
+              value={articleType}
+              onChange={(e) => setArticleType(e.target.value)}
+              aria-label="文章类型"
+            >
+              <option value="">全部类型</option>
+              <option value="technical">技术文章</option>
+              <option value="project_intro">项目介绍</option>
+              <option value="opinion">观点文章</option>
+            </Select>
+            <span className="self-center text-[11px] text-muted">
+              不同平台 / 文章类型的规则相互隔离，同一习惯需多篇范文重复出现才提升置信度
+            </span>
+          </div>
+
           <Textarea
             className="min-h-16"
-            placeholder="范文 URL（每行一个，复用采集链路抓取）"
+            placeholder="范文 URL（每行一个，支持公众号文章 mp.weixin.qq.com；抓取失败可改用下方粘贴或上传）"
             value={urls}
             onChange={(e) => setUrls(e.target.value)}
+            aria-label="范文 URL"
           />
+
+          <div className="grid grid-cols-1 gap-1.5 md:grid-cols-3">
+            <Input
+              placeholder="范文标题（可选）"
+              value={pasteTitle}
+              onChange={(e) => setPasteTitle(e.target.value)}
+              aria-label="粘贴范文标题"
+            />
+            <Input
+              placeholder="作者名称（可选）"
+              value={pasteAuthor}
+              onChange={(e) => setPasteAuthor(e.target.value)}
+              aria-label="粘贴范文作者"
+            />
+            <Input
+              placeholder="来源 URL（可选）"
+              value={pasteUrl}
+              onChange={(e) => setPasteUrl(e.target.value)}
+              aria-label="粘贴范文来源 URL"
+            />
+          </div>
           <Textarea
-            className="min-h-24"
-            placeholder="或直接粘贴范文 Markdown…"
-            value={markdown}
-            onChange={(e) => setMarkdown(e.target.value)}
+            className="min-h-32"
+            placeholder="或直接粘贴范文全文 / Markdown（保留标题、小标题、引用、图片链接与特殊排版块）"
+            value={pasteContent}
+            onChange={(e) => setPasteContent(e.target.value)}
+            aria-label="粘贴范文正文"
           />
-          <Button
-            disabled={(!urls.trim() && !markdown.trim()) || importMutation.isPending}
-            onClick={() => importMutation.mutate()}
-          >
-            <BookOpen size={14} /> 分析范文
-          </Button>
-          {result && <div className="text-xs text-muted">{result}</div>}
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border px-2.5 py-1.5 text-[12px] hover:bg-muted/40">
+              <Upload size={12} /> 上传 Markdown / TXT 文件
+              <input
+                type="file"
+                accept=".md,.markdown,.txt,text/plain,text/markdown"
+                multiple
+                className="hidden"
+                onChange={handleFiles}
+              />
+            </label>
+            {files.map((file, idx) => (
+              <span
+                key={`${file.filename}-${idx}`}
+                className="inline-flex items-center gap-1 rounded bg-muted/50 px-2 py-1 text-[11px]"
+              >
+                {file.filename}
+                <button
+                  type="button"
+                  className="text-muted hover:text-danger"
+                  onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                  aria-label={`移除 ${file.filename}`}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            <Button
+              className="ml-auto"
+              disabled={!canImport || importMutation.isPending}
+              onClick={() => importMutation.mutate()}
+            >
+              <BookOpen size={14} /> 导入并分析范文
+            </Button>
+          </div>
+
+          {importMutation.isPending && <Spinner />}
+          {errorMessage && <div className="text-xs text-danger">{errorMessage}</div>}
+          {result && (
+            <div className="space-y-1.5">
+              <div className="text-xs text-muted">
+                已导入 {result.imported_count} 篇范文；生成 {result.proposals_created} 条新规则建议、
+                更新 {result.proposals_updated} 条聚合规则；
+                低置信度建议 {result.low_confidence_proposals ?? 0} 条
+                {result.duplicates.length ? `；跳过重复范文 ${result.duplicates.length} 篇` : ""}
+                {result.fetch_errors.length ? `；${result.fetch_errors.length} 个输入失败` : ""}
+              </div>
+              {result.duplicates.map((item, idx) => (
+                <div
+                  key={`${item.title}-${idx}`}
+                  className="rounded bg-muted/40 px-2 py-1 text-[11px] text-muted"
+                >
+                  重复范文《{item.title}》已跳过（原因：{item.reason}）
+                </div>
+              ))}
+              {result.fetch_errors.map((item, idx) => (
+                <div
+                  key={`${item.url}-${idx}`}
+                  className="rounded bg-warning-bg px-2 py-1.5 text-[11px] text-warning"
+                >
+                  <div className="font-medium">
+                    抓取失败：{item.url || "（粘贴内容）"} · {item.error}
+                  </div>
+                  {item.guidance && <div className="mt-0.5">{item.guidance}</div>}
+                  {item.attempts && item.attempts.length > 0 && (
+                    <div className="mt-0.5 text-muted">
+                      尝试记录：{item.attempts.slice(0, 4).join("；")}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           <p className="text-[11px] text-muted/70">
-            范文只用于提炼「写法」，不会进入你的原创语料库；提炼出的规则需在「待审核」里采纳。
+            范文只用于提炼「写法」，始终标记为 style_reference，不会进入你的原创终稿语料库；
+            规则建议需在「待审核」里采纳，单篇范文只产生低置信度建议。
           </p>
         </CardContent>
       </Card>
 
-      {imported.data && imported.data.length > 0 && (
+      {result?.profile && (
         <Card>
           <CardHeader>
-            <CardTitle>已导入范文（{imported.data.length}）</CardTitle>
+            <CardTitle>本次导入风格画像（StyleProfile）</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-1.5">
-            {imported.data.map((item) => (
-              <div key={String(item.id)} className="rounded-md border border-border px-3 py-2 text-[12px]">
-                <div className="flex items-center gap-1.5">
-                  <FileCheck2 size={12} className="text-muted" />
-                  <span className="font-medium">{String(item.title)}</span>
-                  <Badge tone="muted">{String(item.usage)}</Badge>
-                </div>
-                <div className="mt-0.5 text-[11px] text-muted">
-                  规则：{((item.style_rules as string[]) ?? []).join("；") || "-"}
-                </div>
-              </div>
-            ))}
+          <CardContent>
+            <ReferenceProfileView profile={result.profile} />
           </CardContent>
         </Card>
       )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>风格试写（选择历史范文 + 新主题）</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <div className="flex flex-wrap gap-1.5">
+            <Select
+              className="min-w-56 flex-1"
+              value={trialReferenceId}
+              onChange={(e) => setTrialReferenceId(e.target.value)}
+              aria-label="选择历史范文"
+            >
+              <option value="">选择一篇历史范文…</option>
+              {importedItems.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.title}
+                  {item.author ? ` · ${item.author}` : ""}
+                </option>
+              ))}
+            </Select>
+            <Input
+              className="min-w-56 flex-1"
+              placeholder="新主题，如：SQLite 索引优化"
+              value={trialTopic}
+              onChange={(e) => setTrialTopic(e.target.value)}
+              aria-label="风格试写主题"
+            />
+            <Button
+              disabled={!trialReferenceId || !trialTopic.trim() || trialMutation.isPending}
+              onClick={() => trialMutation.mutate()}
+            >
+              <FlaskConical size={14} /> 开始风格试写
+            </Button>
+          </div>
+          {trialMutation.isError && (
+            <div className="text-xs text-danger">{(trialMutation.error as ApiError).message}</div>
+          )}
+          {trialMutation.isPending && <Spinner />}
+          {trialResult && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                <div className="rounded-md border border-border p-2.5">
+                  <Badge tone="muted">原始版本（A · 不注入风格）</Badge>
+                  <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed">
+                    {trialResult.plain}
+                  </p>
+                </div>
+                <div className="rounded-md border border-primary p-2.5">
+                  <Badge tone="primary">风格化版本（B · 参考历史范文）</Badge>
+                  <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed">
+                    {trialResult.styled}
+                  </p>
+                </div>
+              </div>
+              <ReferenceTrialDetails test={trialResult} />
+              {trialResult.disclaimer && (
+                <div className="text-[10px] text-muted/70">{trialResult.disclaimer}</div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>历史范文引用样本（{importedItems.length}）</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-1.5">
+          {importedItems.length ? (
+            importedItems.map((item) => {
+              const summary = item.analysis_summary;
+              return (
+                <div
+                  key={item.id}
+                  className="rounded-md border border-border px-3 py-2 text-[12px]"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <FileCheck2 size={12} className="text-muted" />
+                    <span className="font-medium">{item.title}</span>
+                    {item.author && <span className="text-[11px] text-muted">{item.author}</span>}
+                    <Badge tone="muted">{PLATFORM_LABELS[item.platform] ?? item.platform}</Badge>
+                    <Badge tone="muted">
+                      {ARTICLE_TYPE_LABELS[item.article_type] ?? (item.article_type || "未分类")}
+                    </Badge>
+                    <Badge tone="muted">{item.usage}</Badge>
+                    {summary?.low_confidence && <Badge tone="warning">单篇低置信度</Badge>}
+                    <span className="ml-auto flex items-center gap-1">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setSelectedId(selectedId === item.id ? "" : item.id)}
+                      >
+                        {selectedId === item.id ? "收起画像" : "查看画像"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label="删除引用样本"
+                        onClick={() => setDeleteTarget(item.id)}
+                      >
+                        <Trash2 size={12} />
+                      </Button>
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] text-muted">
+                    {summary
+                      ? `${summary.rule_count} 条规则建议 · 图片 ${summary.image_count} · 小标题 ${summary.subheading_count} · 引用 ${summary.quote_count} · 特殊排版块 ${summary.block_count}`
+                      : `规则：${(item.style_rules ?? []).join("；") || "-"}`}
+                  </div>
+                  {summary?.summary && (
+                    <div className="mt-0.5 text-[11px] text-muted/80">{summary.summary}</div>
+                  )}
+                </div>
+              );
+            })
+          ) : (
+            <EmptyState
+              title="还没有导入范文"
+              hint="粘贴公众号文章或上传 Markdown/TXT 开始分析"
+            />
+          )}
+        </CardContent>
+      </Card>
+
+      {selectedId && detail.data && (
+        <Card>
+          <CardHeader>
+            <CardTitle>样本分析结果（StyleProfile / 规则建议 / 代表样本）</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ReferenceDetailView article={detail.data} />
+          </CardContent>
+        </Card>
+      )}
+
+      {referenceProfile.data && referenceProfile.data.total_articles > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>历史范文聚合画像（按当前平台 / 文章类型筛选）</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ReferenceProfileView profile={referenceProfile.data} />
+          </CardContent>
+        </Card>
+      )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget)}
+        title="删除引用样本"
+        message="删除后只清理该样本在待审核提案与范文来源规则中的证据关系，不影响其他来源的已确认规则与历史记录。"
+        confirmLabel="删除"
+      />
     </div>
   );
 }

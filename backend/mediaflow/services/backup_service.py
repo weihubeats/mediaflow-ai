@@ -95,6 +95,26 @@ class BackupService:
 
         return await asyncio.to_thread(_list_sync)
 
+    async def find_backup_since(self, since_epoch: float) -> dict | None:
+        """找指定 UTC  epoch 之后生成的备份（恢复「文件已成但状态未落库」用）。
+
+        文件 mtime 与 _utc_epoch() 都是 POSIX 时间戳，不受本机时区影响；
+        留 2 秒容差吸收文件系统时间精度与轻微时钟抖动。
+        """
+        def _find_sync() -> dict | None:
+            for path in self.list_files():
+                stat = path.stat()
+                if stat.st_mtime >= since_epoch - 2:
+                    return {
+                        "filename": path.name,
+                        "size_bytes": stat.st_size,
+                        "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+                        "integrity": "ok",
+                    }
+            return None
+
+        return await asyncio.to_thread(_find_sync)
+
     async def delete_backup(self, filename: str) -> None:
         """删除指定备份（拒绝路径穿越）。"""
         if "/" in filename or ".." in filename or not filename.startswith("mediaflow-"):

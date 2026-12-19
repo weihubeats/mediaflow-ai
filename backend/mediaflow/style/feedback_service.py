@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
 from mediaflow.models.article import VERSION_SOURCE_AI, ArticleVersion
-from mediaflow.style.common import normalize_platform, rule_fingerprint
+from mediaflow.style.common import MIN_INJECT_CONFIDENCE, normalize_platform, rule_fingerprint
 from mediaflow.style.corpus_service import CorpusService
 from mediaflow.style.models import (
     PROPOSAL_APPROVED,
@@ -327,7 +327,9 @@ class FeedbackService:
         changes: list[dict] = []
 
         for pref in preferences:
-            fingerprint = pref.get("fingerprint") or rule_fingerprint(pref.get("rule", ""))
+            fingerprint = pref.get("fingerprint") or rule_fingerprint(
+                pref.get("rule", ""), platform=platform, article_type=article_type
+            )
             existing_rule = await self._find_rule_by_fingerprint(fingerprint)
             rejected = await self._rejected_fingerprint(fingerprint)
 
@@ -483,6 +485,13 @@ class FeedbackService:
 
     @staticmethod
     def _serialize_proposal(row: StyleProposal) -> dict:
+        evidence = list(row.evidence or [])
+        imported_ids = {
+            str(item.get("imported_article_id"))
+            for item in evidence
+            if isinstance(item, dict) and item.get("imported_article_id")
+        }
+        occurrences = len(imported_ids) if imported_ids else len(evidence)
         return {
             "id": row.id,
             "category": row.category,
@@ -491,7 +500,8 @@ class FeedbackService:
             "status": row.status,
             "confidence": round(row.confidence, 2),
             "evidence": row.evidence,
-            "occurrences": len(row.evidence or []),
+            "occurrences": occurrences,
+            "low_confidence": row.confidence < MIN_INJECT_CONFIDENCE,
             "suggested_action": row.suggested_action,
             "source": row.source,
             "platform": row.platform or "generic",

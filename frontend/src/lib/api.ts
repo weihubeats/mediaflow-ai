@@ -556,6 +556,13 @@ export const api = {
     ),
   getSourceAnalysis: (id: string) =>
     get<import("./types").RepositoryAnalysis>(`/api/v1/sources/${id}/analysis`),
+  getSourceSections: (id: string) =>
+    get<import("./types").SourceSectionsResponse>(`/api/v1/sources/${id}/sections`),
+  updateSourceSections: (id: string, body: Partial<import("./types").MaterialFilterPreferences>) =>
+    put<import("./types").SourceSectionsResponse>(
+      `/api/v1/sources/${id}/sections/preferences`,
+      body,
+    ),
   deleteSource: (id: string) => del(`/api/v1/sources/${id}`),
 
   // pipeline（多阶段生成）
@@ -808,15 +815,38 @@ export const api = {
   importArticles: (body: {
     urls?: string[];
     markdowns?: Array<{ title: string; content: string }>;
+    texts?: Array<{ title?: string; content: string; author?: string; url?: string }>;
+    articles?: Array<{
+      title?: string;
+      content: string;
+      author?: string;
+      url?: string;
+      source_kind?: string;
+    }>;
+    files?: Array<{ filename?: string; title?: string; content: string }>;
     platform?: string;
-  }) =>
-    post<{
-      imported_count: number;
-      proposals_created: number;
-      fetch_errors: Array<{ url: string; error: string }>;
-      style_rules: string[];
-    }>("/api/v1/style/import", body),
-  listImported: () => get<Array<Record<string, unknown>>>("/api/v1/style/imported"),
+    article_type?: string;
+  }) => post<import("./types").StyleReferenceImportResult>("/api/v1/style/import", body),
+  listImported: () => get<import("./types").StyleImportedSummary[]>("/api/v1/style/imported"),
+  getImportedReference: (id: string) =>
+    get<import("./types").StyleReferenceArticle>(`/api/v1/style/imported/${id}`),
+  deleteImportedReference: (id: string) =>
+    del<{
+      deleted: string;
+      proposals_updated: number;
+      proposals_removed: number;
+      rules_updated: number;
+      rules_removed: number;
+    }>(`/api/v1/style/imported/${id}`),
+  referenceProfile: (params: { platform?: string; article_type?: string } = {}) => {
+    const search = new URLSearchParams();
+    if (params.platform) search.set("platform", params.platform);
+    if (params.article_type) search.set("article_type", params.article_type);
+    const query = search.toString();
+    return get<import("./types").StyleReferenceProfile>(
+      `/api/v1/style/reference-profile${query ? `?${query}` : ""}`,
+    );
+  },
   corpusSearch: (q: string) =>
     get<
       Array<{
@@ -838,8 +868,12 @@ export const api = {
   },
   styleTest: (body: { topic: string; platform?: string; article_type?: string }) =>
     post<import("./types").StyleABTestItem>("/api/v1/style/test", body),
-  styleABRun: (body: { topic: string; platform?: string; article_type?: string }) =>
-    post<import("./types").StyleABTestItem>("/api/v1/style/ab/run", body),
+  styleABRun: (body: {
+    topic: string;
+    platform?: string;
+    article_type?: string;
+    reference_article_id?: string;
+  }) => post<import("./types").StyleABTestItem>("/api/v1/style/ab/run", body),
   styleABHistory: () => get<import("./types").StyleABTestItem[]>("/api/v1/style/ab/history"),
   styleABGet: (id: string) => get<import("./types").StyleABTestItem>(`/api/v1/style/ab/${id}`),
   styleABChoose: (id: string, choice: "A" | "B") =>

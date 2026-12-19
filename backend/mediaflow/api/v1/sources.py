@@ -38,7 +38,80 @@ def source_to_item(source) -> dict:  # noqa: ANN001
 def source_to_detail(source) -> dict:  # noqa: ANN001
     item = source_to_item(source)
     item["document"] = source.document
+    metadata = source.metadata_json or {}
+    # 章节语义标注与过滤偏好随素材详情返回；原始 document/content 始终完整保留
+    item["markdown_sections"] = metadata.get("markdown_sections") or []
+    item["material_filter"] = metadata.get("material_filter") or {}
     return item
+
+
+def _sections_payload(source, preferences: dict | None = None) -> dict:  # noqa: ANN001
+    """按当前偏好实时计算章节分类视图与图片元数据（不改动 SourceDocument）。"""
+    from mediaflow.pipeline.image_semantics import build_image_metadata
+    from mediaflow.sources.material_view import build_material_view
+
+    metadata = source.metadata_json or {}
+    sections = list(metadata.get("markdown_sections") or [])
+    filter_prefs = preferences if preferences is not None else (metadata.get("material_filter") or {})
+    document = source.document if isinstance(source.document, dict) else {}
+    images = [
+        {
+            "url": str(img.get("url") or ""),
+            "source_url": str(img.get("url") or ""),
+            "alt": str(img.get("alt") or ""),
+            "source_path": str(img.get("source_path") or ""),
+        }
+        for img in (document.get("images") or [])
+        if isinstance(img, dict) and img.get("url")
+    ]
+    view = build_material_view(
+        sections,
+        images,
+        source.analysis,
+        strategy=str(filter_prefs.get("strategy") or "auto"),
+        overrides=filter_prefs.get("overrides") or [],
+    )
+    image_meta = build_image_metadata(
+        images,
+        sections,
+        source_id=source.id,
+        source_title=str(source.title or ""),
+        strategy=str(filter_prefs.get("strategy") or "auto"),
+        preferences=filter_prefs.get("image_preferences") or {},
+    )
+    # 素材视图阶段还没有文章大纲：按角色推荐来源章节标题，供前端展示
+    role_to_section = {
+        "ARCHITECTURE": ("ARCHITECTURE", "DIAGRAM"),
+        "DIAGRAM": ("ARCHITECTURE", "DIAGRAM"),
+        "PERFORMANCE": ("PERFORMANCE",),
+        "SCREENSHOT": ("FEATURE", "SCREENSHOT", "DEMO"),
+        "DEMO": ("DEMO", "SCREENSHOT"),
+        "HERO": ("PROJECT_OVERVIEW",),
+    }
+    recommended: dict[str, dict] = {}
+    for section in sections:
+        key = str(section.get("key") or "")
+        role = str(section.get("content_role") or "")
+        if key and role:
+            recommended.setdefault(role, {"key": key, "heading": str(section.get("heading") or "")})
+    image_metadata = []
+    for item in image_meta:
+        data = item.to_dict()
+        if not data.get("suggested_section_id"):
+            for role in role_to_section.get(data["image_role"], ()):
+                hit = recommended.get(role)
+                if hit:
+                    data["suggested_section_id"] = hit["key"]
+                    data["suggested_section_title"] = hit["heading"]
+                    break
+        image_metadata.append(data)
+    return {
+        "source_id": source.id,
+        "markdown_sections": sections,
+        "material_filter": filter_prefs,
+        "material_view": view.to_dict(),
+        "image_metadata": image_metadata,
+    }
 
 
 @router.post("/inspect")
@@ -101,6 +174,23 @@ async def get_source(source_id: str, request: Request) -> dict:
     if source.task_id:
         detail["task"] = task_to_item(await container.task_service.get(source.task_id))
     return detail
+
+
+@router.get("/{source_id}/sections")
+async def get_source_sections(source_id: str, request: Request) -> dict:
+    """素材内容分类视图：原始章节标注 + 当前过滤结果与原因。"""
+    container = get_container(request)
+    source = await container.source_service.get(source_id)
+    return _sections_payload(source)
+
+
+@router.put("/{source_id}/sections/preferences")
+async def update_source_sections(source_id: str, request: Request, body: dict) -> dict:
+    """调整过滤策略 / 手动改分类 / 恢复被排除章节（不删改原始 README）。"""
+    container = get_container(request)
+    preferences = await container.source_service.update_material_filter(source_id, body or {})
+    source = await container.source_service.get(source_id)
+    return _sections_payload(source, preferences)
 
 
 @router.post("/{source_id}/refetch")

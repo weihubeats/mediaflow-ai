@@ -86,6 +86,52 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - 测试离线隔离：respx mock HTTP + conftest 的 fake_dns 替换 `_resolve_hosts`
   （respx 拦不了我们自己的 getaddrinfo）。
 
+## README 章节语义与素材过滤（sources/github，Prompt 04）
+
+- **解析单一来源**：`sources/github/markdown_sections.py` 的 `parse_markdown_sections` 统一解析
+  README：多级标题/段落/图片(含 HTML)/链接/表格/列表/代码块/未闭合代码块/无标题 README；
+  代码块与 HTML 注释内的 `##` 等标记绝不识别为标题，媒体也不从其中抽取。
+  `MarkdownSection` 带 `start_line/end_line/raw_content/images/links/parent_section`，
+  以及规则分类结果 `content_role/relevance/exclusion_reason`；前后端按 `key` 引用章节，不用 heading 文本。
+- **规则优先、AI 只辅助**：14 种 `ContentRole`（PROJECT_OVERVIEW/FEATURE/ARCHITECTURE/
+  PERFORMANCE/INSTALLATION/DEMO/SCREENSHOT/DOCUMENTATION/COMMUNITY/SPONSOR/PROMOTION/
+  BADGE/AUTHOR_NOTICE/UNKNOWN）由 heading + 正文 + URL/alt 信号规则判定；
+  AI 提示只能微调非排除角色，SPONSOR/PROMOTION 等排除角色必须规则命中，禁止 AI 单独决定过滤事实。
+- **原始素材零删除**：Provider 把章节解析结果写进 `Source.document.metadata.readme_sections`，
+  原 README 全文仍在 `document.content`/`document.markdown_content`；用户端一律可见。
+- **写作视图分层**：`sources/material_view.py` 的 `ArticleMaterialView` 按策略构建
+  （技术解读默认排除 SPONSOR/PROMOTION，商业模式/融资/赞助生态包含），`understand`/`outline`/
+  写作阶段只看筛选后的 `ctx.material["material_view"]`（`to_prompt_text`），
+  `fact_extraction` 事实核查仍可访问完整原文；事实进入写作前按章节 key 再过滤一次，防止推广事实回流。
+- **恢复与追溯**：`excluded_content`/`excluded_images` 带 reason/role/章节；手动覆盖用
+  `overrides=[{"section_key":..., "included": true|false, "content_role": ...}]`，
+  通过 `GET/PUT /api/v1/sources/{id}/sections` 读写偏好（存 Source.metadata 的
+  `material_filter_preferences`），前端 `components/source/SourceSectionsPanel.tsx` 展示与编辑。
+  新增分类规则或字段必须同步 material_view 的 `to_dict/from_dict` 与前端类型。
+
+## 图片语义分类与智能配图（Prompt 05）
+
+- **分类单一来源**：`sources/github/images.py` 的 `ImageRole` + `classify_image_role` 规则优先判定
+  12 种角色；证据优先级为章节角色 → 徽章/头像域名 → alt/caption → 章节正文 → 路径弱信号。
+  文件名绝不单独决定用途；解析正文时必须剔除 URL 再匹配关键词（`https` 含 `tps` 会误命中性能）。
+- **元数据与准入**：`pipeline/image_semantics.py` 的 `ImageMeta` 是唯一结构化图片模型
+  （image_id/source_url/local_asset_url/source_section/source_line/alt/caption/image_role/
+  content_role/relevance_score/confidence/exclusion_reason/width/height/mime_type）。
+  技术解读默认排除 SPONSOR/PROMOTION/BADGE/AVATAR，LOGO/UNKNOWN 不自动插入；
+  商业模式/赞助生态策略可放宽 SPONSOR/PROMOTION；用户覆盖用 `image_preferences.images`，
+  `enabled=true` 可在单篇文章恢复被排除图片（来源级默认 + run 级逐字段覆盖）。
+- **语义匹配**：`pipeline/images.py` 的 `match_images_to_sections` 取代均摊算法，按
+  alt/caption/来源章节/文件名（弱信号）/类型 与大纲标题+章节正文做中文 2-gram + 英文词匹配，
+  角色与章节用途一致时加权；输出 image_id/target_section_id/relevance_score/placement_reason/position。
+  低于阈值或没有合适章节就不插图。`inject_semantic_images` 保证一张图全篇一次、每章最多一张、
+  图片不与图片直接相邻、前后有正文、alt 有实际描述（仓库名不能当通用 alt）；上限 6 张。
+- **本地化元数据不可丢**：`runner._localize_source_images` 下载/复用 Asset 时把
+  width/height/mime_type/local_asset_url 附到 ref；已有 Asset 复用同样带出，不能只回传 URL。
+  AssetService 路径格式 `images/YYYY/MM/<uuid>.<ext>`、StorageProvider 与取消/预算语义不变。
+- **前端/API**：`GET/PUT /api/v1/sources/{id}/sections[/preferences]` 返回并保存 image_metadata
+  与 image_preferences；`SourceImagesPanel.tsx` 展示预览、角色、来源章节、准入原因、推荐章节、
+  手动启用/禁用与插入位置。新角色/字段必须同步 ImageMeta.to_dict/from_dict 与前端类型。
+
 ## 结构化文章排版块（:::callout / opinion / info / warning / takeaway）
 
 - **语法与解析单一来源**：`publishers/formatting.py` 的 `parse_markdown` 解析 `:::` 围栏块
@@ -496,3 +542,38 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - **迁移检查不用 `alembic check`**：SQLite FTS5 影子表会让 autogenerate 误报漂移。`scripts/check_migrations.py` 确定性检查：迁移链单一 head 且无断链、空库 `run_migrations` 到 head、二次执行幂等、`Base.metadata` 业务表齐全、关键表存在且 `alembic_version=head`。
 - **数据隔离/密钥安全**：workflow 顶层 `MEDIAFLOW_DATA_HOME=${{ runner.temp }}/...`、`MEDIAFLOW_REAL_LLM_TEST=0`、真实密钥 env 置空；`conftest.py` autouse fixture 在非 opt-in 时清空 `OPENAI_API_KEY/ANTHROPIC_API_KEY/DEEPSEEK_API_KEY/OPENAI_BASE_URL`（opt-in 真实模型时放行）；测试默认 ScriptedProvider/MockProvider + `fake_dns` 离线。
 - **真实模型测试**：仅 `.github/workflows/real-model-tests.yml` 的 `workflow_dispatch` 手动触发，需输入 `confirm=YES` 且配置 Secrets `REAL_LLM_API_KEY`（可选 `REAL_LLM_MODEL`/`REAL_LLM_BASE_URL`），PR 绝不触发。发布前清单见 `.github/CI.md`。
+
+## 文章策划 EditorialBrief 与独立观点生成（editorial.py）
+
+- **阶段顺序**：`angle_selection → editorial_brief → outline → outline_review → writing`。`editorial_brief` 在 `STAGE_SEQUENCE` / `STAGE_LABELS` / `STAGE_FUNCTIONS` 注册，前端 `RunPipelineSidebar` 的 `STAGE_LABELS`/`STAGE_ORDER` 同步（共 14 阶段）；新增/调整阶段时测试中的阶段计数与集合断言（`test_pipeline.py`、`test_pipeline_reliability.py`、`test_e2e_scenarios.py`、`test_regenerate_run.py`、`frontend/tests/pipelineReliability.test.tsx`）必须同步。
+- **EditorialBrief 10 字段**：`core_question / target_reader / reader_pain / central_thesis / key_evidence / competing_view / author_insight / article_angle / excluded_topics / article_value`；`validate_editorial_brief` 缺必填字段直接报错，`brief_quality_checks` 确定性标记 README 复述式核心判断、无推理的 author_insight、多个问号、空 excluded_topics/competing_view、无依据 key_evidence，告警写入 `ctx.warnings`（`文章策划：...`）与 stage output 的 `quality`。
+- **章节职责字段**：每章必须带 `section_purpose / main_question / key_claims / required_evidence / new_information / previous_section_dependency / avoid_repeating / author_analysis`（`validate_outline` 保留并兼容旧 `purpose`）。`analyze_outline_quality` 确定性检查职责重复、无信息增量、标题句式重复、README 目录翻译（≥半数标题命中素材 `##/###`）、偏离 EditorialBrief（共享二元组 <4）；确定性 issues 合并进 `outline_review.issues` 并阻断 `ok`，修复后重算 `outline_quality`。字段缺失只作 warning，避免旧大纲被强制拒绝。
+- **写作与质检注入**：`stage_writing` 的 `common_vars` 必须传 `editorial_brief` 与上述 8 个职责字段 + `written_titles`；`article.j2`（creative 默认模板）与 `technical.j2` 都必须包含 EditorialBrief/本章职责占位与四层观点要求，改模板后必须同步 DB 覆盖层。`outline.j2`/`outline_review.j2`/`quality_review.j2`/`quality_evaluate.j2` 同样需要同步。
+- **不凑字数**：`validate_outline` 仅在估算 >2 倍目标时缩放；<0.5 倍不放大，只写 `drift_warning`（「不强制扩写凑字数」）。
+- **全文重复检测**：`detect_article_repetition`（章节主题重复 / 语义重复 / 同一结论多次出现 / 段落无信息增量 / 标题句式重复）在 `quality_review` 与 `final_validation` 产出 `repetition_report`（`checks.repetition` 含 metrics），重复问题写入 warnings 但不自动追加 quality_review.issues（避免无问题用例被强制修订）；独立质量评估 `quality/deterministic.py` 的 metrics 同步 `repetition_*` 指标，`quality_evaluate.j2` 增重复检查项。
+- **测试**：`tests/test_editorial_planning.py`（17 项，OpenIDEA 素材回归：EditorialBrief 校验/质量、章节职责与大纲质量、README 翻译/偏离/标题句式、全文重复、管线集成与质量报告）。
+
+## 公众号范文导入与个人写作风格提取（StyleReferenceImporter）
+
+- **复用现有 style 系统**：不新建风格库。范文仍存 `ImportedArticle`（`usage="style_reference"`），提案走 `StyleProposal(source="imported_article")`，确认后经 `FeedbackService.approve` 成为 `StyleRule`；试写复用 `StyleABTest` 表与 `style_test.j2`。导入逻辑集中在 `style/reference_importer.py`（`StyleReferenceImporter`），`style/import_service.py` 只是兼容薄包装。
+- **四种输入**：URL（公众号 `mp.weixin.qq.com` 保留查询参数，先 SafeHttpClient 直抓 HTML 再用 `detect_and_build` 的 BlogProvider 链兜底）、Markdown 文件、TXT 文件、手动粘贴全文；也支持 `articles` 内联对象。HTML→Markdown 单一入口 `style/html_markdown.py`（保留标题层级/图片位置 data-src、引用、代码块、列表、表格、`:::callout|takeaway|info|warning|opinion` 特殊块、作者/标题/来源 URL）。TXT/粘贴走 `extract_text_meta` + `normalize_text_to_markdown`。
+- **抓取失败必须诚实**：`_fetch_url_reference` 失败返回 `ReferenceFetchError`，写入 `fetch_errors`（`attempts` 保留每级原因、`manual_required=True`、`guidance` 指引粘贴/上传，若尝试过 Reader API 会提示配置 Key，不默认接付费第三方、绝不伪造成功也不落库）。测试用 `respx.mock` 拦直抓/Reader/Wayback。
+- **确定性分析（不调 LLM）**：`style/reference_analyzer.py` 的 `parse_reference_markdown` → `_compute_metrics` → 六维 trait 生成（opening/body/subheadings/opinion/ending/formatting），产出 `StyleProfile`、`StyleRuleProposal`、`StyleEvidence`（带 excerpt/position/line/imported_article_id）、`RepresentativeSamples`；每条规则带 `confidence`、`low_confidence`、`apply_eligible`、`fingerprint`。
+- **防过拟合**：`reference_confidence(n)` = min(0.90, 0.45+0.15*(n-1))：单篇 0.45 低于 `MIN_INJECT_CONFIDENCE=0.60` 不自动注入；同 fingerprint 跨文章聚合，每篇只计 1 条证据；同一 scope 内已确认规则或已有非 PENDING 提案时不覆盖；签名/作者自述 `apply_eligible=False`。
+- **scope 隔离**：`rule_fingerprint(rule, platform=, article_type=)` 把归一化后的平台/文章类型纳入哈希（无 scope 时与旧 16 位哈希兼容）；`normalize_article_type` 映射 技术文章→technical / 项目介绍→project_intro / 观点文章→opinion。导入时按 `(platform, article_type)` 分别聚合提案。
+- **重复范文**：按 `content_hash`（空白归一化 sha256）+ 同 scope 去重，命中返回 `duplicates`，不重复建行也不重复累加置信度。
+- **删除引用样本**：`delete_reference` 只清理 `source=="imported_article"` 的规则与 PENDING 导入提案：剥离该样本证据、剩余证据重算 confidence/occurrences，证据清空才删规则/提案；绝不改 manual/final_draft/evolution/compare_feedback 来源的已确认规则、APPROVED/REJECTED 提案、FinalDraft、Evolution 记录。
+- **风格试写**：`POST /style/ab/run` 传 `reference_article_id` 走 `ABTestService.run_with_reference`：已确认上下文规则 + 参考范文 top 6 可应用规则（跳过已确认 fingerprint，排除 `apply_eligible=False`），返回原始版本/风格化版本/`diff_explanation`/`applied_rules`/`unapplied_rules`（带原因：禁用、低于阈值、固定签名、超出上限、上下文裁剪）。
+- **API**：`POST /style/import`、`GET /style/imported?platform&article_type`、`GET/DELETE /style/imported/{id}`、`GET /style/reference-profile`；前端 `StylePage` 的「范文导入」tab（导入表单/结果/画像/试写/样本列表/详情/聚合画像/删除确认）。迁移 head `0019_style_reference`（`imported_articles` 增 author/source_kind/content_hash + 索引）。
+- **测试**：`tests/test_style_reference_import.py` 15 项（单篇/多篇聚合、低置信度、HTML→MD 与图片保留、TXT、重复范文、URL 抓取失败诚实降级+粘贴兜底、类型/平台隔离、风格试写与未应用原因、删除样本后的证据与历史保护）。前端 `tests/styleReferenceImport.test.tsx` 2 项。全量：后端 743 passed/1 skipped，前端 119 passed。
+
+## Markdown 规范化与公众号排版质量（publishers/markdown_*）
+
+- **单一规范化入口**：`publishers/markdown_normalizer.py` 的 `normalize_markdown` 在 `parse_markdown`、`format_for_platform`、`RenderResult`、`export_article` 与 `stage_final_validation` 共用；只修复可明确识别的错误转义（`\###`、`\![alt]\(url\)`、`\[text]\(url\)`），代码块/行内代码/数学公式/合法 Markdown 原样保留，**禁止全局** `replace("\\", "")`。所有变更进 `NormalizationResult.changes/diff`，原文仍在 `markdown_original`/`normalization.original`。
+- **校验与渲染分离**：`publishers/markdown_validation.py` 的 `analyze_markdown` 输出 `normalized_markdown`（原文保留）、`render_markdown`（非法图片从渲染副本移除）、`structure`/`image_report`/`errors`/`warnings`；`parse_markdown` 的既有 warnings 语义不变（结构化块降级仍由解析器报告），校验报告只在 `format_for_platform`/`RenderResult`/`preview` 层合并，避免破坏 `test_structured_blocks` 的 3 条降级告警断言。
+- **图片准入**：`publishers/image_context.py` 用 `ArticleSourceLink` + `build_image_refs` + `build_image_metadata` 生成允许/排除集合（与素材角色过滤同一规则，SPONSOR/PROMOTION/BADGE/AVATAR 排除并带原因），`StorageProvider.exists` 检查 `/files/...`；已映射为远程地址的图片跳过本地存在检查。`ImageValidationContext.allowed_urls=None` 表示无来源文章不启用白名单。非法图片：`errors` 阻断 `preview.publishable` 与真实发布，渲染副本移除但不改文章原文。
+- **预览/发布一致**：`/render/preview` 与 `/publish/preview` 都构建同一图片上下文；`RenderResult.markdown` 返回规范化后的文本，`markdown_original` 保留原文；`PublishService.preview` 额外返回 `normalization/structure/image_report`，真实 `publish()` 前用同一 `analyze_markdown` 复核，非法内容直接拒绝发布。主题切换只改样式，不改 `text`/`markdown`。
+- **公众号排版**：主题系统不变；`formatting.py` 的 `_WECHAT_STYLES` 调整 H1/H2 层次、正文行高、图片自适应 + figcaption、引用与观点卡片区分、代码块可读；参考来源列表带 `data-mf-ref="1"` 与统一小字样式。图片说明只在 alt 有实际意义时显示（通用 alt 如「配图」不显示）。
+- **前端**：`MarkdownQualityPanel`（源码/公众号最终效果/校验提示/规范化 Diff 四视图）复用 `RenderDocumentFrame` 语义与 `DiffViewer` + `computeLineDiff`，接入 `ArticleRendererPreview` 与 `PublishPage`；`lib/blocks.ts` 的 `findUnclosedBlocks` 与后端栈语义一致（代码围栏内 `:::` 不计入）。类型：`types.ts` 增 `MarkdownNormalizationReport`/`MarkdownStructureReport`/`MarkdownImageReport` 及预览字段。
+- **提示词**：`article.j2`/`technical.j2` 第 11 条要求标准 Markdown 语法、禁止反斜杠转义标记、`:::` 成对闭合、只有一个 `## 参考来源`；改 `.j2` 后仍需 `PUT /api/v1/prompts/{key}` 同步 DB 覆盖层。
+- **测试**：`tests/test_markdown_normalization.py` 13 项（12 项验收清单 + 重复参考来源/多余空行）；`frontend/tests/markdownNormalizationPreview.test.tsx` 5 项。全量：后端 756 passed/1 skipped、ruff clean、migrations head `0019_style_reference`；前端 31 files/124 tests、tsc/build 通过；`MEDIAFLOW_DATA_HOME=/tmp/mf-e2e-markdown MEDIAFLOW_PORT=8211 scripts/acceptance.sh` 27 通过 0 失败。

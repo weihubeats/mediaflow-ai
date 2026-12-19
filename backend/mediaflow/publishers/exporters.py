@@ -20,6 +20,7 @@ from mediaflow.publishers.formatting import (
     render_plain_text,
     render_standalone_html,
 )
+from mediaflow.publishers.markdown_normalizer import normalize_markdown
 from mediaflow.publishers.themes import DEFAULT_THEME, Theme
 from mediaflow.storage.base import StorageProvider
 
@@ -590,6 +591,8 @@ async def export_article(
     title = (title or "").strip()
     if not title:
         raise ValidationError("导出文章标题不能为空")
+    # 导出与预览/发布共用同一份规范化 Markdown（修复错误转义/空行/重复参考来源，代码与公式原样保留）
+    content_markdown = normalize_markdown(content_markdown or "").normalized
 
     base = export_base(article_id, title)
     rewritten, files, mapping = await collect_images(content_markdown or "", storage)

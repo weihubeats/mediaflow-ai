@@ -528,23 +528,241 @@ async def test_scheduler_enqueues_collect_and_throttles(client, app):
 
 
 async def test_scheduler_first_run_not_throttled_on_fresh_host(client, app, monkeypatch):
-    """刚启动的机器 monotonic 可能小于节流间隔（如 30s < 60min），首次调度不应被误跳过。"""
+    """首次启动（无持久化成功时间）不能被误判为「刚运行过」而跳过。"""
     import mediaflow.scheduler as scheduler_mod
-
-    class _FakeTime:
-        @staticmethod
-        def monotonic() -> float:
-            return 30.0  # 模拟 uptime 仅 30 秒的新机器
 
     container = app.state.container
     await container.settings_service.update(
         "trending",
         {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60},
     )
-    monkeypatch.setattr(scheduler_mod, "time", _FakeTime)
+    monkeypatch.setattr(scheduler_mod, "_utc_epoch", lambda: 30.0)
+    # 清掉设置变更监听触发的状态，还原「首次启动」场景
+    await container.settings_service.mutate_scheduler_state(lambda _: scheduler_mod._default_state())
     await container.scheduler._maybe_collect_trending()  # noqa: SLF001
     tasks = (await client.get("/api/v1/tasks?type=trending_collect")).json()
     assert tasks["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Scheduler：失败重试、幂等与重启恢复
+# ---------------------------------------------------------------------------
+
+
+async def test_scheduler_enqueue_failure_records_failed_with_capped_backoff(client, app, monkeypatch):
+    """入队失败不算成功；连续失败按有上限指数退避 + 抖动，退避期内不重复入队。"""
+    import mediaflow.scheduler as scheduler_mod
+    from mediaflow.scheduler import STATUS_FAILED, retry_delay_seconds
+    from tests.conftest import FakeClock, reset_scheduler_state, set_schedule_setting
+
+    clock = FakeClock()
+    monkeypatch.setattr(scheduler_mod, "_utc_epoch", clock)
+    container = app.state.container
+    container.scheduler._rng = lambda: 0.0
+    await set_schedule_setting(
+        app, "trending", {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60}
+    )
+    await reset_scheduler_state(app)
+
+    calls: list[int] = []
+
+    async def fail_enqueue(source=None):  # noqa: ANN001
+        calls.append(1)
+        raise RuntimeError("队列暂时不可用")
+
+    monkeypatch.setattr(container.trending_service, "enqueue_collect", fail_enqueue)
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+
+    state = (await container.settings_service.get_scheduler_state())["trending"]
+    assert state["status"] == STATUS_FAILED
+    assert state["last_success_at"] is None
+    assert state["failure_count"] == 1
+    assert state["next_retry_at"] == clock.now + retry_delay_seconds(1, 0.0)
+    assert state["last_error"] == "队列暂时不可用"
+
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    assert len(calls) == 1, "退避期内不应重复入队"
+
+    for expected in range(2, 5):
+        clock.advance(5000)
+        await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+        state = (await container.settings_service.get_scheduler_state())["trending"]
+        assert state["failure_count"] == expected
+        assert state["next_retry_at"] == clock.now + retry_delay_seconds(expected, 0.0)
+    assert len(calls) == 4
+    assert retry_delay_seconds(10, 0.0) == retry_delay_seconds(20, 0.0) <= 3600 * 1.2
+
+
+async def test_scheduler_enqueue_success_and_same_period_idempotence(client, app, monkeypatch):
+    """入队后记 RUNNING，任务成功才记 SUCCESS；同一周期重复 tick 不重复创建。"""
+    import mediaflow.scheduler as scheduler_mod
+    from mediaflow.scheduler import STATUS_RUNNING, STATUS_SUCCESS
+    from tests.conftest import FakeClock, reset_scheduler_state, set_schedule_setting
+
+    clock = FakeClock()
+    monkeypatch.setattr(scheduler_mod, "_utc_epoch", clock)
+    container = app.state.container
+    await set_schedule_setting(
+        app, "trending", {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60}
+    )
+    await reset_scheduler_state(app)
+
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    state = (await container.settings_service.get_scheduler_state())["trending"]
+    assert state["status"] == STATUS_RUNNING and state["last_task_id"]
+    assert state["last_success_at"] is None
+    tasks = (await client.get("/api/v1/tasks?type=trending_collect")).json()
+    assert tasks["total"] == 1
+
+    finished = await wait_task(client, tasks["items"][0]["id"])
+    assert finished["status"] == "SUCCESS"
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    state = (await container.settings_service.get_scheduler_state())["trending"]
+    assert state["status"] == STATUS_SUCCESS and state["last_success_at"] == clock.now
+    assert state["failure_count"] == 0
+
+    for _ in range(3):
+        await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 1
+
+
+async def test_scheduler_settings_change_effective_immediately(client, app, monkeypatch):
+    """间隔设 0 停止；改回短间隔立即按新值入队，无需重启调度器。"""
+    import mediaflow.scheduler as scheduler_mod
+    from tests.conftest import FakeClock, reset_scheduler_state, set_schedule_setting
+
+    clock = FakeClock()
+    monkeypatch.setattr(scheduler_mod, "_utc_epoch", clock)
+    container = app.state.container
+    await set_schedule_setting(
+        app, "trending", {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60}
+    )
+    await reset_scheduler_state(app)
+
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    first = (await client.get("/api/v1/tasks?type=trending_collect")).json()["items"][0]
+    await wait_task(client, first["id"])
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+
+    resp = await client.put("/api/v1/settings/trending", json={"schedule_interval_minutes": 0})
+    assert resp.status_code == 200
+    clock.advance(7200)
+    await container.scheduler.tick_now()
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 1
+
+    clock.advance(120)
+    resp = await client.put("/api/v1/settings/trending", json={"schedule_interval_minutes": 1})
+    assert resp.status_code == 200
+    # 设置保存时监听已按新间隔触发一次调度
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 2
+
+
+async def test_scheduler_handles_system_clock_jump(client, app, monkeypatch):
+    """系统时间前后跳变：平移已持久化的 UTC 时间窗并跳过本轮，不会重复入队。"""
+    import mediaflow.scheduler as scheduler_mod
+    from tests.conftest import FakeClock, reset_scheduler_state, set_schedule_setting
+
+    clock = FakeClock()
+    monkeypatch.setattr(scheduler_mod, "_utc_epoch", clock)
+    container = app.state.container
+    await set_schedule_setting(
+        app, "trending", {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60}
+    )
+    await reset_scheduler_state(app)
+
+    # 先走一轮真实 tick 写入 last_seen_at，之后才能检测时间跳变
+    await container.scheduler.tick_now()
+    task = (await client.get("/api/v1/tasks?type=trending_collect")).json()["items"][0]
+    await wait_task(client, task["id"])
+    await container.scheduler.tick_now()
+    original = (await container.settings_service.get_scheduler_state())["trending"]["last_success_at"]
+
+    clock.advance(10800)  # 向前跳 3 小时（超过 2 小时阈值）
+    await container.scheduler.tick_now()
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 1
+    state = (await container.settings_service.get_scheduler_state())["trending"]
+    assert state["last_success_at"] == original + 10800
+
+    await container.scheduler.tick_now()  # 平移后时间窗尚未到期
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 1
+    clock.advance(3700)  # 正常时间流逝（小于阈值）
+    await container.scheduler.tick_now()
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 2
+
+    clock.advance(-10800)  # 向后跳 3 小时
+    shifted = (await container.settings_service.get_scheduler_state())["trending"]["last_success_at"]
+    await container.scheduler.tick_now()
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 2
+    state = (await container.settings_service.get_scheduler_state())["trending"]
+    assert state["last_success_at"] == shifted - 10800
+
+
+async def test_scheduler_restart_restores_persisted_state(client, app, monkeypatch):
+    """新实例启动后从 SQLite 恢复：任务已成功就不再入队。"""
+    from mediaflow.scheduler import STATUS_SUCCESS, MediaflowScheduler
+    from tests.conftest import reset_scheduler_state, set_schedule_setting
+
+    container = app.state.container
+    await set_schedule_setting(
+        app, "trending", {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60}
+    )
+    await reset_scheduler_state(app)
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    task = (await client.get("/api/v1/tasks?type=trending_collect")).json()["items"][0]
+    await wait_task(client, task["id"])
+
+    restarted = MediaflowScheduler(
+        settings_service=container.settings_service,
+        trending_service=container.trending_service,
+        backup_service=container.backup_service,
+    )
+    await restarted.start()
+    try:
+        state = (await container.settings_service.get_scheduler_state())["trending"]
+        assert state["status"] == STATUS_SUCCESS and state["last_task_id"] == task["id"]
+        await restarted.tick_now()
+        assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 1
+    finally:
+        await restarted.stop()
+
+
+async def test_scheduler_reuses_existing_active_collect_task(client, app, monkeypatch):
+    """已有同类型活跃任务时复用，不重复创建大量相同任务。"""
+    from mediaflow.models.task import TASK_PENDING, TaskRecord
+    from tests.conftest import reset_scheduler_state, set_schedule_setting
+
+    container = app.state.container
+    await set_schedule_setting(
+        app, "trending", {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60}
+    )
+    await reset_scheduler_state(app)
+    async with container.session_factory() as session:
+        existing = TaskRecord(type="trending_collect", payload={"source": None}, status=TASK_PENDING)
+        session.add(existing)
+        await session.commit()
+        existing_id = existing.id
+
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    state = (await container.settings_service.get_scheduler_state())["trending"]
+    assert state["last_task_id"] == existing_id and state["status"] == "running"
+    tasks = (await client.get("/api/v1/tasks?type=trending_collect")).json()
+    assert tasks["total"] == 1 and tasks["items"][0]["id"] == existing_id
+
+
+async def test_scheduler_stop_does_not_start_new_tasks(client, app, monkeypatch):
+    """应用停止后，即使手动 tick 也不启动新的定时任务。"""
+    from tests.conftest import reset_scheduler_state, set_schedule_setting
+
+    container = app.state.container
+    await set_schedule_setting(
+        app, "trending", {"enabled": True, "sources": ["demo"], "schedule_interval_minutes": 60}
+    )
+    await reset_scheduler_state(app)
+    await container.scheduler.stop()
+
+    await container.scheduler.tick_now()
+    await container.scheduler._maybe_collect_trending()  # noqa: SLF001
+    assert (await client.get("/api/v1/tasks?type=trending_collect")).json()["total"] == 0
 
 
 def test_parse_analysis_normalizes_angles_and_title_whitespace():

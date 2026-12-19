@@ -120,10 +120,13 @@ class ImportedArticle(Base, UUIDPkMixin, TimestampMixin):
 
     url: Mapped[str] = mapped_column(Text, default="")
     title: Mapped[str] = mapped_column(String(255), default="")
+    author: Mapped[str] = mapped_column(String(255), default="")
     content: Mapped[str] = mapped_column(Text)  # 范文内容（标记来源与用途，非用户原创）
     platform: Mapped[str] = mapped_column(String(20), default="generic")
     article_type: Mapped[str] = mapped_column(String(32), default="")
-    analysis: Mapped[dict] = mapped_column(JSON, default=dict)  # 提炼出的特征
+    source_kind: Mapped[str] = mapped_column(String(20), default="")  # wechat_url|url|markdown|txt|paste
+    content_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    analysis: Mapped[dict] = mapped_column(JSON, default=dict)  # 风格画像/证据/代表样本
     usage: Mapped[str] = mapped_column(String(64), default="style_reference")  # 用途标记
 
 

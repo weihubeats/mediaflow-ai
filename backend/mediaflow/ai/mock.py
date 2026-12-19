@@ -91,6 +91,7 @@ class MockProvider(AIProvider):
             "understand": self._understand,
             "fact_extraction": self._facts,
             "angle_selection": self._angle,
+            "editorial_brief": self._editorial_brief,
             "outline": self._outline,
             "outline_review": self._outline_review,
             "writing": self._writing,
@@ -165,10 +166,41 @@ class MockProvider(AIProvider):
         }, ensure_ascii=False)
 
     def _angle(self, prompt: str) -> str:
+        title = _extract_title(prompt)
         return json.dumps({
             "angle": "数据驱动的务实解读",
+            "primary_question": f"{title} 的核心设计取舍是什么，适合什么场景",
             "rationale": "素材包含具体数据，从数据切入最有说服力",
             "hook": "从素材中最突出的数字说起",
+            "excluded_angles": ["全面功能罗列", "安装步骤教程"],
+        }, ensure_ascii=False)
+
+    def _editorial_brief(self, prompt: str) -> str:
+        title = _extract_title(prompt)
+        fact_ids = re.findall(r'"fact_id":\s*"(fact-\d+)"', prompt)
+        evidence = [f"{fact_id}：素材可核验事实" for fact_id in fact_ids[:4]]
+        if not evidence:
+            evidence = ["素材正文提到的核心事实"]
+        return json.dumps({
+            "core_question": f"{title} 的核心设计取舍是什么，适合在什么场景下采用？",
+            "target_reader": "正在评估是否引入该方案的后端与平台开发者",
+            "reader_pain": "同类方案很多，难以判断该项目的适用边界与真实代价",
+            "central_thesis": (
+                f"{title} 的价值取决于它解决问题的边界，而不是功能清单的长度；"
+                "真正需要判断的是关键设计取舍带来的代价"
+            ),
+            "key_evidence": evidence,
+            "competing_view": (
+                "另一种看法是：团队规模小、需求简单时，引入该方案的维护成本可能高于收益，"
+                "现成的轻量方案更合适"
+            ),
+            "author_insight": (
+                "从现有实现来看，关键不在功能数量，而在于这些设计取舍带来的代价；"
+                "如果实际场景与设计前提不匹配，优势会变成负担，因此需要先验证自己的瓶颈"
+            ),
+            "article_angle": "数据驱动的务实解读：围绕核心问题拆解设计取舍与适用边界",
+            "excluded_topics": ["安装步骤与命令清单", "与核心问题无关的功能罗列", "赞助推广与社区活动"],
+            "article_value": "读者能判断该项目是否匹配自己的场景，并知道需要验证哪些前提",
         }, ensure_ascii=False)
 
     def _outline(self, prompt: str) -> str:
@@ -189,18 +221,50 @@ class MockProvider(AIProvider):
             "sections": [
                 {"section_id": "section-1", "title": f"{title}：它解决什么问题",
                  "purpose": "建立认知", "key_points": ["背景与定位"],
+                 "section_purpose": "提出核心问题与判断标准，说明为什么值得验证",
+                 "main_question": f"{title} 试图解决什么问题，前提是什么",
+                 "key_claims": ["核心价值取决于问题边界而非功能数量"],
+                 "required_evidence": ["素材正文的问题描述"],
+                 "new_information": "给出全文要验证的核心问题与判断标准",
+                 "previous_section_dependency": "无，开篇提出核心问题",
+                 "avoid_repeating": ["后续章节不要重复项目背景介绍"],
+                 "author_analysis": "结合素材判断该问题在什么前提下成立",
                  "fact_ids": _slice(0), "source_references": ["素材正文"],
                  "estimated_length": section_lengths[0]},
                 {"section_id": "section-2", "title": "核心机制拆解",
                  "purpose": "讲清原理", "key_points": ["关键数据", "实现要点"],
+                 "section_purpose": "拆解核心机制与关键数据，解释设计取舍",
+                 "main_question": "核心机制如何运作，关键数据说明了什么",
+                 "key_claims": ["关键机制决定了性能与适用边界"],
+                 "required_evidence": ["素材正文的关键数据"],
+                 "new_information": "给出机制层面的实现要点与数据解释",
+                 "previous_section_dependency": "承接第一章提出的核心问题",
+                 "avoid_repeating": ["不重复第一章的问题背景"],
+                 "author_analysis": "从实现机制推导代价与边界条件",
                  "fact_ids": _slice(1), "source_references": ["素材正文"],
                  "estimated_length": section_lengths[1]},
                 {"section_id": "section-3", "title": "实际使用体验",
                  "purpose": "落地演示", "key_points": ["上手路径"],
+                 "section_purpose": "说明真实使用路径与落地条件",
+                 "main_question": "在什么条件下使用最有效，落地需要哪些前提",
+                 "key_claims": ["落地效果取决于场景与前提匹配度"],
+                 "required_evidence": ["素材正文的使用场景描述"],
+                 "new_information": "给出落地路径与适用前提",
+                 "previous_section_dependency": "基于第二章的机制解释落地方式",
+                 "avoid_repeating": ["不重复机制原理与数据"],
+                 "author_analysis": "判断哪些团队适合采用，哪些场景会踩坑",
                  "fact_ids": _slice(2), "source_references": ["素材正文"],
                  "estimated_length": section_lengths[2]},
                 {"section_id": "section-4", "title": "总结与建议",
                  "purpose": "收束", "key_points": ["适合谁用"],
+                 "section_purpose": "给出适用边界与待验证问题",
+                 "main_question": "谁应该采用，谁应该观望",
+                 "key_claims": ["采用前需要验证自身瓶颈与维护成本"],
+                 "required_evidence": ["素材正文的局限性说明"],
+                 "new_information": "给出明确的适用与不适用清单",
+                 "previous_section_dependency": "收束前三章的分析结论",
+                 "avoid_repeating": ["不重复前文论据，只给判断"],
+                 "author_analysis": "给出读者可以执行的判断依据",
                  "fact_ids": _slice(3), "source_references": ["素材正文"],
                  "estimated_length": section_lengths[3]},
             ]

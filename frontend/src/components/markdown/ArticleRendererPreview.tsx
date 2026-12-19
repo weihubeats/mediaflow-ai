@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 
+import { MarkdownQualityPanel } from "@/components/markdown/MarkdownQualityPanel";
 import { ErrorState, Spinner } from "@/components/ui/Card";
 import { DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS, useRenderPreview } from "@/lib/render";
 import type { RenderPreviewResult } from "@/lib/types";
@@ -99,6 +100,8 @@ export interface ArticleRendererPreviewProps {
   testId?: string;
   /** 已有渲染结果时直接复用（发布中心用 /publish/preview 的同一份渲染产物） */
   result?: RenderPreviewResult | null;
+  /** 是否展示 Markdown 源码/公众号效果/校验与规范化 Diff 面板 */
+  showQualityPanel?: boolean;
 }
 
 /**
@@ -122,6 +125,7 @@ export function ArticleRendererPreview({
   className,
   testId = "render-preview",
   result,
+  showQualityPanel = true,
 }: ArticleRendererPreviewProps) {
   const query = useRenderPreview({
     markdown,
@@ -203,6 +207,28 @@ export function ArticleRendererPreview({
           />
         </div>
       ) : null}
+      {data && showQualityPanel && (
+        <MarkdownQualityPanel
+          className="m-3 shrink-0"
+          markdown={data.markdown_original ?? markdown}
+          renderMarkdown={data.markdown}
+          title={title || data.title}
+          platform={platform}
+          theme={theme}
+          themeFingerprint={themeFingerprint}
+          articleType={articleType}
+          articleId={articleId}
+          authorBrand={authorBrand}
+          imageMap={imageMap}
+          debounceMs={debounceMs}
+          normalization={data.normalization}
+          structure={data.structure}
+          imageReport={data.image_report}
+          errors={data.errors}
+          warnings={data.warnings}
+          previewHtml={platform === "wechat" ? data.preview_html : undefined}
+        />
+      )}
     </div>
   );
 }

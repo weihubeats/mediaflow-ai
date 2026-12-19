@@ -159,6 +159,19 @@ class TaskService:
             repo = SqlAlchemyTaskRepository(session)
             return await repo.list(status=status, type=type, limit=limit, offset=offset)
 
+    async def find_active_by_type(self, task_type: str, *, limit: int = 20) -> TaskRecord | None:
+        """找同类型仍活跃的任务；僵尸 RUNNING（无 Worker 注册）不算活跃。
+
+        PENDING 与 RUNNING 分开走短事务查询，不持有跨 await 的会话。
+        """
+        for status in (TASK_PENDING, TASK_RUNNING):
+            rows, _ = await self.list(status=status, type=task_type, limit=limit)
+            for row in rows:
+                if row.status == TASK_RUNNING and not self.is_active(row.id):
+                    continue
+                return row
+        return None
+
     async def get_logs(self, task_id: str, limit: int = 500) -> list:
         await self.get(task_id)  # 校验存在
         async with self._factory() as session:

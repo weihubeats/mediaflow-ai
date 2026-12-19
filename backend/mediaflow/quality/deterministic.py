@@ -18,6 +18,8 @@ import re
 from collections import Counter
 from typing import Any
 
+from mediaflow.pipeline.claims import build_claim_report
+from mediaflow.pipeline.editorial import detect_article_repetition
 from mediaflow.pipeline.fact_evidence import check_fact_coverage
 from mediaflow.quality.report import (
     DIMENSIONS,
@@ -806,6 +808,40 @@ def run_deterministic_checks(
             fixable=False,
         )
 
+    # ---- 7b. Claim 证据链：事实/推断分离、前后冲突、未验证重要结论 ----
+    claim_report = build_claim_report(
+        content, [], fact_list, source_list, derived=True
+    )
+    for item in claim_report["unverified_claims"][:5]:
+        add_issue(
+            "claim_without_evidence",
+            dimension="factual_accuracy",
+            severity="major",
+            message=f"重要结论缺少明确证据：{str(item.get('claim_text') or '')[:60]}",
+            excerpt=str(item.get("claim_text") or "")[:120],
+            why=item.get("reason") or "DIRECT_FACT/MEASURED_RESULT 必须有可定位证据，关键词命中不等于证明",
+            suggestion="删除无依据结论、降低确定性，或明确标注为项目作者声称/AI 推断",
+        )
+    for item in claim_report["conflicts"][:5]:
+        add_issue(
+            f"claim_conflict_{item['kind']}",
+            dimension="logical_coherence",
+            severity="major",
+            message=item["message"],
+            excerpt=item.get("excerpt") or "",
+            why="同一对象前后结论冲突会让读者无法判断项目真实能力",
+            suggestion=item["suggestion"],
+        )
+    for item in claim_report["certainty_violations"][:3]:
+        add_issue(
+            "claim_certainty_violation",
+            dimension="logical_coherence",
+            severity="minor",
+            message=f"推断/观点缺少不确定性措辞：{str(item.get('claim_text') or '')[:50]}",
+            excerpt=str(item.get("claim_text") or "")[:120],
+            suggestion="使用「从现有实现来看」「这可能意味着」「仍待验证」等措辞",
+        )
+
     # ---- 8. 字数与目标 ----
     word_ratio = round(word_count / target_words, 3) if target_words > 0 else 0.0
     if target_words > 0:
@@ -885,6 +921,7 @@ def run_deterministic_checks(
     ) if paragraph_lengths else 0.0
     verified_ratio = round((facts_verified + facts_partial) / len(fact_list), 3) if fact_list else 0.0
     coverage_ratio = float(coverage.get("coverage_ratio") or 0.0) if coverage else 0.0
+    repetition_report = detect_article_repetition(content)
 
     metrics = {
         "word_count": word_count,
@@ -927,6 +964,17 @@ def run_deterministic_checks(
         "facts_referenced": coverage.get("facts_referenced", 0) if coverage else 0,
         "coverage_ratio": coverage_ratio,
         "unsupported_claims": unsupported_count,
+        "claims_total": claim_report["claims_total"],
+        "claim_evidence_coverage": claim_report["evidence_coverage_ratio"],
+        "claim_unverified_count": len(claim_report["unverified_claims"]),
+        "claim_conflicts_count": len(claim_report["conflicts"]),
+        "claim_summary": claim_report["summary"],
+        "repetition_issues_count": len(repetition_report["issues"]),
+        "repetition_section_topic_duplicates": repetition_report["metrics"]["section_topic_duplicates"],
+        "repetition_semantic_duplicates": repetition_report["metrics"]["semantic_duplicates"],
+        "repetition_repeated_conclusions": repetition_report["metrics"]["repeated_conclusions"],
+        "repetition_low_increment_paragraphs": repetition_report["metrics"]["low_increment_paragraphs"],
+        "repetition_title_pattern_repeats": repetition_report["metrics"]["title_pattern_repeats"],
         "sources_count": len(source_list),
         "tech_term_hits": tech_term_hits,
         "style_rules_provided": bool((style_rules or "").strip()),
@@ -1063,6 +1111,17 @@ def _empty_metrics() -> dict:
         "facts_referenced": 0,
         "coverage_ratio": 0.0,
         "unsupported_claims": 0,
+        "claims_total": 0,
+        "claim_evidence_coverage": 1.0,
+        "claim_unverified_count": 0,
+        "claim_conflicts_count": 0,
+        "claim_summary": "",
+        "repetition_issues_count": 0,
+        "repetition_section_topic_duplicates": 0,
+        "repetition_semantic_duplicates": 0,
+        "repetition_repeated_conclusions": 0,
+        "repetition_low_increment_paragraphs": 0,
+        "repetition_title_pattern_repeats": 0,
         "sources_count": 0,
         "tech_term_hits": 0,
         "style_rules_provided": False,
@@ -1140,6 +1199,10 @@ def _dimension_evidence(key: str, metrics: dict, issues: list[dict]) -> list[str
                 f"未验证 {metrics.get('facts_unverified', 0)} 条，冲突 {metrics.get('facts_conflicted', 0)} 条"
             )
             evidence.append(f"无来源数字断言 {metrics.get('unsupported_claims', 0)} 处")
+            evidence.append(
+                f"Claim 证据覆盖 {metrics.get('claim_evidence_coverage', 1.0)}，"
+                f"未验证重要结论 {metrics.get('claim_unverified_count', 0)} 条"
+            )
         else:
             evidence.append("未提供事实清单/来源素材，无法核验数值")
     elif key == "source_coverage":
@@ -1157,6 +1220,11 @@ def _dimension_evidence(key: str, metrics: dict, issues: list[dict]) -> list[str
             f"段落 {metrics.get('paragraph_count', 0)} 个，重复段落 {metrics.get('duplicate_paragraphs', 0)} 个，"
             f"重复句子 {metrics.get('duplicate_sentences', 0)} 句，套话 {metrics.get('filler_count', 0)} 处"
         )
+        evidence.append(
+            f"重复检测：同一结论重复 {metrics.get('repetition_repeated_conclusions', 0)} 处，"
+            f"语义重复 {metrics.get('repetition_semantic_duplicates', 0)} 处，"
+            f"无信息增量段落 {metrics.get('repetition_low_increment_paragraphs', 0)} 个"
+        )
     elif key == "readability":
         evidence.append(
             f"平均段落 {metrics.get('avg_paragraph_length', 0)} 字，过长段落 "
@@ -1172,6 +1240,10 @@ def _dimension_evidence(key: str, metrics: dict, issues: list[dict]) -> list[str
             f"重复内容占比 {round(float(metrics.get('duplicate_ratio', 0)) * 100)}%，"
             f"套话密度 {metrics.get('filler_per_1000', 0)} 处/千字，"
             f"模板化标题 {metrics.get('mechanical_headings', 0)} 个"
+        )
+        evidence.append(
+            f"章节主题重复 {metrics.get('repetition_section_topic_duplicates', 0)} 对，"
+            f"标题句式重复 {metrics.get('repetition_title_pattern_repeats', 0)} 组"
         )
     elif key == "style_consistency":
         format_issue_count = len(

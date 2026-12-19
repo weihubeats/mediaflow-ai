@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mediaflow.branding.config import AUTHOR_BRAND_DEFAULTS, SETTING_AUTHOR_BRAND
 from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.repositories.settings import SqlAlchemySettingRepository
+
+logger = logging.getLogger(__name__)
 
 SETTING_AI = "ai"
 SETTING_TRENDING = "trending"
@@ -23,6 +28,8 @@ SETTING_TWITTER = "twitter"
 SETTING_PUBLISH = "publish"
 SETTING_PRICING = "pricing"
 SETTING_THEMES = "custom_themes"
+# 调度器内部状态：故意不放进 KNOWN_KEYS，避免出现在设置 API 或被用户覆盖
+SCHEDULER_STATE_KEY = "__scheduler_state"
 KNOWN_KEYS = (
     SETTING_AI,
     SETTING_TRENDING,
@@ -228,6 +235,25 @@ def _update_lock(key: str) -> asyncio.Lock:
 class SettingsService:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
         self._factory = session_factory
+        self._change_listeners: list[Callable[[str, dict, dict], Awaitable[None] | None]] = []
+
+    def add_change_listener(self, listener: Callable[[str, dict, dict], Awaitable[None] | None]) -> None:
+        """注册设置变更监听（调度器用它让间隔变更立即生效）。"""
+        if listener not in self._change_listeners:
+            self._change_listeners.append(listener)
+
+    def remove_change_listener(self, listener: Callable[[str, dict, dict], Awaitable[None] | None]) -> None:
+        if listener in self._change_listeners:
+            self._change_listeners.remove(listener)
+
+    async def _notify_change(self, key: str, before: dict, after: dict) -> None:
+        for listener in list(self._change_listeners):
+            try:
+                result = listener(key, before, after)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:  # noqa: BLE001 - 监听器异常不能让设置保存失败
+                logger.exception("设置变更监听器执行失败：%s", key)
 
     def _repo(self, session: AsyncSession) -> SqlAlchemySettingRepository:
         return SqlAlchemySettingRepository(session)
@@ -250,6 +276,26 @@ class SettingsService:
             raise NotFoundError(f"未知设置项: {key}")
         return await self._get_unlocked(key)
 
+    async def get_scheduler_state(self) -> dict:
+        """读取调度器内部状态（不存在/损坏时返回空字典，由调度器补默认值）。"""
+        async with self._factory() as session:
+            stored = await self._repo(session).get_value(SCHEDULER_STATE_KEY)
+        return stored if isinstance(stored, dict) else {}
+
+    async def mutate_scheduler_state(self, mutator) -> dict:
+        """按 key 串行化「读 → 修改 → 整份写回」，保证两个调度实例并发更新不互相覆盖。"""
+        async with _update_lock(SCHEDULER_STATE_KEY):
+            async with self._factory() as session:
+                stored = await self._repo(session).get_value(SCHEDULER_STATE_KEY)
+            current = stored if isinstance(stored, dict) else {}
+            updated = mutator(current)
+            if not isinstance(updated, dict):
+                raise ValidationError("调度状态修改结果必须是对象")
+            async with self._factory() as session:
+                await self._repo(session).put_value(SCHEDULER_STATE_KEY, updated)
+                await session.commit()
+            return updated
+
     async def mutate(self, key: str, mutator) -> dict:
         """在按 key 串行的锁内「读 → 交给 mutator 修改 → 整份写回」。
 
@@ -268,6 +314,7 @@ class SettingsService:
             async with self._factory() as session:
                 await self._repo(session).put_value(key, updated)
                 await session.commit()
+            await self._notify_change(key, current, updated)
             return updated
 
     async def update(self, key: str, patch: dict) -> dict:
@@ -281,26 +328,20 @@ class SettingsService:
             current = await self.get(key)
             if key == SETTING_PRICING:
                 merged = self._merge_pricing(current, patch)
-                async with self._factory() as session:
-                    await self._repo(session).put_value(key, merged)
-                    await session.commit()
-                return merged
-            if key == SETTING_AI:
+            elif key == SETTING_AI:
                 # AI 配置含 providers 列表（增删供应商/脱敏密钥按 id 还原），需专用合并逻辑
                 from mediaflow.ai.config import apply_ai_update
 
                 merged = apply_ai_update(current, patch)
-                async with self._factory() as session:
-                    await self._repo(session).put_value(key, merged)
-                    await session.commit()
-                return merged
-            secret_fields = SECRET_FIELDS.get(key, ())
-            patch = _clear_secret_nones(patch, secret_fields)
-            patch = _drop_masked_secrets(patch, current, secret_fields)
-            merged = _deep_merge(current, patch)
+            else:
+                secret_fields = SECRET_FIELDS.get(key, ())
+                patch = _clear_secret_nones(patch, secret_fields)
+                patch = _drop_masked_secrets(patch, current, secret_fields)
+                merged = _deep_merge(current, patch)
             async with self._factory() as session:
                 await self._repo(session).put_value(key, merged)
                 await session.commit()
+            await self._notify_change(key, current, merged)
             return merged
 
     @staticmethod

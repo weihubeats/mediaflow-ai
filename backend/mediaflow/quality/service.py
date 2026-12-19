@@ -36,6 +36,7 @@ from mediaflow.models.quality import (
     STATUS_REVISED,
     QualityReport,
 )
+from mediaflow.pipeline.claims import build_claim_report, recheck_revision_claims
 from mediaflow.pipeline.fact_evidence import check_fact_coverage, compact_facts_for_prompt
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.validators import load_json_from_llm
@@ -364,6 +365,13 @@ class QualityService:
                         [_issue_prompt_view(i) for i in selected], ensure_ascii=False
                     ),
                     "facts_json": _facts_json(ctx.facts),
+                    "claims_json": json.dumps(
+                        [
+                            i for i in issues
+                            if str(i.get("issue_type") or "").startswith("claim")
+                        ][:10],
+                        ensure_ascii=False,
+                    ),
                     "content": _truncate_content(article.content),
                 },
                 style_rules=style_rules,
@@ -428,6 +436,20 @@ class QualityService:
                 for claim in (after_cov.get("unsupported_claims") or [])
                 if any(token not in before_numbers for token in (claim.get("numbers") or []))
             ]
+        # 修订后重跑 Claim 检查（质量报告必须展示覆盖率/未验证结论/冲突检测）
+        before_claim_report = build_claim_report(
+            article.content, [], ctx.facts, ctx.sources, derived=True
+        )
+        claim_recheck = recheck_revision_claims(
+            original_content=article.content,
+            revised_content=revised,
+            before_claims=before_claim_report["claims"],
+            revised_claims_raw=raw.get("claims") or [],
+            facts=ctx.facts,
+            sources=ctx.sources,
+            before_report=before_claim_report,
+        )
+        claim_after = claim_recheck["report"]
         failures = list(snap_failures)
         for claim in new_unsupported[:5]:
             numbers = "、".join(claim.get("numbers") or [])
@@ -446,6 +468,16 @@ class QualityService:
             "before": _coverage_summary(before_cov),
             "after": _coverage_summary(after_cov),
             "new_unsupported_claims": new_unsupported[:5],
+            "claim_recheck": {
+                "rerun": True,
+                "summary": claim_after["summary"],
+                "evidence_coverage_ratio": claim_after["evidence_coverage_ratio"],
+                "unverified_claims": claim_after["unverified_claims"][:8],
+                "conflicts": claim_after["conflicts"][:8],
+                "introduced_numbers": claim_recheck["introduced_numbers"],
+                "regressions": claim_recheck["regressions"],
+                "passed": claim_recheck["passed"],
+            },
         }
         diff = line_diff(article.content, revised)
         if not fact_passed:

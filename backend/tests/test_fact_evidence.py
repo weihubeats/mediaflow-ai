@@ -569,3 +569,37 @@ async def test_pipeline_flags_unsupported_performance_claim(client, scripted_pro
     assert unsupported, "应检测到缺少来源的数字断言"
     assert any("300" in num for num in unsupported[0]["numbers"])
     assert any("缺少来源的数字断言" in w for w in final["warnings"])
+
+
+async def test_uncovered_material_warned_in_final_quality_report(client, scripted_provider):
+    """Token 预算导致素材未覆盖时，最终质量报告必须明确提示，绝不静默截断。"""
+    material = "\n\n".join(
+        f"## 素材来源 {i}：关键来源{i}\n\n" + ("关键技术细节内容。" * 80)
+        for i in range(1, 6)
+    )
+    scripted_provider.hooks["fact_extraction"] = lambda prompt: json.dumps(
+        {"facts": [], "commands": [], "code_snippets": [], "numbers": []},
+        ensure_ascii=False,
+    )
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative", "manual_text": material, "target_words": 1000,
+        "budgets": {
+            "material_for_fact_extraction": 300,
+            "fact_token_budget": 3000,
+            "fact_prompt_reserved": 200,
+            "fact_output_reserved": 200,
+        },
+    })
+    assert resp.status_code == 200, resp.text
+    run = await _wait_run_status(client, resp.json()["run"]["id"], timeout=40.0)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+
+    coverage = run["stage_outputs"]["fact_extraction"]["coverage"]
+    assert coverage["budget_exhausted"] is True
+    assert coverage["coverage_ratio"] < 1.0
+    assert coverage["unprocessed_chunks"] > 0
+    assert coverage["truncation_reasons"], coverage
+    assert coverage["budget_consumed_tokens"] <= coverage["token_budget"]
+
+    final = run["stage_outputs"]["final_validation"]
+    assert any("覆盖不完整" in warning for warning in final["warnings"]), final["warnings"]

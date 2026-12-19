@@ -35,6 +35,7 @@ export const STAGE_LABELS: Record<string, string> = {
   understand: "AI 理解素材",
   fact_extraction: "提取关键事实",
   angle_selection: "选择创作角度",
+  editorial_brief: "生成文章策划",
   outline: "生成大纲",
   outline_review: "大纲审查",
   writing: "分章节写作",
