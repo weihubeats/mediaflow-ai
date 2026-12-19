@@ -37,19 +37,26 @@
 
 要求：
 - 全文只回答 EditorialBrief.core_question，并围绕 central_thesis 推进；excluded_topics 中的素材不得单独成章或展开
-- 章节数量按核心问题与证据决定：目标 ≤1000 字用 3-4 章，1000-3000 字用 4-5 章，>3000 字用 4-6 章；禁止固定套用「开头-正文-总结」三段式，不要单列「引言」「结论」「总结」「展望」章
+- 章节数量由独立研究问题和证据决定：下面的字数区间只是篇幅参考，不是必须凑够的章节数——目标 ≤1000 字通常 2-4 章，1000-3000 字通常 3-5 章，>3000 字通常 4-6 章；禁止固定套用「开头-正文-总结」三段式，不要单列「引言」「结论」「总结」「展望」章
+- **禁止为凑章节数拆内容**：如果两个章节的研究问题相同或高度相似，必须合并成一章；如果素材只能支撑 2 个真实研究问题，就写 2 章并缩小章节范围，不得把一个观点拆成多个近似章节反复扩写
 - 不要按 README 目录/功能清单排章节（例如核心功能/安装说明/社区/赞助），也不要把每个功能各写一章；章节要围绕问题、架构取舍、证据分析、边界与判断展开
-- 每个章节必须填写完整职责字段：
+- **每章是一个独立研究任务，不是标题+写作主题**。每个章节必须填写完整职责字段：
+  - research_question（同时写入 main_question）：本章要回答的唯一研究问题，必须是可判断的问题；各章研究问题不得重复或换一种说法重复
+  - section_role：本章在全文中的信息角色，只能取 background（背景）、principle（原理）、implementation（实现）、comparison（对比）、evaluation（评价）、conclusion（结论）之一，并在 section_purpose 中说明为什么由本章承担这个角色
   - section_purpose：这一章在全文论证中承担什么职责
-  - main_question：本章要回答的具体问题（各章不得重复）
   - key_claims：本章要给出的结论（每条必须能在 fact_ids 对应事实或素材中找到依据）
-  - required_evidence：本章必须使用的证据（事实条目或素材出处）
-  - new_information：本章相对前文新增的信息（不能只是复述前文）
-  - previous_section_dependency：本章依赖前文哪一章的哪个结论
-  - avoid_repeating：本章明确不重复的内容/前文结论
+  - required_evidence：本章必须使用的事实与证据（事实条目、事实 ID 或素材出处；不得写素材中不存在的证据）
+  - must_study：本章必须研究的素材范围（具体到素材章节、事实 ID 或源码文件；没有证据时写「素材不足」，不得编造）
+  - allowed_evidence：本章允许使用的事实和证据清单（事实 ID 或素材出处；写作时只能引用这里与 fact_ids 对应内容）
+  - new_information：本章相对前文新增的具体信息，必须写出新事实/新分析/新对比/新边界；换一种说法复述前文不算新增
+  - information_gain_target：本章可验收的信息增量目标（与 new_information 一致，写成可核对的一句话）
+  - previous_section_dependency：本章依赖前文哪一章的哪个结论（首章可写「无」）
+  - depends_on：本章依赖的前文章节 ID 列表（如 ["section-1"]，只能引用排在当前章之前的章节；首章为 []）
+  - avoid_repeating：本章明确不重复的前文结论（列出具体结论，不能只写「不重复前文」）
   - author_analysis：本章作者独立分析要回答什么（取舍/代价/边界/反方观点），不能只复述事实
-- 章节之间必须有信息增量：main_question 不得重复，key_claims 不得大段重合；如果两章表达同一观点，合并或调整
-- 每章 estimated_length 之和接近目标字数 {{ target_words }}，但不要为了凑字数增加空章或把每章拉长；内容不需要时宁可少写
+- 章节之间必须有信息增量：research_question 不得重复，key_claims 不得大段重合；如果两章表达同一观点，合并或调整
+- 如果某个研究问题在当前事实清单和素材中找不到足够证据：缩小该章研究问题（例如只讨论可核验的部分），并在 required_evidence/must_study 中明确标注信息不足；禁止用猜测、常识或编造数据填充章节
+- 每章 estimated_length 之和接近目标字数 {{ target_words }}，但不要为了凑字数增加空章或把每章拉长；内容不需要时宁可少写、少拆章
 - 章节标题用自然、克制的短句（6-16 字），禁用「不是…而是…」「如何…」「…的现状」「标签：解释」这类模板句式；所有章节标题不要用同一个句式（如全部用「为什么…」或全部用冒号结构）
 - 每章必须给出 fact_ids（从事实清单的 fact_id 中挑选本章需要引用的事实，至少 1 个；纯观点/总结章可为空数组）
 - key_points / key_claims 中的数字/参数/结论必须能在对应 fact_ids 的事实中找到依据，不得引入清单之外的数据
@@ -62,13 +69,19 @@
     {
       "section_id": "section-1",
       "title": "章节标题",
+      "section_role": "background",
       "section_purpose": "这一章解决什么问题/在论证中的职责",
-      "main_question": "本章要回答的具体问题",
+      "research_question": "本章要回答的唯一研究问题",
+      "main_question": "同 research_question",
       "key_claims": ["本章要给出的结论"],
       "required_evidence": ["本章必须使用的证据"],
+      "must_study": ["本章必须研究的素材/事实/文件"],
+      "allowed_evidence": ["本章允许使用的事实与证据"],
       "new_information": "本章相对前文新增的信息",
+      "information_gain_target": "本章可验收的信息增量目标",
       "previous_section_dependency": "依赖前文哪一章的什么结论（首章可写「无」）",
-      "avoid_repeating": ["本章不重复的内容"],
+      "depends_on": ["section-1"],
+      "avoid_repeating": ["本章不重复的前文结论"],
       "author_analysis": "本章作者独立分析要回答什么",
       "key_points": ["本章要展开的要点（来自事实清单）"],
       "fact_ids": ["fact-1"],

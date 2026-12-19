@@ -42,7 +42,10 @@ from mediaflow.pipeline.editorial import (
     analyze_outline_quality,
     brief_quality_checks,
     build_section_increment_report,
+    build_section_research_plan,
     detect_article_repetition,
+    extract_section_core_conclusions,
+    merge_similar_outline_sections,
 )
 from mediaflow.pipeline.fact_evidence import (
     build_fact_index,
@@ -1992,6 +1995,15 @@ def _select_material_for_section(
         [
             section.get("title"),
             section.get("purpose"),
+            section.get("section_purpose"),
+            section.get("main_question"),
+            section.get("research_question"),
+            section.get("new_information"),
+            section.get("information_gain_target"),
+            *(section.get("key_claims") or []),
+            *(section.get("must_study") or []),
+            *(section.get("required_evidence") or []),
+            *(section.get("allowed_evidence") or []),
             *(section.get("key_points") or []),
             *(section.get("source_references") or []),
         ]
@@ -2081,7 +2093,7 @@ def _select_material_for_section(
 
 
 def _compact_outline(sections: list[dict]) -> list[dict]:
-    """精简大纲视图：保留章节标题/目的/本章问题/预估字数（当前章节要点另行传递，避免每章重复）。"""
+    """精简大纲视图：保留章节标题/目的/本章研究问题/预估字数（当前章节职责另行传递）。"""
     compact: list[dict] = []
     for sec in sections or []:
         compact.append(
@@ -2089,8 +2101,7 @@ def _compact_outline(sections: list[dict]) -> list[dict]:
                 "section_id": sec.get("section_id"),
                 "title": sec.get("title"),
                 "purpose": sec.get("purpose") or sec.get("section_purpose"),
-                "main_question": sec.get("main_question"),
-                "estimated_length": sec.get("estimated_length"),
+                "main_question": sec.get("research_question") or sec.get("main_question"),
             }
         )
     return compact
@@ -2115,6 +2126,16 @@ def _select_section_facts(
         for part in [
             section.get("title"),
             section.get("purpose"),
+            section.get("section_purpose"),
+            section.get("main_question"),
+            section.get("research_question"),
+            section.get("new_information"),
+            section.get("information_gain_target"),
+            *(section.get("key_claims") or []),
+            *(section.get("must_study") or []),
+            *(section.get("required_evidence") or []),
+            *(section.get("allowed_evidence") or []),
+            section.get("author_analysis"),
             *(section.get("key_points") or []),
             *(section.get("source_references") or []),
         ]
@@ -2778,9 +2799,54 @@ async def _generate_outline(
     return outline, input_tokens, output_tokens
 
 
+def _finalize_outline_research(
+    ctx: GenerationContext, outline: dict
+) -> tuple[dict, dict]:
+    """生成/修订大纲后、进入写作前：合并同题章节并生成章节研究规划。"""
+    sections = outline.get("sections") if isinstance(outline, dict) else []
+    merged = merge_similar_outline_sections(sections or [])
+    merges = merged.get("merges") or []
+    if merges:
+        try:
+            rebuilt = validate_outline({"sections": merged["sections"]}, ctx.target_words)
+        except ValueError:
+            rebuilt = {
+                "sections": merged["sections"],
+                "estimated_total": outline.get("estimated_total", 0),
+                "drift_warning": outline.get("drift_warning", ""),
+            }
+        preserved = {
+            key: value
+            for key, value in outline.items()
+            if key not in ("sections", "estimated_total", "drift_warning")
+        }
+        outline = {**rebuilt, **preserved, "sections": rebuilt["sections"]}
+        for merge in merges:
+            _add_warning_once(
+                ctx,
+                "章节研究问题高度相似，已合并："
+                f"「{merge['merged_title']}」并入「{merge['kept_title']}」"
+                f"（相似度 {merge['similarity']}），不再分别扩写",
+            )
+    facts_output = ctx.outputs.get("fact_extraction") or {}
+    facts_list = facts_output.get("facts") if isinstance(facts_output, dict) else []
+    plan = build_section_research_plan(
+        outline.get("sections", []),
+        brief=_brief_from_ctx(ctx),
+        facts=facts_list if isinstance(facts_list, list) else [],
+        material_text=str(ctx.material.get("material_text") or ""),
+    )
+    outline["research_plan"] = plan
+    outline["merged_sections"] = merges
+    for warning in plan.get("warnings") or []:
+        _add_warning_once(ctx, f"章节研究规划：{warning}")
+    return outline, merged
+
+
 async def stage_outline(ctx: GenerationContext, deps: StageDeps) -> dict:
     await deps.progress("outline", "生成文章大纲")
     outline, _input_tokens, _output_tokens = await _generate_outline(ctx, deps)
+    outline, _merged = _finalize_outline_research(ctx, outline)
     if outline.get("drift_warning"):
         ctx.warnings.append(outline["drift_warning"])
     return outline
@@ -2795,6 +2861,10 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     facts = ctx.output("fact_extraction")
     angle = ctx.output("angle_selection")
     outline = ctx.output("outline")
+    manual_or_legacy_outline = not bool(outline.get("research_plan"))
+    if manual_or_legacy_outline:
+        outline, _ = _finalize_outline_research(ctx, outline)
+        ctx.set_output("outline", outline)
     brief = _brief_from_ctx(ctx)
     facts_list = facts.get("facts", [])
     material_text = str(ctx.material.get("material_text", ""))
@@ -2819,6 +2889,11 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "title_pattern_repeats": outline_quality["title_pattern_repeats"],
                 "readme_paraphrase": outline_quality["readme_paraphrase"],
                 "off_brief": outline_quality["off_brief"],
+                "similar_question_pairs": outline_quality.get("similar_question_pairs") or [],
+                "information_gain_issues": outline_quality.get("information_gain_issues") or [],
+                "evidence_gaps": outline_quality.get("evidence_gaps") or [],
+                "dependencies": outline_quality.get("dependencies") or {},
+                "role_counts": outline_quality.get("role_counts") or {},
             },
             "target_words": ctx.target_words,
         },
@@ -2834,6 +2909,29 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         audit_meta={"fact_count": len(review_facts)},
     )
     deterministic_issues = list(outline_quality.get("issues") or [])
+    missing_contract_markers = (
+        "没有定义独立研究问题",
+        "没有声明必须研究的素材",
+        "没有声明允许使用的事实",
+        "没有定义信息增量目标",
+    )
+    blocking_issues = [
+        issue
+        for issue in deterministic_issues
+        if not (
+            manual_or_legacy_outline
+            and any(marker in issue for marker in missing_contract_markers)
+        )
+    ]
+    effective_blocking_issues = [
+        issue
+        for issue in [*deterministic_issues, *[str(i) for i in (data.get("issues") or [])]]
+        if issue.strip()
+        and not (
+            manual_or_legacy_outline
+            and any(marker in issue for marker in missing_contract_markers)
+        )
+    ]
     issues: list[str] = []
     for raw in deterministic_issues + [str(i) for i in (data.get("issues") or [])]:
         text = raw.strip()
@@ -2841,28 +2939,34 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             issues.append(text)
     revised = data.get("revised_outline")
     result: dict[str, Any] = {
-        "ok": bool(data.get("ok")) and not deterministic_issues,
+        "ok": bool(data.get("ok")) and not blocking_issues,
         "issues": issues,
         "revised": False,
         "outline_quality": outline_quality,
+        "section_research_plan": outline_quality.get("section_research_plan")
+        or outline.get("research_plan"),
+        "merges": outline.get("merged_sections") or [],
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
     if revised:
         try:
             new_outline = validate_outline(revised, ctx.target_words)
+            new_outline, merged = _finalize_outline_research(ctx, new_outline)
             ctx.set_output("outline", new_outline)
             result["revised"] = True
             new_quality = analyze_outline_quality(
                 new_outline.get("sections", []), brief, facts_list, material_text
             )
             result["outline_quality"] = new_quality
+            result["section_research_plan"] = new_quality.get("section_research_plan")
+            result["merges"] = merged.get("merges") or []
             if new_quality.get("issues"):
                 result["issues"] = list(dict.fromkeys(issues + list(new_quality["issues"])))
             else:
                 result["ok"] = bool(data.get("ok"))
         except ValueError as exc:
             result["issues"] = issues + [f"修订大纲无效（保留原大纲）：{exc}"]
-    if not result["ok"] and not result["revised"] and issues:
+    if not result["ok"] and not result["revised"] and effective_blocking_issues:
         # 审查未通过且模型未给修订稿：带着问题清单自动重写一次大纲，
         # 避免带着重复/编造章节继续写作。
         await deps.progress("outline_review", "按审查意见自动重写大纲")
@@ -2873,9 +2977,20 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         except Exception as exc:  # noqa: BLE001 自动重写失败不阻断（保留原大纲并告警）
             result["issues"] = issues + [f"自动重写大纲失败（保留原大纲）：{exc}"]
         else:
+            repaired, merged = _finalize_outline_research(ctx, repaired)
             ctx.set_output("outline", repaired)
             result["revised"] = True
             result["auto_revised"] = True
+            result["merges"] = merged.get("merges") or []
+            repaired_quality = analyze_outline_quality(
+                repaired.get("sections", []), brief, facts_list, material_text
+            )
+            result["outline_quality"] = repaired_quality
+            result["section_research_plan"] = repaired_quality.get("section_research_plan")
+            if repaired_quality.get("issues"):
+                result["issues"] = list(
+                    dict.fromkeys(issues + list(repaired_quality["issues"]))
+                )
             input_tokens += in2
             output_tokens += out2
             result["tokens"] = {"input": input_tokens, "output": output_tokens}
@@ -2966,6 +3081,18 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
     editorial_brief = _brief_from_ctx(ctx)
     all_facts = _writing_facts(ctx, facts.get("facts", []))
     fact_index = _writing_facts(ctx, facts.get("fact_index") or [])
+    # 每章写作前重新计算研究规划（人工编辑大纲后直接从 writing 恢复也能生效）
+    section_research_plan = build_section_research_plan(
+        sections,
+        brief=editorial_brief,
+        facts=all_facts,
+        material_text=str(ctx.material.get("material_text") or ""),
+    )
+    research_plan_by_id = {
+        str(item.get("section_id")): item
+        for item in (section_research_plan.get("sections") or [])
+        if isinstance(item, dict)
+    }
     current_section: dict[str, Any] | None = None
 
     try:
@@ -2996,6 +3123,37 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
             written_titles = [
                 s.get("title") for s in previous_sections if s.get("title")
             ]
+            plan_section = research_plan_by_id.get(str(section_id)) or {}
+            actual_previous_conclusions: list[str] = []
+            for previous_section in previous_sections:
+                actual_previous_conclusions.extend(
+                    extract_section_core_conclusions(
+                        str(previous_section.get("content") or ""), limit=3
+                    )
+                )
+            previous_core_conclusions = list(
+                dict.fromkeys(
+                    [
+                        *(plan_section.get("previous_core_conclusions") or []),
+                        *actual_previous_conclusions,
+                    ]
+                )
+            )[:12]
+            forbidden_repeats = list(
+                dict.fromkeys(
+                    [
+                        *(plan_section.get("forbidden_repeats") or []),
+                        *previous_core_conclusions,
+                    ]
+                )
+            )[:16]
+            section_role_label = plan_section.get("section_role_label") or section.get("section_role_label") or ""
+            research_question = (
+                plan_section.get("research_question")
+                or section.get("research_question")
+                or section.get("main_question")
+                or ""
+            )
 
             section_facts: list[dict] = []
             included_fact_ids: list[str] = []
@@ -3028,8 +3186,23 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     },
                 )
             else:
+                plan_allowed_ids = [
+                    str(fid)
+                    for fid in (plan_section.get("allowed_fact_ids") or [])
+                    if str(fid)
+                ]
+                section_for_facts = section
+                if plan_allowed_ids and section.get("fact_ids"):
+                    section_for_facts = {
+                        **section,
+                        "fact_ids": list(
+                            dict.fromkeys(
+                                [*(section.get("fact_ids") or []), *plan_allowed_ids]
+                            )
+                        ),
+                    }
                 section_facts, requested_fact_ids = _select_section_facts(
-                    all_facts, section, fact_index=fact_index
+                    all_facts, section_for_facts, fact_index=fact_index
                 )
                 all_compact = compact_facts_for_prompt(section_facts, limit=60, excerpt_chars=160)
                 compact_section_facts, _ = _select_compact_facts(
@@ -3160,17 +3333,40 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     "section_index": index,
                     "section_total": total,
                     "section_title": section["title"],
-                    "section_length": section["estimated_length"],
+                    "section_length": plan_section.get("suggested_length")
+                    or section["estimated_length"],
                     "target_words": ctx.target_words,
                     "section_key_points": section["key_points"],
                     "editorial_brief": editorial_brief,
                     "section_purpose": section.get("section_purpose") or section.get("purpose") or "",
-                    "main_question": section.get("main_question", ""),
+                    "section_role": section_role_label,
+                    "section_role_key": plan_section.get("section_role")
+                    or section.get("section_role")
+                    or "",
+                    "main_question": research_question,
+                    "research_question": research_question,
                     "section_key_claims": section.get("key_claims", []),
                     "required_evidence": section.get("required_evidence", []),
-                    "new_information": section.get("new_information", ""),
+                    "must_study": plan_section.get("must_study")
+                    or section.get("must_study")
+                    or [],
+                    "allowed_evidence": plan_section.get("allowed_evidence")
+                    or section.get("allowed_evidence")
+                    or [],
+                    "new_information": plan_section.get("information_gain_target")
+                    or section.get("new_information", ""),
+                    "information_gain_target": plan_section.get("information_gain_target")
+                    or section.get("information_gain_target")
+                    or section.get("new_information", ""),
                     "previous_section_dependency": section.get("previous_section_dependency", ""),
+                    "depends_on": plan_section.get("depends_on")
+                    or section.get("depends_on")
+                    or [],
                     "avoid_repeating": section.get("avoid_repeating", []),
+                    "previous_core_conclusions": previous_core_conclusions,
+                    "forbidden_repeats": forbidden_repeats,
+                    "evidence_status": plan_section.get("evidence_status", "supported"),
+                    "scope_instruction": plan_section.get("scope_instruction", ""),
                     "author_analysis": section.get("author_analysis", ""),
                     "section_fact_ids": requested_fact_ids,
                     "facts": facts_text,
@@ -3303,6 +3499,15 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "title": section["title"],
                 "content": content,
                 "template_version": version,
+                "research_question": research_question,
+                "section_role": plan_section.get("section_role")
+                or section.get("section_role")
+                or "",
+                "information_gain_target": plan_section.get("information_gain_target")
+                or section.get("information_gain_target")
+                or section.get("new_information")
+                or "",
+                "evidence_status": plan_section.get("evidence_status", "supported"),
                 "fact_ids": included_fact_ids if ctx.mode != "faithful" else [],
                 # 章节实际使用的源码证据 ID 与来源路径（逐章落库，可追溯实际进入 Prompt 的摘录）
                 "evidence_ids": section_evidence_ids if ctx.mode != "faithful" else [],
@@ -3338,6 +3543,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
         "sections": [written[s["section_id"]] for s in sections if s["section_id"] in written],
         "template_key": template_key,
         "prompts_used": prompts_used,
+        "section_research_plan": section_research_plan,
         "tokens": {"input": tokens_in, "output": tokens_out},
         "regenerated_only": regen_section or None,
         "section_audits": section_audits_collected,

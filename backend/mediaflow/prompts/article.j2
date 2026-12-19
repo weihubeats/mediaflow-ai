@@ -14,15 +14,15 @@
 {{ editorial_brief | tojson }}
 {% endif %}
 【本章职责（必须完成，不得越界或重复其他章节）】
-- 章节目的：{{ section_purpose | default("") }}
-- 本章要回答的问题：{{ main_question | default("") }}
-- 本章关键结论：{{ section_key_claims | default([]) | tojson }}
-- 必须使用的证据：{{ required_evidence | default([]) | tojson }}
-- 本章新增信息（必须写出来，不能只是复述前文）：{{ new_information | default("") }}
-- 与前文依赖：{{ previous_section_dependency | default("") }}
-- 禁止重复：{{ avoid_repeating | default([]) | tojson }}
+- 章节目的与信息角色：{{ section_purpose | default("") }}｜{{ section_role | default("") }}
+- 本章要回答的独立研究问题：{{ main_question | default("") }}
+- 本章必须研究的素材：{{ must_study | default([]) | tojson }}；本章允许使用的事实与证据：{{ allowed_evidence | default([]) | tojson }}
+- 本章关键结论：{{ section_key_claims | default([]) | tojson }}；必须使用的证据：{{ required_evidence | default([]) | tojson }}
+- 本章信息增量目标（不能换一种说法复述前文）：{{ information_gain_target | default(new_information) | default("") }}
+- 前文依赖：{{ previous_section_dependency | default("") }}（{{ depends_on | default([]) | tojson }}）；禁止重复的前文结论：{{ forbidden_repeats | default(avoid_repeating) | default([]) | tojson }}
+- 前文已经表达的核心观点（写作前先对照，禁止重复论证）：{{ previous_core_conclusions | default([]) | tojson }}
 - 作者独立分析要求：{{ author_analysis | default("") }}
-- 已写章节标题（不要重复它们的主题与结论）：{{ written_titles | default([]) | tojson }}
+- 已写章节标题：{{ written_titles | default([]) | tojson }}；素材充分性：{{ evidence_status | default("supported") }}{% if scope_instruction %}｜{{ scope_instruction }}{% endif %}
 
 {% if previous_tail %}
 前文结尾（仅用于衔接，禁止重复）：{{ previous_tail }}

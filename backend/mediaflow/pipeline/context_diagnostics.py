@@ -596,11 +596,15 @@ def _section_keywords(section: dict[str, Any]) -> set[str]:
             section.get("purpose"),
             section.get("section_purpose"),
             section.get("main_question"),
+            section.get("research_question"),
             section.get("key_claims"),
+            section.get("must_study"),
             section.get("required_evidence"),
+            section.get("allowed_evidence"),
             section.get("key_points"),
             section.get("source_references"),
             section.get("new_information"),
+            section.get("information_gain_target"),
         ]
     )
 

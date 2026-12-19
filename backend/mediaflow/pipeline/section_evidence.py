@@ -578,10 +578,14 @@ def _section_query(section: dict[str, Any]) -> str:
         section.get("purpose"),
         section.get("section_purpose"),
         section.get("main_question"),
+        section.get("research_question"),
         section.get("new_information"),
+        section.get("information_gain_target"),
         section.get("key_points"),
         section.get("key_claims"),
+        section.get("must_study"),
         section.get("required_evidence"),
+        section.get("allowed_evidence"),
         section.get("source_references"),
     ]
     return " ".join(str(part or "") for part in parts)

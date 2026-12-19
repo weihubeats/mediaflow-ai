@@ -13,13 +13,16 @@
 {% endif %}
 
 检查项：
-1. 每章 key_points / key_claims / required_evidence 是否都能在事实清单或素材中找到依据（防编造）
-2. 章节顺序是否形成合理叙事（不要求三段式），是否只服务 core_question 与 central_thesis，是否把 excluded_topics 写进了大纲
-3. 是否覆盖了角度承诺的核心价值；有没有凑数章节、空泛总结章、README 目录式章节
-4. 章节职责是否唯一且逐章有信息增量：main_question 是否重复、key_claims 是否大段重合、new_information 是否为空或只是复述前文；重复的章节应合并或调整职责
-5. 每章是否有作者独立分析（author_analysis），是否全是事实罗列或 README 翻译
-6. 标题句式是否重复（例如连续多章都用「为什么…」或冒号结构）
-7. estimated_length 分布是否合理，是否存在为了凑字数而虚增章节/字数
+1. 每章 key_points / key_claims / required_evidence 是否都能在事实清单或素材中找到依据（防编造）；素材不足的章节必须缩小研究问题或明确标注信息不足，不允许用猜测填充
+2. **每章是否定义独立研究问题（research_question / main_question）**：问题必须是可判断的研究问题，不能只写标题或写作主题；两章研究问题相同或高度相似时必须合并，而不是让模型分别扩写
+3. 每章是否明确填写：本章要回答的问题、必须研究的素材（must_study）、必须产生的新信息（new_information / information_gain_target）、允许使用的事实与证据（allowed_evidence / fact_ids）、不能重复的前文结论（avoid_repeating）
+4. 章节角色（section_role）是否覆盖 background / principle / implementation / comparison / evaluation / conclusion 中的合适角色，并在 section_purpose 说明；信息依赖 depends_on 是否只指向更早章节，是否形成清楚的背景→原理→实现→对比→评价→结论链条
+5. 是否为了满足预设章节数量人为拆分内容：如果两章共享同一研究问题、同一核心结论或只是换一种说法，应合并，章节数由真实研究问题决定
+6. 信息增量：每章 new_information / information_gain_target 是否具体、可核对；是否只是把前文结论换一种说法；key_claims 是否大段重合
+7. 章节顺序是否形成合理叙事（不要求三段式），是否只服务 core_question 与 central_thesis，是否把 excluded_topics 写进了大纲；有没有凑数章节、空泛总结章、README 目录式章节
+8. 每章是否有作者独立分析（author_analysis），是否全是事实罗列或 README 翻译
+9. 标题句式是否重复（例如连续多章都用「为什么…」或冒号结构）
+10. estimated_length 分布是否合理，是否存在为了凑字数而虚增章节/字数
 
 请输出严格 JSON：
 {
@@ -28,4 +31,4 @@
   "revised_outline": null 或 修订后的完整大纲 JSON（格式同输入，有问题才给）
 }
 
-规则：小问题（措辞/顺序）直接给 revised_outline（ok=true）；结构性缺陷（编造要点、章节职责重复、无信息增量、偏离核心问题、缺少核心价值）ok=false。修订大纲必须保留每章的职责字段（section_purpose/main_question/key_claims/required_evidence/new_information/previous_section_dependency/avoid_repeating/author_analysis）。
+规则：小问题（措辞/顺序）直接给 revised_outline（ok=true）；结构性缺陷（编造要点、章节职责重复、同题章节未合并、无信息增量、偏离核心问题、缺少核心价值）ok=false。修订大纲必须保留每章的职责字段（section_purpose/research_question/main_question/section_role/key_claims/required_evidence/must_study/allowed_evidence/new_information/information_gain_target/previous_section_dependency/depends_on/avoid_repeating/author_analysis）；如果两章研究问题高度相似，修订时合并为一章并保留双方有效证据，不得为了章节数拆分。

@@ -1323,12 +1323,20 @@ export interface OutlineSection {
   estimated_length: number;
   section_purpose?: string;
   main_question?: string;
+  research_question?: string;
+  section_role?: "background" | "principle" | "implementation" | "comparison" | "evaluation" | "conclusion" | string;
   key_claims?: string[];
   required_evidence?: string[];
+  must_study?: string[];
+  allowed_evidence?: string[];
   new_information?: string;
+  information_gain_target?: string;
   previous_section_dependency?: string;
+  depends_on?: string[];
   avoid_repeating?: string[];
   author_analysis?: string;
+  merged_section_ids?: string[];
+  merged_titles?: string[];
 }
 
 export interface WrittenSection {

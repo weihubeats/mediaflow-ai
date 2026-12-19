@@ -265,17 +265,21 @@ def _as_text_list(value: object, limit: int = 6) -> list[str]:
     return result[:limit]
 
 
-def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) -> dict:
-    """大纲校验与归一化：唯一 section_id、章节职责字段、估算字数与目标对齐。"""
+def validate_outline(data: dict, target_words: int, *, min_sections: int = 1) -> dict:
+    """大纲校验与归一化：唯一 section_id、章节研究任务字段、依赖、估算字数与目标对齐。"""
     if not isinstance(data, dict):
         raise ValueError("大纲输出不是 JSON 对象")
     sections = data.get("sections")
     if not isinstance(sections, list) or len(sections) < min_sections:
-        raise ValueError(f"大纲至少需要 {min_sections} 个章节（收到 {len(sections) if isinstance(sections, list) else 0}）")
+        raise ValueError(
+            f"大纲至少需要 {min_sections} 个章节（收到 {len(sections) if isinstance(sections, list) else 0}）"
+        )
 
-    normalized: list[dict] = []
+    from mediaflow.pipeline.editorial import _normalize_outline_section
+
+    prepared: list[dict] = []
+    ids: list[str] = []
     seen_ids: set[str] = set()
-    total = 0
     for index, raw in enumerate(sections, start=1):
         if not isinstance(raw, dict):
             continue
@@ -286,33 +290,56 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 3) ->
         title = str(raw.get("title") or "").strip()
         if not title:
             raise ValueError(f"第 {index} 个章节缺少标题")
+        item = dict(raw)
+        item["section_id"] = section_id
+        item["title"] = title
+        prepared.append(item)
+        ids.append(section_id)
+    if len(prepared) < min_sections:
+        raise ValueError(f"大纲至少需要 {min_sections} 个有效章节")
+
+    normalized: list[dict] = []
+    total = 0
+    for index, raw in enumerate(prepared):
+        section = _normalize_outline_section(raw, index, len(prepared), ids)
         estimated = int(raw.get("estimated_length") or 0)
         if estimated <= 0:
-            estimated = max(200, target_words // len(sections))
+            estimated = max(200, target_words // max(1, len(prepared)))
         total += estimated
-        fact_ids = [
-            str(fid).strip()
-            for fid in (raw.get("fact_ids") or raw.get("required_fact_ids") or [])
-            if str(fid).strip()
-        ]
-        section_purpose = str(raw.get("section_purpose") or raw.get("purpose") or "").strip()
         normalized.append({
-            "section_id": section_id,
-            "title": title,
+            "section_id": section["section_id"],
+            "title": section["title"],
             # purpose 保留兼容旧调用/前端；section_purpose 是章节职责的正式字段
-            "purpose": section_purpose,
-            "section_purpose": section_purpose,
-            "main_question": str(raw.get("main_question") or "").strip(),
-            "key_claims": _as_text_list(raw.get("key_claims"), limit=6),
-            "required_evidence": _as_text_list(raw.get("required_evidence"), limit=6),
-            "new_information": str(raw.get("new_information") or "").strip(),
-            "previous_section_dependency": str(raw.get("previous_section_dependency") or "").strip(),
-            "avoid_repeating": _as_text_list(raw.get("avoid_repeating"), limit=6),
-            "author_analysis": str(raw.get("author_analysis") or "").strip(),
+            "purpose": section["section_purpose"],
+            "section_purpose": section["section_purpose"],
+            "main_question": section["research_question"],
+            "research_question": section["research_question"],
+            "section_role": section["section_role"],
+            "section_role_label": section["section_role_label"],
+            "key_claims": section["key_claims"],
+            "required_evidence": section["required_evidence"],
+            "must_study": section["must_study"],
+            "allowed_evidence": section["allowed_evidence"],
+            "new_information": section["new_information"],
+            "information_gain_target": section["information_gain_target"],
+            "previous_section_dependency": section["previous_section_dependency"],
+            "depends_on": section["depends_on"],
+            "avoid_repeating": section["avoid_repeating"],
+            "author_analysis": section["author_analysis"],
             "key_points": [str(k) for k in (raw.get("key_points") or []) if str(k).strip()],
-            "fact_ids": fact_ids,
-            "source_references": [str(s) for s in (raw.get("source_references") or [])],
+            "fact_ids": section["fact_ids"],
+            "source_references": [
+                str(s) for s in (raw.get("source_references") or []) if str(s).strip()
+            ],
             "estimated_length": estimated,
+            **(
+                {
+                    "merged_section_ids": section["merged_section_ids"],
+                    "merged_titles": section["merged_titles"],
+                }
+                if section.get("merged_section_ids")
+                else {}
+            ),
         })
 
     # 与目标字数的偏差处理：
