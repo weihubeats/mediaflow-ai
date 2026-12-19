@@ -28,6 +28,7 @@
 - claim_type 只能是：DIRECT_FACT（可定位的直接事实）、MEASURED_RESULT（有原始出处的实测结果）、SOURCE_CLAIM（项目作者/README/文档自述）、INFERENCE（AI 推断）、OPINION（作者观点）、UNKNOWN（素材不足）、CONFLICT（证据冲突）
 - 把「README 写着支持 X」「作者声称提升 X%」标为 SOURCE_CLAIM，不要标成 DIRECT_FACT
 - 把「使用 Rust 因此快 40%」「协议允许所以产品支持」这类归因/能力推断标为 INFERENCE，并写 uncertainty_note
+- 性能归因、资源消耗、数值推导：没有 Benchmark 原始出处或未写明计算过程与原始数据来源时一律标为 INFERENCE；不能仅凭 crate 拆分/模块注释推导并行初始化或性能提升，不能仅凭 Preview/实验性 API 推导具体内存节省比例；技术常识只能作背景解释，不得当作本项目实测结果
 - evidence_ids 填关联的事实清单 fact_id（没有就空数组）；source_ids/source_paths 填来源 id 与文件路径；evidence 不足时宁可标 UNKNOWN，不要编造 id
 - excerpt 必须是文章中逐字存在的原文片段（系统会定位校验）
 - 系统会对 Claim 做确定性复核，可能降级 claim_type 并标出证据缺口

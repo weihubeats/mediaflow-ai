@@ -114,16 +114,26 @@ def validate_claims(data: Any) -> list[dict]:
     """Claim 列表结构校验（与 validate_facts 同层）。
 
     模型只提供候选结论：这里负责把 JSON 产物归一化为 Claim 字典并限制数量，
-    类型重判、证据充分性与矛盾检测一律由 pipeline.claims 确定性执行。
+    类型重判、证据充分性与矛盾检测一律由 pipeline.claims 确定性执行
+    （事实/作者声称/实测/推断/观点的证据边界不在校验层放行或改写）。
     """
     from mediaflow.pipeline.claims import coerce_claim
 
-    raw = data if isinstance(data, list) else []
-    return [
-        coerce_claim(item, index)
-        for index, item in enumerate(raw, start=1)
-        if isinstance(item, (dict, str))
-    ][:30]
+    if isinstance(data, dict):
+        raw = data.get("claims") or data.get("items") or []
+    elif isinstance(data, list):
+        raw = data
+    else:
+        raw = []
+    claims: list[dict] = []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, (dict, str)):
+            continue
+        claim = coerce_claim(item, index)
+        if not str(claim.get("claim_text") or "").strip():
+            continue
+        claims.append(claim)
+    return claims[:30]
 
 
 def validate_editorial_brief(data: dict) -> dict:

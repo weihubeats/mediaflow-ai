@@ -44,6 +44,7 @@ export const STAGE_LABELS: Record<string, string> = {
   quality_review: "质量检查",
   quality_revise: "按问题清单修订",
   deai: "去 AI 味",
+  technical_review: "最终技术审查",
   final_validation: "最终校验",
 };
 

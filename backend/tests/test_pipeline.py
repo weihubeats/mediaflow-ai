@@ -184,6 +184,30 @@ async def _wait_run_status(client, run_id: str, timeout: float = 15.0) -> dict:
     return run
 
 
+async def test_final_technical_review_runs_and_reports(client, scripted_provider):
+    """最终技术审查阶段：deai 之后产出可定位的技术审查报告并进入 final_validation。"""
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative",
+        "manual_text": "这是一个性能优化工具的介绍素材。顺序写速度提升 42%，默认开启 WAL 模式。",
+        "target_words": 1200,
+    })
+    assert resp.status_code == 200
+    run = await _wait_run_status(client, resp.json()["run"]["id"])
+    assert run["status"] == "SUCCESS", run.get("error_message")
+
+    assert "technical_review" in run["completed_stages"]
+    tech = run["stage_outputs"]["technical_review"]
+    assert "report" in tech
+    assert {"VERIFIED", "INFERENCE", "UNSUPPORTED"} <= set(tech["report"]["verdicts"].keys())
+    assert isinstance(tech["report"]["claims"], list)
+    assert isinstance(tech["report"]["problems"], list)
+
+    final = run["stage_outputs"]["final_validation"]
+    assert "technical_review" in final
+    assert "technical_review" in final["checks"]
+    assert "verdicts" in final["checks"]["technical_review"]
+
+
 async def test_full_pipeline_success(client, scripted_provider):
     resp = await client.post("/api/v1/pipeline/runs", json={
         "mode": "creative",
@@ -198,10 +222,10 @@ async def test_full_pipeline_success(client, scripted_provider):
     run = await _wait_run_status(client, run_id)
 
     assert run["status"] == "SUCCESS", run.get("error_message")
-    # 14 阶段全部完成（含文章策划与质量修订）
-    assert len(run["completed_stages"]) == 14
+    # 15 阶段全部完成（含文章策划、质量修订与最终技术审查）
+    assert len(run["completed_stages"]) == 15
     # AI 阶段有 StageRun 记录（含模板版本——第八节）；纯本地阶段无 AI 调用不记账
-    local_stages = {"source_analysis", "article_assembly", "final_validation"}
+    local_stages = {"source_analysis", "article_assembly", "technical_review", "final_validation"}
     if (run["stage_outputs"].get("quality_revise") or {}).get("skipped"):
         local_stages.add("quality_revise")
     ai_stages = set(run["completed_stages"]) - local_stages

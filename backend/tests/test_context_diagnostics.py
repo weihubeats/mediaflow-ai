@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 from mediaflow.models.source import SOURCE_FETCHED, Source
 from mediaflow.pipeline.context import GenerationContext
 from mediaflow.pipeline.context_diagnostics import (
@@ -239,30 +242,55 @@ async def test_github_37_collected_12_injected_25_excluded_matches_prompt(
     ]
     assert [item["count"] for item in overview["funnel"]][:3] == [37, 12, 12]
 
-    # 与真实 Prompt 注入记录交叉核对：37 个文件中恰好 12 个路径出现在写作 Prompt
+    # 与真实 Prompt 注入记录交叉核对（分两层）：
+    # 1) 文件索引层：写作 Prompt 的 github_analysis 索引恰好含 12 个文件路径
     collected = overview["collected_files"]
     writing_prompts = scripted_provider.prompts.get("writing", [])
     assert writing_prompts
     first_prompt = writing_prompts[0]
-    paths_in_prompt = [path for path in collected if path in first_prompt]
-    assert len(paths_in_prompt) == 12
-    assert set(paths_in_prompt) == set(overview["selected_files"])
-    assert set(paths_in_prompt) == set(overview["prompt_files"])
-    excluded = set(collected) - set(paths_in_prompt)
+    marker = "仓库分析报告（已验证事实，只能引用其中的信息）："
+    marker_idx = first_prompt.find(marker)
+    assert marker_idx >= 0
+    json_start = marker_idx + len(marker)
+    index_payload, _end = json.JSONDecoder().raw_decode(first_prompt[json_start:])
+    index_paths = [item["path"] for item in index_payload.get("sampling", {}).get("files", [])]
+    index_paths += [
+        item["path"] for item in index_payload.get("evidence_index", []) if item.get("path")
+    ]
+    index_paths = list(dict.fromkeys(index_paths))
+    assert len(index_paths) == 12
+    assert set(index_paths) == set(overview["selected_files"])
+    assert set(index_paths) == set(overview["prompt_files"])
+    excluded = set(collected) - set(index_paths)
     assert len(excluded) == 25
     assert set(overview["excluded_files"]) == excluded
+
+    # 2) 源码摘录层：实际注入的源码证据路径确实出现在各章 Prompt 的源码证据块中，
+    #    且与文件索引（selected_files）分开记录——文件索引保留不等于源码已注入。
+    source_overview = diagnostics["source_evidence_overview"]
+    injected_paths = set(source_overview["injected_file_paths"])
+    assert injected_paths
+    prompt_source_paths: set[str] = set()
+    for prompt in writing_prompts:
+        prompt_source_paths.update(re.findall(r"\[源码证据 [^\]\]]+\] `([^`]+)`", prompt))
+    assert prompt_source_paths == injected_paths
+    assert source_overview["injected_file_count"] == len(injected_paths)
 
     # 章节级审计 + 重要证据被预算省略的告警：影响章节绝不标记证据完整
     section_audits = diagnostics["section_audits"]
     assert len(section_audits) == 4
     for section in section_audits:
-        assert set(section["selected_file_paths"]) == set(paths_in_prompt)
+        assert set(section["selected_file_paths"]) == set(index_paths)
         assert len(section["omitted_file_paths"]) > 0
         assert len(section["omitted_evidence_ids"]) > 0
         assert section["affected_by_dropped_evidence"] is True
         assert "important_evidence_dropped" in section["incomplete_reasons"]
         assert section["evidence_complete"] is False
         assert "selected_fact_ids" in section
+        # 源码摘录层独立记录：每章都能追溯实际进入 Prompt 的证据 ID 与来源路径
+        assert section["source_evidence_ids"]
+        assert set(section["source_evidence_paths"]) == injected_paths
+        assert "source_evidence_excerpts" in section
     dropped_warnings = [w for w in diagnostics["warnings"] if w["kind"] == "evidence_dropped"]
     assert dropped_warnings
     assert dropped_warnings[0]["severity"] == "warning"
@@ -286,6 +314,7 @@ async def test_github_37_collected_12_injected_25_excluded_matches_prompt(
         section_audit = row["output"]["section_audit"]
         assert section_audit["section_id"]
         assert len(section_audit["selected_file_paths"]) == 12
+        assert section_audit["source_evidence_ids"]
 
 
 # ---------------------------------------------------------------------------

@@ -15,6 +15,7 @@ from mediaflow.pipeline.editorial import (
     SECTION_RESPONSIBILITY_FIELDS,
     analyze_outline_quality,
     brief_quality_checks,
+    build_section_increment_report,
     detect_article_repetition,
     validate_editorial_brief,
 )
@@ -620,3 +621,197 @@ async def test_pipeline_reports_repeated_conclusions_in_quality_report(
     assert final["checks"]["repetition"]["issues_count"] >= 1
     warnings = run["stage_outputs"].get("_warnings") or []
     assert any("重复检测" in w or "最终校验：同一结论重复出现" in w for w in warnings)
+
+
+# ---------------------------------------------------------------------------
+# 章节信息增量报告：独立核心问题 / 新增事实·证据·分析 / 重复结论 / 逻辑跳跃
+# ---------------------------------------------------------------------------
+
+
+def test_section_increment_report_passes_clean_openidea_article():
+    report = build_section_increment_report(
+        _clean_openidea_article(),
+        sections=_openidea_outline()["sections"],
+        brief=_openidea_brief(),
+        facts=OPENIDEA_FACTS,
+        claims=[],
+    )
+    assert report["ok"] is True, report["issues"]
+    assert report["metrics"]["repeated_conclusions"] == 0
+    assert report["metrics"]["logic_jumps"] == 0
+    assert report["metrics"]["merge_delete"] == 0
+    # 每章都有独立核心问题
+    assert all(sec["has_core_question"] for sec in report["sections"])
+    # 前 3 章各引入一个事实/证据；最后一章不再引入新事实，但仍有新增分析
+    assert [sec["new_facts"] for sec in report["sections"]] == [1, 1, 1, 0]
+    assert [sec["new_evidence"] for sec in report["sections"]] == [1, 1, 1, 0]
+    assert report["sections"][3]["new_analysis"] >= 1
+    assert report["metrics"]["total_new_facts"] == 3
+    assert report["metrics"]["total_new_evidence"] == 3
+
+
+def test_section_increment_report_finds_repeated_conclusions_and_merge_delete():
+    article = "\n\n".join(
+        f"### {title}\n\n"
+        "OpenIDEA 在 100 个节点的测试集上查询延迟低于 80ms，这个数字不能直接外推到真实团队。"
+        for title in [
+            "80ms 延迟承诺可信吗",
+            "索引层的代价",
+            "多模态检索的边界",
+            "什么场景不该选 OpenIDEA",
+        ]
+    )
+    report = build_section_increment_report(
+        article,
+        sections=_openidea_outline()["sections"],
+        brief=_openidea_brief(),
+        facts=OPENIDEA_FACTS,
+        claims=[],
+    )
+    assert report["ok"] is False
+    assert report["metrics"]["repeated_conclusions"] >= 2
+    assert report["repeated_conclusions"][0]["source_section"] == "80ms 延迟承诺可信吗"
+    # 重复且无增量的章节被建议删除
+    delete_ids = [item["section_id"] for item in report["merge_delete"] if item["action"] == "delete"]
+    assert "section-2" in delete_ids
+    assert any("重复表达前文结论" in issue for issue in report["issues"])
+
+
+def test_section_increment_report_detects_logic_jump_common_knowledge_to_measured():
+    article = (
+        "### 性能\n\n"
+        "通常来说 Rust 比 Python 更快，本项目实测性能提升 40%。"
+    )
+    report = build_section_increment_report(article, sections=[], brief=None, facts=[], claims=[])
+    assert report["metrics"]["logic_jumps"] >= 1
+    assert report["logic_jumps"][0]["text"]
+    assert any("技术常识" in issue for issue in report["issues"])
+
+
+def test_section_increment_report_detects_fixed_expression_overuse():
+    article = (
+        "### A\n\n我的判断是这是对的。\n\n"
+        "### B\n\n我的判断是这也有道理。\n\n"
+        "### C\n\n我的判断是总之如此。"
+    )
+    report = build_section_increment_report(article, sections=[], brief=None, facts=[], claims=[])
+    overuse = {item["expression"] for item in report["fixed_expression_overuse"]}
+    assert "我的判断是" in overuse
+    assert any("固定表达" in issue for issue in report["issues"])
+
+
+def test_section_increment_report_detects_repeated_section_endings():
+    article = (
+        "### A\n\n先说明一个事实，这是基础。总的来说，需要权衡。\n\n"
+        "### B\n\n再说另一个事实，这是补充。总的来说，需要权衡。"
+    )
+    report = build_section_increment_report(article, sections=[], brief=None, facts=[], claims=[])
+    assert report["metrics"]["repeated_endings"] >= 1
+    assert any("总结" in issue or "过渡" in issue for issue in report["issues"])
+
+
+def test_section_increment_report_flags_missing_core_question_and_no_increment():
+    article = (
+        "### 背景\n\n这一段只是泛泛介绍项目背景，没有给出可验证的结论。\n\n"
+        "### 重复\n\n这一段只是泛泛介绍项目背景，没有给出可验证的结论。"
+    )
+    report = build_section_increment_report(
+        article,
+        sections=[
+            {"section_id": "s1", "title": "背景", "main_question": "", "key_claims": [], "author_analysis": ""},
+            {"section_id": "s2", "title": "重复", "main_question": "", "key_claims": [], "author_analysis": ""},
+        ],
+        brief=None,
+        facts=[],
+        claims=[],
+    )
+    assert report["metrics"]["no_core_question"] >= 1
+    assert report["metrics"]["repeated_conclusions"] >= 1
+    assert report["merge_delete"]
+
+
+def test_section_increment_report_records_missing_evidence_conclusions():
+    # 关键结论落到正文但没有事实支撑 → 报告为「缺少证据的核心结论」
+    article = (
+        "### 索引层的代价\n\n"
+        "系统由采集层、索引层与服务层组成，索引层是延迟随规模上升的主要瓶颈。"
+    )
+    report = build_section_increment_report(
+        article,
+        sections=[
+            {
+                "section_id": "s1",
+                "title": "索引层的代价",
+                "main_question": "索引层会先卡在哪里",
+                "key_claims": ["索引层是延迟随规模上升的主要瓶颈"],
+                "author_analysis": "判断扩展瓶颈",
+            }
+        ],
+        brief=None,
+        facts=[OPENIDEA_FACTS[2]],
+        claims=[],
+    )
+    assert any(
+        "索引层是延迟随规模上升的主要瓶颈" in item["conclusion"]
+        for item in report["missing_evidence_conclusions"]
+    )
+
+
+async def test_pipeline_increment_report_flags_repeated_conclusions(
+    client, scripted_provider
+):
+    """OpenIDEA 回归：章节信息增量报告进入质检与最终校验，并发现重复结论。"""
+    _install_openidea_hooks(scripted_provider)
+
+    def repeated_writing(prompt: str) -> str:
+        title = (re.search(r"正在写：第 \d+/\d+ 章 —— (.+)", prompt) or [None, "章节"])[1].strip()
+        return (
+            f"### {title}\n\n"
+            "OpenIDEA 在 100 个节点的测试集上查询延迟低于 80ms，这个数字不能直接外推到真实团队。"
+        )
+
+    scripted_provider.hooks["writing"] = repeated_writing
+    resp = await client.post(
+        "/api/v1/pipeline/runs",
+        json={
+            "mode": "creative",
+            "manual_text": OPENIDEA_README,
+            "manual_title": "OpenIDEA",
+            "target_words": 2000,
+        },
+    )
+    run = await _wait_run_status(client, resp.json()["run"]["id"], timeout=30.0)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+
+    # 质检阶段：信息增量报告进入输出并发现重复结论
+    review = run["stage_outputs"]["quality_review"]
+    assert "increment_report" in review
+    assert review["increment_report"]["ok"] is False
+    assert review["increment_report"]["metrics"]["repeated_conclusions"] >= 2
+
+    # 最终校验：增量报告与指标进入 checks，问题以 warning 呈现
+    final = run["stage_outputs"]["final_validation"]
+    assert "increment_report" in final
+    assert final["checks"]["increment"]["metrics"]["repeated_conclusions"] >= 2
+    assert final["checks"]["increment"]["ok"] is False
+    assert any("章节信息增量" in warning for warning in final["warnings"])
+
+
+def test_section_increment_report_detects_same_fact_reexplained_across_sections():
+    # 同一事实（80ms/100 节点）在多个章节被重新解释
+    article = (
+        "### 延迟\n\n在 100 个节点的测试集上，查询延迟低于 80ms。\n\n"
+        "### 规模\n\n当节点数达到 100 时，查询延迟仍然低于 80 毫秒。"
+    )
+    report = build_section_increment_report(
+        article,
+        sections=[
+            {"section_id": "s1", "title": "延迟", "main_question": "延迟是多少", "key_claims": [], "author_analysis": ""},
+            {"section_id": "s2", "title": "规模", "main_question": "规模如何影响延迟", "key_claims": [], "author_analysis": ""},
+        ],
+        brief=None,
+        facts=[OPENIDEA_FACTS[0]],
+        claims=[],
+    )
+    assert report["metrics"]["repeated_facts"] >= 1
+    assert any("重复解释" in warning for warning in report["warnings"])

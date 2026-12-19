@@ -62,6 +62,7 @@ class GenerationContext:
         "facts_for_review": 30000,
         "github_analysis_for_understand": 8000,
         "github_analysis_for_writing": 6000,
+        "section_source_evidence": 6000,
         "previous_context": 1500,
         "article_for_review": 30000,
         "article_for_deai": 30000,

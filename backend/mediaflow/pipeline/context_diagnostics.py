@@ -306,6 +306,21 @@ def omitted_items_from_entries(
                     }
                 )
             continue
+        if kind == "source_evidence":
+            for item in entry.get("source_evidence_omitted") or []:
+                if not isinstance(item, dict):
+                    continue
+                _add(
+                    {
+                        **base,
+                        "kind": "source_evidence",
+                        "id": str(item.get("evidence_id") or ""),
+                        "path": str(item.get("path") or ""),
+                        "reason": str(item.get("reason") or "budget"),
+                        "budget": entry.get("budget"),
+                    }
+                )
+            continue
         if kind == "chunking":
             if entry.get("truncated") or int(entry.get("omitted_chars") or 0) > 0:
                 _add(
@@ -853,6 +868,13 @@ def build_section_audit(
     material_excerpt: str = "",
     github_collection: dict[str, Any] | None = None,
     mode: str = "",
+    source_evidence: list[dict[str, Any]] | None = None,
+    source_evidence_omitted_ids: list[str] | None = None,
+    source_evidence_omitted_paths: list[str] | None = None,
+    source_evidence_unavailable_ids: list[str] | None = None,
+    source_evidence_unavailable_paths: list[str] | None = None,
+    source_evidence_budget: int | None = None,
+    source_evidence_chars: int | None = None,
 ) -> dict[str, Any]:
     """构造写作阶段单章审计（实际注入/省略的文件、证据、事实与完整性判定）。"""
     section_id = str(section.get("section_id") or f"section-{index}")
@@ -865,6 +887,19 @@ def build_section_audit(
     omitted_evidence_ids = list(gh_info.get("omitted_evidence_ids") or [])
     omitted_fact_ids = [str(fid) for fid in (omitted_fact_ids or []) if str(fid)]
     selected_fact_ids = [str(fid) for fid in (selected_fact_ids or []) if str(fid)]
+
+    # 章节实际注入的源码摘录（与文件索引 selected_file_paths/selected_evidence_ids 分开记录：
+    # 文件索引保留 ≠ 源码已注入）。injected 是真正进入 Prompt 的摘录，
+    # omitted/unavailable 是未注入的候选，绝不当作模型已阅读。
+    injected_source = [dict(item) for item in (source_evidence or []) if isinstance(item, dict)]
+    source_evidence_ids = _dedupe_strings(item.get("evidence_id") for item in injected_source)
+    source_evidence_paths = _dedupe_strings(item.get("path") for item in injected_source)
+    source_omitted_ids = [str(eid) for eid in (source_evidence_omitted_ids or []) if str(eid)]
+    source_omitted_paths = _dedupe_strings(source_evidence_omitted_paths or [])
+    source_unavailable_ids = [str(eid) for eid in (source_evidence_unavailable_ids or []) if str(eid)]
+    source_unavailable_paths = _dedupe_strings(source_evidence_unavailable_paths or [])
+    source_budget = int(source_evidence_budget or 0)
+    source_chars = int(source_evidence_chars or 0)
 
     # 章节匹配到的证据详情（用于 required_evidence 校验）
     compact_evidence = (github_sections or {}).get("compact_evidence") or {}
@@ -921,9 +956,27 @@ def build_section_audit(
             f"（省略文件 {len(omitted_file_paths)} 个、证据 {len(omitted_evidence_ids)} 条），"
             "该章节未标记为证据完整"
         )
+    if source_omitted_ids or source_omitted_paths:
+        incomplete_reasons.append("source_evidence_omitted_by_budget")
+        warnings.append(
+            f"章节「{section_title}」有 {len(source_omitted_ids) or len(source_omitted_paths)} 条"
+            "相关源码证据因源码摘录预算未注入（未标记为证据完整）"
+        )
+    if source_unavailable_ids or source_unavailable_paths:
+        incomplete_reasons.append("source_evidence_unavailable")
+        warnings.append(
+            f"章节「{section_title}」有 {len(source_unavailable_ids) or len(source_unavailable_paths)} 条"
+            "相关源码证据缺少正文，未注入 Prompt（未标记为证据完整）"
+        )
     # 保留 stage 级截断告警（选择/压缩）供章节展开查看
     stage_warnings = [str(w) for w in (stage_audit.get("warnings") or [])]
-    if stage_audit.get("truncated") and not omitted_fact_ids and not affected_by_dropped:
+    if (
+        stage_audit.get("truncated")
+        and not omitted_fact_ids
+        and not affected_by_dropped
+        and not source_omitted_ids
+        and not source_unavailable_ids
+    ):
         # 只有其它截断（如素材段落），同样标记不完整，避免静默漏证据
         material_truncation_kinds = ("material_blocks", "chars", "material_chunks")
         if any(
@@ -954,6 +1007,16 @@ def build_section_audit(
         "omitted_file_count": len(omitted_file_paths),
         "omitted_evidence_count": len(omitted_evidence_ids),
         "omitted_fact_count": len(omitted_fact_ids),
+        "source_evidence_ids": source_evidence_ids,
+        "source_evidence_paths": source_evidence_paths,
+        "source_evidence_excerpts": injected_source,
+        "source_evidence_omitted_ids": source_omitted_ids,
+        "source_evidence_omitted_paths": source_omitted_paths,
+        "source_evidence_unavailable_ids": source_unavailable_ids,
+        "source_evidence_unavailable_paths": source_unavailable_paths,
+        "source_evidence_budget": source_budget,
+        "source_evidence_chars": source_chars,
+        "source_excerpt_count": len(injected_source),
         "evidence_complete": evidence_complete,
         "incomplete_reasons": incomplete_reasons,
         "readme_only": readme_only,
@@ -968,7 +1031,11 @@ def build_section_audit(
         "actual_input_tokens": stage_audit.get("actual_input_tokens"),
         "context_usage": stage_audit.get("context_usage"),
         "truncated": bool(
-            stage_audit.get("truncated") or omitted_fact_ids or affected_by_dropped
+            stage_audit.get("truncated")
+            or omitted_fact_ids
+            or affected_by_dropped
+            or source_omitted_ids
+            or source_unavailable_ids
         ),
         "over_budget": bool(stage_audit.get("over_budget")),
         "mode": mode or getattr(ctx, "mode", ""),
@@ -1258,9 +1325,19 @@ def build_run_context_diagnostics(
             audit["selected_fact_ids"] = list(audit.get("selected_fact_ids") or [])
             audit["omitted_file_paths"] = list(audit.get("omitted_file_paths") or [])
             audit["omitted_evidence_ids"] = list(audit.get("omitted_evidence_ids") or [])
+            audit["source_evidence_ids"] = list(audit.get("source_evidence_ids") or [])
+            audit["source_evidence_paths"] = list(audit.get("source_evidence_paths") or [])
+            audit["source_evidence_excerpts"] = list(audit.get("source_evidence_excerpts") or [])
+            audit["source_evidence_omitted_ids"] = list(audit.get("source_evidence_omitted_ids") or [])
+            audit["source_evidence_omitted_paths"] = list(audit.get("source_evidence_omitted_paths") or [])
+            audit["source_evidence_unavailable_ids"] = list(audit.get("source_evidence_unavailable_ids") or [])
+            audit["source_evidence_unavailable_paths"] = list(audit.get("source_evidence_unavailable_paths") or [])
             audit.setdefault("selected_file_count", len(audit["selected_file_paths"]))
             audit.setdefault("selected_evidence_count", len(audit["selected_evidence_ids"]))
             audit.setdefault("selected_fact_count", len(audit["selected_fact_ids"]))
+            audit.setdefault("source_excerpt_count", len(audit["source_evidence_ids"]))
+            audit.setdefault("source_evidence_budget", int(audit.get("source_evidence_budget") or 0))
+            audit.setdefault("source_evidence_chars", int(audit.get("source_evidence_chars") or 0))
             audit.setdefault("call_status", "SUCCESS")
             audit["warnings"] = list(audit.get("warnings") or [])
             audit["incomplete_reasons"] = list(audit.get("incomplete_reasons") or [])
@@ -1287,6 +1364,16 @@ def build_run_context_diagnostics(
                 "omitted_file_count": 0,
                 "omitted_evidence_count": 0,
                 "omitted_fact_count": 0,
+                "source_evidence_ids": [],
+                "source_evidence_paths": [],
+                "source_evidence_excerpts": [],
+                "source_evidence_omitted_ids": [],
+                "source_evidence_omitted_paths": [],
+                "source_evidence_unavailable_ids": [],
+                "source_evidence_unavailable_paths": [],
+                "source_evidence_budget": 0,
+                "source_evidence_chars": 0,
+                "source_excerpt_count": 0,
                 "evidence_complete": False,
                 "incomplete_reasons": ["not_started"],
                 "readme_only": False,
@@ -1314,6 +1401,57 @@ def build_run_context_diagnostics(
 
     readme_only_sections = [s for s in section_audits if s.get("readme_only") and s.get("call_status") == "SUCCESS"]
     readme_only_overview = bool(github_collection.get("readme_only"))
+
+    # ---- 章节级源码证据概览：实际进入 Prompt 的摘录（与文件索引分别记录） ----
+    injected_ids: list[str] = []
+    injected_paths: list[str] = []
+    omitted_ids: list[str] = []
+    omitted_paths: list[str] = []
+    unavailable_ids: list[str] = []
+    unavailable_paths: list[str] = []
+    excerpt_chars = 0
+    per_section: list[dict[str, Any]] = []
+    for audit in section_audits:
+        sec_ids = [str(i) for i in (audit.get("source_evidence_ids") or []) if str(i)]
+        sec_paths = [str(p) for p in (audit.get("source_evidence_paths") or []) if str(p)]
+        sec_omitted_ids = [str(i) for i in (audit.get("source_evidence_omitted_ids") or []) if str(i)]
+        sec_omitted_paths = [str(p) for p in (audit.get("source_evidence_omitted_paths") or []) if str(p)]
+        sec_unavail_ids = [str(i) for i in (audit.get("source_evidence_unavailable_ids") or []) if str(i)]
+        sec_unavail_paths = [str(p) for p in (audit.get("source_evidence_unavailable_paths") or []) if str(p)]
+        injected_ids.extend(sec_ids)
+        injected_paths.extend(sec_paths)
+        omitted_ids.extend(sec_omitted_ids)
+        omitted_paths.extend(sec_omitted_paths)
+        unavailable_ids.extend(sec_unavail_ids)
+        unavailable_paths.extend(sec_unavail_paths)
+        excerpt_chars += int(audit.get("source_evidence_chars") or 0)
+        per_section.append(
+            {
+                "section_id": audit.get("section_id"),
+                "section_title": audit.get("section_title"),
+                "injected_evidence_ids": sec_ids,
+                "injected_file_paths": sec_paths,
+                "omitted_evidence_ids": sec_omitted_ids,
+                "omitted_file_paths": sec_omitted_paths,
+                "unavailable_evidence_ids": sec_unavail_ids,
+                "unavailable_file_paths": sec_unavail_paths,
+                "source_evidence_budget": int(audit.get("source_evidence_budget") or 0),
+                "source_evidence_chars": int(audit.get("source_evidence_chars") or 0),
+            }
+        )
+    source_evidence_overview = {
+        "injected_evidence_ids": _dedupe_strings(injected_ids),
+        "injected_file_paths": _dedupe_strings(injected_paths),
+        "injected_file_count": len(_dedupe_strings(injected_paths)),
+        "injected_excerpt_count": len(_dedupe_strings(injected_ids)),
+        "omitted_evidence_ids": _dedupe_strings(omitted_ids),
+        "omitted_file_paths": _dedupe_strings(omitted_paths),
+        "omitted_excerpt_count": len(_dedupe_strings(omitted_ids)),
+        "unavailable_evidence_ids": _dedupe_strings(unavailable_ids),
+        "unavailable_file_paths": _dedupe_strings(unavailable_paths),
+        "total_excerpt_chars": excerpt_chars,
+        "sections": per_section,
+    }
 
     # ---- 阶段汇总 / 预算使用 ----
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -1508,6 +1646,7 @@ def build_run_context_diagnostics(
         "generated_from": "stage_runs.context_audit",
         "github_overview": github_overview,
         "github_collection": github_collection,
+        "source_evidence_overview": source_evidence_overview,
         "stage_audits": stage_audits,
         "stage_summaries": stage_summaries,
         "section_audits": section_audits,

@@ -376,6 +376,9 @@ class RepositoryAnalysisBuilder:
                 "excerpt": excerpt,
                 "line_start": 1 if excerpt else None,
                 "line_end": line_end if excerpt else None,
+                # 完整（已按限额截断）的源码正文：供 writing 阶段章节级证据检索
+                # 注入实际源码摘录；不进入理解/写作阶段的索引压缩 Prompt。
+                "content": f.content,
             })
             if excerpt:
                 evidence_index.append({

@@ -1355,10 +1355,12 @@ def fact_evidence_provenance(fact: dict) -> dict:
         if line_end and str(line_end) != str(line_start):
             line_part += f"-{line_end}"
     doc_like = evidence_type in ("DOCUMENTATION", "BLOG", "RELEASE", "ISSUE")
+    # 源码文件/路径本身不是「测量结果」：只有出现 Benchmark/测量方法/测试环境等
+    # 原始测量信号，或来自 Release 的可核对数值，才视为实测出处。
     benchmark = (
         any(marker in f"{excerpt} {location} {fact.get('source_title') or ''}".lower()
             for marker in BENCHMARK_MARKERS)
-        or evidence_type in ("SOURCE_CODE", "RELEASE") and bool(path)
+        or evidence_type == "RELEASE"
     )
     return {
         "evidence_id": str(fact.get("fact_id") or ""),
@@ -1378,7 +1380,11 @@ def fact_evidence_provenance(fact: dict) -> dict:
 
 
 def fact_has_benchmark_provenance(fact: dict) -> bool:
-    """是否具备 Benchmark 原始出处（性能/实测结论的硬门槛）。"""
+    """是否具备 Benchmark 原始出处（性能/实测结论的硬门槛）。
+
+    源码实现只是「存在实现」，不等于「有测量数据」；只有出现 Benchmark/测量方法/
+    测试环境等原始测量信号，或 Release 中可核对的数值，才视为实测出处。
+    """
     fact = fact or {}
     if str(fact.get("fact_type") or "") not in ("performance", "numeric"):
         return False
@@ -1407,3 +1413,42 @@ def fact_claim_type_hint(fact: dict) -> str:
     if evidence_type in ("README", "DOCUMENTATION", "BLOG", "MANUAL_INPUT"):
         return "SOURCE_CLAIM"
     return "UNKNOWN"
+
+
+# 仅凭文件名 / 模块注释 / crate 拆分，不能当作「实现级」证据
+_IMPL_SIGNALS = (
+    "def ", "fn ", "class ", "struct ", "enum ", "trait ", "impl ", "function ",
+    "async ", "await ", "return ", "let ", "const ", "var ", "match ", "loop ",
+    " = ", " == ", " => ", " -> ",
+)
+
+
+def fact_evidence_strength(fact: dict) -> str:
+    """证据强度分类：implementation / structural / documentation / none。
+
+    用于拦截「仅凭文件名、模块注释、crate 拆分就推导并行初始化、性能提升、架构优势」
+    这类结论：这类结论必须以 implementation 级源码（含实际逻辑/赋值/调用）或
+    benchmark 原始出处为证据，structural/documentation 不能充当性能因果证据。
+    """
+    fact = fact or {}
+    evidence_type = str(fact.get("evidence_type") or "")
+    if evidence_type == "SOURCE_CODE":
+        prov = fact_evidence_provenance(fact)
+        raw_excerpt = str(fact.get("source_excerpt") or fact.get("fact_text") or "")
+        code_lines = [
+            line.strip()
+            for line in raw_excerpt.splitlines()
+            if line.strip() and not line.strip().startswith(("//", "#", "*", "/*", "--", "<!--"))
+        ]
+        code_text = re.sub(r"\s+", " ", " ".join(code_lines)).lower()
+        # 去掉行内注释，避免注释文字（如 "// async init"）被当成实现逻辑
+        code_text = re.sub(r"(?://|--|#).*$", "", code_text).strip()
+        if not code_text and not prov["source_path_lines"]:
+            return "none"
+        if code_text and any(signal in code_text for signal in _IMPL_SIGNALS):
+            return "implementation"
+        # 只有路径/目录/注释信息，看不到实现逻辑：视为结构性证据
+        return "structural"
+    if evidence_type in ("README", "DOCUMENTATION", "BLOG", "MANUAL_INPUT", "RELEASE", "ISSUE"):
+        return "documentation"
+    return "none"

@@ -1,14 +1,20 @@
 """文章 Claim（重要结论）模型与事实/推断分离检查。
 
 设计目标（文章事实证据链增强）：
-- 每条文章重要结论建立 Claim，并显式区分「已证实事实 / 作者声称 / AI 推断 /
-  作者观点 / 未知 / 证据冲突」；
+- 每条文章重要结论建立 Claim，并显式区分「已证实事实 / 作者声称 / 实测结果 /
+  AI 推断 / 作者观点 / 未知 / 证据冲突」；
 - DIRECT_FACT 与 MEASURED_RESULT 必须有可定位的明确证据；关键词命中不等于
   整条结论被证明（「支持手机端连接」≠「手机端完整开发」，
   「使用 Rust」也不能单独证明性能提升完全来自 Rust）；
+- 技术结论分级证据边界：性能归因、因果关系、架构优势、资源消耗、数值推导
+  必须有源码实现或 Benchmark 原始出处；仅凭文件名/模块注释/crate 拆分不能
+  推导并行初始化与性能提升；Preview/实验性 API 不能推导具体内存节省比例；
+  CPU/墙钟/内存数值推导需记录计算过程与原始数据来源；技术常识只能作为背景
+  解释，不得伪装成本项目实测结果；
 - 检测整篇文章的前后矛盾：先未知后确定、同一功能不同状态、数值/单位/对象
   不一致、计划写成已实现、协议能力写成产品能力、相关性写成因果；
-- 质量修订后必须重跑 Claim 检查；证据不足优先删除/降调，禁止新增无来源事实。
+- 质量修订与去 AI 味后必须重跑 Claim 检查；证据不足优先删除/降调，禁止新增
+  无来源事实；改写不得引入新的未经验证因果/性能/架构结论。
 
 本模块全部为确定性规则，不调用模型，可离线单测。模型输出（quality_review /
 quality_revise 的 claims 字段）只作为「候选结论」，类型/状态一律由这里重判。
@@ -27,6 +33,7 @@ from mediaflow.pipeline.fact_evidence import (
     claim_supported_by_text,
     fact_claim_type_hint,
     fact_evidence_provenance,
+    fact_evidence_strength,
     fact_has_benchmark_provenance,
     normalize_status,
 )
@@ -109,6 +116,100 @@ NEGATIVE_STATUS_MARKERS = (
     "尚未核实", "未核实", "尚不确定", "不足以确认", "仍待验证",
 )
 
+# ---- 技术结论领域与严格证据边界 ----
+# 涉及性能归因、因果关系、架构优势、资源消耗的结论需要更强的证据（源码实现或
+# Benchmark 原始出处），不能用文件名/模块注释/crate 拆分推导。
+PERFORMANCE_DOMAIN_MARKERS = (
+    "性能", "速度", "更快", "加速", "提速", "吞吐", "延迟", "耗时", "启动时间",
+    "初始化时间", "响应时间", "QPS", "TPS", "IOPS", "带宽",
+    "性能提升", "性能优于",
+)
+
+RESOURCE_DOMAIN_MARKERS = (
+    "内存", "CPU", "墙钟时间", "CPU 时间", "内存占用", "内存消耗", "内存节省",
+    "内存泄漏", "占用", "节省", "消耗", "开销", "资源开销",
+)
+
+ARCHITECTURE_DOMAIN_MARKERS = (
+    "架构", "解耦", "可扩展", "模块化", "拆分", "插件化", "微内核", "分层",
+    "模块拆分", "crate 拆分", "可维护", "并行", "并行化", "零拷贝",
+)
+
+BENEFIT_MARKERS = (
+    "提升", "降低", "减少", "优于", "更稳定", "更好", "加速", "优化", "改善",
+    "更快", "更高效", "带来", "得益于", "归功于",
+)
+
+DERIVATION_MARKERS = (
+    "换算", "折算", "推算", "估算", "推导", "相当于", "等价于", "约为", "约等于",
+    "计算得", "算得", "≈",
+)
+
+PREVIEW_MARKERS = (
+    "preview", "预览", "实验性", "experimental", "beta", "尚未稳定", "不稳定",
+    "feature flag", "功能开关", "尚未正式", "未稳定",
+)
+
+# 技术常识允许作为背景解释，但不能与「本项目实测」框架混用后伪装成实测结果
+COMMON_KNOWLEDGE_MARKERS = (
+    "通常", "一般来说", "一般而言", "一般情况下", "普遍", "常见做法", "常规做法",
+    "业界", "理论上", "在通用场景", "标准做法", "传统上",
+)
+
+PROJECT_MEASURED_MARKERS = (
+    "本项目", "该项目", "实测", "我们测得", "我们测试", "我们测", "压测", "跑分",
+    "基准测试", "在我们的", "本工具",
+)
+
+
+def _conclusion_domains(text: str) -> set[str]:
+    """判断结论所属的技术领域（性能/资源/架构/因果/推导），用于分级证据检查。"""
+    t = text or ""
+    domains: set[str] = set()
+    has_number = bool(_numbers(t))
+    perf_hit = any(m in t for m in PERFORMANCE_DOMAIN_MARKERS)
+    res_hit = any(m in t for m in RESOURCE_DOMAIN_MARKERS)
+    arch_hit = any(m in t for m in ARCHITECTURE_DOMAIN_MARKERS)
+    causal_hit = any(m in t for m in CAUSAL_MARKERS)
+    benefit_hit = any(m in t for m in BENEFIT_MARKERS)
+    if causal_hit:
+        domains.add("causality")
+    if perf_hit and (has_number or causal_hit or benefit_hit):
+        domains.add("performance")
+    if res_hit and (has_number or benefit_hit):
+        domains.add("resource")
+    if arch_hit and (causal_hit or benefit_hit or has_number or "并行" in t):
+        domains.add("architecture")
+    if (
+        has_number
+        and any(m in t for m in DERIVATION_MARKERS)
+        and (perf_hit or res_hit)
+    ):
+        domains.add("derivation")
+    return domains
+
+
+def _downgrade_to_inference(
+    result: dict, gaps: list[str], status: str, confidence: float, gap: str, note: str
+) -> tuple[str, float]:
+    """把结论降级为「明确标注的推断」；CONFLICT 结论保持冲突状态不降级。
+
+    有证据但不足以证实的结论统一标为 INFERENCE（推断），而不是 UNKNOWN；
+    完全无证据的结论在主流程里单独落到 UNKNOWN，不走本函数。
+    """
+    if result.get("claim_type") in ("CONFLICT",):
+        return status, confidence
+    if result.get("claim_type") not in ("INFERENCE", "OPINION"):
+        result["claim_type"] = "INFERENCE"
+    status = "UNVERIFIED"
+    confidence = min(float(confidence or 0), 0.4)
+    result["hedging_required"] = True
+    if gap not in gaps:
+        gaps.append(gap)
+    if not result.get("uncertainty_note"):
+        result["uncertainty_note"] = note
+    return status, confidence
+
 _SUBJECT_STOPWORDS = {
     "支持", "实现", "能够", "可以", "已经", "目前", "这个", "一个", "该", "我们",
     "文章", "项目", "因此", "所以", "可能", "推断", "观点", "事实", "结论", "能力",
@@ -117,6 +218,13 @@ _SUBJECT_STOPWORDS = {
 
 _NUM_TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?(?:%|％|倍|万|亿|ms|QPS|GB|MB|KB|个|条|次|人|倍)?", re.IGNORECASE)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
+_MD_HEADING_NUM_RE = re.compile(r"^\s*#{1,6}\s*\d+(?:\.\d+)*\.?\s+", re.MULTILINE)
+_MD_LIST_NUM_RE = re.compile(r"^\s*\d+[.、)]\s+", re.MULTILINE)
+
+
+def _strip_markdown_numbering(text: str) -> str:
+    """去掉标题/有序列表编号，避免改写新增列表序号被误判为「新增无来源数字」。"""
+    return _MD_LIST_NUM_RE.sub("", _MD_HEADING_NUM_RE.sub("", text or ""))
 
 
 @dataclass
@@ -139,6 +247,9 @@ class Claim:
     declared_claim_type: str = ""     # 模型声明的类型（重判前，用于覆盖率口径）
     evidence_gaps: list[str] = field(default_factory=list)
     hedging_required: bool = False
+    conclusion_domain: str = ""       # 性能/资源/架构/因果/推导，用于分级证据检查
+    derivation_record: dict[str, Any] = field(default_factory=dict)  # 数值推导的原始数据与计算过程
+    background_knowledge: bool = False  # 技术常识背景解释（不得伪装成项目实测）
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -178,6 +289,20 @@ def _numbers(text: str) -> set[str]:
 
 def _has_hedge(text: str) -> bool:
     return any(marker in (text or "") for marker in HEDGE_MARKERS)
+
+
+def _provenance_locator(fact: dict) -> str:
+    """返回可定位的证据出处（文件+行号 / README 行号 / 文档 URL / API 数据 / Release）。"""
+    prov = fact_evidence_provenance(fact)
+    return (
+        prov["source_path_lines"]
+        or prov["readme_lines"]
+        or prov["release"]
+        or prov["api_data"]
+        or prov["doc_url"]
+        or prov["location"]
+        or ""
+    )
 
 
 def _subject_keywords(text: str) -> set[str]:
@@ -235,7 +360,10 @@ def coerce_claim(raw: Any, index: int, content: str = "") -> dict:
     if position < 0 and content and excerpt:
         position = content.find(excerpt)
     declared = normalize_claim_type(
-        raw.get("claim_type") or raw.get("type") or evidence_raw.get("claim_type"),
+        raw.get("declared_claim_type")
+        or raw.get("claim_type")
+        or raw.get("type")
+        or evidence_raw.get("claim_type"),
         claim_text=claim_text,
     )
     claim = Claim(
@@ -322,11 +450,27 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
         confidence = 0.5
         note = note or "不同来源存在冲突，不能作为确定结论"
         reasoning = f"关联事实存在来源冲突：{conflicted[0].get('fact_text', '')[:60]}"
-    elif supported and ctype in ("DIRECT_FACT", "MEASURED_RESULT"):
-        strong = [f for f in supported if f.get("verification_status") == "VERIFIED"]
-        if ctype == "MEASURED_RESULT":
-            benchmark = [f for f in strong if fact_has_benchmark_provenance(f)]
-            if not benchmark:
+    elif ctype == "MEASURED_RESULT" and matched:
+        # 实测结论硬门槛：只要有关联证据就执行（不要求整句完全命中，避免漏判），
+        # 源码实现不能充当「测量数据」，只有 Benchmark/Release 原始出处才算实测。
+        strong = [f for f in matched if f.get("verification_status") == "VERIFIED"]
+        benchmark = [f for f in strong if fact_has_benchmark_provenance(f)]
+        if benchmark:
+            status = "VERIFIED"
+            confidence = 0.85
+            reasoning = "实测结论有可定位的 Benchmark 出处：" + "；".join(reasoning_parts[:2])
+        else:
+            strengths = {fact_evidence_strength(f) for f in matched}
+            if "implementation" in strengths:
+                # 只有源码实现、没有测量过程/基准出处：属于技术推断，不能伪装成实测
+                result["claim_type"] = "INFERENCE"
+                status = "UNVERIFIED"
+                confidence = 0.4
+                note = note or "只有源码实现、没有可定位的测量过程或基准出处，不能作为当前项目实测结果"
+                gaps.append("MEASURED_RESULT 缺少 Benchmark 原始出处，仅有源码实现，降级为技术推断")
+                result["hedging_required"] = True
+                reasoning = "模型声明为实测结果，但证据仅有实现代码、无基准出处，降级为技术推断"
+            elif matched and strengths <= {"documentation", "structural"}:
                 result["claim_type"] = "SOURCE_CLAIM"
                 status = "PARTIALLY_VERIFIED" if strong else "UNVERIFIED"
                 confidence = 0.5 if strong else 0.2
@@ -334,10 +478,15 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
                 gaps.append("MEASURED_RESULT 缺少 Benchmark 原始出处")
                 reasoning = "模型声明为实测结果，但证据无可追溯的基准出处，降级为项目/作者声称"
             else:
-                status = "VERIFIED"
-                confidence = 0.85
-                reasoning = "实测结论有可定位的 Benchmark 出处：" + "；".join(reasoning_parts[:2])
-        elif not strong:
+                result["claim_type"] = "UNKNOWN"
+                status = "UNVERIFIED"
+                confidence = 0.2
+                note = note or "没有可定位的实测证据，不能作为当前项目实测结果"
+                gaps.append("MEASURED_RESULT 缺少 Benchmark 原始出处")
+                reasoning = "模型声明为实测结果，但没有可定位的测量证据"
+    elif supported and ctype == "DIRECT_FACT":
+        strong = [f for f in supported if f.get("verification_status") == "VERIFIED"]
+        if not strong:
             result["claim_type"] = "UNKNOWN"
             note = note or "当前素材不足以确认这条直接事实"
             gaps.append("DIRECT_FACT 没有 VERIFIED 级直接证据")
@@ -394,12 +543,113 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
         )
         if not has_causal_evidence:
             gaps.append("相关性/归因缺少 Benchmark 证据，不能写成确定因果")
-            if result["claim_type"] == "DIRECT_FACT":
+            if result["claim_type"] in ("DIRECT_FACT", "UNKNOWN"):
                 result["claim_type"] = "INFERENCE"
                 status = "UNVERIFIED"
                 confidence = min(confidence, 0.4)
                 note = note or "从现有素材只能看到相关性，因果归因仍待验证"
                 result["hedging_required"] = True
+
+    # ---- 技术结论严格证据边界：性能归因/因果关系/架构优势/资源消耗 ----
+    domains = _conclusion_domains(claim_text)
+    result["conclusion_domain"] = "|".join(sorted(domains)) if domains else ""
+    strengths = [fact_evidence_strength(f) for f in matched]
+    benchmark_present = any(fact_has_benchmark_provenance(f) for f in matched)
+    evidence_full = " ".join(
+        f"{f.get('fact_text') or ''} {f.get('source_excerpt') or ''} {f.get('source_title') or ''}"
+        for f in matched
+    ).lower()
+    preview_evidence = any(m in evidence_full or m in claim_text.lower() for m in PREVIEW_MARKERS)
+    background = any(m in claim_text for m in COMMON_KNOWLEDGE_MARKERS)
+    result["background_knowledge"] = background
+    result["derivation_record"] = {}
+
+    # (a) 仅凭文件名/模块注释/crate 拆分，不能推导性能/并行/架构优势
+    if (
+        domains & {"performance", "architecture", "resource"}
+        and matched
+        and strengths
+        and all(s in ("structural", "none") for s in strengths)
+    ):
+        status, confidence = _downgrade_to_inference(
+            result, gaps, status, confidence,
+            "仅凭文件名/模块注释/crate 拆分不能推导性能、并行或架构优势，需源码实现或实测基准",
+            "证据仅为文件/模块/注释层面的结构信息，不能支撑性能、并行或架构结论",
+        )
+        if reasoning:
+            reasoning += "；"
+        reasoning += "结构性证据不足以推导性能/架构结论，降级为技术推断"
+
+    # (b) Preview/实验性 API 不能推导具体内存节省比例
+    if "resource" in domains and _numbers(claim_text) and preview_evidence:
+        status, confidence = _downgrade_to_inference(
+            result, gaps, status, confidence,
+            "Preview/实验性 API 不能推导具体内存节省比例，需稳定版实测数据",
+            "插件 API 尚处 Preview/实验性阶段，无法据其推导具体内存节省数值",
+        )
+
+    # (c) 性能结论/资源消耗收益缺少测量数据：实现代码与无证据都不能充当实测
+    resource_benefit = "resource" in domains and (
+        any(m in claim_text for m in BENEFIT_MARKERS) or "节省" in claim_text or "消耗" in claim_text
+    )
+    if ("performance" in domains or resource_benefit) and not benchmark_present and (
+        _numbers(claim_text)
+        or any(m in claim_text for m in BENEFIT_MARKERS)
+        or "causality" in domains
+    ):
+        if result["claim_type"] == "UNKNOWN" or (
+            result["claim_type"] in ("DIRECT_FACT", "MEASURED_RESULT")
+            and (not matched or "implementation" in strengths)
+        ):
+            status, confidence = _downgrade_to_inference(
+                result, gaps, status, confidence,
+                "性能归因/资源消耗结论缺少可定位的测量数据与基准出处，不能作为已证实结论",
+                "当前只有实现代码或未定位证据，性能/资源数值只能作为推断，需补充实测数据",
+            )
+            if "实测数据" not in reasoning and "推断" not in reasoning:
+                reasoning = (f"{reasoning}；" if reasoning else "") + "缺少实测数据，降级为技术推断"
+
+    # (d) CPU 时间/墙钟时间/内存等数值推导：记录计算过程与原始数据来源
+    if "derivation" in domains:
+        raw_sources = [
+            locator for f in matched
+            for locator in [_provenance_locator(f)]
+            if locator
+        ]
+        calc_text = f"{claim_text} {reasoning}"
+        chain_ok = any(m in calc_text for m in DERIVATION_MARKERS) and any(
+            m in calc_text for m in ("原始", "数据", "测量", "公式", "计算", "换算", "估算", "推导")
+        )
+        prov_ok = bool(raw_sources)
+        result["derivation_record"] = {
+            "raw_data_sources": raw_sources[:6],
+            "calculation_process": calc_text.strip()[:240] if chain_ok else "",
+            "recorded": bool(prov_ok and chain_ok),
+        }
+        if not (prov_ok and chain_ok):
+            status, confidence = _downgrade_to_inference(
+                result, gaps, status, confidence,
+                "CPU/墙钟/内存数值推导缺少计算过程与原始数据来源",
+                "数值推导必须写明原始测量值、换算步骤与数据出处，否则只能作为推断",
+            )
+            result["reasoning"] = (
+                f"{reasoning}；数值推导需补齐计算过程与原始数据来源"
+                if reasoning else "数值推导需补齐计算过程与原始数据来源"
+            )
+            reasoning = str(result["reasoning"])
+
+    # (e) 技术常识只能作为背景解释，不能伪装成当前项目的实测结果
+    if (
+        background
+        and domains & {"performance", "resource"}
+        and any(m in claim_text for m in PROJECT_MEASURED_MARKERS)
+        and not benchmark_present
+    ):
+        status, confidence = _downgrade_to_inference(
+            result, gaps, status, confidence,
+            "技术常识只能作为背景解释，不能伪装成当前项目的实测结果；需提供本项目实测数据",
+            "通用技术常识与本项目实测结论混写，缺少本项目测量数据，降级为技术推断",
+        )
 
     result["verification_status"] = status
     result["confidence"] = round(float(confidence), 2)
@@ -677,6 +927,9 @@ def build_claim_report(
             "claim_type": claim.get("claim_type"),
             "declared_claim_type": claim.get("declared_claim_type"),
             "verification_status": claim.get("verification_status"),
+            "conclusion_domain": claim.get("conclusion_domain") or "",
+            "background_knowledge": bool(claim.get("background_knowledge")),
+            "derivation_record": claim.get("derivation_record") or {},
             "reason": reason[:240],
             "source_paths": claim.get("source_paths"),
             "line": (str(claim.get("excerpt") or "")[:80] or claim.get("claim_text") or ""),
@@ -790,8 +1043,13 @@ def recheck_revision_claims(
     facts: list[dict] | None,
     sources: list[dict] | None,
     before_report: dict | None = None,
+    derived: bool = False,
 ) -> dict:
-    """质量修订后重跑 Claim 检查：禁止新事实，检测回归，返回是否放行。"""
+    """质量修订 / DeAI 后重跑 Claim 检查：禁止新事实，检测回归，返回是否放行。
+
+    `derived=True` 用于模型不产出 Claim 的阶段（如去 AI 味）：从修订后正文
+    确定性提取候选结论，捕捉改写过程引入的未验证因果/性能/架构结论。
+    """
     facts = facts or []
     before_report = before_report or {}
     if revised_claims_raw:
@@ -808,12 +1066,18 @@ def recheck_revision_claims(
                 )
                 after_claims.append(anchored)
 
-    report = build_claim_report(revised_content, after_claims, facts, sources)
-    original_numbers = _numbers(original_content)
+    report = build_claim_report(revised_content, after_claims, facts, sources, derived=derived)
+    original_numbers = _numbers(_strip_markdown_numbering(original_content))
     allowed_numbers = original_numbers.copy()
     for fact in facts:
-        allowed_numbers |= _numbers(f"{fact.get('fact_text') or ''} {fact.get('source_excerpt') or ''}")
-    introduced_numbers = sorted(_numbers(revised_content) - allowed_numbers)
+        allowed_numbers |= _numbers(
+            _strip_markdown_numbering(
+                f"{fact.get('fact_text') or ''} {fact.get('source_excerpt') or ''}"
+            )
+        )
+    introduced_numbers = sorted(
+        _numbers(_strip_markdown_numbering(revised_content)) - allowed_numbers
+    )
 
     introduced_claims: list[dict] = []
     original_sentences = set(re.sub(r"\s+", "", original_content).split("。"))
@@ -825,8 +1089,25 @@ def recheck_revision_claims(
             introduced_claims.append({
                 "claim_id": claim.get("claim_id"),
                 "claim_text": text[:160],
+                "claim_type": claim.get("claim_type"),
+                "uncertainty_note": claim.get("uncertainty_note") or "",
+                "conclusion_domain": claim.get("conclusion_domain") or "",
                 "reason": "修订后新增的结论未在原文/事实清单中出现",
             })
+
+    # 新增结论里，涉及性能归因/因果/架构/资源/推导的属于高风险：这类结论必须可定位到
+    # 证据；若已明确改写为带不确定性措辞的推断，则属于「降级为推断」的合规处理。
+    risky_domains = {"performance", "architecture", "resource", "causality", "derivation"}
+    introduced_risky_claims = [
+        item for item in introduced_claims
+        if set(str(item.get("conclusion_domain") or "").split("|")) & risky_domains
+        and not (
+            item.get("claim_type") in ("INFERENCE", "OPINION")
+            and _has_hedge(
+                f"{item.get('claim_text') or ''} {item.get('uncertainty_note') or ''}"
+            )
+        )
+    ]
 
     # 修订中被删除的「证据不足」结论：before 报告里已标记为未验证，必须放行删除
     guard_report = dict(report)
@@ -843,6 +1124,11 @@ def recheck_revision_claims(
         regressions.append("事实保护：" + "；".join(guard_failures[:3]))
     if introduced_numbers:
         regressions.append("修订引入新数字：" + "、".join(introduced_numbers[:8]))
+    if introduced_risky_claims:
+        regressions.append(
+            "改写引入未经核实的因果/性能/架构结论："
+            + "；".join(str(item.get("claim_text") or "") for item in introduced_risky_claims[:3])
+        )
     if len(report["conflicts"]) > before_conflicts:
         regressions.append(f"冲突数由 {before_conflicts} 增至 {len(report['conflicts'])}")
     if len(report["unverified_claims"]) > before_unverified:
@@ -852,10 +1138,75 @@ def recheck_revision_claims(
         "rerun": True,
         "report": report,
         "introduced_claims": introduced_claims[:10],
+        "introduced_risky_claims": introduced_risky_claims[:10],
         "introduced_numbers": introduced_numbers[:20],
         "fact_guard_failures": guard_failures,
         "fact_guard_warnings": guard_warnings,
         "regressions": regressions,
         "passed": not regressions,
         "blocked": bool(regressions),
+    }
+
+
+def detect_risky_deai_introductions(
+    original: str, revised: str, facts: list[dict] | None = None
+) -> dict:
+    """去 AI 味单段守卫：检测改写引入的新数字 / 未核实的因果性能架构结论。
+
+    与 FactSnapshot 互补：FactSnapshot 检查「数字是否丢失」，这里检查「改写是否
+    新增了原文与事实清单之外的数字，或新增了缺少证据的因果/性能/架构结论」。
+    """
+    facts = facts or []
+    original_clean = _strip_markdown_numbering(original)
+    revised_clean = _strip_markdown_numbering(revised)
+    allowed_numbers = _numbers(original_clean)
+    for fact in facts:
+        allowed_numbers |= _numbers(f"{fact.get('fact_text') or ''} {fact.get('source_excerpt') or ''}")
+    introduced_numbers = sorted(_numbers(revised_clean) - allowed_numbers)
+
+    original_sentences = [
+        re.sub(r"\s+", "", s) for s in _SENTENCE_SPLIT_RE.split(original_clean) if s.strip()
+    ]
+    original_sentence_set = set(original_sentences)
+    risky_domains = {"performance", "architecture", "resource", "causality", "derivation"}
+    original_risky = [
+        (sentence, _conclusion_domains(sentence))
+        for sentence in original_sentences
+        if _conclusion_domains(sentence) & risky_domains
+    ]
+    introduced_risky: list[dict] = []
+    introduced_causal: list[dict] = []
+    for sentence in _SENTENCE_SPLIT_RE.split(revised_clean):
+        text = sentence.strip()
+        if not text:
+            continue
+        normalized = re.sub(r"\s+", "", text)
+        if normalized in original_sentence_set:
+            continue
+        domains = _conclusion_domains(text)
+        if not (domains & risky_domains):
+            continue
+        if _numbers(text):
+            introduced_risky.append({
+                "sentence": text[:160],
+                "domains": sorted(domains),
+            })
+            continue
+        # 无数字的因果/性能/架构结论：若原文已有同主题句子，视为改写；否则视为新结论
+        rephrased = any(
+            (domains & original_domains)
+            and _same_subject({"claim_text": original_text}, {"claim_text": text})
+            for original_text, original_domains in original_risky
+        )
+        if not rephrased:
+            introduced_causal.append({
+                "sentence": text[:160],
+                "domains": sorted(domains),
+            })
+
+    return {
+        "blocked": bool(introduced_numbers or introduced_risky or introduced_causal),
+        "introduced_numbers": introduced_numbers[:12],
+        "introduced_risky": introduced_risky[:6],
+        "introduced_causal": introduced_causal[:6],
     }

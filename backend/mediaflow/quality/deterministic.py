@@ -19,7 +19,10 @@ from collections import Counter
 from typing import Any
 
 from mediaflow.pipeline.claims import build_claim_report
-from mediaflow.pipeline.editorial import detect_article_repetition
+from mediaflow.pipeline.editorial import (
+    build_section_increment_report,
+    detect_article_repetition,
+)
 from mediaflow.pipeline.fact_evidence import check_fact_coverage
 from mediaflow.quality.report import (
     DIMENSIONS,
@@ -922,6 +925,59 @@ def run_deterministic_checks(
     verified_ratio = round((facts_verified + facts_partial) / len(fact_list), 3) if fact_list else 0.0
     coverage_ratio = float(coverage.get("coverage_ratio") or 0.0) if coverage else 0.0
     repetition_report = detect_article_repetition(content)
+    increment_report = build_section_increment_report(
+        content, sections=None, brief=None, facts=fact_list, claims=claim_report["claims"]
+    )
+    for item in increment_report["repeated_conclusions"][:5]:
+        add_issue(
+            "increment_repeated_conclusion",
+            dimension="logical_coherence",
+            severity="major",
+            message=f"章节「{item['section']}」重复表达前文结论：{item['text'][:44]}",
+            excerpt=item["text"][:120],
+            why="同一结论被多个章节换一种说法重复解释，属于信息增量不足",
+            suggestion="优先合并或删除重复段落，不要只替换同义词",
+        )
+    for item in increment_report["logic_jumps"][:3]:
+        add_issue(
+            "increment_logic_jump",
+            dimension="factual_accuracy",
+            severity="major",
+            message=f"章节「{item['section']}」从技术常识直接跳到项目实测结论：{item['text'][:44]}",
+            excerpt=item["text"][:120],
+            why="通用技术常识与本项目实测结论混写，缺少本项目测量数据",
+            suggestion="技术常识只能作背景解释；项目实测结论需可定位的测量数据支撑",
+        )
+    for item in increment_report["repeated_endings"][:3]:
+        add_issue(
+            "increment_repeated_ending",
+            dimension="logical_coherence",
+            severity="minor",
+            message=f"章节结尾反复出现相似总结/过渡句：「{item['left'][:24]}」",
+            excerpt=item["left"][:100],
+            why="每章结尾套用同一种总结/过渡句会显得模板化",
+            suggestion="删除多余过渡句，让章节靠信息增量衔接",
+        )
+    for item in increment_report["fixed_expression_overuse"][:3]:
+        add_issue(
+            "increment_fixed_expression",
+            dimension="logical_coherence",
+            severity="minor",
+            message=f"固定表达「{item['expression']}」过度使用（{item['count']} 次）",
+            excerpt="",
+            why="「我的判断是」「这意味着」「真正的问题是」等固定表达反复出现会削弱观点密度",
+            suggestion="用直接陈述替换固定表达，避免反复使用同一句式",
+        )
+    for item in increment_report["merge_delete"][:5]:
+        add_issue(
+            "increment_merge_delete",
+            dimension="logical_coherence",
+            severity="major",
+            message=f"建议{'删除' if item['action'] == 'delete' else '合并'}章节「{item['title']}」：{item['reason']}",
+            excerpt="",
+            why="重复内容优先合并或删除，而不是替换同义词",
+            suggestion="优先合并或删除冗余章节",
+        )
 
     metrics = {
         "word_count": word_count,
@@ -975,6 +1031,16 @@ def run_deterministic_checks(
         "repetition_repeated_conclusions": repetition_report["metrics"]["repeated_conclusions"],
         "repetition_low_increment_paragraphs": repetition_report["metrics"]["low_increment_paragraphs"],
         "repetition_title_pattern_repeats": repetition_report["metrics"]["title_pattern_repeats"],
+        "increment_repeated_conclusions": increment_report["metrics"]["repeated_conclusions"],
+        "increment_repeated_facts": increment_report["metrics"]["repeated_facts"],
+        "increment_missing_evidence_conclusions": increment_report["metrics"]["missing_evidence_conclusions"],
+        "increment_logic_jumps": increment_report["metrics"]["logic_jumps"],
+        "increment_repeated_endings": increment_report["metrics"]["repeated_endings"],
+        "increment_fixed_expression_overuse": increment_report["metrics"]["fixed_expression_overuse"],
+        "increment_merge_delete": increment_report["metrics"]["merge_delete"],
+        "increment_total_new_facts": increment_report["metrics"]["total_new_facts"],
+        "increment_total_new_evidence": increment_report["metrics"]["total_new_evidence"],
+        "increment_total_new_analysis": increment_report["metrics"]["total_new_analysis"],
         "sources_count": len(source_list),
         "tech_term_hits": tech_term_hits,
         "style_rules_provided": bool((style_rules or "").strip()),

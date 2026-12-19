@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from mediaflow.pipeline.claims import (
     build_claim_report,
+    detect_risky_deai_introductions,
     recheck_revision_claims,
     verify_claim,
 )
@@ -343,3 +344,365 @@ def test_verify_claim_keeps_required_fields():
         "uncertainty_note",
     ):
         assert field in verified
+
+
+# ---------------------------------------------------------------------------
+# 技术文章严格证据边界：架构事实 / 项目声称 / 性能归因 / 相关性与因果 /
+# 数值推导解释 / crate 拆分 / Preview API / DeAI 改写守卫
+# ---------------------------------------------------------------------------
+
+def test_architecture_fact_with_source_evidence_is_verified():
+    """有源码实现证据的架构事实：可定位到文件路径，属于已验证直接事实。"""
+    fact = _fact(
+        fact_id="arch-1",
+        fact_text="项目架构采用分层设计，Router 负责请求分发",
+        fact_type="architecture",
+        evidence_type="SOURCE_CODE",
+        source_excerpt="class Router:\n    def dispatch(self, path):\n        return self.table.lookup(path)",
+        source_file_path="src/router.py",
+        source_line_start=10,
+        source_line_end=12,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="a1",
+            claim_text="项目架构采用分层设计，Router 负责请求分发",
+            claim_type="DIRECT_FACT",
+            evidence_ids=["arch-1"],
+        ),
+        [fact],
+    )
+    assert verified["claim_type"] == "DIRECT_FACT"
+    assert verified["verification_status"] == "VERIFIED"
+    assert verified["source_paths"] == ["src/router.py"]
+    # 纯架构事实（无受益/因果/数值措辞）不属于需强化证据的领域
+    assert verified["conclusion_domain"] == ""
+
+
+def test_readme_only_claim_is_source_claim_not_verified_fact():
+    """只有 README 描述的项目声称：必须标为 SOURCE_CLAIM，不能当已验证直接事实。"""
+    fact = _fact(
+        fact_id="readme-1",
+        fact_text="支持 100 个节点",
+        fact_type="numeric",
+        evidence_type="README",
+        source_excerpt="支持 100 个节点",
+        source_file_path="README.md",
+        source_line_start=3,
+        source_line_end=3,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="r1",
+            claim_text="该项目支持 100 个节点",
+            claim_type="DIRECT_FACT",
+            evidence_ids=["readme-1"],
+        ),
+        [fact],
+    )
+    assert verified["claim_type"] == "SOURCE_CLAIM"
+    assert verified["verification_status"] != "VERIFIED"
+
+
+def test_performance_attribution_without_measurement_is_inference():
+    """只有源码实现、没有测量数据的性能归因：降级为技术推断，不能伪装成实测。"""
+    fact = _fact(
+        fact_id="perf-1",
+        fact_text="使用 Rust 重写引擎",
+        fact_type="performance",
+        evidence_type="SOURCE_CODE",
+        source_excerpt="fn build_index(data: &[u8]) -> Index {\n    let mut buf = Vec::with_capacity(1024);\n}",
+        source_file_path="src/engine.rs",
+        source_line_start=20,
+        source_line_end=22,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="p1",
+            claim_text="使用 Rust 重写后性能提升 40%",
+            claim_type="MEASURED_RESULT",
+            evidence_ids=["perf-1"],
+        ),
+        [fact],
+    )
+    assert verified["claim_type"] == "INFERENCE"
+    assert verified["verification_status"] == "UNVERIFIED"
+    assert verified["hedging_required"] is True
+    assert any(
+        "Benchmark" in gap or "测量" in gap or "源码实现" in gap
+        for gap in verified["evidence_gaps"]
+    )
+
+
+def test_correlation_misread_as_causation_is_downgraded():
+    """从相关性错误推导因果关系：必须标记为推断并给出 correlation_as_causation。"""
+    fact = _fact(
+        fact_id="c1",
+        fact_text="该项目使用 Rust 实现，因此性能更好",
+        fact_type="feature",
+        evidence_type="SOURCE_CODE",
+        source_excerpt="fn main() {\n    println!(\"ok\");\n}",
+        source_file_path="src/main.rs",
+        source_line_start=1,
+        source_line_end=3,
+    )
+    report = build_claim_report(
+        "该项目使用 Rust 实现，因此性能更好。",
+        [
+            _claim(
+                claim_id="causal-1",
+                claim_text="该项目使用 Rust 实现，因此性能更好",
+                claim_type="DIRECT_FACT",
+                evidence_ids=["c1"],
+            )
+        ],
+        [fact],
+    )
+    kinds = {c["kind"] for c in report["conflicts"]}
+    assert "correlation_as_causation" in kinds
+    claim_out = report["claims"][0]
+    assert claim_out["claim_type"] == "INFERENCE"
+    assert claim_out["verification_status"] == "UNVERIFIED"
+
+
+def test_numeric_derivation_without_raw_source_is_inference():
+    """数值计算正确但缺少计算过程/原始数据来源：保留数值、降级为推断。"""
+    fact = _fact(
+        fact_id="d1",
+        fact_text="单核处理耗时 8ms",
+        fact_type="performance",
+        evidence_type="README",
+        source_excerpt="单核处理耗时 8ms",
+        source_file_path="",
+        source_line_start=None,
+        source_line_end=None,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="d1-claim",
+            claim_text="单核 8ms，16 核并行，因此墙钟时间约为 0.5ms",
+            claim_type="MEASURED_RESULT",
+            evidence_ids=["d1"],
+        ),
+        [fact],
+    )
+    assert verified["claim_type"] == "INFERENCE"
+    assert verified["verification_status"] == "UNVERIFIED"
+    assert "derivation" in verified["conclusion_domain"].split("|")
+    assert verified["derivation_record"]["recorded"] is False
+    assert any(
+        "计算过程" in gap and "原始数据" in gap for gap in verified["evidence_gaps"]
+    )
+
+
+def test_crate_split_cannot_derive_parallel_initialization():
+    """仅凭 crate 拆分不能推导并行初始化/性能提升。"""
+    fact = _fact(
+        fact_id="crate-1",
+        fact_text="项目拆分为 3 个 crate",
+        fact_type="architecture",
+        evidence_type="SOURCE_CODE",
+        source_excerpt="crates/core\ncrates/engine\ncrates/web",
+        source_file_path="src/lib.rs",
+        source_line_start=1,
+        source_line_end=3,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="par-1",
+            claim_text="把库拆成多个 crate 后，各模块初始化可以并行，从而提升启动性能",
+            claim_type="DIRECT_FACT",
+            evidence_ids=["crate-1"],
+        ),
+        [fact],
+    )
+    assert verified["claim_type"] == "INFERENCE"
+    assert verified["hedging_required"] is True
+    assert any("crate" in gap or "文件名" in gap or "模块注释" in gap for gap in verified["evidence_gaps"])
+
+
+def test_preview_api_cannot_derive_memory_savings_ratio():
+    """仅凭插件 API 处于 Preview，不能推导具体内存节省比例。"""
+    fact = _fact(
+        fact_id="preview-1",
+        fact_text="插件 API 处于 Preview 阶段",
+        fact_type="feature",
+        evidence_type="DOCUMENTATION",
+        source_excerpt="The plugin API is currently in Preview.",
+        source_file_path="docs/plugin.md",
+        source_line_start=1,
+        source_line_end=1,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="mem-1",
+            claim_text="插件 API 处于 Preview，因此内存节省 30%",
+            claim_type="MEASURED_RESULT",
+            evidence_ids=["preview-1"],
+        ),
+        [fact],
+    )
+    assert verified["claim_type"] == "INFERENCE"
+    assert any("Preview" in gap for gap in verified["evidence_gaps"])
+
+
+def test_deai_guard_blocks_introduced_causal_performance_claim():
+    """DeAI 改写引入新数字/因果性能结论：确定性守卫拦截并回退原文。"""
+    facts = [
+        _fact(
+            fact_id="g1",
+            fact_text="支持 100 个节点",
+            fact_type="numeric",
+            evidence_type="SOURCE_CODE",
+            source_excerpt="MAX_NODES = 100",
+            source_file_path="src/engine.py",
+            source_line_start=12,
+            source_line_end=12,
+        )
+    ]
+    original = "该项目支持 100 个节点。"
+    revised = "该项目支持 100 个节点，因此性能提升 300%。"
+    guard = detect_risky_deai_introductions(original, revised, facts)
+    assert guard["blocked"] is True
+    assert any("300" in number for number in guard["introduced_numbers"])
+    assert guard["introduced_risky"]
+
+    # 未引入新数字/新结论时不应误拦
+    benign = detect_risky_deai_introductions(
+        original, "该项目支持 100 个节点。", facts
+    )
+    assert benign["blocked"] is False
+
+
+def test_common_knowledge_cannot_masquerade_as_project_measurement():
+    """技术常识只能作背景解释；与「本项目实测」混写且无基准出处时降级为推断。"""
+    fact = _fact(
+        fact_id="bg-1",
+        fact_text="使用 Rust 重写引擎",
+        fact_type="performance",
+        evidence_type="SOURCE_CODE",
+        source_excerpt="fn build_index() {\n    let mut buf = Vec::new();\n}",
+        source_file_path="src/engine.rs",
+        source_line_start=1,
+        source_line_end=3,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="bg-claim",
+            claim_text="通常来说 Rust 比 Python 更快，本项目实测性能提升 40%",
+            claim_type="MEASURED_RESULT",
+            evidence_ids=["bg-1"],
+        ),
+        [fact],
+    )
+    assert verified["background_knowledge"] is True
+    assert verified["claim_type"] == "INFERENCE"
+    assert any("技术常识" in gap for gap in verified["evidence_gaps"])
+
+
+def test_derivation_records_calculation_and_raw_source():
+    """数值推导写明计算过程与原始数据来源时，记录完整推导信息。"""
+    fact = _fact(
+        fact_id="mem-1",
+        fact_text="每个条目占 32 字节",
+        fact_type="numeric",
+        evidence_type="SOURCE_CODE",
+        source_excerpt="ENTRY_SIZE = 32",
+        source_file_path="src/model.py",
+        source_line_start=12,
+        source_line_end=12,
+    )
+    verified = verify_claim(
+        _claim(
+            claim_id="mem-claim",
+            claim_text="每个条目 32 字节，100 万条内存占用约为 32MB",
+            claim_type="DIRECT_FACT",
+            evidence_ids=["mem-1"],
+            reasoning="换算过程：原始数据 32 字节 × 1,000,000 条 ≈ 32MB，来源 src/model.py:12",
+        ),
+        [fact],
+    )
+    record = verified["derivation_record"]
+    assert record["recorded"] is True
+    assert record["raw_data_sources"] == ["src/model.py:12"]
+    assert "换算" in record["calculation_process"]
+
+
+def test_deai_guard_blocks_new_causal_sentence_without_numbers():
+    """DeAI 改写新增无数字因果结论也必须拦截；列表编号变化不算新增数字。"""
+    original = "该项目支持 100 个节点。"
+    revised = "该项目支持 100 个节点。由于采用新引擎，因此性能更好。"
+    guard = detect_risky_deai_introductions(original, revised, [])
+    assert guard["blocked"] is True
+    assert guard["introduced_causal"]
+    assert any("performance" in item["domains"] for item in guard["introduced_causal"])
+
+    # Markdown 有序列表/标题编号变化不应被误判为新增无来源数字
+    numbered = detect_risky_deai_introductions(original, "1. 该项目支持 100 个节点。", [])
+    assert numbered["introduced_numbers"] == []
+    assert numbered["blocked"] is False
+
+
+def test_validate_claims_accepts_wrapper_and_skips_empty_text():
+    """validators.validate_claims 只做结构归一化，不改变类型/证据判断口径。"""
+    from mediaflow.pipeline.validators import validate_claims
+
+    claims = validate_claims(
+        {
+            "claims": [
+                {"claim_id": "v1", "claim_text": "使用 Rust 重写，因此性能提升 40%",
+                 "claim_type": "MEASURED_RESULT", "evidence_ids": ["fact-1"]},
+                {"claim_id": "v2", "claim_text": "   ", "claim_type": "INFERENCE"},
+            ]
+        }
+    )
+    assert len(claims) == 1
+    assert claims[0]["claim_id"] == "v1"
+    assert claims[0]["declared_claim_type"] == "MEASURED_RESULT"
+
+
+def test_revision_downgrading_to_marked_inference_is_allowed():
+    """把无依据的性能结论改写为带不确定性措辞的推断，属于合规降级而非回归。"""
+    fact = _fact(
+        fact_id="fact-1",
+        fact_text="使用 Rust 重写引擎",
+        fact_type="feature",
+        evidence_type="SOURCE_CODE",
+        source_excerpt="fn main() {\n    run();\n}",
+        source_file_path="src/main.rs",
+        source_line_start=1,
+        source_line_end=3,
+    )
+    original = "该项目使用 Rust 重写引擎，性能提升 40%。"
+    revised = "该项目使用 Rust 重写引擎。从现有实现来看，性能可能有所提升，仍待验证。"
+    before_report = build_claim_report(
+        original,
+        [
+            _claim(
+                claim_id="before-1",
+                claim_text="性能提升 40%",
+                claim_type="MEASURED_RESULT",
+                evidence_ids=["fact-1"],
+                excerpt="性能提升 40%",
+            )
+        ],
+        [fact],
+    )
+    recheck = recheck_revision_claims(
+        original_content=original,
+        revised_content=revised,
+        before_claims=before_report["claims"],
+        revised_claims_raw=[
+            {
+                "claim_id": "after-1",
+                "claim_text": "从现有实现来看，性能可能有所提升，仍待验证",
+                "claim_type": "INFERENCE",
+                "evidence_ids": ["fact-1"],
+            }
+        ],
+        facts=[fact],
+        sources=None,
+        before_report=before_report,
+    )
+    assert recheck["introduced_risky_claims"] == []
+    assert recheck["blocked"] is False

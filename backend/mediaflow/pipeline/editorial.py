@@ -697,3 +697,472 @@ def detect_article_repetition(
             "title_pattern_repeats": len(title_pattern_repeats),
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# 章节信息增量报告：结合 Claim / FactEvidence / Editorial 的确定性检查。
+#
+# 在「全文重复检测」之上进一步回答：每章是否有独立核心问题、是否带来新事实/
+# 新证据/新分析、是否反复表达同一结论、是否存在「技术常识 → 项目实测」的逻辑
+# 跳跃、同一事实是否被多章重复解释、章节结尾是否重复总结/过渡、是否过度使用
+# 固定表达，并给出合并或删除建议。
+# ---------------------------------------------------------------------------
+
+_NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?(?:%|％|ms|QPS|TPS|GB|MB|KB|s|倍|万|亿)?")
+
+FIXED_EXPRESSIONS = (
+    "我的判断是", "这意味着", "真正的问题是", "值得注意的是", "综上所述",
+    "总而言之", "核心逻辑在于", "关键在于", "换句话说", "也就是说",
+    "不难发现", "由此可见",
+)
+
+ENDING_MARKERS = (
+    "总的来说", "综上所述", "总而言之", "换句话说", "也就是说", "简单来说",
+    "归结起来", "这意味着", "不难发现", "由此可见", "不难看出",
+)
+
+ANALYSIS_SENTENCE_MARKERS = set(ANALYTICAL_MARKERS) | set(INSIGHT_REASONING_MARKERS) | {
+    "是否", "如何", "为什么", "收益", "成本", "高于", "低于", "优于", "开销",
+    "运维", "验证", "核对", "一致", "可接受",
+}
+
+COMMON_KNOWLEDGE_MARKERS = (
+    "通常", "一般来说", "一般而言", "一般情况下", "普遍", "常见做法", "常规做法",
+    "业界", "理论上", "标准做法", "传统上",
+)
+
+PROJECT_MEASURED_MARKERS = (
+    "本项目", "该项目", "实测", "我们测得", "我们测试", "我们测", "压测", "跑分",
+    "基准测试", "在我们的", "本工具",
+)
+
+
+def _match_outline_to_content(
+    sections: list[dict], parsed: list[dict]
+) -> list[dict]:
+    """把大纲章节与解析出的正文章节按标题（归一化）对齐，退回按顺序对齐。"""
+    result: list[dict] = []
+    for index, outline in enumerate(sections):
+        title_norm = _strip_punct(str(outline.get("title") or ""))
+        parsed_section = None
+        if title_norm:
+            for candidate in parsed:
+                if _strip_punct(str(candidate.get("title") or "")) == title_norm:
+                    parsed_section = candidate
+                    break
+        if parsed_section is None and index < len(parsed):
+            parsed_section = parsed[index]
+        result.append({
+            "section_id": str(outline.get("section_id") or f"section-{index + 1}"),
+            "title": str(outline.get("title") or (parsed_section or {}).get("title") or "").strip(),
+            "content": (parsed_section or {}).get("content") or "",
+            "outline": outline,
+            "main_question": str(outline.get("main_question") or "").strip(),
+            "key_claims": _as_str_list(outline.get("key_claims"), limit=8),
+            "author_analysis": str(outline.get("author_analysis") or "").strip(),
+        })
+    # 无大纲时直接用解析正文
+    if not result:
+        for index, sec in enumerate(parsed):
+            result.append({
+                "section_id": f"section-{index + 1}",
+                "title": str(sec.get("title") or "").strip(),
+                "content": str(sec.get("content") or ""),
+                "outline": {},
+                "main_question": "",
+                "key_claims": [],
+                "author_analysis": "",
+            })
+    return result
+
+
+def _section_sentences(content: str) -> list[dict]:
+    sentences: list[dict] = []
+    in_fence = False
+    for line in (content or "").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped or stripped.startswith(("#", ">", "|", "![")):
+            continue
+        for part in _SENTENCE_SPLIT_RE.split(stripped):
+            sentence = part.strip().lstrip("-*0123456789.、 ").strip()
+            if len(_strip_punct(sentence)) < 12 or "http" in sentence:
+                continue
+            sentences.append({
+                "text": sentence[:240],
+                "normalized": _normalize_sentence(sentence),
+                "grams": _bigrams(sentence),
+            })
+    return sentences
+
+
+def _last_content_sentence(content: str) -> dict | None:
+    """章节最后一句（结尾过渡句通常较短，用更低的长度门槛）。"""
+    last: str | None = None
+    in_fence = False
+    for line in (content or "").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped or stripped.startswith(("#", ">", "|", "![")):
+            continue
+        for part in _SENTENCE_SPLIT_RE.split(stripped):
+            sentence = part.strip().lstrip("-*0123456789.、 ").strip()
+            if len(_strip_punct(sentence)) >= 6 and "http" not in sentence:
+                last = sentence
+    if not last:
+        return None
+    return {"text": last[:240], "normalized": _normalize_sentence(last)}
+
+
+def _fact_signature(fact: dict) -> tuple[set[str], set[str]]:
+    text = str(fact.get("fact_text") or fact.get("fact") or fact.get("value") or "")
+    return set(_NUM_TOKEN_RE.findall(text)), _bigrams(text)
+
+
+def _fact_in_text(fact: dict, text: str) -> bool:
+    numbers, grams = _fact_signature(fact)
+    if not numbers and not grams:
+        return False
+    if numbers:
+        normalized = _strip_punct(text)
+        hits = sum(1 for number in numbers if number in normalized or number in text)
+        if hits / len(numbers) >= 0.5:
+            return True
+    return _containment(grams, _bigrams(text)) >= 0.55
+
+
+def _fact_evidence_locator(fact: dict) -> str:
+    return str(
+        fact.get("source_file_path")
+        or fact.get("source_ref")
+        or fact.get("source_location")
+        or fact.get("source_url")
+        or fact.get("source_path")
+        or fact.get("source_excerpt")
+        or ""
+    ).strip()
+
+
+def _claim_in_section(claim: dict, content: str) -> bool:
+    excerpt = str(claim.get("excerpt") or "")
+    text = str(claim.get("claim_text") or "")
+    if excerpt and excerpt in content:
+        return True
+    if text and _containment(_bigrams(text), _bigrams(content)) >= 0.55:
+        return True
+    return False
+
+
+def _fact_supports_conclusion(fact: dict, conclusion: str) -> bool:
+    numbers, _ = _fact_signature(fact)
+    conclusion_norm = _strip_punct(conclusion)
+    if numbers and any(number in conclusion_norm for number in numbers):
+        return True
+    fact_text = str(fact.get("fact_text") or fact.get("fact") or "")
+    if _containment(_bigrams(fact_text), _bigrams(conclusion)) >= 0.5:
+        return True
+    return False
+
+
+def build_section_increment_report(
+    content: str,
+    sections: list[dict] | None = None,
+    brief: dict | None = None,
+    facts: list[dict] | None = None,
+    claims: list[dict] | None = None,
+) -> dict:
+    """章节信息增量报告：独立核心问题 / 新增事实 / 证据 / 分析 / 重复结论 / 逻辑跳跃。"""
+    facts = [f for f in (facts or []) if isinstance(f, dict)]
+    claims = [c for c in (claims or []) if isinstance(c, dict)]
+    outline_sections = [s for s in (sections or []) if isinstance(s, dict)]
+    parsed = _split_sections(content or "")
+    matched = _match_outline_to_content(outline_sections, parsed)
+
+    section_sentences = [_section_sentences(sec["content"]) for sec in matched]
+
+    # 事实首次出现章节 + 同一事实跨章节重复解释
+    fact_first_seen: dict[str, int] = {}
+    fact_by_key: dict[str, dict] = {}
+    for fact in facts:
+        key = str(fact.get("fact_id") or fact.get("fact") or "")
+        fact_by_key[key] = fact
+    for index, sec in enumerate(matched):
+        for fact in facts:
+            key = str(fact.get("fact_id") or fact.get("fact") or "")
+            if key in fact_first_seen:
+                continue
+            if _fact_in_text(fact, sec["content"]):
+                fact_first_seen[key] = index
+    fact_sections: dict[str, list[str]] = {}
+    for fact in facts:
+        key = str(fact.get("fact_id") or fact.get("fact") or "")
+        hits = [
+            sec["title"]
+            for sec in matched
+            if _fact_in_text(fact, sec["content"])
+        ]
+        if len(hits) >= 2:
+            fact_sections[key] = hits
+    repeated_facts = [
+        {
+            "fact_id": key,
+            "fact_text": str((fact_by_key.get(key) or {}).get("fact_text") or "")[:120],
+            "sections": titles,
+        }
+        for key, titles in fact_sections.items()
+    ]
+
+    # 章节报告
+    seen_analysis_norms: set[str] = set()
+    seen_content_norms: set[str] = set()
+    section_reports: list[dict] = []
+    repeated_conclusions: list[dict] = []
+    missing_evidence: list[dict] = []
+    logic_jumps: list[dict] = []
+    no_core_question: list[dict] = []
+    no_increment: list[dict] = []
+
+    for index, sec in enumerate(matched):
+        content_text = sec["content"]
+        new_fact_ids: list[str] = []
+        new_evidence_ids: list[str] = []
+        for fact in facts:
+            key = str(fact.get("fact_id") or fact.get("fact") or "")
+            if fact_first_seen.get(key) != index:
+                continue
+            new_fact_ids.append(key)
+            if _fact_evidence_locator(fact):
+                new_evidence_ids.append(key)
+
+        # 新增技术分析：本段中带分析标记、且未在前文出现过的句子
+        new_analysis = 0
+        for sentence in section_sentences[index]:
+            if not any(marker in sentence["text"] for marker in ANALYSIS_SENTENCE_MARKERS):
+                continue
+            norm = sentence["normalized"]
+            if norm and norm not in seen_analysis_norms:
+                new_analysis += 1
+                seen_analysis_norms.add(norm)
+
+        # 新增内容句子：本段中未在前文出现过的任何句子（不含代码/标题/表格）
+        new_sentences = 0
+        for sentence in section_sentences[index]:
+            norm = sentence["normalized"]
+            if norm and norm not in seen_content_norms:
+                new_sentences += 1
+                seen_content_norms.add(norm)
+
+        # 与前文重复的结论
+        repeated_here: list[dict] = []
+        for sentence in section_sentences[index]:
+            norm = sentence["normalized"]
+            grams = sentence["grams"]
+            if not norm or not grams:
+                continue
+            source_title = None
+            for prev_index in range(index):
+                for prev_sentence in section_sentences[prev_index]:
+                    prev_norm = prev_sentence["normalized"]
+                    if _containment(grams, prev_sentence["grams"]) >= 0.85 or (
+                        norm and norm == prev_norm
+                    ):
+                        source_title = matched[prev_index]["title"]
+                        break
+                if source_title:
+                    break
+            if source_title:
+                repeated_here.append({"text": sentence["text"][:120], "source_section": source_title})
+                repeated_conclusions.append({
+                    "text": sentence["text"][:120],
+                    "section": sec["title"],
+                    "source_section": source_title,
+                })
+
+        # 缺少证据的核心结论：大纲 key_claims 落在正文但无事实/证据支撑
+        for conclusion in sec["key_claims"]:
+            if not conclusion:
+                continue
+            in_content = (
+                _containment(_bigrams(conclusion), _bigrams(content_text)) >= 0.5
+                or _strip_punct(conclusion) in _strip_punct(content_text)
+            )
+            if not in_content:
+                continue
+            supported = any(_fact_supports_conclusion(fact, conclusion) for fact in facts)
+            verified_claim = any(
+                c.get("verification_status") == "VERIFIED"
+                and c.get("claim_type") in ("DIRECT_FACT", "MEASURED_RESULT")
+                and _containment(_bigrams(str(c.get("claim_text") or "")), _bigrams(conclusion)) >= 0.5
+                for c in claims
+            )
+            if not supported and not verified_claim:
+                missing_evidence.append({
+                    "section": sec["title"],
+                    "section_id": sec["section_id"],
+                    "conclusion": conclusion[:120],
+                })
+
+        # 技术常识 → 项目实测的逻辑跳跃
+        for sentence in section_sentences[index]:
+            if not any(marker in sentence["text"] for marker in COMMON_KNOWLEDGE_MARKERS):
+                continue
+            if not any(marker in sentence["text"] for marker in PROJECT_MEASURED_MARKERS):
+                continue
+            if not _NUM_TOKEN_RE.search(sentence["text"]):
+                continue
+            logic_jumps.append({
+                "section": sec["title"],
+                "section_id": sec["section_id"],
+                "text": sentence["text"][:160],
+            })
+
+        has_core_question = bool(sec["main_question"])
+        if outline_sections and not has_core_question:
+            no_core_question.append({
+                "section": sec["title"],
+                "section_id": sec["section_id"],
+            })
+
+        # 信息增量以「新句子」为准：只要有未在前文出现过的新内容，就不算无增量；
+        # 新事实/新证据/新分析单独统计用于报告。
+        increment_total = len(new_fact_ids) + len(new_evidence_ids) + new_sentences
+        if increment_total == 0 and len(_strip_punct(content_text)) >= 30:
+            no_increment.append({
+                "section": sec["title"],
+                "section_id": sec["section_id"],
+            })
+
+        section_reports.append({
+            "section_id": sec["section_id"],
+            "title": sec["title"],
+            "has_core_question": has_core_question,
+            "core_question": sec["main_question"],
+            "new_facts": len(new_fact_ids),
+            "new_evidence": len(new_evidence_ids),
+            "new_analysis": new_analysis,
+            "new_sentences": new_sentences,
+            "new_fact_ids": new_fact_ids,
+            "new_evidence_ids": new_evidence_ids,
+            "repeated_with_previous": repeated_here[:5],
+        })
+
+    # 章节结尾重复的总结/过渡句（结尾句通常较短，用更低长度门槛单独提取）
+    endings: list[dict] = []
+    for sec in matched:
+        last = _last_content_sentence(sec["content"])
+        if last and any(marker in last["text"] for marker in ENDING_MARKERS):
+            endings.append({
+                "section": sec["title"],
+                "text": last["text"][:120],
+                "normalized": _normalize_sentence(last["text"]),
+            })
+    repeated_endings: list[dict] = []
+    for i, left in enumerate(endings):
+        for right in endings[i + 1 :]:
+            if _containment(_bigrams(left["text"]), _bigrams(right["text"])) >= 0.7 or (
+                left["normalized"] and left["normalized"] == right["normalized"]
+            ):
+                repeated_endings.append({"left": left["text"][:80], "right": right["text"][:80]})
+                break
+
+    # 固定表达过度使用
+    expression_counts: dict[str, int] = {}
+    non_code = re.sub(r"```[\s\S]*?```", "", content or "")
+    for marker in FIXED_EXPRESSIONS:
+        count = non_code.count(marker)
+        if count:
+            expression_counts[marker] = count
+    fixed_expression_overuse = [
+        {"expression": marker, "count": count}
+        for marker, count in expression_counts.items()
+        if count >= 3
+    ]
+
+    # 合并/删除建议
+    merge_delete: list[dict] = []
+    for index, sec in enumerate(matched):
+        report = section_reports[index]
+        reasons: list[str] = []
+        if outline_sections and not report["has_core_question"]:
+            reasons.append("没有独立核心问题")
+        no_new_content = (
+            report["new_facts"] == 0
+            and report["new_evidence"] == 0
+            and report["new_sentences"] == 0
+        )
+        if no_new_content and (facts or outline_sections):
+            reasons.append("没有新增事实/证据/新内容")
+        if report["repeated_with_previous"]:
+            reasons.append("重复表达前文结论")
+        if reasons:
+            action = (
+                "delete"
+                if report["new_facts"] == 0 and report["new_sentences"] == 0
+                else "merge"
+            )
+            merge_delete.append({
+                "section_id": sec["section_id"],
+                "title": sec["title"],
+                "action": action,
+                "reason": "；".join(reasons),
+            })
+
+    issues: list[str] = []
+    warnings: list[str] = []
+    for item in no_core_question:
+        issues.append(f"章节「{item['section']}」缺少独立的核心问题")
+    for item in no_increment:
+        issues.append(f"章节「{item['section']}」没有新增事实、证据或新内容")
+    for item in repeated_conclusions[:8]:
+        issues.append(
+            f"章节「{item['section']}」重复表达前文「{item['source_section']}」的结论：{item['text'][:44]}"
+        )
+    for item in logic_jumps[:5]:
+        issues.append(f"章节「{item['section']}」从技术常识直接跳到项目实测结论：{item['text'][:44]}")
+    for item in repeated_endings[:5]:
+        issues.append(f"章节结尾反复出现相似总结/过渡句：「{item['left'][:28]}」/「{item['right'][:28]}」")
+    for item in fixed_expression_overuse[:5]:
+        issues.append(f"固定表达「{item['expression']}」过度使用（{item['count']} 次）")
+    for item in merge_delete[:6]:
+        issues.append(f"建议{'删除' if item['action'] == 'delete' else '合并'}章节「{item['title']}」：{item['reason']}")
+    for item in missing_evidence[:6]:
+        warnings.append(f"章节「{item['section']}」的核心结论缺少证据：{item['conclusion'][:50]}")
+    for item in repeated_facts[:6]:
+        warnings.append(
+            f"事实「{item['fact_id']}」在多个章节被重复解释：{'、'.join(item['sections'])}"
+        )
+
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "warnings": warnings,
+        "sections": section_reports,
+        "repeated_conclusions": repeated_conclusions[:10],
+        "repeated_facts": repeated_facts[:10],
+        "missing_evidence_conclusions": missing_evidence[:10],
+        "logic_jumps": logic_jumps[:6],
+        "repeated_endings": repeated_endings[:6],
+        "fixed_expression_counts": expression_counts,
+        "fixed_expression_overuse": fixed_expression_overuse[:6],
+        "merge_delete": merge_delete[:8],
+        "metrics": {
+            "sections": len(matched),
+            "no_core_question": len(no_core_question),
+            "no_increment_sections": len(no_increment),
+            "repeated_conclusions": len(repeated_conclusions),
+            "repeated_facts": len(repeated_facts),
+            "missing_evidence_conclusions": len(missing_evidence),
+            "logic_jumps": len(logic_jumps),
+            "repeated_endings": len(repeated_endings),
+            "fixed_expression_overuse": len(fixed_expression_overuse),
+            "merge_delete": len(merge_delete),
+            "total_new_facts": sum(sec["new_facts"] for sec in section_reports),
+            "total_new_evidence": sum(sec["new_evidence"] for sec in section_reports),
+            "total_new_analysis": sum(sec["new_analysis"] for sec in section_reports),
+            "total_new_sentences": sum(sec["new_sentences"] for sec in section_reports),
+        },
+    }
