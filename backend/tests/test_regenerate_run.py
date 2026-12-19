@@ -39,8 +39,8 @@ async def test_regenerate_creates_new_run_updates_same_article(client, scripted_
     assert new_run["status"] == "SUCCESS", new_run.get("error_message")
     # 全链路重跑：understand 又被调一次
     assert len(scripted_provider.prompts.get("understand", [])) == understand_calls_before + 1
-    # 从 source_analysis 起，15 阶段全部重跑
-    assert len(new_run["completed_stages"]) == 15
+    # 从 source_analysis 起，16 阶段全部重跑
+    assert len(new_run["completed_stages"]) == 16
     # 产出写回同一篇文章
     assert new_run["article_id"] == article_id
     versions_after = (await client.get(f"/api/v1/articles/{article_id}/versions")).json()

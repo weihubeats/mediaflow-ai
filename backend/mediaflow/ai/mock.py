@@ -89,6 +89,7 @@ class MockProvider(AIProvider):
     def _compose(self, stage: str, prompt: str) -> str:
         handler = {
             "understand": self._understand,
+            "source_research": self._source_research,
             "fact_extraction": self._facts,
             "angle_selection": self._angle,
             "editorial_brief": self._editorial_brief,
@@ -136,6 +137,15 @@ class MockProvider(AIProvider):
             ],
             "target_audience": "技术开发者",
             "category": "tech_share",
+        }, ensure_ascii=False)
+
+    def _source_research(self, prompt: str) -> str:
+        """离线 Mock：不使用猜测填充研究回答，保留确定性源码解析结果与未知项。"""
+        return json.dumps({
+            "answers": [],
+            "findings": [],
+            "unknowns": ["离线 Mock 未配置模型，源码研究回答保持未知；仅使用确定性源码解析发现"],
+            "readme_claim_mismatches": [],
         }, ensure_ascii=False)
 
     def _facts(self, prompt: str) -> str:

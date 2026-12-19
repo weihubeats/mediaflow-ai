@@ -65,6 +65,13 @@ class ScriptedProvider(AIProvider):
                 "target_audience": "后端开发者",
                 "category": "tech_share",
             }, ensure_ascii=False)
+        if stage == "source_research":
+            return json.dumps({
+                "answers": [],
+                "findings": [],
+                "unknowns": ["ScriptedProvider 未提供源码研究回答，保持未知"],
+                "readme_claim_mismatches": [],
+            }, ensure_ascii=False)
         if stage == "fact_extraction":
             return json.dumps({
                 "facts": [
@@ -222,10 +229,16 @@ async def test_full_pipeline_success(client, scripted_provider):
     run = await _wait_run_status(client, run_id)
 
     assert run["status"] == "SUCCESS", run.get("error_message")
-    # 15 阶段全部完成（含文章策划、质量修订与最终技术审查）
-    assert len(run["completed_stages"]) == 15
+    # 16 阶段全部完成（含源码研究、文章策划、质量修订与最终技术审查）
+    assert len(run["completed_stages"]) == 16
     # AI 阶段有 StageRun 记录（含模板版本——第八节）；纯本地阶段无 AI 调用不记账
-    local_stages = {"source_analysis", "article_assembly", "technical_review", "final_validation"}
+    local_stages = {
+        "source_analysis",
+        "source_research",
+        "article_assembly",
+        "technical_review",
+        "final_validation",
+    }
     if (run["stage_outputs"].get("quality_revise") or {}).get("skipped"):
         local_stages.add("quality_revise")
     ai_stages = set(run["completed_stages"]) - local_stages
@@ -262,9 +275,9 @@ async def test_stage_failure_preserves_progress_and_resume(client, scripted_prov
     assert run["status"] == "FAILED"
     assert "阶段 writing 失败" in run["error_message"]
     # 已成功阶段保留（第二节：不要每次失败都重新抓取/重来）
-    assert set(run["completed_stages"]) == {"source_analysis", "understand", "fact_extraction",
-                                            "angle_selection", "editorial_brief", "outline",
-                                            "outline_review"}
+    assert set(run["completed_stages"]) == {"source_analysis", "understand", "source_research",
+                                            "fact_extraction", "angle_selection", "editorial_brief",
+                                            "outline", "outline_review"}
     understand_calls_before = scripted_provider.prompts.get("understand", []).__len__()
 
     # 恢复：从失败阶段继续

@@ -21,6 +21,10 @@
 {% if user_requirements != "无特殊要求" %}
 用户要求：{{ user_requirements }}
 {% endif %}
+{% if research_findings %}
+【源码研究先验结论（key_evidence/author_insight 必须优先使用这些源码发现，不得把 README 声称当实现）】
+{{ research_findings }}
+{% endif %}
 
 素材节选（用于判断哪些内容值得写、哪些应排除）：
 {{ material }}

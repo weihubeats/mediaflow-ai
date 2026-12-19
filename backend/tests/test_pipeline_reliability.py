@@ -479,8 +479,8 @@ async def test_resume_from_stage_invalidates_stage_and_downstream(client, script
     assert body["status"] == "PENDING"
     assert body["extra"]["start_stage"] == "outline"
     kept = set(body["stage_outputs"].keys()) - {"_warnings"}
-    assert kept == {"source_analysis", "understand", "fact_extraction", "angle_selection",
-                    "editorial_brief"}
+    assert kept == {"source_analysis", "understand", "source_research", "fact_extraction",
+                    "angle_selection", "editorial_brief"}
     assert "outline" not in body["stage_outputs"]
 
     assert await runner.execute(run_id) == "SUCCESS"

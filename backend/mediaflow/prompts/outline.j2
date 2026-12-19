@@ -24,6 +24,10 @@
 {% if user_requirements != "无特殊要求" %}
 用户要求：{{ user_requirements }}
 {% endif %}
+{% if research_findings %}
+【源码研究先验结论（章节研究问题与 must_study 必须使用这些源码发现/模块，不能把 README 声称写成实现）】
+{{ research_findings }}
+{% endif %}
 
 素材节选（供大纲引用出处）：
 {{ material }}

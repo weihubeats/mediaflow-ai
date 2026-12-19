@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,11 @@ class PromptManager:
             loader=jinja2.FileSystemLoader(PROMPTS_DIR),
             keep_trailing_newline=True,
             undefined=jinja2.StrictUndefined,
+        )
+        # 中文 Prompt 中直接输出可读 JSON（Jinja 默认 tojson 会把中文转成 \uXXXX，
+        # 既增加 Prompt 长度又降低模型对中文任务/源码证据的理解）。
+        self._env.filters["tojson"] = lambda value, indent=None: json.dumps(
+            value, ensure_ascii=False, indent=indent
         )
 
     # ---- 模板内容解析（文件基线 + DB 覆盖） ----
@@ -158,7 +164,8 @@ class PromptManager:
         content, db_version, content_hash = await self.resolve_content(key)
         variables = {**variables, "style_rules": normalize_style_rules(style_rules)}
         try:
-            rendered = jinja2.Template(content, undefined=jinja2.ChainableUndefined).render(**variables)
+            env = self._env.overlay(undefined=jinja2.ChainableUndefined)
+            rendered = env.from_string(content).render(**variables)
         except jinja2.TemplateSyntaxError as exc:
             from mediaflow.core.errors import ValidationError
 

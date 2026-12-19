@@ -1,0 +1,76 @@
+[mediaflow-stage:source_research]
+
+你是严谨的源码研究工程师。请先回答下面的研究任务，再进入文章写作；不要直接复述 README 或罗列功能。
+
+文章主题：{{ title }}
+文章选题/用户要求：{{ instruction }}
+选题关键词：{{ topic }}
+
+【研究任务（逐条回答，不得跳过；证据不足时必须回答 unknown）】
+{{ tasks | tojson(indent=2) }}
+
+【动态选择的源码模块（只分析这些与选题相关的模块；未列出的文件不要假装阅读）】
+{% for module in modules %}
+### {{ module.path }}（{{ module.language }}）
+{{ module.summary }}
+选中原因：{{ module.selection_reason }}
+符号：{{ module.symbols | tojson }}
+调用：{{ module.calls | tojson }}
+扩展点/入口：{{ module.hooks | tojson }} / {{ module.routes | tojson }}
+测试/性能信号：{{ module.tests | tojson }} / {{ module.benchmarks | tojson }}
+设计信号：{{ module.design_signals | tojson }}
+```{{ module.language }}
+{{ module.excerpt }}
+```
+{% endfor %}
+
+【README 声称（只作为待验证假设，不能作为源码实现证据）】
+{{ readme_claims | tojson }}
+
+【确定性源码观察（已由代码解析得到，可复核；可在此基础上补充独立发现）】
+{{ deterministic_findings | tojson }}
+
+请输出严格 JSON（不要代码块、不要解释）：
+{
+  "answers": [
+    {
+      "task_id": "task-1",
+      "answer": "对该研究问题的直接回答（只写源码证据能支撑的范围）",
+      "category": "source_implementation | test_result | author_inference | unknown",
+      "confidence": 0.0,
+      "evidence": [
+        {
+          "path": "所选模块中的真实源码路径",
+          "line_start": 1,
+          "line_end": 5,
+          "symbol": "函数/类/方法名（可选）",
+          "excerpt": "逐字来自上面源码摘录的代码片段，不得改写或编造"
+        }
+      ],
+      "unknowns": ["该问题中当前证据不足、不能确认的部分"]
+    }
+  ],
+  "findings": [
+    {
+      "finding_id": "finding-1",
+      "area": "positioning_features | stack_architecture | core_modules | key_design | performance_tests | extension_mechanism | maturity_limitations",
+      "statement": "独立技术发现：调用链/实现机制/设计取舍/测试与 README 不一致等，不是功能清单",
+      "why_it_matters": "这个发现为什么重要、对读者判断有什么影响",
+      "claim_category": "source_finding | test_result | source_implementation | author_inference",
+      "confidence": 0.0,
+      "evidence": [{"path": "源码路径", "line_start": 1, "line_end": 5, "symbol": "", "excerpt": "逐字源码片段"}]
+    }
+  ],
+  "unknowns": ["全局层面证据不足、不能写成已实现的问题"],
+  "readme_claim_mismatches": [
+    {"claim": "README 原句", "verdict": "unverified | partial | contradicted", "reason": "为什么源码不能验证"}
+  ]
+}
+
+硬性规则：
+- category=source_implementation/test_result 的回答必须至少有 1 条有效 evidence（真实采样路径、行号与逐字源码摘录）；没有源码证据就只能写 unknown，禁止用猜测补全实现细节。
+- 性能数字必须来自测试/基准代码或明确测量出处；README 里的宣传数字不能标为 test_result。
+- README 提到但源码中找不到实现的功能，不能写成已完整实现；在 answer 或 unknowns 中明确写「README 声称 / 源码未验证」。
+- findings 必须给出真实源码证据，并且说明调用链、实现机制、设计代价、测试缺失或 README 与源码差异；只复述 README 功能的发现会被丢弃。
+- 只允许引用上面列出的模块路径与行号；未注入的文件、函数或行号一律不得引用。
+- 不要输出任何文件摘要或大段 README；answer/finding 保持简洁、可核对。

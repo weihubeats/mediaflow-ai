@@ -33,6 +33,7 @@ import { useUiStore } from "@/stores/ui";
 export const STAGE_LABELS: Record<string, string> = {
   source_analysis: "读取素材",
   understand: "AI 理解素材",
+  source_research: "源码研究",
   fact_extraction: "提取关键事实",
   angle_selection: "选择创作角度",
   editorial_brief: "生成文章策划",

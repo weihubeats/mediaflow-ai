@@ -110,6 +110,39 @@ cd frontend && npm run test && npx tsc -b && npm run build
   `material_filter_preferences`），前端 `components/source/SourceSectionsPanel.tsx` 展示与编辑。
   新增分类规则或字段必须同步 material_view 的 `to_dict/from_dict` 与前端类型。
 
+## GitHub 源码研究与独立技术发现（`sources/github/research.py` + `pipeline/research.py`）
+
+- **确定性源码研究先行**：`build_repository_research` 从采样源码确定性提取 7 个研究维度
+  （项目定位和功能 / 技术栈和系统架构 / 核心模块实现 / 关键技术设计 / 性能和测试数据 /
+  插件与扩展机制 / 项目成熟度和已知限制）、模块/符号/导入/调用链/路由/Hooks/设计信号/
+  测试与 Benchmark 线索，并读取 README 声称逐条做保守核验：`source_verified`（命中相关实现行）、
+  `test_verified`（测试/基准中命中数字）、`partial_source_evidence`（仅相关痕迹）、
+  `readme_only`（无实现证据或含源码不存在的限定能力如分布式/持久化/高可用）。限制：只做检索与
+  结构判断，不做语义推断；没有源码内容时直接跳过，不伪造分析。
+- **动态模块选择**：`select_research_modules` 按文章选题/README 中英概念别名与路径、符号、
+  关键词重叠排序，只把相关模块（默认最多 5 个）的行号摘录送入研究 Prompt；不要求每篇文章
+  分析全部文件。中文选题与英文标识符通过 `_CONCEPT_ALIASES`/`_QUALIFIER_ALIASES` 做最小映射。
+- **独立研究阶段 `source_research`**：在 `understand` 之后、`fact_extraction` 之前，先渲染
+  `source_research.j2` 的 7 类研究任务（问题、为什么重要、所需证据、候选模块），要求模型先逐一
+  回答 task 再生成发现；无 GitHub 分析或采样源码时 `skipped` 并写未知提示，不调模型。
+- **证据硬校验**：`validate_research_output` 要求 `source_implementation`/`test_result` 的每个
+  evidence 路径必须存在于采样列表、摘录必须是该文件真实逐字内容且行号可自动校正；README/
+  非源码路径、伪造路径/摘录、回答中证据找不到的数字都会拒绝并降级为 `unknown`；
+  发现必须带合法源码证据与 `why_it_matters`，复述 README（二元组相似度 >0.78）会被丢弃。
+  模型回答 `category` 固定区分 `source_implementation / test_result / author_inference /
+  readme_claim / unknown`；README 声称只能作为待验证假设，不能作为 `test_result`。
+- **研究结果进入写作链路**：`build_research_facts` 只把源码/测试回答与源码发现转成带真实
+  `source_file_path/source_line_start/source_excerpt` 的 `SOURCE_CODE` 事实（`fact_evidence_source=
+  source_research`；作者推断/README 声称永不转事实），追加到 `fact_extraction` 并同样经
+  `verify_facts` 核验；`render_research_findings` 生成精简的「源码研究发现/README 声称但源码
+  无法验证/仅部分证据/当前未知/已选模块」注入 angle/editorial/outline/outline_review/writing
+  条件块，非 GitHub 或空报告时块渲染为空，不改变既有 Prompt 长度。
+- **Prompt JSON 中文可读**：`PromptManager` 的 `tojson` 使用 `ensure_ascii=False`，避免中文任务
+  与源码证据被转成 `\uXXXX` 拉长 Prompt；修改后仍需 PUT `/api/v1/prompts/{key}` 同步 DB。
+- **测试**：`tests/test_source_research.py` 覆盖 7 维报告、README 声称核验、动态模块选择、
+  伪造证据/README 当源码证据拒绝、作者推断不入事实，以及管线级「研究先回答→源码事实→
+  写作 Prompt 注入→最终文章包含真实源码路径/函数发现」。
+
 ## 图片语义分类与智能配图（Prompt 05）
 
 - **分类单一来源**：`sources/github/images.py` 的 `ImageRole` + `classify_image_role` 规则优先判定
@@ -546,7 +579,7 @@ cd frontend && npm run test && npx tsc -b && npm run build
 
 ## 文章策划 EditorialBrief 与独立观点生成（editorial.py）
 
-- **阶段顺序**：`angle_selection → editorial_brief → outline → outline_review → writing`。`editorial_brief` 在 `STAGE_SEQUENCE` / `STAGE_LABELS` / `STAGE_FUNCTIONS` 注册，前端 `RunPipelineSidebar` 的 `STAGE_LABELS`/`STAGE_ORDER` 同步（共 15 阶段）；新增/调整阶段时测试中的阶段计数与集合断言（`test_pipeline.py`、`test_pipeline_reliability.py`、`test_e2e_scenarios.py`、`test_regenerate_run.py`、`frontend/tests/pipelineReliability.test.tsx`）必须同步。
+- **阶段顺序**：`angle_selection → editorial_brief → outline → outline_review → writing`。`editorial_brief` 在 `STAGE_SEQUENCE` / `STAGE_LABELS` / `STAGE_FUNCTIONS` 注册，前端 `RunPipelineSidebar` 的 `STAGE_LABELS`/`STAGE_ORDER` 同步（共 16 阶段，含 `source_research`）；新增/调整阶段时测试中的阶段计数与集合断言（`test_pipeline.py`、`test_pipeline_reliability.py`、`test_e2e_scenarios.py`、`test_regenerate_run.py`、`frontend/tests/pipelineReliability.test.tsx`）必须同步。
 - **EditorialBrief 10 字段**：`core_question / target_reader / reader_pain / central_thesis / key_evidence / competing_view / author_insight / article_angle / excluded_topics / article_value`；`validate_editorial_brief` 缺必填字段直接报错，`brief_quality_checks` 确定性标记 README 复述式核心判断、无推理的 author_insight、多个问号、空 excluded_topics/competing_view、无依据 key_evidence，告警写入 `ctx.warnings`（`文章策划：...`）与 stage output 的 `quality`。
 - **章节职责字段与章节研究规划**：每章必须带 `section_purpose / research_question(main_question) / section_role / key_claims / required_evidence / must_study / allowed_evidence / new_information / information_gain_target / previous_section_dependency / depends_on / avoid_repeating / author_analysis`（`validate_outline` 保留并兼容旧 `purpose`，旧大纲回退推导角色/依赖/证据字段）。`section_role` 限定 `background/principle/implementation/comparison/evaluation/conclusion`；`depends_on` 只能指向更早章节，产出 `dependencies` 图。`merge_similar_outline_sections` 在 `stage_outline`/`outline_review` 生成前合并核心研究问题高度相似（≥0.75）的章节，禁止为凑章节数拆分，`validate_outline` 默认 `min_sections=1`。`build_section_research_plan` 为每章产出独立问题、允许事实/证据、充分性状态（素材不足时缩小建议篇幅并注入「当前素材不足以确认」约束）、信息增量目标（与前后文换说法相似即判无增量）与前文核心观点/禁止重复清单；写作 Prompt 注入这些字段与前文已写核心观点。`analyze_outline_quality` 确定性检查研究问题重复、无信息增量、标题句式重复、README 目录翻译（≥半数标题命中素材 `##/###`）、偏离 EditorialBrief（共享二元组 <4）与依赖错误；issues 合并进 `outline_review` 并阻断 `ok`（人工编辑大纲的缺失字段不触发自动重写），`outline_review` 输出 `section_research_plan`，`writing` 输出 `section_research_plan` 并逐章落库研究问题/角色/增量目标/证据状态。
 - **写作与质检注入**：`stage_writing` 的 `common_vars` 必须传 `editorial_brief` 与上述 8 个职责字段 + `written_titles`；`article.j2`（creative 默认模板）与 `technical.j2` 都必须包含 EditorialBrief/本章职责占位与四层观点要求，改模板后必须同步 DB 覆盖层。`outline.j2`/`outline_review.j2`/`quality_review.j2`/`quality_evaluate.j2` 同样需要同步。

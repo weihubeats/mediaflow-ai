@@ -27,6 +27,9 @@
 {% endif %}
 
 仓库分析报告（已验证事实，只能引用其中的信息）：{{ github_analysis | tojson }}
+{% if research_findings %}
+{{ research_findings }}
+{% endif %}
 {% if section_source_evidence %}
 本章相关源码证据（实际源码摘录；只能引用下面已注入的摘录，未注入的路径/行号不得当作已阅读）：{{ section_source_evidence }}
 {% endif %}

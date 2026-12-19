@@ -76,6 +76,13 @@ from mediaflow.pipeline.layered_analysis import (
     summarize_chunk,
 )
 from mediaflow.pipeline.prompts import PromptManager
+from mediaflow.pipeline.research import (
+    build_research_facts,
+    build_research_prompt_payload,
+    enrich_analysis_with_research,
+    render_research_findings,
+    validate_research_output,
+)
 from mediaflow.pipeline.section_evidence import build_section_evidence_index
 from mediaflow.pipeline.technical_review import build_technical_review
 from mediaflow.pipeline.validators import (
@@ -106,6 +113,7 @@ ProgressHook = Callable[[str, str], Awaitable[None]]  # (stage_key, message)
 STAGE_SEQUENCE: list[str] = [
     "source_analysis",
     "understand",
+    "source_research",
     "fact_extraction",
     "angle_selection",
     "editorial_brief",
@@ -124,6 +132,7 @@ STAGE_SEQUENCE: list[str] = [
 STAGE_LABELS: dict[str, str] = {
     "source_analysis": "读取素材",
     "understand": "AI 理解素材",
+    "source_research": "源码研究",
     "fact_extraction": "提取关键事实",
     "angle_selection": "选择创作角度",
     "editorial_brief": "生成文章策划",
@@ -2335,6 +2344,172 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
     return output
 
 
+def _research_report_from_ctx(ctx: GenerationContext) -> dict:
+    """读取源码研究报告（source_research 阶段输出优先，其次 ctx.material）。"""
+    report = ctx.material.get("research_report")
+    if isinstance(report, dict) and report:
+        return report
+    output = ctx.outputs.get("source_research") if isinstance(ctx.outputs, dict) else None
+    if isinstance(output, dict):
+        nested = output.get("research_report")
+        if isinstance(nested, dict):
+            return nested
+        if output.get("findings") is not None:
+            return output
+    return {}
+
+
+def _research_findings_for_prompt(ctx: GenerationContext, *, max_chars: int = 1800) -> str:
+    report = _research_report_from_ctx(ctx)
+    if not report:
+        return ""
+    return render_research_findings(report, max_chars=max_chars)
+
+
+def _research_topic_text(ctx: GenerationContext, understanding: dict | None = None) -> str:
+    understanding = understanding or {}
+    parts: list[Any] = [
+        ctx.material.get("title"),
+        ctx.instruction,
+        understanding.get("summary"),
+        understanding.get("key_points"),
+        understanding.get("key_entities"),
+    ]
+    angles = understanding.get("recommended_angles") or []
+    if isinstance(angles, list):
+        parts.append([
+            item.get("name") if isinstance(item, dict) else item for item in angles
+        ])
+    return " ".join(str(part or "") for part in parts if part)
+
+
+async def stage_source_research(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """源码研究：对重要技术问题建立任务，先让模型基于动态选择的源码模块回答，再进入写作。"""
+    await deps.progress("source_research", "建立源码研究任务并核对证据")
+    analysis = ctx.material.get("github_analysis")
+    if not isinstance(analysis, dict):
+        return {
+            "skipped": True,
+            "reason": "no_github_analysis",
+            "selected_modules": [],
+            "findings": [],
+            "unknowns": [],
+            "research_report": None,
+        }
+    understanding = ctx.outputs.get("understand") if isinstance(ctx.outputs, dict) else {}
+    if not isinstance(understanding, dict):
+        understanding = {}
+    topic_text = _research_topic_text(ctx, understanding)
+    readme_text = str(ctx.material.get("material_text") or "")
+    enriched, base_report = enrich_analysis_with_research(
+        analysis,
+        topic_text=topic_text,
+        readme_text=readme_text,
+    )
+    if not base_report or not base_report.get("modules"):
+        ctx.material["github_analysis"] = enriched
+        return {
+            "skipped": True,
+            "reason": "no_sampled_source",
+            "selected_modules": [],
+            "findings": [],
+            "unknowns": ["未采样到可分析的源码文件，无法形成源码级研究结论"],
+            "research_report": base_report or None,
+        }
+
+    # 用补齐了源码证据索引的分析替换上下文与 sources 内的分析，供事实核验与章节证据检索使用
+    ctx.material["github_analysis"] = enriched
+    for source in ctx.material.get("sources") or []:
+        if isinstance(source, dict) and isinstance(source.get("analysis"), dict):
+            if source["analysis"].get("project") == enriched.get("project"):
+                source["analysis"] = enriched
+    source_row = ctx.material.get("source_row")
+    if isinstance(source_row, dict) and isinstance(source_row.get("analysis"), dict):
+        source_row["analysis"] = enriched
+
+    payload = build_research_prompt_payload(base_report, topic_text=topic_text)
+    prompt, version = await deps.prompts.render(
+        "source_research",
+        {
+            "title": ctx.material.get("title", ""),
+            "instruction": ctx.instruction or "无特殊要求",
+            "topic": topic_text[:1200],
+            "tasks": payload.get("tasks") or [],
+            "modules": payload.get("modules") or [],
+            "readme_claims": payload.get("readme_claims") or [],
+            "deterministic_findings": payload.get("deterministic_findings") or [],
+        },
+    )
+    data, input_tokens, output_tokens = await _generate_json(
+        deps,
+        "source_research",
+        prompt,
+        "source_research",
+        version,
+        ctx=ctx,
+        input_budget=stage_input_budget(ctx, "source_research_prompt"),
+        audit_meta={
+            "github_collection": summarize_github_collection(ctx.material.get("github_analysis")),
+            "file_count": len(payload.get("modules") or []),
+            "evidence_count": len(payload.get("tasks") or []),
+            "fact_count": 0,
+        },
+    )
+    report = validate_research_output(
+        data,
+        base_report=base_report,
+        analysis=enriched,
+    )
+    report["tokens"] = {"input": input_tokens, "output": output_tokens}
+    report["model_used"] = True
+    # evidence_entries 已并入分析 evidence_index，不必在 stage_outputs/研究报告里重复持久化
+    report = {key: value for key, value in report.items() if key != "evidence_entries"}
+    # 把最终研究报告挂回分析上下文（含回答与独立发现），供后续阶段和审计使用
+    enriched["research"] = report
+    ctx.material["github_analysis"] = enriched
+    for source in ctx.material.get("sources") or []:
+        if isinstance(source, dict) and isinstance(source.get("analysis"), dict):
+            if source["analysis"].get("project") == enriched.get("project"):
+                source["analysis"] = enriched
+    source_row = ctx.material.get("source_row")
+    if isinstance(source_row, dict) and isinstance(source_row.get("analysis"), dict):
+        source_row["analysis"] = enriched
+    ctx.material["research_report"] = report
+
+    validation = report.get("validation") or {}
+    if validation.get("evidence_rejected"):
+        _add_warning_once(
+            ctx,
+            f"源码研究：{validation.get('evidence_rejected')} 条模型证据未能通过源码核对，已剔除/降级",
+        )
+    unverified_count = int(validation.get("readme_claims_unverified") or 0)
+    if unverified_count:
+        _add_warning_once(
+            ctx,
+            f"源码研究：{unverified_count} 条 README 声称缺少源码实现证据，已标记为待验证，不能写成已实现",
+        )
+    unknown_tasks = int(validation.get("tasks_unknown") or 0)
+    if unknown_tasks:
+        _add_warning_once(
+            ctx,
+            f"源码研究：{unknown_tasks} 个研究任务证据不足，已明确标注未知（不生成猜测内容）",
+        )
+    return {
+        "skipped": False,
+        "areas": report.get("areas") or [],
+        "selected_modules": report.get("selected_modules") or [],
+        "selected_module_details": report.get("selected_module_details") or [],
+        "tasks": report.get("tasks") or [],
+        "answers": report.get("answers") or [],
+        "findings": report.get("findings") or [],
+        "unknowns": report.get("unknowns") or [],
+        "unverified_readme_claims": report.get("unverified_readme_claims") or [],
+        "validation": validation,
+        "research_report": report,
+        "tokens": {"input": input_tokens, "output": output_tokens},
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3. fact_extraction：提取关键事实
 # ---------------------------------------------------------------------------
@@ -2536,6 +2711,43 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
 
     # 确定性证据核验（唯一核验来源）：语义单位匹配 + 路径/行号 + 多来源冲突
     verified = verify_facts(merged, sources, **_material_kwargs(ctx))
+    # 源码研究阶段已回答的源码发现转为事实（带真实源码文件/行号/摘录），
+    # 避免事实清单只来自 README；模型研究回答与发现已在 source_research 中逐条核验。
+    research_report = _research_report_from_ctx(ctx)
+    research_facts_raw = build_research_facts(
+        research_report,
+        source_id=str(sources[0].get("id") or "") if sources else "",
+        commit_sha=str(
+            (ctx.material.get("github_analysis") or {}).get("commit_sha")
+            if isinstance(ctx.material.get("github_analysis"), dict)
+            else ""
+        ),
+    )
+    research_facts_added = 0
+    if research_facts_raw:
+        research_facts_verified = verify_facts(
+            research_facts_raw, sources, **_material_kwargs(ctx)
+        )
+        existing_fact_keys = {
+            (
+                re.sub(r"\s+", "", str(item.get("fact_text") or "")),
+                str(item.get("source_file_path") or ""),
+                item.get("source_line_start"),
+            )
+            for item in verified
+            if isinstance(item, dict)
+        }
+        for fact in research_facts_verified:
+            key = (
+                re.sub(r"\s+", "", str(fact.get("fact_text") or "")),
+                str(fact.get("source_file_path") or ""),
+                fact.get("source_line_start"),
+            )
+            if key in existing_fact_keys:
+                continue
+            existing_fact_keys.add(key)
+            verified.append(fact)
+            research_facts_added += 1
     # 横向冲突检测（不同分块/来源对同一模板给出不同数值）
     conflicts = detect_fact_conflicts(verified)
     conflict_ids = {str(c["fact_id"]) for c in conflicts} | {
@@ -2610,6 +2822,7 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
         "coverage": coverage,
         "chunks": total_chunks,
         "duplicates_merged": duplicates,
+        "research_fact_count": research_facts_added,
         "tokens": {"input": tokens_in, "output": tokens_out},
         "_layered": {
             "prompt_version": current_prompt_version,
@@ -2642,6 +2855,7 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
             "facts": angle_facts,
             "mode": ctx.mode,
             "user_requirements": ctx.instruction or "无特殊要求",
+            "research_findings": _research_findings_for_prompt(ctx, max_chars=1200),
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
@@ -2713,6 +2927,7 @@ async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict
             ),
             "user_requirements": ctx.instruction or "无特殊要求",
             "writing_context": _writing_identity(ctx, include_brand=False) or None,
+            "research_findings": _research_findings_for_prompt(ctx, max_chars=1200),
         },
         style_rules=ctx.style_rules,
     )
@@ -2781,6 +2996,7 @@ async def _generate_outline(
             "user_requirements": ctx.instruction or "无特殊要求",
             "writing_context": _writing_identity(ctx, include_brand=False) or None,
             "review_issues": review_issues or None,
+            "research_findings": _research_findings_for_prompt(ctx, max_chars=1500),
         },
         style_rules=ctx.style_rules,
     )
@@ -2896,6 +3112,7 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "role_counts": outline_quality.get("role_counts") or {},
             },
             "target_words": ctx.target_words,
+            "research_findings": _research_findings_for_prompt(ctx, max_chars=1500),
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
@@ -3078,6 +3295,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
     tokens_in = tokens_out = 0
     prompts_used: list[str] = []
     outline_for_prompt = {"sections": _compact_outline(sections)}
+    research_findings_text = _research_findings_for_prompt(ctx, max_chars=1800)
     editorial_brief = _brief_from_ctx(ctx)
     all_facts = _writing_facts(ctx, facts.get("facts", []))
     fact_index = _writing_facts(ctx, facts.get("fact_index") or [])
@@ -3378,6 +3596,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     "user_requirements": ctx.instruction or "无特殊要求",
                     "github_analysis": github_analysis or {},
                     "section_source_evidence": section_source_evidence_text,
+                    "research_findings": research_findings_text,
                     "summary": understanding.get("summary", ""),
                 }
                 prompt, version = await deps.prompts.render(
@@ -4579,6 +4798,7 @@ def _collect_source_references(ctx: GenerationContext) -> list[dict]:
 STAGE_FUNCTIONS: dict[str, Callable[[GenerationContext, StageDeps], Awaitable[dict]]] = {
     "source_analysis": stage_source_analysis,
     "understand": stage_understand,
+    "source_research": stage_source_research,
     "fact_extraction": stage_fact_extraction,
     "angle_selection": stage_angle_selection,
     "editorial_brief": stage_editorial_brief,

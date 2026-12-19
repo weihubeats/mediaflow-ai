@@ -12,6 +12,10 @@
 {% if user_requirements != "无特殊要求" %}
 用户要求（优先级最高）：{{ user_requirements }}
 {% endif %}
+{% if research_findings %}
+【源码研究先验结论（角度必须建立在源码证据上，不得与这些结论冲突）】
+{{ research_findings }}
+{% endif %}
 
 可选角度族（每篇只选一个主要问题，禁止把所有角度混在一起）：
 - 项目解决了什么问题

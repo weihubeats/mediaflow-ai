@@ -511,7 +511,7 @@ async def test_scenario_d_service_restart_recovery(settings, scripted_provider):
             assert final_task["status"] == "SUCCESS", final_task
             assert final_task["attempts"] == 2, "重启后应重新入队执行一次"
             assert final_run["status"] == "SUCCESS", final_run.get("error_message")
-            assert len(final_run["completed_stages"]) == 15
+            assert len(final_run["completed_stages"]) == 16
 
             logs = (await client2.get(f"/api/v1/tasks/{task_id}/logs")).json()
             log_text = json.dumps(logs, ensure_ascii=False)

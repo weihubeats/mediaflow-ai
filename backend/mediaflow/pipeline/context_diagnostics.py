@@ -26,6 +26,7 @@ PROMPT_OVERHEAD_CHARS = 6000  # 模板/指令固定开销预留（避免正常 P
 
 STAGE_ORDER: tuple[str, ...] = (
     "understand",
+    "source_research",
     "fact_extraction",
     "angle_selection",
     "editorial_brief",

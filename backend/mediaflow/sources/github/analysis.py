@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from mediaflow.sources.github.markdown_sections import DEFAULT_EXCLUDED_ROLES
+from mediaflow.sources.github.research import build_repository_research
 
 logger = logging.getLogger(__name__)
 
@@ -193,11 +194,69 @@ class RepositoryAnalysisBuilder:
 
     # ---- 报告构建 ----
 
+    def _research_report(self) -> dict:
+        if not hasattr(self, "_research_cache"):
+            self._research_cache = build_repository_research(
+                repo=self.repo,
+                readme=self.readme,
+                sampled=self.sampled,
+                sections=self.sections,
+                releases=self.releases,
+                commits=self.commits,
+                issues=self.issues,
+                doc_files=self.doc_files,
+                tree_stats=self.tree_stats,
+            )
+        return self._research_cache
+
+    @staticmethod
+    def _research_evidence(area: dict) -> list[Evidence]:
+        items: list[Evidence] = []
+        for raw in area.get("evidence") or []:
+            if not isinstance(raw, dict):
+                continue
+            path = str(raw.get("path") or "")
+            excerpt = str(raw.get("excerpt") or "")
+            if path and excerpt:
+                items.append(Evidence(
+                    kind="file",
+                    ref=path,
+                    path=path,
+                    excerpt=excerpt[:220],
+                    line_start=raw.get("line_start"),
+                    line_end=raw.get("line_end"),
+                ))
+        return items[:6]
+
+    def _research_sections(self) -> list[ReportSection]:
+        research = self._research_report()
+        result: list[ReportSection] = []
+        for area in research.get("areas") or []:
+            if not isinstance(area, dict):
+                continue
+            lines = [
+                f"状态：{area.get('status')}",
+                f"结论：{area.get('summary')}",
+            ]
+            for unknown in area.get("unknowns") or []:
+                lines.append(f"未知：{unknown}")
+            evidence = self._research_evidence(area)
+            if not evidence:
+                evidence = [Evidence(kind="heuristic", ref=f"{area.get('label')}（源码证据不足）")]
+            result.append(ReportSection(
+                key=str(area.get("key") or "research_area"),
+                title=str(area.get("label") or area.get("key") or "源码研究"),
+                content="\n".join(lines),
+                evidence=evidence,
+            ))
+        return result
+
     def build(self) -> dict:
         repo = self.repo
         full_name = repo.get("full_name", "")
         sections: list[ReportSection] = []
         api_evidence = Evidence(kind="api", ref=f"/repos/{full_name}")
+        research = self._research_report()
 
         # project_overview
         overview_parts = [f"{full_name}"]
@@ -260,10 +319,18 @@ class RepositoryAnalysisBuilder:
                 ))
                 break
         if not arch_text:
+            arch_area = next(
+                (a for a in research.get("areas") or [] if a.get("key") == "stack_architecture"),
+                {},
+            )
+            arch_sources = self._research_evidence(arch_area)
             sections.append(ReportSection(
-                key="architecture", title="架构说明",
-                content="（仓库文档中未发现专门的架构说明文件；可结合核心源码文件列表自行分析）",
-                evidence=[Evidence(kind="heuristic", ref="文档文件扫描")],
+                key="architecture", title="系统架构（源码证据）",
+                content=(
+                    "仓库文档中未发现专门的架构说明文件；以下为采样源码的导入/调用关系观察：\n"
+                    f"{arch_area.get('summary') or '（源码中未找到架构证据）'}"
+                ),
+                evidence=arch_sources or [Evidence(kind="heuristic", ref="源码调用关系扫描")],
             ))
 
         # directory_structure
@@ -295,26 +362,55 @@ class RepositoryAnalysisBuilder:
             evidence=[important_evidence],
         ))
 
-        # key_implementation_details：入口文件内容开头摘录（标注为摘录）
-        entry = next((f for f in self.sampled if f.category == "source"), None)
-        if entry:
-            snippet = entry.content[:800]
-            entry_excerpt, entry_line_end = _excerpt(entry.content)
+        # key_implementation_details：核心模块实现与关键设计（来自源码解析，不是 README 摘要）
+        core_area = next(
+            (a for a in research.get("areas") or [] if a.get("key") == "core_modules"),
+            {},
+        )
+        design_area = next(
+            (a for a in research.get("areas") or [] if a.get("key") == "key_design"),
+            {},
+        )
+        core_evidence = self._research_evidence(core_area) + self._research_evidence(design_area)
+        module_lines = [
+            f"{module.get('path')}: {module.get('summary')}"
+            for module in (research.get("modules") or [])[:8]
+            if isinstance(module, dict)
+        ]
+        if core_evidence or module_lines:
             sections.append(ReportSection(
-                key="key_implementation_details", title="关键实现摘录",
-                content=f"`{entry.path}` 开头摘录：\n\n```\n{snippet}\n```",
-                evidence=[Evidence(
-                    kind="file", ref=entry.path, path=entry.path, excerpt=entry_excerpt,
-                    line_start=1 if entry_excerpt else None,
-                    line_end=entry_line_end if entry_excerpt else None,
-                )],
+                key="key_implementation_details",
+                title="核心模块实现与关键技术设计",
+                content="\n".join([
+                    f"核心模块：{core_area.get('summary') or '（未解析到核心模块符号）'}",
+                    f"关键设计：{design_area.get('summary') or '（未识别到关键设计信号）'}",
+                    *module_lines[:6],
+                ]),
+                evidence=core_evidence[:6] or [Evidence(kind="heuristic", ref="源码符号扫描")],
             ))
         else:
-            sections.append(ReportSection(
-                key="key_implementation_details", title="关键实现摘录",
-                content="（未采样到核心源码文件）",
-                evidence=[Evidence(kind="heuristic", ref="采样")],
-            ))
+            entry = next((f for f in self.sampled if f.category == "source"), None)
+            if entry:
+                snippet = entry.content[:800]
+                entry_excerpt, entry_line_end = _excerpt(entry.content)
+                sections.append(ReportSection(
+                    key="key_implementation_details", title="关键实现摘录",
+                    content=f"`{entry.path}` 开头摘录：\n\n```\n{snippet}\n```",
+                    evidence=[Evidence(
+                        kind="file", ref=entry.path, path=entry.path, excerpt=entry_excerpt,
+                        line_start=1 if entry_excerpt else None,
+                        line_end=entry_line_end if entry_excerpt else None,
+                    )],
+                ))
+            else:
+                sections.append(ReportSection(
+                    key="key_implementation_details", title="关键实现摘录",
+                    content="（未采样到核心源码文件）",
+                    evidence=[Evidence(kind="heuristic", ref="采样")],
+                ))
+
+        # 七个研究维度的独立报告章节（源码证据/README 声称/未知明确分栏）
+        sections.extend(self._research_sections())
 
         # project_highlights：Stars/Topics/最新 Release（全部 API 事实）
         highlights = []
@@ -391,6 +487,27 @@ class RepositoryAnalysisBuilder:
                     "line_end": line_end,
                     "commit_sha": self.commit_sha,
                 })
+        seen_research_evidence = {
+            (str(item.get("path") or ""), item.get("line_start"), item.get("line_end"),
+             str(item.get("excerpt") or ""))
+            for item in evidence_index
+        }
+        for entry in research.get("evidence_entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            key = (
+                str(entry.get("path") or ""),
+                entry.get("line_start"),
+                entry.get("line_end"),
+                str(entry.get("excerpt") or ""),
+            )
+            if key in seen_research_evidence:
+                continue
+            seen_research_evidence.add(key)
+            evidence_index.append({
+                **entry,
+                "commit_sha": self.commit_sha,
+            })
 
         # Claim 断言目录（确定性）：每条报告断言标注证据类型与可表述的结论类型。
         # API/Release/可定位源码 = 直接事实；README/文档自述 = 项目作者声称；
@@ -445,10 +562,12 @@ class RepositoryAnalysisBuilder:
                 "files": sampling_files,
             },
             "evidence_index": evidence_index,
+            "research": research,
             "assertion_catalog": assertion_catalog,
             "roadmap_notes": roadmap_notes,
-            "note": "本报告全部为确定性事实提取（README/API/文件摘录），未包含 AI 推断；"
-                    "标注 heuristic 的内容为启发式判断，不作为已验证事实。"
+            "note": "本报告全部为确定性事实提取（README/API/源码解析/文件摘录），未包含 AI 推断；"
+                    "research 字段拆分 7 个研究维度并记录源码符号/调用关系/README 声称核验；"
+                    "标注 heuristic/readme_only 的内容不是已验证实现。"
                     "assertion_catalog 区分直接事实与项目作者自述，roadmap_notes 标记计划内容。",
         }
 

@@ -7,6 +7,10 @@
 大纲：{{ outline | tojson }}
 事实清单：{{ facts | tojson }}
 目标字数：{{ target_words }}
+{% if research_findings %}
+【源码研究先验结论（审查章节是否建立在源码发现/证据上，是否把 README 声称写成已实现）】
+{{ research_findings }}
+{% endif %}
 {% if outline_quality %}
 确定性检查已发现的问题（JSON，请逐条确认并修正）：
 {{ outline_quality | tojson }}

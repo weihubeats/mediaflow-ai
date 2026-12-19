@@ -101,6 +101,9 @@ class FactEvidence:
     conflicts: list[dict] = field(default_factory=list)
     verification_note: str = ""
     manual_override: str = ""  # "" | "confirmed" | "speculation"
+    # 来源研究链路：source_research 产出的源码事实，便于审计/测试与区分 README 事实
+    fact_evidence_source: str = ""
+    research_origin: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -540,6 +543,10 @@ def coerce_fact(raw: dict, index: int) -> dict:
         conflicts=list(raw.get("conflicts") or []),
         verification_note=str(raw.get("verification_note") or ""),
         manual_override=str(raw.get("manual_override") or ""),
+        fact_evidence_source=str(
+            raw.get("fact_evidence_source") or evidence_raw.get("fact_evidence_source") or ""
+        ),
+        research_origin=str(raw.get("research_origin") or evidence_raw.get("research_origin") or ""),
     )
     if fact.source_excerpt == "" and source_ref and not _looks_like_path(source_ref):
         fact.source_location = fact.source_location or source_ref
