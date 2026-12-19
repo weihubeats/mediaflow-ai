@@ -31,6 +31,7 @@ from mediaflow.models.task import (
     TASK_RUNNING,
     TaskRecord,
 )
+from mediaflow.pipeline.context_diagnostics import build_run_context_diagnostics
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.runner import PipelineRunner
 from mediaflow.pipeline.stages import STAGE_SEQUENCE
@@ -332,6 +333,9 @@ class PipelineService:
                 }
                 if (run.extra or {}).get("manual_text")
                 else None
+            )
+            item["context_diagnostics"] = build_run_context_diagnostics(
+                item, stage_rows, sources_info
             )
             return item
 

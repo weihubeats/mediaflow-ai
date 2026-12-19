@@ -70,9 +70,10 @@ cd frontend && npm run test && npx tsc -b && npm run build
 
 - **Provider 分治**：一种来源一个 Provider（GitHub/Blog/Twitter/Generic/Manual），
   统一输出 `SourceDocument`；禁止把解析逻辑塞进巨型函数；
-- **SSRF 防护是硬约束**：所有外部 HTTP 必须走 `SafeHttpClient`
-  （协议/DNS/重定向逐跳校验/大小上限/identity 编码防中间代理解压错乱）。
-  本地回环默认禁止；测试的回环服务经 `SafeHttpClient.allow_private_default`
+- **外部抓取 URL 校验**：所有外部 HTTP 必须走 `SafeHttpClient`
+  （协议/字面量主机名与 IP/重定向逐跳校验/大小上限/identity 编码防中间代理解压错乱）。
+  域名解析后的 IP 校验与 DNS rebinding 复查已按本地代理 fake-ip 兼容需求禁用；
+  本地回环字面量仍默认禁止；测试的回环服务经 `SafeHttpClient.allow_private_default`
   类级白名单显式豁免，生产代码不传；
 - **GitHub 采样限额全部可配**（analyzer.DEFAULT_LIMITS + fetch options 覆盖）：
   README 30k / 单文件 12k / 核心源码 20 个 / 总预算 150k——禁止整仓塞 Prompt；

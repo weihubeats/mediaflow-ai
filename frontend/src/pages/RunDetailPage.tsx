@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
   ArrowLeft,
   ChevronDown,
   ExternalLink,
@@ -20,6 +21,7 @@ import {
 } from "@/components/editor/ArticleEditorWorkspace";
 import { TitleCandidatesPanel } from "@/components/editor/TitleCandidatesPanel";
 import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
+import { ContextDiagnosticsPanel } from "@/components/run/ContextDiagnosticsPanel";
 import { RunFactCheckPanel } from "@/components/run/RunFactCheckPanel";
 import { RunMaterialSidebar } from "@/components/run/RunMaterialSidebar";
 import { RunPipelineSidebar, STAGE_LABELS } from "@/components/run/RunPipelineSidebar";
@@ -49,6 +51,7 @@ export function RunDetailPage() {
   const queryClient = useQueryClient();
   const editorRef = useRef<ArticleEditorHandle | null>(null);
   const [factsOpen, setFactsOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
   const [regenerateOpen, setRegenerateOpen] = useState(false);
   const [regenInstruction, setRegenInstruction] = useState("");
   const [regenWords, setRegenWords] = useState(3000);
@@ -287,6 +290,17 @@ export function RunDetailPage() {
             )}
           </Button>
 
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cn("h-7 px-2 text-[11.5px]", contextOpen ? "text-foreground" : "text-muted")}
+            onClick={() => setContextOpen(true)}
+            title="上下文诊断与证据追溯"
+          >
+            <Activity size={13} />
+            上下文诊断
+          </Button>
+
           {isRunning && (
             <Button
               size="sm"
@@ -435,6 +449,17 @@ export function RunDetailPage() {
             }
           }}
         />
+      </Drawer>
+
+      {/* 上下文诊断：采集→入选→Prompt 注入→引用漏斗、预算截断与章节证据完整性 */}
+      <Drawer
+        open={contextOpen}
+        onClose={() => setContextOpen(false)}
+        title="上下文诊断"
+        subtitle="依据本次运行的真实 Prompt 注入记录与预算统计，确定性审计每个 AI 阶段与章节的证据覆盖"
+        width="58rem"
+      >
+        <ContextDiagnosticsPanel run={run} />
       </Drawer>
 
       {/* 重新生成：全链路重跑，写回同一篇文章；模型取设置里的当前配置 */}

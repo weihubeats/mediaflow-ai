@@ -297,6 +297,41 @@ async def test_json_mode_sets_response_format_for_compatible_provider():
     assert captured["thinking"] == {"type": "disabled"}
 
 
+@respx.mock
+async def test_deepseek_json_mode_disables_thinking_only_for_json_stages():
+    """DeepSeek V4 默认高强度思考会挤占正文 token：JSON 阶段关闭，写作阶段保留。"""
+    from mediaflow.ai.openai_provider import OpenAICompatibleProvider
+
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "deepseek-flash",
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    respx.post("https://api.deepseek.com/chat/completions").mock(side_effect=handler)
+    provider = OpenAICompatibleProvider(
+        api_key="sk-test", model="deepseek-v4-flash", base_url="https://api.deepseek.com"
+    )
+    await provider.generate(
+        GenerateRequest(prompt="输出 JSON", max_tokens=64, json_mode=True)
+    )
+    await provider.generate(GenerateRequest(prompt="写正文", max_tokens=64))
+    await provider.generate(
+        GenerateRequest(prompt="去 AI 味", max_tokens=64, disable_thinking=True)
+    )
+
+    assert captured[0]["thinking"] == {"type": "disabled"}
+    assert captured[0]["response_format"] == {"type": "json_object"}
+    assert "thinking" not in captured[1]
+    assert captured[2]["thinking"] == {"type": "disabled"}
+
+
 async def test_ai_models_endpoint_returns_mock_model(client):
     """Mock Provider 拉取模型列表返回内置模型。"""
     resp = await client.post("/api/v1/ai/models", json={"provider": "mock"})

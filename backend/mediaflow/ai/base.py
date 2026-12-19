@@ -20,6 +20,8 @@ class GenerateRequest:
     temperature: float | None = None
     # 结构化 JSON 阶段：请求模型强制返回 JSON 对象（OpenAI 兼容 response_format）
     json_mode: bool = False
+    # 显式要求关闭思考模式（如去 AI 味：思考与正文共享 max_tokens，容易把正文挤没）
+    disable_thinking: bool = False
 
 
 @dataclass(frozen=True)

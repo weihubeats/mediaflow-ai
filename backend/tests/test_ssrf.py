@@ -35,8 +35,8 @@ def test_allows_public_urls():
     assert validate_url("http://example.com/page#frag").startswith("http")
 
 
-async def test_dns_resolution_blocks_private():
-    # 需要真实 DNS 的场景在单测中用 monkeypatch 模拟
+async def test_dns_resolution_no_longer_blocks_private():
+    """域名解析结果不再参与 SSRF 校验（本地代理 fake-ip 环境兼容）。"""
     from unittest.mock import patch
 
     import mediaflow.sources.ssrf as ssrf
@@ -45,8 +45,7 @@ async def test_dns_resolution_blocks_private():
         return ["10.0.0.5"]
 
     with patch.object(ssrf, "_resolve_hosts", fake_resolve):
-        with pytest.raises(UnsafeURLError):
-            await validate_url_deep("https://evil.example.com/x")
+        assert await validate_url_deep("https://evil.example.com/x") == "https://evil.example.com/x"
 
 
 async def test_dns_rebinding_post_check_discards():

@@ -532,3 +532,48 @@ async def test_invalid_run_rejected(client):
         "mode": "nonsense", "manual_text": "x" * 100,
     })
     assert resp.status_code == 422
+
+
+def test_compact_github_analysis_records_report_and_warning():
+    """GitHub 分析压缩记录详细统计与截断告警（不静默丢失文件索引）。"""
+    from mediaflow.pipeline.context import GenerationContext
+    from mediaflow.pipeline.stages import _compact_github_analysis
+
+    files = [
+        {
+            "path": f"src/mod_{i:02d}.py", "category": "source", "chars": 800,
+            "evidence_type": "SOURCE_CODE", "excerpt": "源码摘录内容 " * 10,
+            "line_start": 1, "line_end": 6,
+        }
+        for i in range(37)
+    ]
+    sections = [
+        {
+            "key": f"section_{i}", "title": f"章节{i}",
+            "content": "章节详细正文。" * 150,
+            "evidence": [{"kind": "file", "ref": f"src/mod_{i:02d}.py",
+                          "path": f"src/mod_{i:02d}.py", "line_start": 1, "line_end": 6}],
+        }
+        for i in range(10)
+    ]
+    analysis = {
+        "project": "o/r", "repo_url": "https://github.com/o/r", "branch": "main",
+        "commit_sha": "abc1234", "sections": sections,
+        "sampling": {"files": files},
+    }
+    ctx = GenerationContext(run_id="run-compact")
+    compact = _compact_github_analysis(ctx, "writing", analysis, 6000)
+    assert compact is not None
+    assert len(json.dumps(compact, ensure_ascii=False)) <= 6000
+    assert compact["sampling"]["files"]
+    assert compact["evidence_index"]
+    assert compact["commit_sha"] == "abc1234"
+    entry = next(e for e in ctx.context_report if e.get("kind") == "compression")
+    for key in ("original_size_chars", "final_size_chars", "budget_chars",
+                "original_sections", "retained_sections", "original_files",
+                "retained_files", "original_evidence", "retained_evidence",
+                "dropped_file_paths", "dropped_evidence_ids",
+                "truncated_sections", "truncation_reason", "budget_exceeded"):
+        assert key in entry, key
+    assert entry["final_size_chars"] <= 6000
+    assert ctx.warnings and "上下文截断" in ctx.warnings[-1]

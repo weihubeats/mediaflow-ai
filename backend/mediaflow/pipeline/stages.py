@@ -24,6 +24,15 @@ from mediaflow.core.errors import ValidationError
 from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCESS
 from mediaflow.pipeline.claims import build_claim_report, recheck_revision_claims
 from mediaflow.pipeline.context import GenerationContext, safe_truncate, split_markdown_blocks
+from mediaflow.pipeline.context_diagnostics import (
+    PROMPT_OVERHEAD_CHARS,
+    analyze_github_sections,
+    build_section_audit,
+    build_stage_audit,
+    compact_payload_paths,
+    stage_input_budget,
+    summarize_github_collection,
+)
 from mediaflow.pipeline.cost import compute_cost
 from mediaflow.pipeline.editorial import (
     analyze_outline_quality,
@@ -167,16 +176,57 @@ class StageDeps:
         self._overrides = template_version_overrides or {}
         self._stage_attempt = 1
         self._call_counts: dict[str, int] = {}
+        # 上下文诊断：按 stage_run_id 暂存审计记录，在 end_ai 落库时自动合并进 StageRun.output
+        self._pending_audits: dict[str, dict[str, Any]] = {}
+        self._report_cursors: dict[str, int] = {}
+        self._warning_cursors: dict[str, int] = {}
 
     @property
     def current_attempt(self) -> int:
         return self._stage_attempt
 
-    async def prepare_stage(self, stage_key: str) -> int:
-        """进入阶段：确定本次尝试序号（该阶段历史最大 attempt + 1），重置调用计数。"""
+    async def prepare_stage(self, stage_key: str, ctx: GenerationContext | None = None) -> int:
+        """进入阶段：确定本次尝试序号（该阶段历史最大 attempt + 1），重置调用计数与审计游标。"""
         self._stage_attempt = await self.recorder.next_stage_attempt(self.run_id, stage_key)
         self._call_counts[stage_key] = 0
+        self._report_cursors[stage_key] = len(getattr(ctx, "context_report", []) or []) if ctx is not None else 0
+        self._warning_cursors[stage_key] = len(getattr(ctx, "warnings", []) or []) if ctx is not None else 0
         return self._stage_attempt
+
+    # ---- 上下文诊断审计 ----
+
+    def set_stage_audit(
+        self,
+        stage_run_id: str,
+        *,
+        context_audit: dict[str, Any] | None = None,
+        section_audit: dict[str, Any] | None = None,
+    ) -> None:
+        bucket = self._pending_audits.setdefault(stage_run_id, {})
+        if context_audit is not None:
+            bucket["context_audit"] = context_audit
+        if section_audit is not None:
+            bucket["section_audit"] = section_audit
+
+    def consume_context_entries(self, ctx: GenerationContext, stage_key: str) -> list[dict[str, Any]]:
+        report = list(getattr(ctx, "context_report", []) or [])
+        start = int(self._report_cursors.get(stage_key, 0) or 0)
+        self._report_cursors[stage_key] = len(report)
+        return [
+            entry
+            for entry in report[max(0, start):]
+            if isinstance(entry, dict) and str(entry.get("stage") or "") == stage_key
+        ]
+
+    def consume_warning_slice(
+        self, ctx: GenerationContext, stage_key: str
+    ) -> tuple[int, list[str]]:
+        warnings = list(getattr(ctx, "warnings", []) or [])
+        start = int(self._warning_cursors.get(stage_key, 0) or 0)
+        if start > len(warnings):
+            start = 0
+        self._warning_cursors[stage_key] = len(warnings)
+        return start, [str(w) for w in warnings[start:]]
 
     async def begin_ai(
         self,
@@ -287,10 +337,14 @@ class StageDeps:
                 input_tokens or 0,
                 output_tokens or 0,
             )
+        pending_audit = self._pending_audits.pop(stage_run_id, None)
+        merged_output = dict(output or {}) if (output is not None or pending_audit) else None
+        if pending_audit:
+            merged_output = {**(merged_output or {}), **pending_audit}
         await self.recorder.finish_stage(
             stage_run_id,
             status=status,
-            output=output,
+            output=merged_output,
             error=error,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -306,14 +360,44 @@ async def _noop() -> None:
 
 async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
                          template_key: str, template_version: str, *,
-                         max_tokens: int = 4096,
-                         temperature: float = 0.6) -> tuple[dict, int, int]:
-    """调 Provider 解析 JSON，同时记录 StageRun；返回 (data, input_tokens, output_tokens)。
+                         max_tokens: int = 8192,
+                         temperature: float = 0.6,
+                         ctx: GenerationContext | None = None,
+                         input_budget: int | None = None,
+                         audit_meta: dict[str, Any] | None = None,
+                         item_key: str = "") -> tuple[dict, int, int]:
+    """调 Provider 解析 JSON，同时记录 StageRun 与确定性上下文审计；返回 (data, input_tokens, output_tokens)。
 
     失败分类：超时（timeout）、Provider 错误（provider_error）、空内容（empty_response）、
     非法 JSON（invalid_json）；已返回的 Token 在失败时也照常记账（真实消耗）。
+    上下文审计在 Provider 调用前挂到 StageRun 上，失败路径同样保留输入上下文记录。
     """
-    stage_run_id = await deps.begin_ai(stage_key, template_key, template_version, prompt)
+    context_audit: dict[str, Any] | None = None
+    if ctx is not None:
+        entries = deps.consume_context_entries(ctx, stage_key)
+        _warn_start, new_warnings = deps.consume_warning_slice(ctx, stage_key)
+        budget = int(
+            input_budget
+            if input_budget is not None
+            else stage_input_budget(ctx)
+        )
+        meta = dict(audit_meta or {})
+        context_audit = build_stage_audit(
+            ctx,
+            stage_key,
+            model=deps.model,
+            input_budget=budget,
+            prompt=prompt,
+            context_entries=entries,
+            extra_warnings=new_warnings,
+            item_key=item_key,
+            **meta,
+        )
+    stage_run_id = await deps.begin_ai(
+        stage_key, template_key, template_version, prompt, item_key=item_key
+    )
+    if context_audit is not None:
+        deps.set_stage_audit(stage_run_id, context_audit=context_audit)
     result = await deps.call_provider(
         stage_run_id,
         GenerateRequest(
@@ -340,7 +424,10 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
     try:
         data = load_json_from_llm(raw_text)
     except ValueError as exc:
-        error = ValidationError(f"AI 返回非法 JSON：{exc}")
+        truncation = ""
+        if result.finish_reason == "length" or (max_tokens and output_tokens >= max_tokens):
+            truncation = f"（输出 {output_tokens} token，达到上限 {max_tokens}，疑似截断）"
+        error = ValidationError(f"AI 返回非法 JSON{truncation}：{exc}")
         await deps.end_ai(
             stage_run_id,
             status=STAGE_FAILED,
@@ -650,6 +737,12 @@ def _select_compact_facts(
         used += size
     omitted = len(compact) - len(selected)
     if omitted:
+        selected_ids = {str(item.get("fact_id") or "") for item in selected}
+        omitted_fact_ids = [
+            str(item.get("fact_id"))
+            for item in compact
+            if item.get("fact_id") and str(item.get("fact_id")) not in selected_ids
+        ]
         warning = (
             f"上下文截断（{stage_key}·{label}）：保留 {len(selected)}/{len(compact)} "
             f"条完整事实，省略 {omitted} 条（不拆分事实条目与证据）"
@@ -672,6 +765,7 @@ def _select_compact_facts(
                 "facts_total": len(compact),
                 "facts_kept": len(selected),
                 "facts_omitted": omitted,
+                "omitted_fact_ids": omitted_fact_ids,
                 "budget": budget,
             },
         )
@@ -778,6 +872,942 @@ def _keywords(texts: list[Any]) -> set[str]:
     return {token for token in tokens if len(token) >= 2}
 
 
+_GHA_SECTION_IMPORTANCE = {
+    "project_overview": 0.95,
+    "features": 0.95,
+    "key_implementation_details": 0.90,
+    "architecture": 0.85,
+    "important_files": 0.80,
+    "project_highlights": 0.70,
+    "installation": 0.65,
+    "references": 0.45,
+    "limitations": 0.35,
+}
+
+_GHA_LOCATION_RE = re.compile(r":(\d+)(?:-(\d+))?$")
+
+
+def _gha_json_size(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False))
+
+
+def _gha_clip(text: Any, limit: int | None) -> str:
+    value = str(text or "")
+    if limit is None:
+        return value
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    return value[:limit].rstrip()
+
+
+def _gha_clean_text(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _gha_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _gha_parse_location(value: Any) -> tuple[str, int | None, int | None]:
+    text = str(value or "").strip()
+    if not text:
+        return "", None, None
+    match = _GHA_LOCATION_RE.search(text)
+    if not match:
+        return text, None, None
+    path = text[: match.start()].strip()
+    start = int(match.group(1))
+    end = int(match.group(2) or start)
+    return path, start, end
+
+
+def _gha_file_evidence_type(path: str, category: str) -> str:
+    lowered = path.lower()
+    if category == "readme" or lowered.rsplit("/", 1)[-1] in ("readme.md", "readme.rst", "readme"):
+        return "README"
+    if category == "doc" or lowered.endswith((".md", ".rst", ".txt")):
+        return "DOCUMENTATION"
+    return "SOURCE_CODE"
+
+
+def _gha_infer_category(evidence_type: str, category: str = "") -> str:
+    if category:
+        return category
+    etype = str(evidence_type or "").upper()
+    if etype == "README":
+        return "readme"
+    if etype == "DOCUMENTATION":
+        return "doc"
+    if etype == "SOURCE_CODE":
+        return "source"
+    return "other"
+
+
+def _gha_default_relevance(
+    evidence_type: str,
+    path: str,
+    line_start: int | None,
+    line_end: int | None,
+    claim_summary: str,
+) -> float:
+    score = 0.50
+    etype = str(evidence_type or "").upper()
+    if etype == "SOURCE_CODE":
+        score += 0.15
+    elif etype == "README":
+        score += 0.10
+    elif etype == "DOCUMENTATION":
+        score += 0.08
+    if line_start is not None and line_end is not None:
+        score += 0.10
+    if claim_summary:
+        score += 0.10
+    basename = str(path or "").lower().rsplit("/", 1)[-1]
+    if any(
+        token in basename
+        for token in ("main", "index", "app", "core", "engine", "router", "server", "cli", "api")
+    ):
+        score += 0.05
+    return round(min(1.0, max(0.0, score)), 3)
+
+
+def _gha_parse_relevance(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number > 1.0:
+        number = number / 100.0 if number <= 100.0 else 1.0
+    return round(min(1.0, max(0.0, number)), 3)
+
+
+def _gha_raw_relevance(item: dict) -> float | None:
+    """读取显式重要性字段（兼容不同版本的 analysis JSON）。"""
+    for key in ("relevance", "relevance_score", "importance", "score", "priority"):
+        if key not in item:
+            continue
+        parsed = _gha_parse_relevance(item.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _gha_section_importance(sec: dict, evidence_count: int) -> float:
+    for key in ("importance", "relevance", "relevance_score", "score"):
+        parsed = _gha_parse_relevance(sec.get(key))
+        if parsed is not None:
+            return parsed
+    key = str(sec.get("key") or "").lower()
+    score = _GHA_SECTION_IMPORTANCE.get(key, 0.55)
+    if score == 0.55:
+        if any(token in key for token in ("feature", "overview")):
+            score = 0.85
+        elif any(token in key for token in ("arch", "impl", "core", "usage")):
+            score = 0.78
+    score += min(0.10, evidence_count * 0.03)
+    if len(str(sec.get("content") or "")) >= 120:
+        score += 0.04
+    return round(min(1.0, max(0.0, score)), 3)
+
+
+def _gha_extract_path(item: dict) -> tuple[str, int | None, int | None]:
+    line_start = _gha_int(item.get("line_start"))
+    line_end = _gha_int(item.get("line_end"))
+    path = str(
+        item.get("path") or item.get("file_path") or item.get("source_path") or ""
+    ).strip()
+    if path:
+        return path, line_start, line_end
+    kind = str(item.get("kind") or "").lower()
+    for key in ("location", "ref"):
+        candidate = str(item.get(key) or "").strip()
+        if not candidate:
+            continue
+        parsed_path, parsed_start, parsed_end = _gha_parse_location(candidate)
+        if not parsed_path:
+            continue
+        if kind in ("api", "heuristic") and key == "ref":
+            continue
+        if candidate.startswith(("http://", "https://")):
+            continue
+        if (
+            kind in ("file", "readme", "doc", "documentation", "source_code")
+            or key == "location"
+            or "/" in parsed_path
+            or bool(re.search(r"\.[A-Za-z0-9]{1,8}$", parsed_path))
+        ):
+            return (
+                parsed_path,
+                line_start if line_start is not None else parsed_start,
+                line_end if line_end is not None else parsed_end,
+            )
+    return "", line_start, line_end
+
+
+def _compact_github_analysis_payload(
+    analysis: Any, budget: int
+) -> tuple[dict | None, dict[str, Any]]:
+    """压缩 GitHub 仓库分析并返回 (compact_analysis, compression_report)。
+
+    四类内容严格按优先级保留：元数据 > 证据索引 > 文件路径/行号 > 章节摘要 >
+    章节详细内容 > 次要描述。证据索引/文件列表按重要性排序，预算不足时优先
+    压缩描述与详细正文，只有最小必要索引仍超预算时才降级删减并显式标记。
+    """
+    if not isinstance(analysis, dict) or not analysis:
+        return None, {}
+    budget = max(0, int(budget or 0))
+    original_size = _gha_json_size(analysis)
+
+    raw_sections = analysis.get("sections") or []
+    if not isinstance(raw_sections, list):
+        raw_sections = []
+    raw_sampling = analysis.get("sampling") if isinstance(analysis.get("sampling"), dict) else {}
+    raw_files = raw_sampling.get("files") or []
+    if not isinstance(raw_files, list):
+        raw_files = []
+
+    # ---- 规范化采样文件（保留原始顺序作为同分稳定排序依据）----
+    files: list[dict[str, Any]] = []
+    file_by_path: dict[str, dict[str, Any]] = {}
+    for order, raw in enumerate(raw_files):
+        if not isinstance(raw, dict):
+            continue
+        path = str(raw.get("path") or "").strip()
+        if not path:
+            continue
+        category = str(raw.get("category") or "source")
+        evidence_type = str(raw.get("evidence_type") or _gha_file_evidence_type(path, category))
+        item: dict[str, Any] = {
+            "path": path,
+            "category": category,
+            "evidence_type": evidence_type,
+            "_order": order,
+            "_relevance": None,
+            "_explicit_relevance": _gha_raw_relevance(raw),
+            "_chars": raw.get("chars"),
+            "_line_start": _gha_int(raw.get("line_start")),
+            "_line_end": _gha_int(raw.get("line_end")),
+            "_excerpt": str(raw.get("excerpt") or ""),
+        }
+        files.append(item)
+        file_by_path.setdefault(path, item)
+    original_files = len(files)
+
+    # ---- 证据索引收集：新格式 evidence_index + sampling.files + sections.evidence ----
+    evidence: list[dict[str, Any]] = []
+    evidence_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    evidence_by_path: dict[str, list[dict[str, Any]]] = {}
+    evidence_by_id: dict[str, dict[str, Any]] = {}
+    id_counter = 1
+
+    def _make_id(preferred: Any = None) -> str:
+        nonlocal id_counter
+        if preferred not in (None, ""):
+            candidate = str(preferred)
+            if candidate not in evidence_by_id:
+                return candidate
+        while True:
+            candidate = f"e{id_counter}"
+            id_counter += 1
+            if candidate not in evidence_by_id:
+                return candidate
+
+    def _find_evidence(
+        path: str, line_start: int | None, line_end: int | None
+    ) -> dict[str, Any] | None:
+        if line_start is not None or line_end is not None:
+            exact = evidence_by_key.get((path, line_start, line_end))
+            if exact is not None:
+                return exact
+        candidates = evidence_by_path.get(path) or []
+        if not candidates:
+            return None
+        if line_start is not None:
+            for cand in candidates:
+                if cand.get("line_start") == line_start and cand.get("line_end") == line_end:
+                    return cand
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
+    def _add_evidence(
+        *,
+        path: str,
+        line_start: int | None,
+        line_end: int | None,
+        evidence_type: str,
+        category: str,
+        claim_summary: str,
+        excerpt: str = "",
+        relevance: float | None = None,
+        evidence_id: Any = None,
+        order: int = 0,
+    ) -> dict[str, Any] | None:
+        path = str(path or "").strip()
+        if not path:
+            return None
+        if line_start is not None and line_end is None:
+            line_end = line_start
+        if line_end is not None and line_start is None:
+            line_start = line_end
+        etype = str(evidence_type or _gha_file_evidence_type(path, category)).upper()
+        if etype not in ("README", "DOCUMENTATION", "SOURCE_CODE", "API", "HEURISTIC"):
+            etype = "SOURCE_CODE"
+        cat = _gha_infer_category(etype, category)
+        summary = _gha_clean_text(claim_summary)
+        existing = _find_evidence(path, line_start, line_end)
+        if existing is not None:
+            if existing.get("line_start") is None and line_start is not None:
+                existing["line_start"] = line_start
+                existing["line_end"] = line_end
+            if not existing.get("category"):
+                existing["category"] = cat
+            if not existing.get("claim_summary") and summary:
+                existing["claim_summary"] = summary
+            if not existing.get("evidence_type"):
+                existing["evidence_type"] = etype
+            if relevance is not None and not existing.get("_explicit_relevance"):
+                existing["relevance"] = relevance
+                existing["_explicit_relevance"] = True
+            return existing
+        key = (path, line_start, line_end)
+        item = {
+            "evidence_id": _make_id(evidence_id),
+            "path": path,
+            "evidence_type": etype,
+            "line_start": line_start,
+            "line_end": line_end,
+            "category": cat,
+            "relevance": relevance
+            if relevance is not None
+            else _gha_default_relevance(etype, path, line_start, line_end, summary),
+            "claim_summary": summary,
+            "_excerpt": str(excerpt or ""),
+            "_order": order,
+            "_explicit_relevance": relevance is not None,
+        }
+        evidence.append(item)
+        evidence_by_id[item["evidence_id"]] = item
+        evidence_by_key[key] = item
+        evidence_by_path.setdefault(path, []).append(item)
+        return item
+
+    raw_evidence_index = analysis.get("evidence_index")
+    if isinstance(raw_evidence_index, list):
+        for order, raw in enumerate(raw_evidence_index):
+            if not isinstance(raw, dict):
+                continue
+            path, line_start, line_end = _gha_extract_path(raw)
+            if not path:
+                continue
+            file_info = file_by_path.get(path) or {}
+            category = str(
+                raw.get("category")
+                or file_info.get("category")
+                or _gha_infer_category(str(raw.get("evidence_type") or ""), "")
+            )
+            evidence_type = str(
+                raw.get("evidence_type")
+                or file_info.get("evidence_type")
+                or _gha_file_evidence_type(path, category)
+            )
+            claim = (
+                raw.get("claim_summary")
+                or raw.get("summary")
+                or raw.get("claim")
+                or raw.get("excerpt")
+                or file_info.get("_excerpt")
+                or ""
+            )
+            _add_evidence(
+                path=path,
+                line_start=line_start,
+                line_end=line_end,
+                evidence_type=evidence_type,
+                category=category,
+                claim_summary=str(claim),
+                excerpt=str(raw.get("excerpt") or ""),
+                relevance=_gha_raw_relevance(raw),
+                evidence_id=raw.get("evidence_id") or raw.get("ev_id") or raw.get("id"),
+                order=order,
+            )
+
+    # 旧版/新格式 sampling.files 都补充进证据索引（路径、分类、行号、摘录）
+    for file_order, file_info in enumerate(files):
+        path = file_info["path"]
+        line_start = file_info.get("_line_start")
+        line_end = file_info.get("_line_end")
+        excerpt = str(file_info.get("_excerpt") or "")
+        existing = _find_evidence(path, line_start, line_end)
+        if existing is None:
+            # 只有单条同路径证据时复用，避免同一文件生成重复索引项
+            same_path = evidence_by_path.get(path) or []
+            if len(same_path) == 1 and (
+                line_start is None or same_path[0].get("line_start") is None
+            ):
+                existing = same_path[0]
+        if existing is not None:
+            if existing.get("line_start") is None and line_start is not None:
+                existing["line_start"] = line_start
+                existing["line_end"] = line_end
+            if not existing.get("claim_summary") and excerpt:
+                existing["claim_summary"] = _gha_clean_text(excerpt)
+            if not existing.get("category"):
+                existing["category"] = file_info["category"]
+            if not existing.get("evidence_type"):
+                existing["evidence_type"] = file_info["evidence_type"]
+            if (
+                file_info.get("_explicit_relevance") is not None
+                and not existing.get("_explicit_relevance")
+            ):
+                existing["relevance"] = file_info["_explicit_relevance"]
+                existing["_explicit_relevance"] = True
+            continue
+        _add_evidence(
+            path=path,
+            line_start=line_start,
+            line_end=line_end,
+            evidence_type=file_info["evidence_type"],
+            category=file_info["category"],
+            claim_summary=excerpt,
+            excerpt=excerpt,
+            relevance=file_info.get("_explicit_relevance"),
+            order=1000 + file_order,
+        )
+
+    # 旧版分析可能没有 evidence_index：从 sections.evidence 补建并建立章节关联
+    section_evidence_ids: dict[int, list[str]] = {}
+    for sec_index, raw_sec in enumerate(raw_sections):
+        if not isinstance(raw_sec, dict):
+            continue
+        ids: list[str] = []
+        for ev_index, raw_ev in enumerate(raw_sec.get("evidence") or []):
+            if isinstance(raw_ev, str):
+                matched = evidence_by_id.get(raw_ev)
+                if matched:
+                    ids.append(str(matched["evidence_id"]))
+                continue
+            if not isinstance(raw_ev, dict):
+                continue
+            path, line_start, line_end = _gha_extract_path(raw_ev)
+            if not path:
+                continue
+            file_info = file_by_path.get(path) or {}
+            kind = str(raw_ev.get("kind") or "").lower()
+            evidence_type = str(
+                raw_ev.get("evidence_type")
+                or file_info.get("evidence_type")
+                or ("README" if kind == "readme" else "SOURCE_CODE")
+            )
+            category = str(
+                raw_ev.get("category")
+                or file_info.get("category")
+                or _gha_infer_category(evidence_type, "")
+            )
+            claim = (
+                raw_ev.get("claim_summary")
+                or raw_ev.get("excerpt")
+                or raw_ev.get("summary")
+                or ""
+            )
+            added = _add_evidence(
+                path=path,
+                line_start=line_start,
+                line_end=line_end,
+                evidence_type=evidence_type,
+                category=category,
+                claim_summary=str(claim),
+                excerpt=str(raw_ev.get("excerpt") or ""),
+                relevance=_gha_raw_relevance(raw_ev),
+                evidence_id=raw_ev.get("evidence_id"),
+                order=2000 + sec_index * 10 + ev_index,
+            )
+            if added is not None:
+                ids.append(str(added["evidence_id"]))
+        if ids:
+            section_evidence_ids[sec_index] = ids
+
+    # 最终章节证据引用解析（兼容旧数据里 section.evidence 只有 kind/ref/path）
+    for sec_index, raw_sec in enumerate(raw_sections):
+        if not isinstance(raw_sec, dict):
+            continue
+        ids = section_evidence_ids.setdefault(sec_index, [])
+        for raw_id in raw_sec.get("evidence_ids") or []:
+            text = str(raw_id)
+            if text in evidence_by_id and text not in ids:
+                ids.append(text)
+        if ids:
+            continue
+        for raw_ev in raw_sec.get("evidence") or []:
+            if not isinstance(raw_ev, dict):
+                continue
+            path, line_start, line_end = _gha_extract_path(raw_ev)
+            if not path:
+                continue
+            matched = _find_evidence(path, line_start, line_end)
+            if matched and str(matched["evidence_id"]) not in ids:
+                ids.append(str(matched["evidence_id"]))
+
+    # 证据补齐默认重要性、按证据重要性排序（高 -> 低，稳定）
+    for item in evidence:
+        if not item.get("category"):
+            item["category"] = _gha_infer_category(item.get("evidence_type") or "")
+        if not item.get("_explicit_relevance"):
+            item["relevance"] = _gha_default_relevance(
+                str(item.get("evidence_type") or ""),
+                str(item.get("path") or ""),
+                item.get("line_start"),
+                item.get("line_end"),
+                str(item.get("claim_summary") or ""),
+            )
+    evidence.sort(key=lambda item: (-float(item["relevance"]), int(item["_order"])))
+    original_evidence = len(evidence)
+
+    # 文件索引按对应证据重要性排序（不按原始顺序/末尾 pop）
+    for file_info in files:
+        same_path = evidence_by_path.get(file_info["path"]) or []
+        explicit_evidence = [
+            float(item["relevance"])
+            for item in same_path
+            if item.get("_explicit_relevance")
+        ]
+        if explicit_evidence:
+            file_info["_relevance"] = max(explicit_evidence)
+        elif file_info.get("_explicit_relevance") is not None:
+            file_info["_relevance"] = float(file_info["_explicit_relevance"])
+        elif same_path:
+            file_info["_relevance"] = max(float(item["relevance"]) for item in same_path)
+        else:
+            file_info["_relevance"] = _gha_default_relevance(
+                file_info["evidence_type"],
+                file_info["path"],
+                file_info.get("_line_start"),
+                file_info.get("_line_end"),
+                file_info.get("_excerpt") or "",
+            )
+    files.sort(key=lambda item: (-float(item["_relevance"]), int(item["_order"])))
+
+    # ---- 章节摘要规范化 ----
+    sections: list[dict[str, Any]] = []
+    for sec_index, raw_sec in enumerate(raw_sections):
+        if not isinstance(raw_sec, dict):
+            continue
+        key = str(raw_sec.get("key") or raw_sec.get("section_key") or f"section-{sec_index + 1}")
+        title = str(raw_sec.get("title") or key)
+        content = str(raw_sec.get("content") or raw_sec.get("content_detail") or "")
+        raw_summary = raw_sec.get("content_summary")
+        if raw_summary not in (None, ""):
+            summary = _gha_clean_text(raw_summary)
+        else:
+            summary = _gha_clean_text(content)
+        if len(summary) > 240:
+            summary = summary[:240].rstrip()
+        ids = section_evidence_ids.get(sec_index, [])
+        deduped_ids: list[str] = []
+        for eid in ids:
+            if eid in evidence_by_id and eid not in deduped_ids:
+                deduped_ids.append(eid)
+        item = {
+            "key": key,
+            "title": title,
+            "content_summary": summary,
+            "evidence_ids": deduped_ids,
+            "importance": _gha_section_importance(raw_sec, len(deduped_ids)),
+            "_content": content,
+            "_order": sec_index,
+        }
+        sections.append(item)
+    original_sections = len(sections)
+
+    # ---- 压缩状态与重建 ----
+    state: dict[str, Any] = {
+        "note": bool(analysis.get("note")),
+        "file_chars": True,
+        "file_basic": False,
+        "include_section_summary": True,
+        "section_summary_limit": None,
+        "include_evidence_summary": True,
+        "evidence_summary_limit": None,
+        "include_sections": True,
+        "contents": {},
+    }
+    metadata: dict[str, Any] = {}
+    for key in ("project", "repo_url", "branch", "commit_sha"):
+        if analysis.get(key) not in (None, ""):
+            metadata[key] = analysis.get(key)
+    note_text = str(analysis.get("note") or "")
+    dropped_evidence_ids: list[str] = []
+    dropped_file_paths: list[str] = []
+    dropped_sections: list[str] = []
+    reasons: list[str] = []
+
+    def _add_reason(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    def _active_evidence_ids() -> set[str]:
+        return {str(item["evidence_id"]) for item in evidence}
+
+    def _build() -> dict[str, Any]:
+        out: dict[str, Any] = dict(metadata)
+        if state["note"] and note_text:
+            out["note"] = note_text
+        if evidence:
+            ev_out: list[dict[str, Any]] = []
+            for item in evidence:
+                entry: dict[str, Any] = {
+                    "evidence_id": item["evidence_id"],
+                    "path": item["path"],
+                    "evidence_type": item.get("evidence_type") or "SOURCE_CODE",
+                }
+                if item.get("line_start") is not None:
+                    entry["line_start"] = item["line_start"]
+                if item.get("line_end") is not None:
+                    entry["line_end"] = item["line_end"]
+                entry["category"] = item.get("category") or "other"
+                entry["relevance"] = item.get("relevance", 0.5)
+                if state["include_evidence_summary"]:
+                    entry["claim_summary"] = _gha_clip(
+                        item.get("claim_summary") or "", state["evidence_summary_limit"]
+                    )
+                ev_out.append(entry)
+            out["evidence_index"] = ev_out
+        if files:
+            file_out: list[dict[str, Any]] = []
+            for item in files:
+                entry = {"path": item["path"]}
+                if not state["file_basic"]:
+                    entry["category"] = item.get("category") or "source"
+                    entry["evidence_type"] = item.get("evidence_type") or "SOURCE_CODE"
+                if item.get("_line_start") is not None:
+                    entry["line_start"] = item["_line_start"]
+                if item.get("_line_end") is not None:
+                    entry["line_end"] = item["_line_end"]
+                if (
+                    not state["file_basic"]
+                    and state["file_chars"]
+                    and item.get("_chars") is not None
+                ):
+                    entry["chars"] = item.get("_chars")
+                file_out.append(entry)
+            out["sampling"] = {"files": file_out}
+        if state.get("include_sections", True):
+            active_ids = _active_evidence_ids()
+            sec_out: list[dict[str, Any]] = []
+            for sec in sections:
+                entry: dict[str, Any] = {"key": sec["key"], "title": sec["title"]}
+                if state["include_section_summary"]:
+                    entry["content_summary"] = _gha_clip(
+                        sec.get("content_summary") or "", state["section_summary_limit"]
+                    )
+                ids = [eid for eid in sec["evidence_ids"] if eid in active_ids]
+                entry["evidence_ids"] = ids
+                entry["importance"] = sec["importance"]
+                original_content = sec.get("_content") or ""
+                included = state["contents"].get(sec["key"])
+                if included is not None:
+                    entry["content"] = included
+                entry["content_truncated"] = (
+                    bool(original_content) and included != original_content
+                )
+                sec_out.append(entry)
+            out["sections"] = sec_out
+        return out
+
+    def _size() -> int:
+        return _gha_json_size(_build())
+
+    # 最小必要索引（全部证据核心字段 + 元数据）用于判断是否发生预算降级
+    minimal_core = dict(metadata)
+    minimal_core["evidence_index"] = [
+        {
+            "evidence_id": item["evidence_id"],
+            "path": item["path"],
+            "evidence_type": item.get("evidence_type") or "SOURCE_CODE",
+            **(
+                {"line_start": item["line_start"]}
+                if item.get("line_start") is not None
+                else {}
+            ),
+            **(
+                {"line_end": item["line_end"]}
+                if item.get("line_end") is not None
+                else {}
+            ),
+            "category": item.get("category") or "other",
+            "relevance": item.get("relevance", 0.5),
+            "claim_summary": "",
+        }
+        for item in evidence
+    ]
+    minimal_index_size = _gha_json_size(minimal_core) if evidence else _gha_json_size(metadata)
+    budget_exceeded = minimal_index_size > budget
+
+    def _fits() -> bool:
+        return _size() <= budget
+
+    # 1) 先放弃全部章节详细正文（仅保留摘要），并移除次要说明
+    if not _fits():
+        if state["note"]:
+            state["note"] = False
+            _add_reason("secondary_note_removed")
+    # 2) 文件次要元数据（chars）
+    if not _fits():
+        state["file_chars"] = False
+    # 3) 先压缩章节摘要（优先级 4），再压缩证据摘要（优先级 2 的描述部分）
+    if not _fits():
+        for limit in (120, 80, 48, 24, 12, 6):
+            state["section_summary_limit"] = limit
+            if _fits():
+                break
+    if not _fits() and state["section_summary_limit"] != 6:
+        state["section_summary_limit"] = 6
+    if state["section_summary_limit"] is not None and any(
+        len(str(sec.get("content_summary") or "")) > int(state["section_summary_limit"])
+        for sec in sections
+    ):
+        _add_reason("section_summary_truncated")
+    if not _fits():
+        for limit in (120, 80, 48, 24, 12, 6):
+            state["evidence_summary_limit"] = limit
+            if _fits():
+                break
+        if not _fits() and state["evidence_summary_limit"] != 6:
+            state["evidence_summary_limit"] = 6
+    if state["evidence_summary_limit"] is not None and any(
+        len(str(item.get("claim_summary") or "")) > int(state["evidence_summary_limit"])
+        for item in evidence
+    ):
+        _add_reason("evidence_summary_truncated")
+    # 4) 文件仅保留路径与行号（最紧凑文件索引）
+    if not _fits():
+        state["file_basic"] = True
+    # 5) 保留至少少量高重要性文件索引，再按证据重要性从低到高移除文件
+    file_floor = min(5, len(files))
+    while files and len(files) > file_floor and not _fits():
+        removed = files.pop()
+        dropped_file_paths.append(str(removed["path"]))
+    if dropped_file_paths:
+        _add_reason("files_truncated")
+    # 5.1) 最小必要索引仍在预算内时，绝不因章节/文件占用预算而删减证据索引：
+    #      先压缩并移除低优先级的章节摘要/章节与文件，保留全部证据条目。
+    if not _fits() and minimal_index_size <= budget:
+        if any(sec.get("content_summary") for sec in sections):
+            state["section_summary_limit"] = 0
+            _add_reason("section_summary_truncated")
+        while len(sections) > 1 and not _fits():
+            lowest_idx = min(
+                range(len(sections)),
+                key=lambda idx: (
+                    float(sections[idx]["importance"]),
+                    -int(sections[idx]["_order"]),
+                ),
+            )
+            removed = sections.pop(lowest_idx)
+            dropped_sections.append(str(removed["key"]))
+        if not _fits() and state["evidence_summary_limit"] != 0:
+            if any(item.get("claim_summary") for item in evidence):
+                state["evidence_summary_limit"] = 0
+                _add_reason("evidence_summary_truncated")
+        while len(files) > 1 and not _fits():
+            removed = files.pop()
+            dropped_file_paths.append(str(removed["path"]))
+        while sections and not _fits():
+            removed = sections.pop()
+            dropped_sections.append(str(removed["key"]))
+        if dropped_sections:
+            _add_reason("sections_truncated")
+        if dropped_file_paths:
+            _add_reason("files_truncated")
+    # 6) 证据索引仍超预算：按重要性从低到高移除证据条目（记录被省略 ID）
+    while len(evidence) > 1 and not _fits():
+        removed = evidence.pop()
+        dropped_evidence_ids.append(str(removed["evidence_id"]))
+    if dropped_evidence_ids:
+        _add_reason("evidence_index_truncated")
+    # 7) 仍超预算：压缩到 0 摘要并保留章节标题；再按重要性移除章节
+    if not _fits():
+        state["section_summary_limit"] = 0
+        if any(sec.get("content_summary") for sec in sections):
+            _add_reason("section_summary_truncated")
+    if not _fits():
+        state["evidence_summary_limit"] = 0
+        if any(item.get("claim_summary") for item in evidence):
+            _add_reason("evidence_summary_truncated")
+    while len(sections) > 1 and not _fits():
+        lowest_idx = min(
+            range(len(sections)),
+            key=lambda idx: (float(sections[idx]["importance"]), -int(sections[idx]["_order"])),
+        )
+        removed = sections.pop(lowest_idx)
+        dropped_sections.append(str(removed["key"]))
+    if dropped_sections:
+        _add_reason("sections_truncated")
+    # 8) 极端预算：继续移除低优先级索引/文件/章节摘要字段
+    while files and not _fits():
+        removed = files.pop()
+        dropped_file_paths.append(str(removed["path"]))
+    while evidence and not _fits():
+        removed = evidence.pop()
+        dropped_evidence_ids.append(str(removed["evidence_id"]))
+    if not _fits():
+        state["include_section_summary"] = False
+        if any(sec.get("content_summary") for sec in sections):
+            _add_reason("section_summary_truncated")
+    if not _fits():
+        state["include_evidence_summary"] = False
+        if any(item.get("claim_summary") for item in evidence):
+            _add_reason("evidence_summary_truncated")
+    while sections and not _fits():
+        removed = sections.pop()
+        dropped_sections.append(str(removed["key"]))
+    # 9) 最后手段：压缩/移除元数据以满足硬预算（正常预算不会走到这里）
+    if not _fits() and metadata:
+        for field in ("project", "repo_url", "branch", "commit_sha"):
+            if _fits():
+                break
+            if field not in metadata:
+                continue
+            original_value = str(metadata[field])
+            low, high = 0, len(original_value)
+            best = 0
+            while low <= high:
+                mid = (low + high) // 2
+                if mid > 0:
+                    metadata[field] = original_value[:mid]
+                else:
+                    metadata.pop(field, None)
+                if _size() <= budget:
+                    best = mid
+                    low = mid + 1
+                else:
+                    high = mid - 1
+                if mid > 0:
+                    metadata[field] = original_value
+            if best > 0:
+                metadata[field] = original_value[:best]
+            else:
+                metadata.pop(field, None)
+            _add_reason("metadata_truncated")
+
+    # 10) 预算有剩余时按章节重要性分配章节详细正文（优先级最低，能放多少放多少）
+    if sections and _fits():
+        ordered = sorted(
+            sections,
+            key=lambda sec: (-float(sec["importance"]), int(sec["_order"])),
+        )
+        for sec in ordered:
+            if not sec.get("_content"):
+                continue
+            key = str(sec["key"])
+            original_content = str(sec["_content"])
+            state["contents"][key] = original_content
+            if _fits():
+                continue
+            state["contents"].pop(key, None)
+            # 二分查找能容纳的最大截断长度（safe_truncate 保留代码块/引用块边界）
+            low, high = 1, max(1, len(original_content) - 1)
+            best_snippet: str | None = None
+            while low <= high:
+                mid = (low + high) // 2
+                snippet, _info = safe_truncate(original_content, mid, "仓库分析章节")
+                state["contents"][key] = snippet
+                if _fits():
+                    best_snippet = snippet
+                    low = mid + 1
+                else:
+                    high = mid - 1
+                state["contents"].pop(key, None)
+            if best_snippet is not None and len(best_snippet.strip()) >= 16:
+                state["contents"][key] = best_snippet
+
+    # 记录内容截断章节；若正文未完整保留则加入截断原因
+    truncated_sections: list[str] = []
+    for sec in sections:
+        original_content = str(sec.get("_content") or "")
+        if not original_content:
+            continue
+        included = state["contents"].get(sec["key"])
+        if included != original_content:
+            truncated_sections.append(str(sec["key"]))
+    if truncated_sections:
+        _add_reason("section_content_truncated")
+
+    # 最终硬预算兜底（保证 JSON 严格 <= budget）
+    while _size() > budget and sections:
+        removed = sections.pop()
+        dropped_sections.append(str(removed["key"]))
+    while _size() > budget and files:
+        removed = files.pop()
+        dropped_file_paths.append(str(removed["path"]))
+    while _size() > budget and evidence:
+        removed = evidence.pop()
+        dropped_evidence_ids.append(str(removed["evidence_id"]))
+    if not _fits() and metadata:
+        for field in ("project", "repo_url", "branch", "commit_sha"):
+            if _fits():
+                break
+            metadata.pop(field, None)
+    if not _fits() and not sections:
+        state["include_sections"] = False
+    compact: dict[str, Any] | None
+    if _size() > budget and budget < 2:
+        compact = None
+        final_size = 0
+    else:
+        compact = _build()
+        final_size = _gha_json_size(compact)
+    retained_ids = {str(item["evidence_id"]) for item in evidence}
+    dropped_evidence_unique: list[str] = []
+    for eid in dropped_evidence_ids:
+        if eid not in dropped_evidence_unique and eid not in retained_ids:
+            dropped_evidence_unique.append(eid)
+    retained_file_paths = {str(item["path"]) for item in files}
+    dropped_file_unique: list[str] = []
+    for path in dropped_file_paths:
+        if path not in dropped_file_unique and path not in retained_file_paths:
+            dropped_file_unique.append(path)
+    if dropped_evidence_unique:
+        budget_exceeded = True
+    report: dict[str, Any] = {
+        "original_size_chars": original_size,
+        "final_size_chars": final_size,
+        "budget_chars": budget,
+        "original_sections": original_sections,
+        "retained_sections": len(sections),
+        "original_files": original_files,
+        "retained_files": len(files),
+        "original_evidence": original_evidence,
+        "retained_evidence": len(evidence),
+        "dropped_file_paths": dropped_file_unique,
+        "dropped_evidence_ids": dropped_evidence_unique,
+        "truncated_sections": truncated_sections,
+        "truncation_reason": ", ".join(reasons) if reasons else "",
+        "budget_exceeded": bool(budget_exceeded or final_size > budget),
+        "minimal_index_chars": minimal_index_size,
+        "dropped_sections": dropped_sections,
+        "degradation_applied": bool(
+            reasons or budget_exceeded or final_size < original_size
+        ),
+    }
+    if report["budget_exceeded"] and "budget_exceeded" not in reasons:
+        report["truncation_reason"] = (
+            (report["truncation_reason"] + ", budget_exceeded_degraded").strip(", ")
+        )
+    return compact, report
+
+
 def _compact_github_analysis(
     ctx: GenerationContext,
     stage_key: str,
@@ -785,109 +1815,97 @@ def _compact_github_analysis(
     budget: int,
     label: str = "GitHub 仓库分析",
 ) -> dict | None:
-    """仓库分析报告按预算压缩（保留章节内容与采样文件定位，避免每章重复塞入完整报告）。"""
-    if not isinstance(analysis, dict) or not analysis:
+    """仓库分析报告按预算压缩（保留来源元数据、证据索引、章节摘要与必要正文）。"""
+    compact, report = _compact_github_analysis_payload(analysis, budget)
+    if compact is None:
         return None
-    sections_raw = analysis.get("sections") or []
-    sections: list[dict] = []
-    if isinstance(sections_raw, list):
-        for sec in sections_raw:
-            if not isinstance(sec, dict):
-                continue
-            item: dict[str, Any] = {}
-            for key in ("key", "title", "content"):
-                if sec.get(key) not in (None, ""):
-                    item[key] = sec.get(key)
-            evidence = sec.get("evidence")
-            if isinstance(evidence, list) and evidence:
-                item["evidence"] = evidence[:6]
-            if item:
-                sections.append(item)
-    files_raw = ((analysis.get("sampling") or {}).get("files") or [])
-    files: list[dict] = []
-    if isinstance(files_raw, list):
-        for f in files_raw:
-            if not isinstance(f, dict):
-                continue
-            item = {}
-            for key in ("path", "category", "chars", "line_start", "line_end", "evidence_type"):
-                if f.get(key) not in (None, ""):
-                    item[key] = f.get(key)
-            if item:
-                files.append(item)
-    compact: dict[str, Any] = {}
-    for key in ("project", "repo_url", "branch", "commit_sha", "note"):
-        if analysis.get(key) not in (None, ""):
-            compact[key] = analysis.get(key)
-    compact["sections"] = sections
-    if files:
-        compact["sampling"] = {"files": files}
-    original_sections = len(sections)
-    original_files = len(files)
-
-    def _size() -> int:
-        return len(json.dumps(compact, ensure_ascii=False))
-
-    if _size() > budget:
-        while files and _size() > budget:
-            files.pop()
-        compact["sampling"] = {"files": files}
-        if not files:
-            compact.pop("sampling", None)
-    dropped_sections = 0
-    while len(compact.get("sections") or []) > 1 and _size() > budget:
-        compact["sections"] = compact["sections"][:-1]
-        dropped_sections += 1
-    protected_note = False
-    for _ in range(5):
-        if _size() <= budget:
-            break
-        sections_now = compact.get("sections") or []
-        if not sections_now:
-            break
-        target = max(sections_now, key=lambda s: len(str(s.get("content") or "")))
-        content = str(target.get("content") or "")
-        if not content:
-            break
-        overflow = _size() - budget
-        clipped, info = safe_truncate(content, max(80, len(content) - overflow - 32), "仓库分析章节")
-        if not info.get("truncated"):
-            break
-        target["content"] = clipped
-        protected_note = protected_note or bool(info.get("protected_truncated"))
-
-    kept_sections = len(compact.get("sections") or [])
-    kept_files = len(files)
-    if dropped_sections or kept_files < original_files or protected_note:
+    ctx.material.setdefault("_github_analysis_compacts", {})[stage_key] = {
+        "compact": compact,
+        "report": dict(report or {}),
+    }
+    if report.get("truncation_reason") or report.get("budget_exceeded"):
+        budget_exceeded = bool(report.get("budget_exceeded"))
         warning = (
-            f"上下文截断（{stage_key}·{label}）：保留 {kept_sections}/{original_sections} 个章节、"
-            f"{kept_files}/{original_files} 个采样文件"
+            f"上下文截断（{stage_key}·{label}）：保留 {report['retained_sections']}/"
+            f"{report['original_sections']} 个章节、{report['retained_files']}/"
+            f"{report['original_files']} 个采样文件、{report['retained_evidence']}/"
+            f"{report['original_evidence']} 条证据索引；"
+            f"压缩后 {report['final_size_chars']}/{report['budget_chars']} 字符"
         )
-        if protected_note:
-            warning += "；含超出预算的代码块/引用被截断（内容不完整）"
+        if report.get("truncated_sections"):
+            warning += (
+                f"；正文截断 {len(report['truncated_sections'])} 个章节"
+                f"（{', '.join(report['truncated_sections'][:6])}）"
+            )
+        if report.get("dropped_evidence_ids"):
+            warning += f"；省略 {len(report['dropped_evidence_ids'])} 条证据索引"
+        if report.get("dropped_file_paths"):
+            warning += f"；省略 {len(report['dropped_file_paths'])} 个文件索引"
+        if budget_exceeded:
+            warning += "；最小必要索引超出预算，已触发降级策略并记录被省略内容"
+        if report.get("truncation_reason"):
+            warning += f"；原因：{report['truncation_reason']}"
         _record_context(
             ctx,
             stage_key,
             label,
             {
                 "truncated": True,
-                "original_chars": 0,
-                "kept_chars": _size(),
-                "omitted_chars": 0,
+                "original_chars": report["original_size_chars"],
+                "kept_chars": report["final_size_chars"],
+                "omitted_chars": max(
+                    0, report["original_size_chars"] - report["final_size_chars"]
+                ),
                 "skipped_code_blocks": 0,
                 "skipped_quotes": 0,
-                "protected_truncated": protected_note,
+                "protected_truncated": False,
             },
+            kind="compression",
             warning=warning,
-            extra={
-                "sections_total": original_sections,
-                "sections_kept": kept_sections,
-                "files_total": original_files,
-                "files_kept": kept_files,
-                "budget": budget,
-            },
+            extra=report,
+        )
+        ctx.material.setdefault("_github_analysis_compression", []).append(
+            {"stage": stage_key, "label": label, **report}
         )
     return compact
+
+
+def _github_stage_audit_meta(ctx: GenerationContext, stage_key: str) -> dict[str, Any]:
+    """返回该阶段实际注入 Prompt 的 GitHub 文件/证据统计（来自真实压缩结果，不估算）。"""
+    compacts = ctx.material.get("_github_analysis_compacts")
+    entry = compacts.get(stage_key) if isinstance(compacts, dict) else None
+    if not isinstance(entry, dict):
+        return {}
+    compact = entry.get("compact")
+    report = entry.get("report") if isinstance(entry.get("report"), dict) else {}
+    if not isinstance(compact, dict):
+        return {}
+    files, excerpt_paths, evidence_items = compact_payload_paths(compact)
+    included_set = set(files)
+    evidence_ids = list(evidence_items.keys())
+    evidence_set = set(evidence_ids)
+    dropped_files = [
+        str(path)
+        for path in (report.get("dropped_file_paths") or [])
+        if str(path) not in included_set
+    ]
+    dropped_evidence = [
+        str(eid)
+        for eid in (report.get("dropped_evidence_ids") or [])
+        if str(eid) not in evidence_set
+    ]
+    meta: dict[str, Any] = {
+        "file_count": len(files),
+        "evidence_count": len(evidence_ids),
+        "included_file_paths": files,
+        "excerpt_file_paths": excerpt_paths,
+        "included_evidence_ids": evidence_ids,
+        "dropped_file_paths": dropped_files,
+        "dropped_evidence_ids": dropped_evidence,
+    }
+    if report:
+        meta["compression_reports"] = [{"stage": stage_key, **report}]
+    return meta
 
 
 def _select_material_for_section(
@@ -1135,6 +2153,7 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
     ctx.material["image_metadata"] = [item.to_dict() for item in image_meta]
 
     budget = ctx.budget("material_for_understand")
+    github_collection = summarize_github_collection(github_analysis)
     output = {
         "title": title,
         "source_type": source_type,
@@ -1160,6 +2179,8 @@ async def stage_source_analysis(ctx: GenerationContext, deps: StageDeps) -> dict
             "warnings": material_view.warnings,
         },
     }
+    if github_collection is not None:
+        output["github_collection"] = github_collection
     # 素材本体放入 ctx（不落 stage_outputs 全文，run.stage_outputs 只存结构化摘要）
     ctx.material["material_text"] = material_text
     ctx.material["title"] = title
@@ -1203,8 +2224,21 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
         },
         style_rules=ctx.style_rules,
     )
+    gha_meta = _github_stage_audit_meta(ctx, "understand")
     data, input_tokens, output_tokens = await _generate_json(
-        deps, "understand", prompt, "understand", version
+        deps,
+        "understand",
+        prompt,
+        "understand",
+        version,
+        ctx=ctx,
+        input_budget=stage_input_budget(
+            ctx, "material_for_understand", "github_analysis_for_understand"
+        ),
+        audit_meta={
+            "github_collection": summarize_github_collection(ctx.material.get("github_analysis")),
+            **gha_meta,
+        },
     )
     understanding = validate_understanding(data)
 
@@ -1355,7 +2389,22 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
                 },
             )
             data, input_tokens, output_tokens = await _generate_json(
-                deps, "fact_extraction", prompt, "fact_extraction", version, max_tokens=8192
+                deps,
+                "fact_extraction",
+                prompt,
+                "fact_extraction",
+                version,
+                max_tokens=8192,
+                ctx=ctx,
+                input_budget=PROMPT_OVERHEAD_CHARS + int(plan.chunk_chars or 0),
+                audit_meta={
+                    "file_count": len(prompt_context.get("source_files") or []),
+                    "fact_count": 0,
+                    "github_collection": summarize_github_collection(
+                        ctx.material.get("github_analysis")
+                    ),
+                },
+                item_key=f"chunk-{index}/{total_chunks}",
             )
         except (TaskCancelledError, PipelineCancelled, asyncio.CancelledError):
             # 取消不吞：让 runner 走取消路径；已完成的块缓存已实时写入 ctx.outputs
@@ -1511,7 +2560,14 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
-        deps, "angle_selection", prompt, "angle", version
+        deps,
+        "angle_selection",
+        prompt,
+        "angle",
+        version,
+        ctx=ctx,
+        input_budget=stage_input_budget(ctx, "facts_for_outline"),
+        audit_meta={"fact_count": len(angle_facts)},
     )
     excluded_angles = [
         str(item).strip() for item in (data.get("excluded_angles") or []) if str(item).strip()
@@ -1576,7 +2632,14 @@ async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict
         style_rules=ctx.style_rules,
     )
     data, input_tokens, output_tokens = await _generate_json(
-        deps, "editorial_brief", prompt, "editorial_brief", version
+        deps,
+        "editorial_brief",
+        prompt,
+        "editorial_brief",
+        version,
+        ctx=ctx,
+        input_budget=stage_input_budget(ctx, "facts_for_outline", "material_for_outline"),
+        audit_meta={"fact_count": len(brief_facts)},
     )
     brief = validate_editorial_brief(data)
     quality = brief_quality_checks(
@@ -1637,7 +2700,14 @@ async def _generate_outline(
         style_rules=ctx.style_rules,
     )
     data, input_tokens, output_tokens = await _generate_json(
-        deps, record_stage_key, prompt, "outline", version
+        deps,
+        record_stage_key,
+        prompt,
+        "outline",
+        version,
+        ctx=ctx,
+        input_budget=stage_input_budget(ctx, "facts_for_outline", "material_for_outline"),
+        audit_meta={"fact_count": len(outline_facts)},
     )
     outline = validate_outline(data, ctx.target_words)
     outline["tokens"] = {"input": input_tokens, "output": output_tokens}
@@ -1690,7 +2760,14 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
-        deps, "outline_review", prompt, "outline_review", version
+        deps,
+        "outline_review",
+        prompt,
+        "outline_review",
+        version,
+        ctx=ctx,
+        input_budget=stage_input_budget(ctx, "facts_for_outline"),
+        audit_meta={"fact_count": len(review_facts)},
     )
     deterministic_issues = list(outline_quality.get("issues") or [])
     issues: list[str] = []
@@ -1780,15 +2857,51 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
     # 写作只用筛选后的素材视图；完整 README 原文仅供 fact_extraction 核查阶段使用
     material_text = _writing_material_text(ctx)
 
+    source_analysis_output = ctx.outputs.get("source_analysis")
+    github_collection = (
+        source_analysis_output.get("github_collection")
+        if isinstance(source_analysis_output, dict)
+        and isinstance(source_analysis_output.get("github_collection"), dict)
+        else summarize_github_collection(ctx.material.get("github_analysis"))
+    )
+    compact_info = (
+        (ctx.material.get("_github_analysis_compacts") or {}).get("writing")
+        if isinstance(ctx.material.get("_github_analysis_compacts"), dict)
+        else None
+    )
+    compact_info = compact_info if isinstance(compact_info, dict) else {}
+    github_sections = (
+        analyze_github_sections(
+            sections,
+            ctx.material.get("github_analysis"),
+            compact_info.get("compact"),
+            compact_info.get("report") if isinstance(compact_info.get("report"), dict) else {},
+        )
+        if compact_info.get("compact") is not None
+        else None
+    )
+    writing_budget = stage_input_budget(
+        ctx,
+        "material_for_writing",
+        "facts_for_writing",
+        "github_analysis_for_writing",
+        "previous_context",
+    )
+    writing_gh_meta = _github_stage_audit_meta(ctx, "writing")
+    section_warnings_collected: list[str] = []
+    section_audits_collected: list[dict[str, Any]] = []
+
     tokens_in = tokens_out = 0
     prompts_used: list[str] = []
     outline_for_prompt = {"sections": _compact_outline(sections)}
     editorial_brief = _brief_from_ctx(ctx)
     all_facts = _writing_facts(ctx, facts.get("facts", []))
     fact_index = _writing_facts(ctx, facts.get("fact_index") or [])
+    current_section: dict[str, Any] | None = None
 
     try:
         for index, section in enumerate(sections, start=1):
+            current_section = section
             section_id = section["section_id"]
             if section_id in written and (not regen_section or section_id != regen_section):
                 continue  # 已写章节复用（单章重生成只重写目标章节；断点恢复只补缺失章节）
@@ -1817,8 +2930,12 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
 
             section_facts: list[dict] = []
             included_fact_ids: list[str] = []
+            omitted_fact_ids: list[str] = []
+            compact_section_facts: list[dict] = []
+            material_excerpt = ""
             if ctx.mode == "faithful":
                 chunk = _faithful_chunk_for(section, material_text)
+                material_excerpt = chunk
                 prompt, version = await deps.prompts.render(
                     template_key,
                     {
@@ -1856,6 +2973,13 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     str(item.get("fact_id"))
                     for item in compact_section_facts
                     if item.get("fact_id")
+                ]
+                selected_ids_set = set(included_fact_ids)
+                omitted_fact_ids = [
+                    str(item.get("fact_id"))
+                    for item in all_compact
+                    if item.get("fact_id")
+                    and str(item.get("fact_id")) not in selected_ids_set
                 ]
                 material_excerpt = _select_material_for_section(
                     ctx,
@@ -1900,8 +3024,58 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     template_key, common_vars, style_rules=ctx.style_rules
                 )
 
+            writing_entries = deps.consume_context_entries(ctx, "writing")
+            _warn_start, writing_new_warnings = deps.consume_warning_slice(ctx, "writing")
+            non_faithful = ctx.mode != "faithful"
+            gh_meta = writing_gh_meta if non_faithful else {}
+            stage_audit = build_stage_audit(
+                ctx,
+                "writing",
+                model=deps.model,
+                input_budget=writing_budget,
+                prompt=prompt,
+                context_entries=writing_entries,
+                extra_warnings=writing_new_warnings,
+                item_key=str(section_id),
+                section_id=str(section_id),
+                fact_count=len(included_fact_ids) if non_faithful else 0,
+                file_count=int(gh_meta.get("file_count") or 0),
+                evidence_count=int(gh_meta.get("evidence_count") or 0),
+                included_file_paths=gh_meta.get("included_file_paths") or [],
+                excerpt_file_paths=gh_meta.get("excerpt_file_paths") or [],
+                included_evidence_ids=gh_meta.get("included_evidence_ids") or [],
+                dropped_file_paths=gh_meta.get("dropped_file_paths") or [],
+                dropped_evidence_ids=gh_meta.get("dropped_evidence_ids") or [],
+                github_collection=github_collection,
+                compression_reports=gh_meta.get("compression_reports")
+                if non_faithful
+                else None,
+            )
+            section_audit = build_section_audit(
+                ctx,
+                section=section,
+                index=index,
+                total=total,
+                prompt=prompt,
+                stage_audit=stage_audit,
+                github_sections=github_sections if non_faithful else None,
+                selected_fact_ids=included_fact_ids if non_faithful else [],
+                omitted_fact_ids=omitted_fact_ids if non_faithful else [],
+                selected_facts=compact_section_facts if non_faithful else [],
+                material_excerpt=material_excerpt,
+                github_collection=github_collection,
+                mode=ctx.mode,
+            )
+            section_audits_collected.append(section_audit)
+            section_warnings_collected.extend(section_audit.get("warnings") or [])
+
             section_stage_id = await deps.begin_ai(
                 "writing", template_key, version, prompt, item_key=str(section_id)
+            )
+            deps.set_stage_audit(
+                section_stage_id,
+                context_audit=stage_audit,
+                section_audit=section_audit,
             )
             result = await deps.call_provider(
                 section_stage_id,
@@ -1954,6 +3128,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "input_tokens": inp,
                 "output_tokens": outp,
             }
+            current_section = None
             # 逐章落库已完成章节：进程在后续章节 AI 调用中被硬杀也能断点恢复，不重写已完成章节
             await deps.recorder.save_writing_partial(
                 ctx.run_id,
@@ -1961,11 +3136,21 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
             )
     except BaseException:
         # 章节写作中途失败/取消：保留已完成章节，恢复时只补写缺失章节，不重复调用模型
+        for warning in section_warnings_collected:
+            _add_warning_once(ctx, warning)
+        if current_section is not None:
+            failed_title = str(current_section.get("title") or current_section.get("section_id") or "")
+            _add_warning_once(
+                ctx,
+                f"章节「{failed_title}」写作调用失败或未完成（未标记为证据完整）",
+            )
         partial_sections = [written[s["section_id"]] for s in sections if s["section_id"] in written]
         if partial_sections:
             ctx.outputs["_writing_partial"] = {"sections": partial_sections}
         raise
 
+    for warning in section_warnings_collected:
+        _add_warning_once(ctx, warning)
     ctx.outputs.pop("_writing_partial", None)
     return {
         "sections": [written[s["section_id"]] for s in sections if s["section_id"] in written],
@@ -1973,6 +3158,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
         "prompts_used": prompts_used,
         "tokens": {"input": tokens_in, "output": tokens_out},
         "regenerated_only": regen_section or None,
+        "section_audits": section_audits_collected,
     }
 
 
@@ -2110,7 +3296,13 @@ async def stage_title_generation(ctx: GenerationContext, deps: StageDeps) -> dic
         style_rules=ctx.style_rules,
     )
     data, input_tokens, output_tokens = await _generate_json(
-        deps, "title_generation", prompt, "titles", version
+        deps,
+        "title_generation",
+        prompt,
+        "titles",
+        version,
+        ctx=ctx,
+        input_budget=stage_input_budget(ctx),
     )
     titles = []
     for item in (data.get("titles") or [])[:8]:
@@ -2156,7 +3348,16 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     )
     try:
         data, input_tokens, output_tokens = await _generate_json(
-            deps, "quality_review", prompt, "quality_review", version
+            deps,
+            "quality_review",
+            prompt,
+            "quality_review",
+            version,
+            ctx=ctx,
+            input_budget=stage_input_budget(
+                ctx, "article_for_review", "facts_for_review"
+            ),
+            audit_meta={"fact_count": len(review_facts)},
         )
     except Exception as exc:  # noqa: BLE001 质量检查失败不阻断主流程
         ctx.warnings.append(f"质量检查阶段失败（保留原文）：{exc}")
@@ -2266,6 +3467,11 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             version,
             max_tokens=8192,
             temperature=0.3,
+            ctx=ctx,
+            input_budget=stage_input_budget(
+                ctx, "article_for_review", "facts_for_review"
+            ),
+            audit_meta={"fact_count": len(review_facts)},
         )
     except Exception as exc:  # noqa: BLE001 修订失败不阻断主流程
         ctx.warnings.append(f"质量修订失败（保留原文）：{exc}")
@@ -2461,17 +3667,36 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "chunk_total": total_chunks,
             },
         )
+        deai_item_key = f"chunk-{index}" if total_chunks > 1 else ""
+        deai_entries = deps.consume_context_entries(ctx, "deai")
+        _deai_warn_start, deai_warnings = deps.consume_warning_slice(ctx, "deai")
+        deai_audit = build_stage_audit(
+            ctx,
+            "deai",
+            model=deps.model,
+            input_budget=PROMPT_OVERHEAD_CHARS + DEAI_CHUNK_CHARS,
+            prompt=prompt,
+            context_entries=deai_entries,
+            extra_warnings=deai_warnings,
+            item_key=deai_item_key,
+        )
         stage_run_id = await deps.begin_ai(
             "deai",
             "deai",
             version,
             prompt,
-            item_key=f"chunk-{index}" if total_chunks > 1 else "",
+            item_key=deai_item_key,
         )
+        deps.set_stage_audit(stage_run_id, context_audit=deai_audit)
         result, error = await _call_deai_provider(
             deps,
             stage_run_id,
-            GenerateRequest(prompt=prompt, max_tokens=4000, temperature=0.5),
+            GenerateRequest(
+                prompt=prompt,
+                max_tokens=4000,
+                temperature=0.5,
+                disable_thinking=True,
+            ),
         )
         if result is None:
             failed_chunks += 1

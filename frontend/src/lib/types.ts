@@ -1436,6 +1436,213 @@ export interface RunSourceSummary {
   has_analysis: boolean;
 }
 
+export interface ContextOmittedItem {
+  stage?: string;
+  label?: string;
+  kind: string;
+  reason?: string;
+  path?: string;
+  id?: string;
+  count?: number;
+  ids?: string[];
+  omitted_chars?: number;
+  original_chars?: number;
+  kept_chars?: number;
+  facts_total?: number;
+  facts_kept?: number;
+  budget?: number;
+  [key: string]: unknown;
+}
+
+export interface ContextStageAudit {
+  stage_key: string;
+  item_key?: string;
+  model: string;
+  input_budget: number;
+  input_budget_unit?: string;
+  actual_input_chars?: number;
+  actual_input_tokens: number;
+  context_usage: number;
+  over_budget?: boolean;
+  prompt_over_budget?: boolean;
+  source_count: number;
+  file_count: number;
+  evidence_count: number;
+  fact_count: number;
+  truncated: boolean;
+  omitted_items: ContextOmittedItem[];
+  warnings: string[];
+  included_file_paths?: string[];
+  excerpt_file_paths?: string[];
+  included_evidence_ids?: string[];
+  dropped_file_paths?: string[];
+  dropped_evidence_ids?: string[];
+  github_collection?: Record<string, unknown> | null;
+  compression_reports?: Array<Record<string, unknown>>;
+  section_id?: string;
+  call_status?: string;
+  attempt?: number | null;
+  call_index?: number | null;
+  error_code?: string;
+}
+
+export interface ContextStageSummary {
+  stage_key: string;
+  calls: number;
+  models: string[];
+  model: string;
+  input_budget: number;
+  actual_input_chars: number;
+  actual_input_tokens: number;
+  context_usage: number;
+  source_count: number;
+  file_count: number;
+  evidence_count: number;
+  fact_count: number;
+  truncated: boolean;
+  truncated_calls: number;
+  over_budget: boolean;
+  truncation_count: number;
+  omitted_item_count: number;
+  warnings: string[];
+}
+
+export interface ContextSectionAudit {
+  section_id: string;
+  section_title: string;
+  section_index?: number;
+  section_total?: number;
+  selected_file_paths: string[];
+  selected_evidence_ids: string[];
+  selected_fact_ids: string[];
+  omitted_file_paths: string[];
+  omitted_evidence_ids: string[];
+  omitted_fact_ids?: string[];
+  selected_file_count: number;
+  selected_evidence_count: number;
+  selected_fact_count: number;
+  prompt_file_count?: number;
+  omitted_file_count: number;
+  omitted_evidence_count: number;
+  omitted_fact_count?: number;
+  evidence_complete: boolean;
+  incomplete_reasons: string[];
+  readme_only: boolean;
+  has_source_code?: boolean;
+  missing_evidence?: boolean;
+  missing_required_evidence?: string[];
+  affected_by_dropped_evidence?: boolean;
+  warnings: string[];
+  stage_warnings?: string[];
+  prompt_chars?: number;
+  input_budget?: number;
+  actual_input_tokens?: number;
+  context_usage?: number;
+  truncated?: boolean;
+  over_budget?: boolean;
+  mode?: string;
+  call_status: string;
+  attempt?: number | null;
+  error_code?: string;
+  readme_notice?: string;
+}
+
+export interface ContextGithubFunnelItem {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface ContextGithubStageStats {
+  selected_files?: string[];
+  selected_count?: number;
+  prompt_files?: string[];
+  prompt_count?: number;
+  excluded_files?: string[];
+  excluded_count?: number;
+  excluded_by_budget_files?: string[];
+  excluded_by_budget_count?: number;
+}
+
+export interface ContextGithubOverview {
+  collected_files: string[];
+  collected_files_count: number;
+  collected_evidence_count: number;
+  has_source_code: boolean;
+  has_readme: boolean;
+  readme_only: boolean;
+  selected_files: string[];
+  selected_files_count: number;
+  writing_files?: string[];
+  writing_files_count?: number;
+  prompt_files: string[];
+  prompt_files_count: number;
+  excluded_files: string[];
+  excluded_files_count: number;
+  excluded_by_budget_files: string[];
+  excluded_by_budget_count: number;
+  excluded_evidence_ids: string[];
+  excluded_evidence_count: number;
+  cited_files: string[];
+  cited_files_count: number;
+  understand?: ContextGithubStageStats;
+  writing?: ContextGithubStageStats;
+  all_prompt_files?: string[];
+  all_prompt_files_count?: number;
+  funnel: ContextGithubFunnelItem[];
+}
+
+export interface ContextDiagnosticsWarning {
+  kind: string;
+  severity: "info" | "warning" | "error" | string;
+  message: string;
+  affected_sections: string[];
+  affected_section_titles: string[];
+  stages?: string[];
+}
+
+export interface ContextBudgetUsage {
+  stages: ContextStageSummary[];
+  totals: {
+    calls: number;
+    input_budget: number;
+    actual_input_chars: number;
+    actual_input_tokens: number;
+    context_usage: number;
+    truncation_count: number;
+    truncated_calls: number;
+    over_budget: boolean;
+    truncated: boolean;
+  };
+}
+
+export interface ContextTruncationItem extends ContextOmittedItem {
+  stage_key?: string;
+  item_key?: string;
+  model?: string;
+}
+
+export interface ContextDiagnostics {
+  available: boolean;
+  generated_from: string;
+  github_overview: ContextGithubOverview;
+  github_collection: Record<string, unknown>;
+  stage_audits: ContextStageAudit[];
+  stage_summaries: ContextStageSummary[];
+  section_audits: ContextSectionAudit[];
+  budget_usage: ContextBudgetUsage;
+  truncations: ContextTruncationItem[];
+  truncation_count: number;
+  over_budget: boolean;
+  truncated: boolean;
+  readme_only: boolean;
+  readme_only_notice: string;
+  warnings: ContextDiagnosticsWarning[];
+  evidence_warnings: string[];
+  run_warnings: string[];
+  sections_complete: boolean;
+}
+
 export interface GenerationRunItem {
   id: string;
   article_id: string | null;
@@ -1469,6 +1676,7 @@ export interface GenerationRunItem {
   cost?: RunCostSummary;
   sources?: RunSourceSummary[];
   manual_source?: { title: string; content: string } | null;
+  context_diagnostics?: ContextDiagnostics;
 }
 
 export interface CreateRunRequest {

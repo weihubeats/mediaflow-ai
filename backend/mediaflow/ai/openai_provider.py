@@ -66,10 +66,10 @@ class _OpenAIStyleProvider(AIProvider):
             body["temperature"] = request.temperature
         if request.json_mode:
             body["response_format"] = {"type": "json_object"}
-        body.update(self._extra_body())
+        body.update(self._extra_body(request))
         return body
 
-    def _extra_body(self) -> dict:
+    def _extra_body(self, request: GenerateRequest) -> dict:
         """模型专属扩展参数（默认无）。"""
         return {}
 
@@ -212,9 +212,13 @@ class OpenAICompatibleProvider(_OpenAIStyleProvider):
             timeout_seconds=timeout_seconds,
         )
 
-    def _extra_body(self) -> dict:
-        """商汤 SenseNova 模型默认开启思考模式：思考与正文共享 max_tokens，
-        长素材的 JSON 阶段容易被思考耗尽 token 导致空正文/超时，这里显式关闭。
+    def _extra_body(self, request: GenerateRequest) -> dict:
+        """思考模型在结构化阶段显式关闭思考，避免耗尽正文 token 导致 JSON 截断。
+
+        - 商汤 SenseNova：默认开启思考，所有阶段都关闭（沿用既有行为）。
+        - DeepSeek V4 系列：思考默认开启且 effort=high，思考与正文共享 max_tokens；
+          JSON 阶段对输出完整性要求高，关闭思考后输出稳定且更省 token。
+          非 JSON 阶段保留思考，写作质量不受影响。
         """
         host = ""
         try:
@@ -223,6 +227,11 @@ class OpenAICompatibleProvider(_OpenAIStyleProvider):
             host = (urlparse(self._base_url).hostname or "").lower()
         except ValueError:
             host = ""
-        if host == "token.sensenova.cn" or "sensenova" in (self._model or "").lower():
+        model = (self._model or "").lower()
+        if host == "token.sensenova.cn" or "sensenova" in model:
+            return {"thinking": {"type": "disabled"}}
+        if (request.json_mode or request.disable_thinking) and (
+            host in {"api.deepseek.com", "maas-api.antdigital.com"} and "deepseek" in model
+        ):
             return {"thinking": {"type": "disabled"}}
         return {}

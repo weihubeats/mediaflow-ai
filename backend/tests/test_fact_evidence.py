@@ -603,3 +603,364 @@ async def test_uncovered_material_warned_in_final_quality_report(client, scripte
 
     final = run["stage_outputs"]["final_validation"]
     assert any("覆盖不完整" in warning for warning in final["warnings"]), final["warnings"]
+
+
+# ---------------------------------------------------------------------------
+# GitHub 分析上下文压缩（按优先级保留元数据/证据索引/章节摘要/正文）
+# ---------------------------------------------------------------------------
+
+
+def _compaction_analysis(
+    *,
+    n_files: int = 37,
+    n_sections: int = 10,
+    excerpt_chars: int = 120,
+    section_content_chars: int = 600,
+    with_evidence_index: bool = True,
+) -> dict:
+    files = []
+    evidence = []
+    for i in range(n_files):
+        path = f"src/module_{i:02d}.py"
+        excerpt = ("源码摘录内容 " * 40)[:excerpt_chars]
+        files.append(
+            {
+                "path": path,
+                "category": "source",
+                "chars": 1200,
+                "evidence_type": "SOURCE_CODE",
+                "excerpt": excerpt,
+                "line_start": 1,
+                "line_end": 8,
+            }
+        )
+        evidence.append(
+            {
+                "evidence_id": f"ev-{i}",
+                "path": path,
+                "evidence_type": "SOURCE_CODE",
+                "excerpt": excerpt,
+                "location": f"{path}:1-8",
+                "line_start": 1,
+                "line_end": 8,
+                "relevance": round(1.0 - i * 0.01, 2),
+                "category": "source",
+                "claim_summary": f"证据摘要 {i} " + "描述" * 30,
+            }
+        )
+    sections = []
+    for i in range(n_sections):
+        path = f"src/module_{i % n_files:02d}.py"
+        sections.append(
+            {
+                "key": f"section_{i}",
+                "title": f"章节标题{i}",
+                "content": ("章节正文内容详细描述。" * 200)[:section_content_chars],
+                "content_summary": f"章节摘要{i}：" + "摘要内容" * 20,
+                "evidence": [
+                    {
+                        "kind": "file",
+                        "ref": path,
+                        "path": path,
+                        "excerpt": "证据摘录",
+                        "line_start": 1,
+                        "line_end": 8,
+                    }
+                ],
+            }
+        )
+    analysis = {
+        "project": "o/r",
+        "repo_url": "https://github.com/o/r",
+        "branch": "main",
+        "commit_sha": "abc1234",
+        "sections": sections,
+        "sampling": {"files": files},
+        "note": "确定性报告",
+        "extracted_images": [],
+        "assertion_catalog": [],
+    }
+    if with_evidence_index:
+        analysis["evidence_index"] = evidence
+    return analysis
+
+
+def _compaction_size(compact: dict) -> int:
+    return len(json.dumps(compact, ensure_ascii=False))
+
+
+def test_compact_github_analysis_37_files_10_sections_budget_6000():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis()
+    compact, report = _compact_github_analysis_payload(analysis, 6000)
+    assert compact is not None
+    assert _compaction_size(compact) <= 6000
+    assert report["final_size_chars"] == _compaction_size(compact)
+    # 验收红线：即使正文压缩，也绝不能丢失全部文件/证据索引
+    assert compact.get("evidence_index")
+    assert compact.get("sampling", {}).get("files")
+    assert report["retained_evidence"] > 0
+    assert report["retained_files"] > 0
+    assert report["retained_sections"] == 10
+    assert report["budget_chars"] == 6000
+    for key in (
+        "original_size_chars", "final_size_chars", "original_sections",
+        "retained_sections", "original_files", "retained_files",
+        "original_evidence", "retained_evidence", "dropped_file_paths",
+        "dropped_evidence_ids", "truncated_sections", "truncation_reason",
+        "budget_exceeded",
+    ):
+        assert key in report, key
+    assert compact["repo_url"] == "https://github.com/o/r"
+    assert compact["commit_sha"] == "abc1234"
+    assert compact["branch"] == "main"
+
+
+def test_compact_github_analysis_37_files_10_sections_budget_12000():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis()
+    compact, report = _compact_github_analysis_payload(analysis, 12000)
+    assert _compaction_size(compact) <= 12000
+    assert report["retained_evidence"] == 37
+    assert report["retained_files"] == 37
+    assert report["retained_sections"] == 10
+    assert report["dropped_evidence_ids"] == []
+    assert report["dropped_file_paths"] == []
+    assert all(item.get("path") and item.get("line_start") is not None for item in compact["evidence_index"])
+
+
+def test_compact_github_analysis_large_repo_100_files():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(n_files=100, n_sections=10)
+    # 提升第 99 个文件的重要性，确保按重要性而不是原始顺序保留
+    analysis["evidence_index"][99]["relevance"] = 1.0
+    analysis["evidence_index"][0]["relevance"] = 0.1
+    compact, report = _compact_github_analysis_payload(analysis, 6000)
+    assert _compaction_size(compact) <= 6000
+    assert report["original_files"] == 100
+    assert report["original_evidence"] == 100
+    assert report["retained_files"] > 0
+    assert report["retained_evidence"] > 0
+    assert report["dropped_file_paths"]
+    assert report["dropped_evidence_ids"]
+    retained_paths = {item["path"] for item in compact["evidence_index"]}
+    assert "src/module_99.py" in retained_paths
+    relevances = [item["relevance"] for item in compact["evidence_index"]]
+    assert relevances == sorted(relevances, reverse=True)
+
+
+def test_compact_github_analysis_long_file_index_short_sections():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(
+        n_files=37, n_sections=3, excerpt_chars=400,
+        section_content_chars=40,
+    )
+    compact, report = _compact_github_analysis_payload(analysis, 4000)
+    assert _compaction_size(compact) <= 4000
+    assert report["retained_evidence"] > 0
+    assert compact["evidence_index"]
+    assert all(item.get("path") for item in compact["evidence_index"])
+    # 文件索引优先级高于章节正文：正文可以被压缩/省略，但必须记录截断
+    truncated = [s["key"] for s in compact["sections"] if s.get("content_truncated")]
+    assert truncated == report["truncated_sections"]
+
+
+def test_compact_github_analysis_short_file_index_long_sections():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(
+        n_files=3, n_sections=2, excerpt_chars=80,
+        section_content_chars=6000,
+    )
+    compact, report = _compact_github_analysis_payload(analysis, 3000)
+    assert _compaction_size(compact) <= 3000
+    assert report["retained_files"] == 3
+    assert report["retained_evidence"] == 3
+    assert report["retained_sections"] == 2
+    # 正文是可选上下文，预算不足时压缩正文而保留索引/摘要
+    assert report["truncated_sections"]
+    assert len(compact["sampling"]["files"]) == 3
+
+
+def test_compact_github_analysis_section_content_truncated_recorded():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(
+        n_files=1, n_sections=1, excerpt_chars=60,
+        section_content_chars=5000,
+    )
+    analysis["sections"][0]["key"] = "long_section"
+    # 保证单章节正文需要截断但仍可放入一部分
+    compact, report = _compact_github_analysis_payload(analysis, 1200)
+    assert _compaction_size(compact) <= 1200
+    section = compact["sections"][0]
+    assert section["key"] == "long_section"
+    assert section["content_truncated"] is True
+    assert "long_section" in report["truncated_sections"]
+    assert "section_content_truncated" in report["truncation_reason"]
+
+
+def test_compact_github_analysis_evidence_index_exceeds_budget():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(n_files=30, n_sections=0, excerpt_chars=200)
+    compact, report = _compact_github_analysis_payload(analysis, 400)
+    assert _compaction_size(compact) <= 400
+    assert report["budget_exceeded"] is True
+    assert report["minimal_index_chars"] > 400
+    assert report["truncation_reason"]
+    assert report["dropped_evidence_ids"]
+    assert report["retained_evidence"] < 30
+
+
+def test_compact_github_analysis_legacy_json_without_evidence_index():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(
+        n_files=5, n_sections=2, with_evidence_index=False,
+    )
+    compact, report = _compact_github_analysis_payload(analysis, 6000)
+    assert compact is not None
+    assert analysis.get("evidence_index") is None
+    assert report["original_evidence"] == 5
+    assert compact["evidence_index"]
+    paths = {item["path"] for item in compact["evidence_index"]}
+    assert "src/module_00.py" in paths
+    for item in compact["evidence_index"]:
+        assert {"evidence_id", "path", "evidence_type", "line_start", "line_end",
+                "category", "relevance", "claim_summary"} <= set(item)
+    # 章节通过旧版 sections.evidence 关联到新证据索引
+    first_section = compact["sections"][0]
+    assert first_section["evidence_ids"]
+    assert first_section["evidence_ids"][0] in {
+        item["evidence_id"] for item in compact["evidence_index"]
+    }
+    # 原有 FactEvidence 可继续从旧 analysis 构建
+    source = {
+        "id": "s1", "url": "https://github.com/o/r", "title": "o/r",
+        "source_type": "github", "content": "", "metadata": {"target_kind": "repo"},
+        "analysis": analysis,
+    }
+    facts = verify_facts(
+        [
+            {
+                "fact_id": "f1",
+                "fact_text": "源码摘录内容",
+                "evidence": {
+                    "evidence_type": "SOURCE_CODE",
+                    "source_file_path": "src/module_00.py",
+                    "source_excerpt": "源码摘录内容",
+                },
+            }
+        ],
+        [source],
+    )
+    assert facts[0]["source_file_path"] == "src/module_00.py"
+
+
+def test_compact_github_analysis_preserves_paths_lines_and_commit_sha():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(n_files=37, n_sections=10)
+    analysis["sampling"]["files"][5]["line_start"] = 12
+    analysis["sampling"]["files"][5]["line_end"] = 34
+    analysis["evidence_index"][5]["line_start"] = 12
+    analysis["evidence_index"][5]["line_end"] = 34
+    analysis["evidence_index"][5]["relevance"] = 1.0
+    analysis["evidence_index"][0]["relevance"] = 0.2
+    compact, report = _compact_github_analysis_payload(analysis, 6000)
+    assert _compaction_size(compact) <= 6000
+    assert compact["commit_sha"] == "abc1234"
+    evidence_item = next(
+        item for item in compact["evidence_index"]
+        if item["path"] == "src/module_05.py"
+    )
+    assert evidence_item["line_start"] == 12
+    assert evidence_item["line_end"] == 34
+    assert compact["evidence_index"][0]["path"] == "src/module_05.py"
+    # 摘要被截断也保留 key/title/evidence_ids/importance 结构
+    for section in compact["sections"]:
+        assert {"key", "title", "evidence_ids", "importance"} <= set(section)
+        assert "content_truncated" in section
+
+
+def test_compact_github_analysis_never_exceeds_budget():
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis()
+    for budget in (300, 500, 1000, 3000, 6000, 12000, 50000):
+        compact, report = _compact_github_analysis_payload(analysis, budget)
+        size = _compaction_size(compact)
+        assert size <= budget, f"budget {budget} exceeded: {size}"
+        assert report["final_size_chars"] == size
+        assert report["budget_chars"] == budget
+
+
+def test_compact_github_analysis_minimal_index_fits_preserves_all_evidence():
+    """最小必要索引未超预算时，不得因章节/文件占用预算而删减证据索引。"""
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    prefix = "a" * 60
+    n_files = 22
+    files = [
+        {
+            "path": f"{prefix}/m{i:02d}.py", "category": "source",
+            "evidence_type": "SOURCE_CODE", "line_start": 1, "line_end": 2,
+            "chars": 100,
+        }
+        for i in range(n_files)
+    ]
+    evidence = [
+        {
+            "evidence_id": f"e{i}", "path": f"{prefix}/m{i:02d}.py",
+            "evidence_type": "SOURCE_CODE", "line_start": 1, "line_end": 2,
+            "category": "source", "relevance": 0.5,
+            "claim_summary": "摘要" * 100,
+        }
+        for i in range(n_files)
+    ]
+    sections = [
+        {
+            "key": f"s{i}", "title": f"章节{i}",
+            "content_summary": "章节摘要" * 100, "content": "正文" * 1000,
+            "importance": 0.5 + i * 0.01, "evidence_ids": [f"e{i}"],
+        }
+        for i in range(10)
+    ]
+    analysis = {
+        "project": "o/r", "repo_url": "https://github.com/o/r",
+        "branch": "main", "commit_sha": "abc1234",
+        "sampling": {"files": files}, "evidence_index": evidence,
+        "sections": sections,
+    }
+    compact, report = _compact_github_analysis_payload(analysis, 6000)
+    assert _compaction_size(compact) <= 6000
+    assert report["minimal_index_chars"] <= 6000
+    assert report["budget_exceeded"] is False
+    assert report["retained_evidence"] == n_files
+    assert report["dropped_evidence_ids"] == []
+    assert len(compact["evidence_index"]) == n_files
+    # 预算可用于保底的文件/章节代表，但不会牺牲证据索引
+    assert report["retained_files"] >= 1
+    assert report["retained_sections"] >= 1
+
+
+def test_compact_github_analysis_sorts_files_by_explicit_importance():
+    """文件索引按证据重要性排序，而不是按输入顺序或末尾 pop。"""
+    from mediaflow.pipeline.stages import _compact_github_analysis_payload
+
+    analysis = _compaction_analysis(n_files=12, n_sections=2)
+    for item in analysis["evidence_index"]:
+        item.pop("relevance", None)
+    analysis["sampling"]["files"][11]["importance"] = 1.0
+    analysis["sampling"]["files"][0]["importance"] = 0.05
+    compact, report = _compact_github_analysis_payload(analysis, 3000)
+    assert _compaction_size(compact) <= 3000
+    paths = [item["path"] for item in compact["sampling"]["files"]]
+    assert paths
+    assert paths[0] == "src/module_11.py"
+    assert report["retained_files"] == len(paths)

@@ -2,11 +2,9 @@
 
 所有外部 URL 抓取必须经 SafeHttpClient：
 - 只允许 HTTP/HTTPS，禁止 file:// 等其他协议；
-- 禁止 localhost / 私网 / 链路本地（含云元数据 169.254.169.254）/ 保留段地址；
-- DNS 解析后逐一校验 IP（防以域名伪装的内网地址）；
-- 重定向手动逐跳跟随，每一跳重新校验（次数与大小受限）；
-- DNS Rebinding 缓解：请求前解析校验 + 响应后复查解析结果，两次不一致或
-  响应后解析出内网 IP 即丢弃响应（TOCTOU 窗口被显著压缩，非密码学保证）；
+- 禁止 localhost / 字面量私网 / 链路本地（含云元数据 169.254.169.254）/ 保留段地址；
+- 不对域名做 DNS 解析后的 IP 校验（本地代理 fake-ip 环境会把公网域名解析到保留段）；
+- 重定向手动逐跳跟随，每一跳重新校验协议与主机名（次数与大小受限）；
 - 超时与响应大小受限；外部内容一律视为不可信数据。
 """
 
@@ -118,19 +116,8 @@ async def _resolve_hosts(hostname: str) -> list[str]:
 
 
 async def validate_url_deep(url: str, *, allow_hosts: frozenset[str] = frozenset()) -> str:
-    """第二层校验：DNS 解析后逐 IP 检查。通过则返回原 URL。"""
-    url = validate_url(url, allow_hosts=allow_hosts)
-    hostname = (urlparse(url).hostname or "").lower()
-    if hostname in allow_hosts:
-        return url
-    ips = await _resolve_hosts(hostname)
-    if not ips:
-        raise UnsafeURLError(f"DNS 无可用地址: {hostname}")
-    for raw_ip in ips:
-        ip = ipaddress.ip_address(raw_ip)
-        if _is_blocked_ip(ip):
-            raise UnsafeURLError(f"{hostname} 解析到禁止地址: {raw_ip}")
-    return url
+    """兼容旧调用：仅做 URL 层校验，不再解析 DNS 或校验 IP。"""
+    return validate_url(url, allow_hosts=allow_hosts)
 
 
 class SafeHttpClient:
@@ -304,17 +291,5 @@ class SafeHttpClient:
         )
 
     async def _recheck_post_response(self, url: str) -> None:
-        try:
-            hostname = (urlparse(url).hostname or "").lower()
-            if hostname in self._allow_hosts:
-                return
-            ips = await _resolve_hosts(hostname)
-            for raw_ip in ips:
-                ip = ipaddress.ip_address(raw_ip)
-                if _is_blocked_ip(ip):
-                    logger.warning("DNS rebinding 疑似发生（%s -> %s），丢弃响应", hostname, raw_ip)
-                    raise UnsafeURLError(f"{hostname} 响应后解析到禁止地址 {raw_ip}（疑似 DNS rebinding），已丢弃")
-        except UnsafeURLError:
-            raise
-        except OSError:
-            pass  # 复查阶段的瞬时 DNS 失败不阻断已通过校验的响应
+        """已禁用：不再做响应后 DNS 复查。保留空实现以兼容调用点。"""
+        return

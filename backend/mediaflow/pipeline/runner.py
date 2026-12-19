@@ -209,7 +209,7 @@ class PipelineRunner:
                 if stage_fn is None:
                     raise ValueError(f"未知阶段: {stage_key}")
 
-                await deps.prepare_stage(stage_key)
+                await deps.prepare_stage(stage_key, ctx)
                 # 本地确定性阶段同样记录 StageRun（耗时/重试/失败可观测，不计 Token/费用）
                 local_stage_run_id: str | None = None
                 if stage_key in LOCAL_STAGE_KEYS:
