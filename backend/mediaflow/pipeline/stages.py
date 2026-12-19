@@ -430,27 +430,79 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
             output_tokens=output_tokens,
         )
         raise error
+    repaired = False
     try:
         data = load_json_from_llm(raw_text)
     except ValueError as exc:
-        truncation = ""
-        if result.finish_reason == "length" or (max_tokens and output_tokens >= max_tokens):
-            truncation = f"（输出 {output_tokens} token，达到上限 {max_tokens}，疑似截断）"
-        error = ValidationError(f"AI 返回非法 JSON{truncation}：{exc}")
-        await deps.end_ai(
-            stage_run_id,
-            status=STAGE_FAILED,
-            error=str(error),
-            error_code="invalid_json",
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+        # 模型偶尔会输出解释文字/无 JSON（推理模型尤其常见）：用一次「只输出 JSON」
+        # 的修复调用重试；截断时同时放宽 max_tokens。修复仍失败才按 invalid_json 失败。
+        truncated = bool(
+            result.finish_reason == "length" or (max_tokens and output_tokens >= max_tokens)
         )
-        raise error from exc
+        logger.warning(
+            "阶段 %s JSON 解析失败，触发一次格式修复重试：%s", stage_key, exc
+        )
+        repair_prompt = (
+            f"{prompt}\n\n【输出格式修复】\n"
+            f"你上一次的回复无法解析为 JSON（{exc}）。\n"
+            "请重新回答：只输出一个合法的 JSON 对象（以 { 开头、以 } 结尾），"
+            "不要输出解释文字、Markdown 代码围栏或任何前后缀；宁可少写内容，也要保证 JSON 完整闭合。"
+        )
+        repair_max_tokens = (
+            min(int(max_tokens or 8192) * 2, 16384) if truncated else max_tokens
+        )
+        result = await deps.call_provider(
+            stage_run_id,
+            GenerateRequest(
+                prompt=repair_prompt,
+                max_tokens=repair_max_tokens,
+                temperature=min(temperature, 0.2),
+                json_mode=True,
+            ),
+        )
+        input_tokens += int(result.input_tokens or 0)
+        output_tokens += int(result.output_tokens or 0)
+        raw_text = result.text or ""
+        if not raw_text.strip():
+            error = ValidationError(f"AI 返回空内容（阶段 {stage_key}）")
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_FAILED,
+                error=str(error),
+                error_code="empty_response",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            raise error from exc
+        try:
+            data = load_json_from_llm(raw_text)
+            repaired = True
+        except ValueError as exc2:
+            truncation = ""
+            if result.finish_reason == "length" or (
+                repair_max_tokens and output_tokens >= repair_max_tokens
+            ):
+                truncation = (
+                    f"（输出 {output_tokens} token，达到上限 {repair_max_tokens}，疑似截断）"
+                )
+            error = ValidationError(
+                f"AI 返回非法 JSON{truncation}：{exc2}（已尝试一次格式修复仍失败）"
+            )
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_FAILED,
+                error=str(error),
+                error_code="invalid_json",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            raise error from exc2
     await deps.end_ai(
         stage_run_id,
         status=STAGE_SUCCESS,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        output={"json_repair": True} if repaired else None,
     )
     return data, input_tokens, output_tokens
 
@@ -2275,6 +2327,9 @@ def _sync_layered_progress(ctx: GenerationContext, prior: dict, done: dict, vers
     """
     output = dict(prior)
     output["_layered"] = {"prompt_version": version, "done": dict(done)}
+    # 关键：标记为「未完成」的阶段性缓存。runner 恢复/完成度判断必须忽略它，
+    # 否则该阶段会被当成已完成而跳过，导致恢复后得到零事实的半成品输出。
+    output["_incomplete"] = True
     ctx.outputs["fact_extraction"] = output
 
 

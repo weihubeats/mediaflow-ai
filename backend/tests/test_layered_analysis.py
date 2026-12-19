@@ -295,6 +295,8 @@ async def test_failed_chunk_resumes_from_completed(client, app, scripted_provide
     run_id = resp.json()["run"]["id"]
     run = await _wait_run_status(client, run_id, timeout=30.0)
     assert run["status"] == "FAILED", run.get("error_message")
+    # 失败阶段不能被当成已完成（否则恢复会跳过事实提取，产出零事实）
+    assert "fact_extraction" not in run["completed_stages"]
     failed_calls = call_count["n"]
 
     # 缓存应已落库（前 2 块）
@@ -322,6 +324,16 @@ async def test_failed_chunk_resumes_from_completed(client, app, scripted_provide
     # 恢复后调用次数不应翻倍（缓存块被复用）
     total_calls = call_count["n"]
     assert total_calls < failed_calls * 2, (failed_calls, total_calls)
+    # 恢复后必须真正重跑 fact_extraction 并产出事实（不能把缓存当完成）
+    fe = run2["stage_outputs"]["fact_extraction"]
+    assert "fact_extraction" in run2["completed_stages"]
+    assert fe.get("_incomplete") is None
+    assert fe["facts"], "恢复后应产出事实清单，而不是返回只有 _layered 的半成品"
+    assert "MARK-7" in json.dumps(fe["facts"], ensure_ascii=False)
+    assert any(
+        row["stage_key"] == "fact_extraction" and row["attempt"] == 2 and row["status"] == "SUCCESS"
+        for row in run2["stage_runs"]
+    )
 
 
 async def test_cancellation_during_layered_extraction(client, scripted_provider):

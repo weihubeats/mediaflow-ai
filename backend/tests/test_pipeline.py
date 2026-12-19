@@ -601,3 +601,48 @@ def test_compact_github_analysis_records_report_and_warning():
         assert key in entry, key
     assert entry["final_size_chars"] <= 6000
     assert ctx.warnings and "上下文截断" in ctx.warnings[-1]
+
+
+async def test_invalid_json_triggers_one_format_repair_retry(client, scripted_provider):
+    """模型输出无 JSON 时自动用「只输出 JSON」修复调用重试一次并成功。"""
+    calls = {"n": 0}
+
+    def flaky_understand(prompt: str):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "我先说明一下思路：这是一段没有 JSON 的解释文字。"
+        return None  # 第二次走 canned 合法 JSON
+
+    scripted_provider.hooks["understand"] = flaky_understand
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative",
+        "manual_text": "这是一个性能优化工具的介绍素材。顺序写速度提升 42%，默认开启 WAL 模式。",
+        "target_words": 1200,
+    })
+    assert resp.status_code == 200
+    run = await _wait_run_status(client, resp.json()["run"]["id"], timeout=30.0)
+    assert run["status"] == "SUCCESS", run.get("error_message")
+    assert calls["n"] == 2
+    rows = [s for s in run["stage_runs"] if s["stage_key"] == "understand"]
+    assert len(rows) == 1
+    assert rows[0]["status"] == "SUCCESS"
+    assert rows[0]["output"]["json_repair"] is True
+
+
+async def test_invalid_json_repair_failure_still_classified(client, scripted_provider):
+    """修复重试仍不是 JSON：保留 invalid_json 分类与失败信息。"""
+    scripted_provider.hooks["understand"] = lambda prompt: "抱歉，我无法输出 JSON"
+    resp = await client.post("/api/v1/pipeline/runs", json={
+        "mode": "creative",
+        "manual_text": "这是一个性能优化工具的介绍素材。顺序写速度提升 42%，默认开启 WAL 模式。",
+        "target_words": 1200,
+    })
+    assert resp.status_code == 200
+    run = await _wait_run_status(client, resp.json()["run"]["id"], timeout=30.0)
+    assert run["status"] == "FAILED"
+    assert "非法 JSON" in run["error_message"]
+    assert "格式修复" in run["error_message"]
+    rows = [s for s in run["stage_runs"] if s["stage_key"] == "understand"]
+    assert len(rows) == 1
+    assert rows[0]["status"] == "FAILED"
+    assert rows[0]["error_code"] == "invalid_json"

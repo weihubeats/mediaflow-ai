@@ -6,18 +6,11 @@ import json
 import re
 from typing import Any
 
+_FENCE_RE = re.compile(r"(?:```|~~~)\s*(?:json|JSON)?\s*\n?([\s\S]*?)(?:```|~~~)")
 
-def load_json_from_llm(text: str) -> dict[str, Any]:
-    """从模型输出加载 JSON：剥代码围栏、截取首个平衡的 {} 块。"""
-    text = (text or "").strip()
-    # 剥 ```json ... ``` 围栏
-    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-    if fenced:
-        text = fenced.group(1).strip()
-    # 找首个平衡的 { ... }
-    start = text.find("{")
-    if start == -1:
-        raise ValueError("模型输出中没有 JSON 对象")
+
+def _balanced_object_at(text: str, start: int) -> tuple[str, bool] | None:
+    """从 text[start] 的 `{` 扫描平衡对象：返回 (候选文本, 是否闭合)。"""
     depth = 0
     in_string = False
     escape = False
@@ -38,9 +31,123 @@ def load_json_from_llm(text: str) -> dict[str, Any]:
         elif char == "}":
             depth -= 1
             if depth == 0:
-                candidate = text[start : index + 1]
-                return json.loads(candidate)  # type: ignore[no-any-return]
-    raise ValueError("JSON 对象未闭合")
+                return text[start : index + 1], True
+    return text[start:], False
+
+
+def _repair_json_candidate(candidate: str) -> str:
+    """修复模型 JSON 的常见小问题：字符串内的裸换行/制表符、对象/数组尾逗号。"""
+    out: list[str] = []
+    in_string = False
+    escape = False
+    for index, char in enumerate(candidate):
+        if in_string:
+            if escape:
+                escape = False
+                out.append(char)
+                continue
+            if char == "\\":
+                escape = True
+                out.append(char)
+                continue
+            if char == '"':
+                in_string = False
+                out.append(char)
+                continue
+            if char == "\n":
+                out.append("\\n")
+                continue
+            if char == "\r":
+                out.append("\\r")
+                continue
+            if char == "\t":
+                out.append("\\t")
+                continue
+            out.append(char)
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            continue
+        if char == ",":
+            look = index + 1
+            while look < len(candidate) and candidate[look] in " \t\r\n":
+                look += 1
+            if look < len(candidate) and candidate[look] in "}]":
+                continue
+        out.append(char)
+    return "".join(out)
+
+
+def _parse_json_object(candidate: str) -> dict[str, Any] | None:
+    for text in (candidate, _repair_json_candidate(candidate)):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _find_json_object(text: str) -> tuple[dict[str, Any] | None, bool]:
+    """扫描文本中的所有 `{`，返回 (首个可解析对象, 是否存在未闭合对象)。"""
+    index = 0
+    saw_unclosed = False
+    while True:
+        start = text.find("{", index)
+        if start == -1:
+            return None, saw_unclosed
+        found = _balanced_object_at(text, start)
+        if found is None:
+            return None, saw_unclosed
+        candidate, closed = found
+        if not closed:
+            saw_unclosed = True
+            index = start + 1
+            continue
+        parsed = _parse_json_object(candidate)
+        if parsed is not None:
+            return parsed, saw_unclosed
+        index = start + 1
+
+
+def load_json_from_llm(text: str) -> dict[str, Any]:
+    """从模型输出加载 JSON 对象。
+
+    兼容模型常见输出：Markdown 代码围栏（``` 或 ~~~，可能多个）、解释文字前后缀、
+    字符串内的裸换行、尾逗号、全角花括号；按出现顺序取首个可解析的 `{...}` 对象。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("模型输出中没有 JSON 对象")
+
+    # 1) 优先从代码围栏里找（模型常先解释再给围栏 JSON）；多个围栏逐个尝试
+    for fenced in _FENCE_RE.finditer(raw):
+        inner = fenced.group(1).strip()
+        if "{" not in inner:
+            continue
+        parsed, _ = _find_json_object(inner)
+        if parsed is not None:
+            return parsed
+
+    # 2) 全文中找首个可解析对象（跳过解释文字/示例代码里的花括号）
+    parsed, saw_unclosed = _find_json_object(raw)
+    if parsed is not None:
+        return parsed
+
+    # 3) 全角花括号容错
+    if "{" not in raw and "｛" in raw:
+        normalized = raw.replace("｛", "{").replace("｝", "}")
+        parsed, saw_unclosed = _find_json_object(normalized)
+        if parsed is not None:
+            return parsed
+
+    if "{" not in raw and "｛" not in raw:
+        raise ValueError("模型输出中没有 JSON 对象")
+    if saw_unclosed:
+        raise ValueError("JSON 对象未闭合")
+    raise ValueError("模型输出中没有可解析的 JSON 对象")
 
 
 def _distinctive_tokens(value: str) -> list[str]:

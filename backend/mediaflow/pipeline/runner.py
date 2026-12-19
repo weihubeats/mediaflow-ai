@@ -52,6 +52,16 @@ WARNINGS_KEY = "_warnings"
 WRITING_PARTIAL_KEY = "_writing_partial"
 
 
+def _is_incomplete_stage_output(stage_key: str, output: object) -> bool:
+    """阶段性进度缓存不是「阶段已完成」：恢复时该阶段必须重跑（可复用内部缓存）。"""
+    if not isinstance(output, dict):
+        return False
+    if output.get("_incomplete") is True:
+        return True
+    # 兼容历史数据：fact_extraction 失败时写入的 `_layered` 缓存没有 facts/coverage
+    return stage_key == "fact_extraction" and "_layered" in output and "facts" not in output
+
+
 def _now_json(outputs: dict, warnings: list[str]) -> dict:
     return {**outputs, WARNINGS_KEY: warnings}
 
@@ -195,7 +205,11 @@ class PipelineRunner:
                 deps.check_cancel()
 
                 # 断点续跑：自然恢复时跳过已成功的阶段（输出已在 ctx.outputs）
-                if not resume_explicit and stage_key in ctx.outputs:
+                if (
+                    not resume_explicit
+                    and stage_key in ctx.outputs
+                    and not _is_incomplete_stage_output(stage_key, ctx.outputs.get(stage_key))
+                ):
                     continue
                 # 单章重生成只改正文：标题候选不依赖正文，复用已有候选，避免无谓模型调用
                 if (
@@ -881,7 +895,7 @@ class PipelineRunner:
         if extra_dict.get("manual_text") and not extra_sids:
             ctx.material["manual_text"] = extra_dict["manual_text"]
             ctx.material["material_text"] = extra_dict["manual_text"]
-            ctx.material["title"] = extra_dict.get("manual_title") or ""
+            ctx.material["title"] = extra_dict.get("manual_title") or "手动素材"
             ctx.material["source_type"] = "manual"
         elif source_data:
             # 断点续跑/从中间阶段重跑会跳过 source_analysis，这里提前恢复素材上下文，
@@ -1118,7 +1132,12 @@ class PipelineRunner:
             raw_outputs = dict(run.stage_outputs or {}) if run else {}
             warnings = [str(w) for w in raw_outputs.pop(WARNINGS_KEY, [])]
             outputs = _now_json(raw_outputs, warnings)
-            completed = [key for key in STAGE_SEQUENCE if key in raw_outputs]
+            completed = [
+                key
+                for key in STAGE_SEQUENCE
+                if key in raw_outputs
+                and not _is_incomplete_stage_output(key, raw_outputs.get(key))
+            ]
             model = str(snapshot.get("model") or "")
             provider_name = str(snapshot.get("provider_name") or "")
         await self._recorder.fail_running_stages(
@@ -1142,7 +1161,12 @@ class PipelineRunner:
 
     @staticmethod
     def _completed(ctx: GenerationContext) -> list[str]:
-        return [key for key in STAGE_SEQUENCE if key in ctx.outputs]
+        return [
+            key
+            for key in STAGE_SEQUENCE
+            if key in ctx.outputs
+            and not _is_incomplete_stage_output(key, ctx.outputs.get(key))
+        ]
 
     async def _collect_versions(self, run_id: str) -> dict[str, dict]:
         """聚合 run 内各成功阶段实际使用的模板版本（第八节）。"""
@@ -1207,9 +1231,25 @@ class PipelineRunner:
                 extra["start_stage"] = from_stage
                 extra.pop("regen_section", None)
             else:
-                missing = next((key for key in STAGE_SEQUENCE if key not in outputs), None)
+                missing = next(
+                    (
+                        key
+                        for key in STAGE_SEQUENCE
+                        if key not in outputs
+                        or _is_incomplete_stage_output(key, outputs.get(key))
+                    ),
+                    None,
+                )
                 if missing:
                     extra["start_stage"] = missing
+                    # 丢弃该阶段之后的旧输出（保留该阶段自身的未完成缓存供复用）
+                    index = STAGE_SEQUENCE.index(missing)
+                    after = set(STAGE_SEQUENCE[index + 1 :])
+                    outputs = {
+                        key: value
+                        for key, value in outputs.items()
+                        if key not in after or key == WARNINGS_KEY
+                    }
                 elif extra.get("regen_section"):
                     # 单章重生成在 writing 阶段失败后恢复：旧 writing 输出仍在，
                     # 不能按「全部阶段已完成」跳过，必须从 writing 重跑目标章节
