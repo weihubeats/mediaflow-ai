@@ -69,7 +69,9 @@ async def publish_to_platform(platform: str, request: Request, body: dict | None
     article_id = str(body.get("article_id") or "").strip()
     if not article_id:
         raise ValidationError("缺少 article_id")
-    options = body.get("options") if isinstance(body.get("options"), dict) else {}
+    options = dict(body.get("options") or {}) if isinstance(body.get("options"), dict) else {}
+    if body.get("confirm_warnings"):
+        options["confirm_warnings"] = True
     return await container.publish_service.publish(
         platform,
         article_id,

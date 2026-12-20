@@ -73,6 +73,8 @@ _LATEX_MATH_RE = re.compile(
 )
 # 两个星号的加粗分隔符，每一侧允许被 0..N 个反斜杠转义
 _ESCAPED_BOLD_DELIM_RE = re.compile(r"(?<!\*)(\\*\*\\*\*)(?!\*)")
+# URL 协议分隔符被错误转义：https\://、https://、https:\/\/ 等
+_ESCAPED_URL_SCHEME_RE = re.compile(r"(?i)\b(https?)(\\*):(\\*)/(\\*)/(\\*)")
 _TOKEN_PREFIX = "\x00MFNORM"
 
 
@@ -352,7 +354,49 @@ def _repair_inline_escapes(
         return f"{_TOKEN_PREFIX}{len(tokens) - 1}\x00"
 
     masked = _mask_inline_protected(line, put)
+    # 显式 LaTeX 公式行内分隔符先保护（跳过与转义 Markdown 链接/图片相邻的伪公式片段），
+    # 避免 URL 协议修复触碰公式内容；真正的链接转义仍交给下面的链接/图片修复。
+    latex_parts: list[str] = []
+    latex_cursor = 0
+    for match in _LATEX_MATH_RE.finditer(masked):
+        start, end = match.span()
+        if (start > 0 and masked[start - 1] == "]") or (
+            end < len(masked) and masked[end] == "\\"
+        ):
+            continue
+        latex_parts.append(masked[latex_cursor:start])
+        latex_parts.append(put(match.group(0)))
+        latex_cursor = end
+    if latex_parts:
+        latex_parts.append(masked[latex_cursor:])
+        masked = "".join(latex_parts)
     changes: list[NormalizationChange] = []
+
+    # 修复 URL 协议中的错误反斜杠转义（https\:// -> https://），仅处理普通文本区域
+    url_changes: list[NormalizationChange] = []
+    url_parts: list[str] = []
+    url_cursor = 0
+    for match in _ESCAPED_URL_SCHEME_RE.finditer(masked):
+        if "\\" not in match.group(0):
+            continue
+        scheme = match.group(1)
+        repaired_url = f"{scheme}://"
+        url_parts.append(masked[url_cursor : match.start()])
+        url_parts.append(repaired_url)
+        url_cursor = match.end()
+        url_changes.append(
+            NormalizationChange(
+                kind="url_escape",
+                line=line_no,
+                before=_restore_tokens(match.group(0), tokens),
+                after=repaired_url,
+                message="修复 URL 协议中被错误转义的反斜杠（https\\:// -> https://）",
+            )
+        )
+    if url_changes:
+        url_parts.append(masked[url_cursor:])
+        masked = "".join(url_parts)
+        changes.extend(url_changes)
 
     def image_repl(match: re.Match[str]) -> str:
         bang = match.group("bang") or ""

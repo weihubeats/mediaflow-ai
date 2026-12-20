@@ -102,6 +102,8 @@ from mediaflow.pipeline.fact_evidence import (
     dedupe_facts_global,
     detect_fact_conflicts,
     format_reference_line,
+    is_pseudo_source_item,
+    link_claims_to_references,
     normalize_sources,
     resolve_reference_url,
     retrieve_facts_for_query,
@@ -7232,13 +7234,19 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     content = strip_trailing_punctuation(brand_report["content"])
     # 品牌模板也可能包含 Markdown；落库前最后一次规范化保证存储、API 与渲染一致
     content = _normalize_ai_markdown(content)
-    # 引用质量校验：URL/标题/文件路径/行号/证据对应关系（只提示，不篡改正文）
+    # 引用质量校验：URL/标题/文件路径/行号/证据对应关系（BLOCKER/WARNING 分级）
     reference_quality = validate_reference_quality(
-        content, source_refs, facts=all_facts, sources=sources
+        content,
+        source_refs,
+        facts=all_facts,
+        sources=sources,
+        claims=claim_report.get("claims") or [],
     )
-    for issue in (reference_quality.get("issues") or [])[:4]:
+    for issue in (reference_quality.get("issues") or [])[:6]:
         if issue.get("severity") == "error":
             _add_warning_once(ctx, f"引用质量：{issue.get('message')}")
+        elif issue.get("level") == "WARNING":
+            _add_warning_once(ctx, f"引用质量提醒：{issue.get('message')}")
     # 最终校验：从真正落稿的正文重新提取关键 Claim，并与原始证据比对。
     # 前面的 claim_report 来自 deai/quality_review，正文此后又经过标点/品牌/参考来源/
     # Markdown 规范化；这里用 derived 模式对最终正文确定性重提取，捕捉规范化过程中
@@ -7270,6 +7278,17 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
             if isinstance(c, dict) and not c.get("semantic_qualification") else c
             for c in (final_claim_report.get("claims") or [])
         ],
+    }
+    claim_references = link_claims_to_references(
+        final_claim_report.get("claims") or claim_report.get("claims") or [],
+        source_refs,
+    )
+    reference_quality = {
+        **reference_quality,
+        "claim_links": claim_references.get("links") or [],
+        "linked_claims": claim_references.get("linked_claims", 0),
+        "unlinked_claims": claim_references.get("unlinked_claims") or [],
+        "total_claims": claim_references.get("total_claims", 0),
     }
     final_semantic = detect_semantic_regressions(
         str(deai.get("content") or ""),
@@ -7660,6 +7679,8 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "source_references": source_refs,
         "fact_references": fact_refs,
         "reference_quality": reference_quality,
+        "claim_references": claim_references,
+        "markdown_reference_report": markdown_analysis.get("reference_report") or {},
         "fact_coverage": coverage,
         "claims": claim_report.get("claims", []),
         "semantic_qualification_summary": semantic_qualification_summary,
@@ -7711,7 +7732,7 @@ def _merge_references(primary: list[dict], extra: list[dict]) -> list[dict]:
     merged: list[dict] = []
     seen: dict[str, int] = {}
     for ref in [*(primary or []), *(extra or [])]:
-        if not isinstance(ref, dict):
+        if not isinstance(ref, dict) or is_pseudo_source_item(ref):
             continue
         url = resolve_reference_url(ref)
         canonical = canonical_reference_url(url) or str(ref.get("url") or "")
@@ -7728,9 +7749,33 @@ def _merge_references(primary: list[dict], extra: list[dict]) -> list[dict]:
                 "line_end",
                 "commit_sha",
                 "url",
+                "branch",
             ):
                 if not existing.get(field) and ref.get(field):
                     existing[field] = ref.get(field)
+            existing_facts = list(existing.get("fact_ids") or [])
+            for fact_id in ref.get("fact_ids") or []:
+                if fact_id and fact_id not in existing_facts:
+                    existing_facts.append(fact_id)
+            if existing_facts:
+                existing["fact_ids"] = existing_facts
+            existing_positions = list(existing.get("line_positions") or [])
+            seen_positions = {
+                (pos.get("line_start"), pos.get("line_end"))
+                for pos in existing_positions if isinstance(pos, dict)
+            }
+            for pos in ref.get("line_positions") or []:
+                if not isinstance(pos, dict):
+                    continue
+                key_pos = (pos.get("line_start"), pos.get("line_end"))
+                if key_pos not in seen_positions:
+                    seen_positions.add(key_pos)
+                    existing_positions.append(pos)
+            if existing_positions:
+                existing["line_positions"] = sorted(
+                    existing_positions,
+                    key=lambda pos: (pos.get("line_start") or 0, pos.get("line_end") or 0),
+                )
             continue
         item = dict(ref)
         if url:
@@ -7748,14 +7793,15 @@ def _collect_source_references(ctx: GenerationContext) -> list[dict]:
     if isinstance(source_row, dict):
         url = str(source_row.get("url") or "").strip()
         title = str(source_row.get("title") or "").strip()
-        if url and url not in seen:
+        candidate = {
+            "title": title or url,
+            "url": url,
+            "source_id": str(source_row.get("id") or ctx.source_id or ""),
+            "source_type": str(source_row.get("source_type") or ""),
+        }
+        if url and url not in seen and not is_pseudo_source_item(candidate):
             seen.add(url)
-            refs.append({
-                "title": title or url,
-                "url": url,
-                "source_id": str(source_row.get("id") or ctx.source_id or ""),
-                "source_type": str(source_row.get("source_type") or ""),
-            })
+            refs.append(candidate)
     # 合并多来源时 runner 会把 primary 的 url 保留在 source_row；补充 source_ids 文本里的标题线索
     for item in (ctx.output("fact_extraction").get("facts") or []):
         ref = str(item.get("source_ref") or "").strip()

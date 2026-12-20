@@ -1180,6 +1180,7 @@ def _with_markdown_report(result: dict[str, Any], analysis: dict[str, Any]) -> d
     result["normalization"] = normalization
     result["structure"] = analysis["structure"]
     result["image_report"] = analysis["image_report"]
+    result["reference_report"] = analysis.get("reference_report") or {}
     return result
 
 

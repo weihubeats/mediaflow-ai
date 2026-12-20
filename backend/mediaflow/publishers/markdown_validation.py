@@ -416,6 +416,441 @@ def _issue(
     }
 
 
+_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_LABEL_PATH_RE = re.compile(
+    r"[\w./-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|md|rst|json|toml|yaml|yml|sh|rb|php|c|cpp|h|cs|swift|vue|svelte)",
+    re.IGNORECASE,
+)
+_LABEL_LINE_RE = re.compile(r":\s*(-?\d+)(?:\s*-\s*(\d+))?(?:\s*,\s*(\d+))?")
+_URL_LINE_ANCHOR_RE = re.compile(r"#L(-?\d+)(?:-L(-?\d+))?")
+_PSEUDO_LABEL_MARKERS = ("分析报告", "项目概览", "AI 摘要", "AI摘要", "AI 生成摘要", "AI生成摘要")
+
+
+def _reference_issue(
+    code: str,
+    severity: str,
+    message: str,
+    *,
+    line: int = 0,
+    url: str = "",
+    title: str = "",
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "severity": severity,
+        "level": "BLOCKER" if severity == "error" else "WARNING",
+        "message": message,
+        "line": line,
+        "url": url,
+        "title": title,
+        "category": "reference",
+    }
+
+
+def _reference_github_parts(url: str) -> dict[str, Any] | None:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if host not in _GITHUB_HOSTS:
+        return None
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if len(segments) < 2:
+        return None
+    result: dict[str, Any] = {
+        "repo": f"{segments[0]}/{segments[1]}",
+        "kind": "",
+        "ref": "",
+        "file_path": "",
+    }
+    if len(segments) >= 3:
+        kind = segments[2].lower()
+        if kind in ("blob", "tree"):
+            result["kind"] = kind
+            rest = segments[3:]
+            if rest:
+                result["ref"] = rest[0]
+                result["file_path"] = "/".join(rest[1:])
+    return result
+
+
+def validate_markdown_references(markdown: str) -> dict[str, Any]:
+    """校验最终 Markdown 正文中的参考来源条目（发布门禁使用的独立确定性校验）。
+
+    输出 BLOCKER/WARNING 两级结果：URL 无效、伪造来源、文件路径/行号明显无效、
+    引用与自身链接不一致为 BLOCKER；仓库首页/目录、缺少行号、缺少 commit SHA、
+    可进一步合并的引用为 WARNING。
+    """
+    text = (markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    context_rows = _context_lines(text)
+    ref_rows = [
+        (line_no, line)
+        for line_no, line, kind in context_rows
+        if kind == "normal" and is_reference_heading(line)
+    ]
+    issues: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    if len(ref_rows) > 1:
+        issues.append(
+            _reference_issue(
+                "duplicate_reference_section",
+                "error",
+                f"检测到 {len(ref_rows)} 个重复的参考来源章节",
+                line=ref_rows[1][0],
+            )
+        )
+    if not ref_rows:
+        return {
+            "ok": True,
+            "blockers": 0,
+            "warnings": 0,
+            "errors": 0,
+            "issues": [],
+            "entries": [],
+            "checked": 0,
+            "publishable": True,
+            "can_publish": True,
+            "requires_confirmation": False,
+            "levels": {"BLOCKER": 0, "WARNING": 0},
+        }
+
+    first_line_no = ref_rows[0][0]
+    section_rows: list[tuple[int, str]] = []
+    for line_no, line, kind in context_rows:
+        if line_no <= first_line_no:
+            continue
+        if kind == "normal" and heading_info(line) is not None:
+            break
+        if kind == "normal" and line.strip():
+            section_rows.append((line_no, line))
+
+    seen_urls: dict[str, dict[str, Any]] = {}
+    for line_no, line in section_rows:
+        masked = _mask_inline_code_preserve_length(line)
+        if not _LIST_ITEM_RE.match(line):
+            # 结构校验已提示 reference_format；这里只对明显链接做进一步语义校验
+            pass
+        link_match = _LINK_MD_RE.search(masked)
+        label = ""
+        url = ""
+        if link_match:
+            label = (link_match.group(1) or "").strip()
+            url = (link_match.group(2) or "").strip()
+        else:
+            plain_url = re.search(r"https?://[^\s)）]+", masked)
+            if plain_url:
+                url = plain_url.group(0).strip().rstrip("。，,；;")
+                label = masked.replace(url, "", 1).strip(" -:：")
+            elif re.search(r"\]\(\s*\)", masked) or any(
+                pattern.search(masked) for pattern in _MALFORMED_LINK_PATTERNS
+            ):
+                issues.append(
+                    _reference_issue(
+                        "missing_reference_url",
+                        "error",
+                        f"第 {line_no} 行参考来源缺少有效 URL",
+                        line=line_no,
+                        title=label,
+                    )
+                )
+                continue
+            else:
+                title_text = re.sub(r"^\s*[-*+]\s+", "", line).strip()
+                if title_text:
+                    issues.append(
+                        _reference_issue(
+                            "reference_without_url",
+                            "warning",
+                            f"第 {line_no} 行参考来源缺少 URL，无法核验来源（建议补充官方链接）",
+                            line=line_no,
+                            title=title_text,
+                        )
+                    )
+                    entries.append(
+                        {
+                            "line": line_no,
+                            "title": title_text,
+                            "url": "",
+                            "valid": False,
+                        }
+                    )
+                continue
+
+        if any(marker in label for marker in _PSEUDO_LABEL_MARKERS):
+            issues.append(
+                _reference_issue(
+                    "pseudo_source",
+                    "error",
+                    f"第 {line_no} 行参考来源把分析报告/AI 摘要等伪来源标为原始来源：{label}",
+                    line=line_no,
+                    url=url,
+                    title=label,
+                )
+            )
+        if "\\" in url:
+            issues.append(
+                _reference_issue(
+                    "invalid_url",
+                    "error",
+                    f"第 {line_no} 行参考来源 URL 含未修复的反斜杠转义：{url}",
+                    line=line_no,
+                    url=url,
+                    title=label,
+                )
+            )
+        if not _HTTP_RE.match(url):
+            issues.append(
+                _reference_issue(
+                    "invalid_url",
+                    "error",
+                    f"第 {line_no} 行参考来源 URL 不是合法 http(s) 地址：{url or '(空)'}",
+                    line=line_no,
+                    url=url,
+                    title=label,
+                )
+            )
+            entries.append({"line": line_no, "title": label, "url": url, "valid": False})
+            continue
+        try:
+            parsed_url = urlsplit(url)
+            hostname = (parsed_url.hostname or "").lower()
+        except ValueError:
+            parsed_url = None
+            hostname = ""
+        if parsed_url is None or not hostname:
+            issues.append(
+                _reference_issue(
+                    "invalid_url",
+                    "error",
+                    f"第 {line_no} 行参考来源 URL 缺少主机名：{url}",
+                    line=line_no,
+                    url=url,
+                    title=label,
+                )
+            )
+            entries.append({"line": line_no, "title": label, "url": url, "valid": False})
+            continue
+
+        base_url = url.split("#", 1)[0].rstrip("/")
+        canonical = base_url.lower()
+        if canonical in seen_urls:
+            issues.append(
+                _reference_issue(
+                    "mergeable_reference",
+                    "warning",
+                    f"第 {line_no} 行参考来源与第 {seen_urls[canonical]['line']} 行指向同一来源，可进一步合并：{url}",
+                    line=line_no,
+                    url=url,
+                    title=label,
+                )
+            )
+        else:
+            seen_urls[canonical] = {"line": line_no, "url": url}
+
+        # 标签中的文件/行号与 URL 自身一致性
+        label_path = ""
+        path_match = _LABEL_PATH_RE.search(label)
+        if path_match:
+            label_path = path_match.group(0).strip().lstrip("/")
+        label_line_match = _LABEL_LINE_RE.search(label)
+        label_start = None
+        label_end = None
+        if label_line_match:
+            try:
+                label_start = int(label_line_match.group(1))
+                label_end = int(label_line_match.group(2) or label_start)
+            except (TypeError, ValueError):
+                label_start, label_end = None, None
+            if label_start is not None and (
+                label_start <= 0 or label_end is None or label_end <= 0
+            ):
+                issues.append(
+                    _reference_issue(
+                        "invalid_line_number",
+                        "error",
+                        f"第 {line_no} 行参考来源标签行号明显无效：{label}",
+                        line=line_no,
+                        url=url,
+                        title=label,
+                    )
+                )
+            elif (
+                label_start is not None
+                and label_end is not None
+                and label_end < label_start
+            ):
+                issues.append(
+                    _reference_issue(
+                        "invalid_line_range",
+                        "error",
+                        f"第 {line_no} 行参考来源标签行号范围无效：{label}",
+                        line=line_no,
+                        url=url,
+                        title=label,
+                    )
+                )
+
+        anchor_match = _URL_LINE_ANCHOR_RE.search(url)
+        anchor_start = None
+        anchor_end = None
+        if anchor_match:
+            try:
+                anchor_start = int(anchor_match.group(1))
+                anchor_end = int(anchor_match.group(2) or anchor_start)
+            except (TypeError, ValueError):
+                anchor_start, anchor_end = 0, 0
+            if anchor_start <= 0 or anchor_end <= 0:
+                issues.append(
+                    _reference_issue(
+                        "invalid_line_number",
+                        "error",
+                        f"第 {line_no} 行参考来源链接行号锚点无效：{anchor_match.group(0)}",
+                        line=line_no,
+                        url=url,
+                        title=label,
+                    )
+                )
+            elif anchor_end < anchor_start:
+                issues.append(
+                    _reference_issue(
+                        "invalid_line_range",
+                        "error",
+                        f"第 {line_no} 行参考来源链接行号范围无效：{anchor_match.group(0)}",
+                        line=line_no,
+                        url=url,
+                        title=label,
+                    )
+                )
+        if (
+            anchor_start is not None
+            and anchor_start > 0
+            and label_start is not None
+            and label_start > 0
+            and anchor_start != label_start
+        ):
+            issues.append(
+                _reference_issue(
+                    "line_anchor_mismatch",
+                    "error",
+                    f"第 {line_no} 行链接行号 #L{anchor_start} 与标签行号 {label_start} 不一致",
+                    line=line_no,
+                    url=url,
+                    title=label,
+                )
+            )
+
+        gh = _reference_github_parts(url)
+        if gh is not None:
+            if not gh["kind"]:
+                issues.append(
+                    _reference_issue(
+                        "repo_homepage_reference",
+                        "warning",
+                        f"第 {line_no} 行参考来源指向 GitHub 仓库首页，正文引用具体内容不够明确：{url}",
+                        line=line_no,
+                        url=url,
+                        title=label,
+                    )
+                )
+                if label_path or "README" in label.upper():
+                    issues.append(
+                        _reference_issue(
+                            "ambiguous_repo_reference",
+                            "warning",
+                            f"第 {line_no} 行标签声称具体文件 {label_path or 'README'}，但链接仍指向仓库首页",
+                            line=line_no,
+                            url=url,
+                            title=label,
+                        )
+                    )
+            elif gh["kind"] == "tree":
+                issues.append(
+                    _reference_issue(
+                        "repo_directory_reference",
+                        "warning",
+                        f"第 {line_no} 行参考来源指向 GitHub 目录而非具体文件：{url}",
+                        line=line_no,
+                        url=url,
+                        title=label,
+                    )
+                )
+            else:
+                if not gh["file_path"]:
+                    issues.append(
+                        _reference_issue(
+                            "file_path_url_mismatch",
+                            "error",
+                            f"第 {line_no} 行 GitHub 文件链接缺少具体文件路径：{url}",
+                            line=line_no,
+                            url=url,
+                            title=label,
+                        )
+                    )
+                if label_path and gh["file_path"] and not (
+                    gh["file_path"] == label_path
+                    or gh["file_path"].endswith("/" + label_path)
+                    or label_path.endswith("/" + gh["file_path"])
+                ):
+                    issues.append(
+                        _reference_issue(
+                            "file_path_url_mismatch",
+                            "error",
+                            f"第 {line_no} 行参考来源文件路径 {label_path} 与链接文件 {gh['file_path']} 不一致",
+                            line=line_no,
+                            url=url,
+                            title=label,
+                        )
+                    )
+                if not _COMMIT_SHA_RE.match(gh["ref"]):
+                    issues.append(
+                        _reference_issue(
+                            "missing_commit_sha",
+                            "warning",
+                            f"第 {line_no} 行 GitHub 文件引用未固定 commit SHA（当前引用 {gh['ref']}）：{url}",
+                            line=line_no,
+                            url=url,
+                            title=label,
+                        )
+                    )
+                if anchor_match is None and label_start is None:
+                    issues.append(
+                        _reference_issue(
+                            "missing_line_number",
+                            "warning",
+                            f"第 {line_no} 行 GitHub 文件引用缺少具体行号：{gh['file_path'] or url}",
+                            line=line_no,
+                            url=url,
+                            title=label,
+                        )
+                    )
+        entries.append(
+            {
+                "line": line_no,
+                "title": label,
+                "url": url,
+                "valid": True,
+            }
+        )
+
+    blockers = sum(1 for issue in issues if issue.get("level") == "BLOCKER")
+    warnings_count = len(issues) - blockers
+    return {
+        "ok": blockers == 0,
+        "blockers": blockers,
+        "warnings": warnings_count,
+        "errors": blockers,
+        "issues": issues,
+        "entries": entries,
+        "checked": len(entries),
+        "publishable": blockers == 0 and warnings_count == 0,
+        "can_publish": blockers == 0,
+        "requires_confirmation": blockers == 0 and warnings_count > 0,
+        "levels": {"BLOCKER": blockers, "WARNING": warnings_count},
+    }
+
+
 def validate_markdown_structure(
     markdown: str, *, normalization: NormalizationResult | None = None
 ) -> dict[str, Any]:
@@ -733,6 +1168,7 @@ def analyze_markdown(
     norm = normalize_markdown(markdown or "")
     structure = validate_markdown_structure(norm.normalized, normalization=norm)
     images = validate_markdown_images(norm.normalized, context=image_context)
+    references = validate_markdown_references(norm.normalized)
     render_markdown = strip_invalid_images(norm.normalized, images)
     errors: list[str] = []
     warnings: list[str] = []
@@ -751,12 +1187,20 @@ def analyze_markdown(
                 errors.append(text)
         elif text not in warnings:
             warnings.append(text)
+    for issue in references["issues"]:
+        text = f"参考来源：{issue['message']}"
+        if issue.get("severity") == "error":
+            if text not in errors:
+                errors.append(text)
+        elif text not in warnings:
+            warnings.append(text)
     return {
         "normalized_markdown": norm.normalized,
         "render_markdown": render_markdown,
         "normalization": norm.to_dict(),
         "structure": structure,
         "image_report": images,
+        "reference_report": references,
         "errors": errors,
         "warnings": warnings,
     }

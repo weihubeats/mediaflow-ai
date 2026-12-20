@@ -322,15 +322,68 @@ def normalize_sources(
     return result
 
 
+def _github_repo_root(url: str) -> str:
+    """提取 GitHub 仓库根地址（scheme://host/owner/repo），非 GitHub 返回空串。"""
+    value = str(url or "").strip()
+    if not value:
+        return ""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    if host not in ("github.com", "www.github.com"):
+        return ""
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if len(segments) < 2:
+        return ""
+    return f"{parts.scheme or 'https'}://{host}/{segments[0]}/{segments[1]}"
+
+
 def _github_blob_url(repo_url: str, ref: str, file_path: str) -> str:
-    """根据仓库地址、commit/branch 与真实文件路径构造 GitHub 文件链接。"""
+    """根据仓库地址、commit/branch 与真实文件路径构造 GitHub 文件 blob 链接。
+
+    不允许把已存在的 blob/tree 根地址原样返回：必须按给定文件路径与 ref 重新拼装，
+    避免 GitHub README/源码引用错误地停留在仓库首页或旧文件路径。
+    """
     base = str(repo_url or "").strip().rstrip("/")
     path = str(file_path or "").strip().lstrip("/")
     if not base or not ref or not path:
         return ""
-    if "/blob/" in base:
-        return base
-    return f"{base}/blob/{ref}/{path}"
+    root = _github_repo_root(base)
+    if not root:
+        # 非 GitHub URL 不做 blob 拼装
+        return ""
+    return f"{root}/blob/{str(ref).strip()}/{path}"
+
+
+def _github_blob_parts(url: str) -> tuple[str, str, str] | None:
+    """解析 GitHub blob/tree URL 为 (仓库根, ref/分支, 文件路径)。"""
+    root = _github_repo_root(url)
+    if not root:
+        return None
+    try:
+        path = urlsplit(str(url or "")).path
+    except ValueError:
+        return None
+    marker = "/blob/" if "/blob/" in path else "/tree/" if "/tree/" in path else ""
+    if not marker:
+        return None
+    tail = path.split(marker, 1)[-1].strip("/")
+    if "/" not in tail:
+        return root, tail, ""
+    ref, file_path = tail.split("/", 1)
+    return root, ref, file_path.rstrip("/")
+
+
+def _github_blob_matches_file(url: str, file_path: str) -> bool:
+    """判断 GitHub blob 链接中的文件路径是否与 file_path 精确对应（支持分支名带 /）。"""
+    path = str(file_path or "").strip().lstrip("/")
+    parts = _github_blob_parts(url)
+    if not path or parts is None:
+        return False
+    _root, _ref, tail = parts
+    return tail == path or tail.endswith("/" + path)
 
 
 def _strip_url_fragment(url: str) -> str:
@@ -355,21 +408,87 @@ def canonical_reference_url(url: str) -> str:
 
 
 def resolve_reference_url(ref: dict) -> str:
-    """解析参考来源的真实链接：GitHub 仓库首页 + 文件路径/commit 时升级为 blob 文件链接。"""
+    """解析参考来源的真实链接：GitHub 仓库首页/blob + 文件路径时升级或修正为真实 blob 链接。
+
+    - 优先使用固定 commit SHA；没有 SHA 时允许使用来源记录的分支（调用方应给出缺少 SHA 的提示）；
+    - 不根据标题猜测文件路径或 URL：只有显式 file_path 才拼接文件链接；
+    - 已有 blob/tree 链接但文件路径与 file_path 不一致时，按真实证据路径修正。
+    """
     url = str(ref.get("url") or ref.get("source_url") or "").strip()
     file_path = str(ref.get("file_path") or "").strip().lstrip("/")
     commit_sha = str(ref.get("commit_sha") or "").strip()
-    if file_path and url and commit_sha:
-        base = _strip_url_fragment(url)
-        if base and "/blob/" not in base and "/tree/" not in base:
-            resolved = _github_blob_url(base, commit_sha, file_path)
+    branch = str(
+        ref.get("branch") or ref.get("source_branch") or ref.get("default_branch") or ""
+    ).strip()
+    ref_value = commit_sha or branch
+    base = _strip_url_fragment(url)
+    if not file_path or not base or not _github_repo_root(base):
+        return url
+    parts = _github_blob_parts(base)
+    if parts is None:
+        # 仓库首页或仓库子目录：有 ref 才能升级成真实文件 blob
+        if ref_value:
+            resolved = _github_blob_url(base, ref_value, file_path)
             if resolved:
                 return resolved
+        return url
+    root, existing_ref, existing_path = parts
+    if existing_path == file_path or existing_path.endswith("/" + file_path):
+        if commit_sha and existing_ref != commit_sha:
+            resolved = _github_blob_url(root, commit_sha, file_path)
+            if resolved:
+                return resolved
+        return url
+    # URL 中的文件路径与证据路径不一致：按显式 file_path 重建，避免源码路径指向错误文件
+    target_ref = ref_value or existing_ref
+    if target_ref:
+        resolved = _github_blob_url(root, target_ref, file_path)
+        if resolved:
+            return resolved
     return url
 
 
+_PSEUDO_SOURCE_MARKERS = (
+    "分析报告",
+    "AI 生成摘要",
+    "AI生成摘要",
+    "AI 摘要",
+    "AI摘要",
+    "自动生成摘要",
+    "项目概览",
+)
+_PSEUDO_SOURCE_TYPES = frozenset(
+    {"analysis_report", "analysis", "ai_summary", "summary", "generated_summary", "report"}
+)
+
+
 def _is_pseudo_report_location(location: str) -> bool:
-    return str(location or "").strip().startswith("分析报告")
+    value = str(location or "").strip()
+    if not value:
+        return False
+    if value.startswith("分析报告") or value.startswith("AI 摘要") or value.startswith("AI摘要"):
+        return True
+    return any(marker in value for marker in ("分析报告", "AI 生成摘要", "AI生成摘要", "自动生成摘要"))
+
+
+def is_pseudo_source_item(item: dict) -> bool:
+    """判断来源条目是否为分析报告/AI 摘要等不能冒充原始来源的伪来源。"""
+    if item.get("is_report") or item.get("source_is_report"):
+        return True
+    source_type = str(item.get("source_type") or "").strip().lower()
+    if source_type in _PSEUDO_SOURCE_TYPES:
+        return True
+    for key in ("location", "source_location", "title", "source_title"):
+        value = str(item.get(key) or "").strip()
+        if not value:
+            continue
+        if _is_pseudo_report_location(value):
+            return True
+        if key in ("title", "source_title") and any(
+            marker in value for marker in ("分析报告", "AI 生成摘要", "AI生成摘要", "AI 摘要", "AI摘要", "项目概览")
+        ):
+            return True
+    return False
 
 
 def _can_append_line_anchor(url: str, file_path: str = "") -> bool:
@@ -388,10 +507,7 @@ def _can_append_line_anchor(url: str, file_path: str = "") -> bool:
         return False
     if not file_path:
         return True
-    tail = parts.path.split("/blob/", 1)[-1]
-    if "/" in tail:
-        tail = tail.split("/", 1)[1]
-    return tail.rstrip("/").endswith(str(file_path).strip().lstrip("/"))
+    return _github_blob_matches_file(value, file_path)
 
 
 def _safe_line_number(value: Any) -> int | None:
@@ -496,7 +612,8 @@ def build_documents(sources: list[dict], *, material_text: str = "") -> tuple[li
         if isinstance(analysis, dict):
             repo_url = repo_url or str(analysis.get("repo_url") or source_url or "").rstrip("/")
             branch = branch or str(analysis.get("branch") or metadata.get("branch") or "")
-            sha = str(analysis.get("commit_sha") or commit_sha or branch)
+            source_commit = str(analysis.get("commit_sha") or commit_sha or "")
+            file_ref = source_commit or branch
             sampling = analysis.get("sampling") or {}
             for file_info in sampling.get("files") or []:
                 if isinstance(file_info, dict) and file_info.get("path"):
@@ -505,7 +622,9 @@ def build_documents(sources: list[dict], *, material_text: str = "") -> tuple[li
                     excerpt = str(file_info.get("excerpt") or "")
                     if excerpt:
                         blob_url = (
-                            f"{repo_url.rstrip('/')}/blob/{sha}/{path}" if repo_url and sha else ""
+                            _github_blob_url(repo_url, file_ref, path)
+                            if repo_url and file_ref
+                            else ""
                         )
                         docs.append(
                             SourceDocument(
@@ -520,7 +639,7 @@ def build_documents(sources: list[dict], *, material_text: str = "") -> tuple[li
                                 file_path=path,
                                 line_start=file_info.get("line_start"),
                                 line_end=file_info.get("line_end"),
-                                commit_sha=sha,
+                                commit_sha=source_commit,
                                 url=blob_url,
                             )
                         )
@@ -533,10 +652,11 @@ def build_documents(sources: list[dict], *, material_text: str = "") -> tuple[li
                 excerpt = str(entry.get("excerpt") or "")
                 if not excerpt:
                     continue
-                entry_commit = str(entry.get("commit_sha") or sha)
+                entry_commit = str(entry.get("commit_sha") or source_commit or "")
+                entry_ref = entry.get("commit_sha") or source_commit or branch
                 entry_url = str(entry.get("url") or "")
-                if not entry_url and path and repo_url:
-                    entry_url = _github_blob_url(repo_url, entry_commit, path)
+                if not entry_url and path and repo_url and entry_ref:
+                    entry_url = _github_blob_url(repo_url, entry_ref, path)
                 docs.append(
                     SourceDocument(
                         source_id=source_id,
@@ -582,7 +702,7 @@ def build_documents(sources: list[dict], *, material_text: str = "") -> tuple[li
                         file_path=path,
                         line_start=first.get("line_start"),
                         line_end=first.get("line_end"),
-                        commit_sha=str(first.get("commit_sha") or sha),
+                        commit_sha=str(first.get("commit_sha") or source_commit or ""),
                         url=str(first.get("url") or ""),
                         is_report=True,
                     )
@@ -1078,41 +1198,283 @@ def check_fact_coverage(
 # ---------------------------------------------------------------------------
 
 
+def _source_analysis(source: dict) -> dict:
+    analysis = source.get("analysis")
+    if isinstance(analysis, dict):
+        return analysis
+    metadata = source.get("metadata") or source.get("metadata_json") or {}
+    if isinstance(metadata, dict) and isinstance(metadata.get("analysis"), dict):
+        return metadata["analysis"]
+    return {}
+
+
+def _source_file_metadata(sources: list[dict] | None) -> tuple[set[str], dict[str, int], dict[str, dict]]:
+    """收集来源中的已知文件、可靠行数与来源索引（用于路径/行号/commit 校验与补全）。"""
+    known_paths: set[str] = set()
+    line_counts: dict[str, int] = {}
+    index: dict[str, dict] = {"by_id": {}, "by_url": {}, "by_root": {}}
+
+    def remember_count(path: str, value: int) -> None:
+        if path and value > 0:
+            line_counts[path] = max(line_counts.get(path, 0), value)
+
+    for source in normalize_sources(sources):
+        if not isinstance(source, dict):
+            continue
+        metadata = source.get("metadata") or source.get("metadata_json") or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        analysis = _source_analysis(source)
+        source_id = str(source.get("id") or "")
+        source_url = str(source.get("url") or "")
+        repo_url = str(analysis.get("repo_url") or metadata.get("repo_url") or source_url or "").rstrip("/")
+        commit_sha = str(analysis.get("commit_sha") or metadata.get("commit_sha") or "")
+        branch = str(analysis.get("branch") or metadata.get("branch") or "")
+        readme_path = str(metadata.get("readme_path") or "README.md").strip().lstrip("/")
+        info = {
+            "source_id": source_id,
+            "source_url": source_url,
+            "source_type": str(source.get("source_type") or ""),
+            "repo_url": repo_url,
+            "commit_sha": commit_sha,
+            "branch": branch,
+            "readme_path": readme_path,
+            "url": source_url or repo_url,
+            "known_paths": set(),
+            "line_counts": {},
+        }
+        if source_id:
+            index["by_id"][source_id] = info
+        for key in (
+            canonical_reference_url(source_url),
+            canonical_reference_url(repo_url),
+        ):
+            if key:
+                index["by_url"][key] = info
+        root = _github_repo_root(repo_url or source_url)
+        if root:
+            index["by_root"][root] = info
+        if readme_path:
+            known_paths.add(readme_path)
+            info["known_paths"].add(readme_path)
+        if metadata.get("readme_line_count"):
+            try:
+                remember_count(readme_path, int(metadata["readme_line_count"]))
+                info["line_counts"][readme_path] = max(
+                    info["line_counts"].get(readme_path, 0), int(metadata["readme_line_count"])
+                )
+            except (TypeError, ValueError):
+                pass
+
+        sampling = analysis.get("sampling") if isinstance(analysis, dict) else {}
+        for file_info in (sampling or {}).get("files") or [] if isinstance(sampling, dict) else []:
+            if not isinstance(file_info, dict) or not file_info.get("path"):
+                continue
+            path = str(file_info["path"]).strip().lstrip("/")
+            known_paths.add(path)
+            info["known_paths"].add(path)
+            if file_info.get("line_count"):
+                try:
+                    remember_count(path, int(file_info["line_count"]))
+                    info["line_counts"][path] = max(
+                        info["line_counts"].get(path, 0), int(file_info["line_count"])
+                    )
+                except (TypeError, ValueError):
+                    pass
+            content = str(file_info.get("content") or "")
+            excerpt = str(file_info.get("excerpt") or "")
+            text = content or excerpt
+            if text:
+                lines = len(text.splitlines()) or 1
+                start_line = file_info.get("line_start") or 1
+                end_line = file_info.get("line_end") or 0
+                try:
+                    start_line = max(1, int(start_line))
+                except (TypeError, ValueError):
+                    start_line = 1
+                try:
+                    end_line = int(end_line)
+                except (TypeError, ValueError):
+                    end_line = 0
+                if content:
+                    max_lines = max(lines, end_line)
+                else:
+                    max_lines = max(lines, start_line + lines - 1, end_line)
+                remember_count(path, max_lines)
+                info["line_counts"][path] = max(info["line_counts"].get(path, 0), max_lines)
+            elif file_info.get("line_end"):
+                try:
+                    remember_count(path, int(file_info["line_end"]))
+                    info["line_counts"][path] = max(
+                        info["line_counts"].get(path, 0), int(file_info["line_end"])
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+        for entry in (analysis.get("evidence_index") or []) if isinstance(analysis, dict) else []:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            path = str(entry["path"]).strip().lstrip("/")
+            known_paths.add(path)
+            info["known_paths"].add(path)
+            excerpt = str(entry.get("excerpt") or "")
+            if excerpt:
+                lines = len(excerpt.splitlines()) or 1
+                try:
+                    start_line = max(1, int(entry.get("line_start") or 1))
+                    end_line = int(entry.get("line_end") or 0)
+                except (TypeError, ValueError):
+                    start_line, end_line = 1, 0
+                remember_count(path, max(lines, start_line + lines - 1, end_line))
+                info["line_counts"][path] = max(
+                    info["line_counts"].get(path, 0),
+                    max(lines, start_line + lines - 1, end_line),
+                )
+        # metadata 里可能带有显式文件行数/内容（旧版/测试来源）
+        meta_files = metadata.get("files")
+        if isinstance(meta_files, list):
+            for file_info in meta_files:
+                if not isinstance(file_info, dict) or not file_info.get("path"):
+                    continue
+                path = str(file_info["path"]).strip().lstrip("/")
+                known_paths.add(path)
+                info["known_paths"].add(path)
+                text = str(file_info.get("content") or file_info.get("excerpt") or "")
+                if text:
+                    count = len(text.splitlines()) or 1
+                    remember_count(path, count)
+                    info["line_counts"][path] = max(info["line_counts"].get(path, 0), count)
+                if file_info.get("line_count"):
+                    try:
+                        count = int(file_info["line_count"])
+                        remember_count(path, count)
+                        info["line_counts"][path] = max(info["line_counts"].get(path, 0), count)
+                    except (TypeError, ValueError):
+                        pass
+    return known_paths, line_counts, index
+
+
+def _match_reference_source(item: dict, index: dict[str, dict]) -> dict | None:
+    """按 source_id 或 URL 精确匹配来源；绝不仅凭标题猜测来源/路径/URL。"""
+    source_id = str(item.get("source_id") or "").strip()
+    if source_id and source_id in index.get("by_id", {}):
+        return index["by_id"][source_id]
+    url = str(item.get("url") or item.get("source_url") or "").strip()
+    canonical = canonical_reference_url(url)
+    if canonical and canonical in index.get("by_url", {}):
+        return index["by_url"][canonical]
+    root = _github_repo_root(url)
+    if root and root in index.get("by_root", {}):
+        return index["by_root"][root]
+    return None
+
+
+def _reference_positions(ref: dict) -> list[dict[str, int]]:
+    positions: list[dict[str, int]] = []
+    raw = ref.get("line_positions")
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                start = _safe_line_number(item.get("line_start") or item.get("start"))
+                end = _safe_line_number(item.get("line_end") or item.get("end") or start)
+            elif isinstance(item, (list, tuple)) and item:
+                start = _safe_line_number(item[0])
+                end = _safe_line_number(item[1] if len(item) > 1 else item[0])
+            else:
+                continue
+            if start:
+                if end and end < start:
+                    end = start
+                positions.append({"line_start": start, "line_end": end or start})
+    if not positions:
+        start = _safe_line_number(ref.get("line_start"))
+        end = _safe_line_number(ref.get("line_end") or start)
+        if start:
+            positions.append({"line_start": start, "line_end": max(start, end or start)})
+    # 去重且排序
+    unique: list[dict[str, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for item in positions:
+        key = (item["line_start"], item["line_end"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return sorted(unique, key=lambda item: (item["line_start"], item["line_end"]))
+
+
 def build_fact_references(facts: list[dict], sources: list[dict] | None = None) -> list[dict]:
     """从已核实事实的证据链汇总参考来源（含 GitHub 文件路径/行号/commit）。
 
     规则：
-    - 跳过无实际来源支撑的「分析报告 · …」伪来源；
-    - GitHub 仓库首页 + file_path/commit 统一升级为真实 blob 文件链接；
-    - 按规范化 URL + 文件路径去重（同一 README 多个行号只保留一条）；
+    - 跳过无实际来源支撑的「分析报告/AI 摘要」伪来源；
+    - GitHub README/源码必须使用真实文件路径构造 blob 链接，优先使用固定 commit SHA；
+    - 不根据标题推测文件路径或 URL；只使用事实证据或来源元数据中的显式路径；
+    - 相同 URL + 文件来源去重，但保留不同文件与不同证据位置（line_positions）；
     - 输出保持简洁（最多 8 条）。
     """
     refs: list[dict] = []
     seen: dict[str, int] = {}
+    _known, _line_counts, source_index = _source_file_metadata(sources)
 
-    def _add(item: dict) -> None:
-        if item.get("is_report") or item.get("source_is_report"):
+    def _add(item: dict, fact_id: str = "") -> None:
+        if not isinstance(item, dict) or is_pseudo_source_item(item):
             return
         location = str(item.get("location") or "").strip()
         if _is_pseudo_report_location(location):
             return
+        item = dict(item)
+        info = _match_reference_source(item, source_index)
+        if info:
+            if not item.get("commit_sha") and info.get("commit_sha"):
+                item["commit_sha"] = info["commit_sha"]
+            if not (item.get("branch") or item.get("source_branch")):
+                item["branch"] = info.get("branch") or ""
+            if not item.get("source_type") and info.get("source_type"):
+                item["source_type"] = info["source_type"]
+            if not item.get("source_id") and info.get("source_id"):
+                item["source_id"] = info["source_id"]
+            if not (item.get("url") or item.get("source_url")):
+                item["url"] = info.get("url") or info.get("repo_url") or ""
+            # 仅当来源元数据明确记录 README 路径且证据类型为 README 时补全真实路径
+            evidence_type = normalize_evidence_type(item.get("evidence_type"), "")
+            if (
+                not str(item.get("file_path") or "").strip()
+                and _reference_positions(item)
+                and evidence_type == "README"
+                and str(info.get("source_type") or "").lower() == "github"
+            ):
+                item["file_path"] = info.get("readme_path") or "README.md"
         url = resolve_reference_url(item)
         file_path = str(item.get("file_path") or "").strip().lstrip("/")
         title = str(item.get("title") or item.get("source_title") or "").strip()
         if not title:
+            # 标题不是路径/URL 的来源：仅用显式 URL 兜底，绝不从标题反推文件
             title = url or "原始素材"
         if not url and not file_path and not title:
             return
         canonical = canonical_reference_url(url)
         key = f"{canonical or title}|{file_path}"
+        positions = _reference_positions(item)
         if key in seen:
             existing = refs[seen[key]]
             for attr in (
                 "source_id", "source_type", "evidence_type", "location",
-                "file_path", "line_start", "line_end", "commit_sha", "url",
+                "file_path", "line_start", "line_end", "commit_sha", "url", "branch",
             ):
                 if not existing.get(attr) and item.get(attr):
                     existing[attr] = item.get(attr)
+            if fact_id and fact_id not in existing["fact_ids"]:
+                existing["fact_ids"].append(fact_id)
+            merged_positions = {
+                (pos["line_start"], pos["line_end"]): pos
+                for pos in [*(existing.get("line_positions") or []), *positions]
+            }
+            existing["line_positions"] = sorted(
+                merged_positions.values(), key=lambda pos: (pos["line_start"], pos["line_end"])
+            )
+            if existing["line_positions"]:
+                existing["line_start"] = existing["line_positions"][0]["line_start"]
+                existing["line_end"] = existing["line_positions"][0]["line_end"]
             return
         seen[key] = len(refs)
         refs.append(
@@ -1126,18 +1488,25 @@ def build_fact_references(facts: list[dict], sources: list[dict] | None = None) 
                 "file_path": file_path,
                 "line_start": _safe_line_number(item.get("line_start")),
                 "line_end": _safe_line_number(item.get("line_end")),
+                "line_positions": positions,
                 "commit_sha": str(item.get("commit_sha") or ""),
+                "branch": str(item.get("branch") or ""),
+                "fact_ids": [fact_id] if fact_id else [],
             }
         )
 
     for fact in facts or []:
+        if not isinstance(fact, dict):
+            continue
         if fact.get("verification_status") not in ("VERIFIED", "PARTIALLY_VERIFIED"):
             continue
+        fact_id = str(fact.get("fact_id") or "")
         _add(
             {
                 "title": fact.get("source_title"),
                 "url": fact.get("source_url"),
                 "source_id": fact.get("source_id"),
+                "source_type": fact.get("source_type"),
                 "evidence_type": fact.get("evidence_type"),
                 "location": fact.get("source_location"),
                 "file_path": fact.get("source_file_path"),
@@ -1145,14 +1514,18 @@ def build_fact_references(facts: list[dict], sources: list[dict] | None = None) 
                 "line_end": fact.get("source_line_end"),
                 "commit_sha": fact.get("commit_sha"),
                 "is_report": fact.get("source_is_report"),
-            }
+            },
+            fact_id=fact_id,
         )
         for extra in fact.get("supporting_sources") or []:
+            if not isinstance(extra, dict):
+                continue
             _add(
                 {
                     "title": extra.get("source_title"),
                     "url": extra.get("url") or extra.get("source_url"),
                     "source_id": extra.get("source_id"),
+                    "source_type": extra.get("source_type"),
                     "evidence_type": extra.get("evidence_type"),
                     "location": extra.get("source_location"),
                     "file_path": extra.get("source_file_path"),
@@ -1160,10 +1533,13 @@ def build_fact_references(facts: list[dict], sources: list[dict] | None = None) 
                     "line_end": extra.get("source_line_end"),
                     "commit_sha": extra.get("commit_sha"),
                     "is_report": extra.get("is_report"),
-                }
+                },
+                fact_id=fact_id,
             )
     for source in normalize_sources(sources):
-        url = str(source.get("url") or "").strip()
+        if is_pseudo_source_item(source):
+            continue
+        url = str(source.get("url") or source.get("repo_url") or "").strip()
         if url:
             _add(
                 {
@@ -1181,8 +1557,9 @@ def format_reference_line(ref: dict) -> str:
     title = str(ref.get("title") or ref.get("url") or "原始素材").strip()
     url = resolve_reference_url(ref)
     file_path = str(ref.get("file_path") or "").strip().lstrip("/")
-    line_start = _safe_line_number(ref.get("line_start"))
-    line_end = _safe_line_number(ref.get("line_end"))
+    positions = _reference_positions(ref)
+    line_start = positions[0]["line_start"] if positions else _safe_line_number(ref.get("line_start"))
+    line_end = positions[0]["line_end"] if positions else _safe_line_number(ref.get("line_end"))
     if line_end is not None and line_start is not None and line_end < line_start:
         line_end = line_start
     if file_path:
@@ -1195,10 +1572,16 @@ def format_reference_line(ref: dict) -> str:
         if line_part and base_url and _can_append_line_anchor(base_url, file_path):
             url = f"{base_url}{line_part}"
         suffix = f"（{file_path}"
-        if line_start:
+        if positions:
+            rendered_positions = []
+            for pos in positions:
+                start, end = pos["line_start"], pos["line_end"]
+                rendered_positions.append(
+                    f"{start}-{end}" if end and end != start else str(start)
+                )
+            suffix += ":" + ", ".join(rendered_positions)
+        elif line_start:
             suffix += f":{line_start}"
-            if line_end and line_end != line_start:
-                suffix += f"-{line_end}"
         suffix += "）"
     else:
         location = str(ref.get("location") or "").strip()
@@ -1210,6 +1593,87 @@ def format_reference_line(ref: dict) -> str:
     if re.match(r"^https?://", url, re.IGNORECASE):
         return f"- [{title}{suffix}]({url})"
     return f"- {title}{suffix}"
+
+
+def _looks_like_commit_sha(value: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-fA-F]{7,40}", str(value or "").strip()))
+
+
+def _issue_level(severity: str) -> str:
+    return "BLOCKER" if severity == "error" else "WARNING"
+
+
+def link_claims_to_references(
+    claims: list[dict] | None,
+    references: list[dict] | None,
+) -> dict[str, Any]:
+    """把正文关键 Claim 关联到参考来源（按 fact_id/source_id/文件路径/URL）。"""
+    refs = [ref for ref in (references or []) if isinstance(ref, dict)]
+    links: list[dict[str, Any]] = []
+    unlinked: list[dict[str, Any]] = []
+    for claim in claims or []:
+        if not isinstance(claim, dict):
+            continue
+        evidence_ids = {str(item) for item in (claim.get("evidence_ids") or []) if item}
+        source_ids = {str(item) for item in (claim.get("source_ids") or []) if item}
+        source_paths = {
+            str(item).strip().lstrip("/") for item in (claim.get("source_paths") or []) if item
+        }
+        fact_source = str(claim.get("fact_source") or "")
+        matched: list[dict[str, Any]] = []
+        matched_by: list[str] = []
+        for index, ref in enumerate(refs):
+            fact_ids = {str(item) for item in (ref.get("fact_ids") or []) if item}
+            reason = ""
+            if evidence_ids and fact_ids & evidence_ids:
+                reason = "fact_id"
+            elif source_ids and str(ref.get("source_id") or "") in source_ids:
+                reason = "source_id"
+            elif source_paths and str(ref.get("file_path") or "").strip().lstrip("/") in source_paths:
+                reason = "source_path"
+            elif fact_source and str(ref.get("url") or "") and str(ref.get("url")) in fact_source:
+                reason = "url"
+            if reason:
+                matched.append(
+                    {
+                        "index": index,
+                        "title": str(ref.get("title") or ""),
+                        "url": str(ref.get("url") or ""),
+                        "file_path": str(ref.get("file_path") or ""),
+                        "line_start": ref.get("line_start"),
+                        "line_end": ref.get("line_end"),
+                    }
+                )
+                if reason not in matched_by:
+                    matched_by.append(reason)
+        item = {
+            "claim_id": str(claim.get("claim_id") or ""),
+            "claim_text": str(claim.get("claim_text") or "")[:240],
+            "reference_indexes": [entry["index"] for entry in matched],
+            "references": matched,
+            "matched_by": matched_by,
+            "linked": bool(matched),
+        }
+        links.append(item)
+        if not matched:
+            unlinked.append(
+                {
+                    "claim_id": item["claim_id"],
+                    "claim_text": item["claim_text"],
+                    "source_paths": sorted(source_paths),
+                }
+            )
+        for entry in matched:
+            ref = refs[entry["index"]]
+            claim_ids = ref.setdefault("claim_ids", [])
+            if item["claim_id"] and item["claim_id"] not in claim_ids:
+                claim_ids.append(item["claim_id"])
+    return {
+        "links": links,
+        "linked_claims": sum(1 for item in links if item["linked"]),
+        "unlinked_claims": unlinked,
+        "total_claims": len(links),
+    }
 
 
 def _repo_root(url: str) -> str:
@@ -1232,71 +1696,84 @@ def validate_reference_quality(
     *,
     facts: list[dict] | None = None,
     sources: list[dict] | None = None,
+    claims: list[dict] | None = None,
 ) -> dict[str, Any]:
-    """引用质量校验：URL 存在、标题与目标一致、文件路径一致、行号有效、有对应证据。"""
+    """引用质量校验（明确 BLOCKER/WARNING 等级）。
+
+    BLOCKER：URL 无效、伪造/分析报告来源、文件路径无法对应、行号明显无效、
+    引用与证据来源不匹配、重复引用章节等；
+    WARNING：缺少行号、仓库首页引用不够具体、缺少固定 commit SHA、可合并引用等。
+    """
     refs = [ref for ref in (references or []) if isinstance(ref, dict)]
     issues: list[dict[str, Any]] = []
 
-    def add(code: str, message: str, severity: str = "warning", ref: dict | None = None) -> None:
+    def add(
+        code: str,
+        message: str,
+        severity: str = "warning",
+        ref: dict | None = None,
+    ) -> None:
+        level = _issue_level(severity)
         issues.append(
             {
                 "code": code,
                 "severity": severity,
+                "level": level,
+                "blocker": level == "BLOCKER",
                 "message": message,
                 "title": str((ref or {}).get("title") or ""),
                 "url": str((ref or {}).get("url") or ""),
+                "file_path": str((ref or {}).get("file_path") or ""),
             }
         )
 
-    line_counts: dict[str, int] = {}
-    for source in normalize_sources(sources):
-        analysis = source.get("analysis")
-        if isinstance(analysis, dict):
-            for file_info in (analysis.get("sampling") or {}).get("files") or []:
-                if not isinstance(file_info, dict) or not file_info.get("path"):
-                    continue
-                text = str(file_info.get("content") or file_info.get("excerpt") or "")
-                if text:
-                    line_counts[str(file_info["path"])] = max(1, text.count("\n") + 1)
-        metadata = source.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("readme_line_count"):
-            try:
-                line_counts[str(metadata.get("readme_path") or "README.md")] = int(
-                    metadata["readme_line_count"]
-                )
-            except (TypeError, ValueError):
-                pass
+    known_paths, line_counts, _source_index = _source_file_metadata(sources)
 
     evidence_urls: set[str] = set()
     for fact in facts or []:
+        if not isinstance(fact, dict):
+            continue
         for value in (fact.get("source_url"), fact.get("url")):
             canonical = canonical_reference_url(str(value or ""))
             if canonical:
                 evidence_urls.add(canonical)
         for extra in fact.get("supporting_sources") or []:
+            if not isinstance(extra, dict):
+                continue
             for value in (extra.get("url"), extra.get("source_url")):
                 canonical = canonical_reference_url(str(value or ""))
                 if canonical:
                     evidence_urls.add(canonical)
     for source in normalize_sources(sources):
-        canonical = canonical_reference_url(str(source.get("url") or ""))
+        url_value = str(source.get("url") or "")
+        canonical = canonical_reference_url(url_value)
         if canonical:
             evidence_urls.add(canonical)
+        repo_url = str(source.get("repo_url") or "").strip()
+        if repo_url:
+            root = _github_repo_root(repo_url)
+            if root:
+                evidence_urls.add(root)
 
-    seen_keys: set[str] = set()
+    seen_keys: dict[str, dict] = {}
     for ref in refs:
+        raw_url = str(ref.get("url") or ref.get("source_url") or "").strip()
         url = resolve_reference_url(ref)
         file_path = str(ref.get("file_path") or "").strip().lstrip("/")
         title = str(ref.get("title") or "").strip()
         location = str(ref.get("location") or "").strip()
-        line_start = _safe_line_number(ref.get("line_start"))
-        line_end = _safe_line_number(ref.get("line_end"))
-        if _is_pseudo_report_location(location) or any(
-            marker in title for marker in ("分析报告", "项目概览")
+        raw_line_start = ref.get("line_start")
+        raw_line_end = ref.get("line_end")
+        line_start = _safe_line_number(raw_line_start)
+        line_end = _safe_line_number(raw_line_end)
+        commit_sha = str(ref.get("commit_sha") or "").strip()
+
+        if is_pseudo_source_item(ref) or any(
+            marker in title for marker in ("分析报告", "项目概览", "AI 摘要", "AI 生成摘要")
         ):
             add(
                 "pseudo_source",
-                f"参考来源包含无实际来源支撑的伪标题：{title or location}",
+                f"参考来源包含无实际来源支撑的分析报告/AI 摘要伪来源：{title or location}",
                 "error",
                 ref,
             )
@@ -1304,8 +1781,13 @@ def validate_reference_quality(
             add("missing_url", f"参考来源缺少 URL：{title or file_path}", "error", ref)
         elif not re.match(r"^https?://", url, re.IGNORECASE):
             add("invalid_url", f"参考来源 URL 不是合法 http(s) 地址：{url}", "error", ref)
-        elif not urlsplit(url).hostname:
-            add("invalid_url", f"参考来源 URL 缺少主机名：{url}", "error", ref)
+        else:
+            try:
+                parts = urlsplit(url)
+            except ValueError:
+                parts = None
+            if parts is None or not parts.hostname:
+                add("invalid_url", f"参考来源 URL 缺少主机名：{url}", "error", ref)
         if url and re.match(r"^https?://", url, re.IGNORECASE):
             host = (urlsplit(url).hostname or "").lower()
             if host in ("github.com", "www.github.com") and re.fullmatch(
@@ -1321,53 +1803,149 @@ def validate_reference_quality(
                     )
             if title == url:
                 add("title_is_url", "参考来源标题直接使用了 URL，缺少可读标题", "warning", ref)
-        if file_path:
-            if url and re.match(r"^https?://", url, re.IGNORECASE):
-                host = (urlsplit(url).hostname or "").lower()
-                path = urlsplit(url).path
-                if host in ("github.com", "www.github.com"):
-                    if "/blob/" not in path:
-                        add(
-                            "file_path_url_mismatch",
-                            f"参考来源文件路径 {file_path} 与链接不一致（链接未指向具体文件）：{url}",
-                            "error",
-                            ref,
-                        )
-                    else:
-                        tail = path.split("/blob/", 1)[-1]
-                        if "/" in tail:
-                            tail = tail.split("/", 1)[1]
-                        if not tail.rstrip("/").endswith(file_path):
-                            add(
-                                "file_path_url_mismatch",
-                                f"参考来源文件路径 {file_path} 与链接中的文件路径 {tail} 不一致",
-                                "error",
-                                ref,
-                            )
-            max_lines = line_counts.get(file_path)
-            if line_start:
-                if line_end and line_end < line_start:
+
+        is_github = bool(url and _github_repo_root(url))
+        raw_base = _strip_url_fragment(raw_url or url)
+        raw_parts = _github_blob_parts(raw_base) if _github_repo_root(raw_base) else None
+        path_check_url = raw_base if raw_parts is not None else url
+        if is_github:
+            parts = _github_blob_parts(url)
+            path_segments = [seg for seg in urlsplit(url).path.split("/") if seg]
+            if parts is None:
+                # 仅有仓库根地址或子目录：正文引用具体内容不够明确
+                add(
+                    "repo_homepage_reference",
+                    f"参考来源指向 GitHub 仓库首页而非具体文件，正文引用内容不够明确：{url}",
+                    "warning",
+                    ref,
+                )
+            else:
+                _root, url_ref, url_path = parts
+                if not url_path:
                     add(
-                        "invalid_line_range",
-                        f"参考来源行号范围无效：{file_path}:{line_start}-{line_end}",
+                        "file_path_url_mismatch",
+                        f"参考来源链接缺少具体文件路径：{url}",
                         "error",
                         ref,
                     )
-                if max_lines and (line_start > max_lines or (line_end or line_start) > max_lines):
+                if file_path and not _github_blob_matches_file(path_check_url, file_path):
                     add(
-                        "line_out_of_range",
-                        f"参考来源行号超出文件范围：{file_path}:{line_start}-{line_end or line_start}（共 {max_lines} 行）",
+                        "file_path_url_mismatch",
+                        f"参考来源文件路径 {file_path} 与链接中的文件路径 {url_path or '(空)'} 不一致",
+                        "error",
+                        ref,
+                    )
+                if file_path and not _looks_like_commit_sha(url_ref) and not commit_sha:
+                    add(
+                        "missing_commit_sha",
+                        f"GitHub 文件引用未固定 commit SHA（当前引用 {url_ref}，分支变化可能导致链接失效）",
                         "warning",
                         ref,
                     )
-                anchor = re.search(r"#L(\d+)(?:-L(\d+))?", url)
-                if anchor and int(anchor.group(1)) != line_start:
+            if len(path_segments) >= 3 and path_segments[2] == "tree":
+                add(
+                    "repo_directory_reference",
+                    f"参考来源指向 GitHub 目录而不是具体文件：{url}",
+                    "warning",
+                    ref,
+                )
+
+        if file_path:
+            if is_github and not _github_blob_matches_file(path_check_url, file_path):
+                if "/blob/" not in urlsplit(path_check_url).path:
                     add(
-                        "line_anchor_mismatch",
-                        f"链接行号 #L{anchor.group(1)} 与参考来源行号 {line_start} 不一致",
+                        "file_path_url_mismatch",
+                        f"参考来源文件路径 {file_path} 与链接不一致（链接未指向具体文件）：{path_check_url}",
                         "error",
                         ref,
                     )
+            if known_paths and is_github and file_path not in known_paths:
+                add(
+                    "file_path_not_found",
+                    f"参考来源文件路径无法对应来源中的实际文件：{file_path}",
+                    "error",
+                    ref,
+                )
+            if not is_github and re.match(r"^https?://", url, re.IGNORECASE):
+                # 普通网页不强制文件行号；若显式给出文件路径则只校验路径一致性
+                pass
+
+        # 行号校验：明显无效 -> BLOCKER；有真实 GitHub 文件来源但缺行号 -> WARNING
+        invalid_line = False
+        for raw_value, label in ((raw_line_start, "起始"), (raw_line_end, "结束")):
+            if raw_value not in (None, "") and _safe_line_number(raw_value) is None:
+                invalid_line = True
+                add(
+                    "invalid_line_number",
+                    f"参考来源{label}行号无效：{raw_value!r}",
+                    "error",
+                    ref,
+                )
+        if line_start and line_end and line_end < line_start:
+            invalid_line = True
+            add(
+                "invalid_line_range",
+                f"参考来源行号范围无效：{file_path}:{line_start}-{line_end}",
+                "error",
+                ref,
+            )
+        if is_github:
+            max_lines = line_counts.get(file_path) if file_path else None
+            positions_to_check = _reference_positions(ref)
+            if max_lines and positions_to_check:
+                for pos in positions_to_check:
+                    start, end = pos.get("line_start"), pos.get("line_end") or pos.get("line_start")
+                    if start and (start > max_lines or (end or start) > max_lines):
+                        add(
+                            "line_out_of_range",
+                            f"参考来源行号超出实际文件范围：{file_path}:{start}-{end or start}（共 {max_lines} 行）",
+                            "error",
+                            ref,
+                        )
+                        break
+        if is_github and file_path and not line_start and not invalid_line:
+            add(
+                "missing_line_number",
+                f"参考来源缺少具体行号：{file_path}（有真实官方来源但定位不够明确）",
+                "warning",
+                ref,
+            )
+        anchor = re.search(r"#L(\d+|-?\d+)(?:-L(\d+))?", raw_url or url)
+        if anchor:
+            try:
+                anchor_start = int(anchor.group(1))
+                anchor_end = int(anchor.group(2)) if anchor.group(2) else None
+            except (TypeError, ValueError):
+                anchor_start, anchor_end = 0, None
+            if anchor_start <= 0 or (anchor_end is not None and anchor_end <= 0):
+                add(
+                    "invalid_line_number",
+                    f"参考来源链接行号锚点无效：{anchor.group(0)}",
+                    "error",
+                    ref,
+                )
+            elif anchor_end is not None and anchor_end < anchor_start:
+                add(
+                    "invalid_line_range",
+                    f"参考来源链接行号范围无效：{anchor.group(0)}",
+                    "error",
+                    ref,
+                )
+            elif line_start and anchor_start != line_start:
+                add(
+                    "line_anchor_mismatch",
+                    f"链接行号 #L{anchor.group(1)} 与参考来源行号 {line_start} 不一致",
+                    "error",
+                    ref,
+                )
+            elif line_start is None and is_github and file_path:
+                add(
+                    "line_anchor_unverified",
+                    f"参考来源链接包含行号锚点，但缺少可校验的行号字段：{anchor.group(0)}",
+                    "warning",
+                    ref,
+                )
+
         if url and evidence_urls:
             canonical = canonical_reference_url(url)
             root = _repo_root(canonical)
@@ -1378,13 +1956,27 @@ def validate_reference_quality(
                 add(
                     "orphan_reference",
                     f"参考来源没有对应的事实证据或来源：{title or url}",
+                    "error",
+                    ref,
+                )
+
+        key = f"{canonical_reference_url(url)}|{file_path}"
+        position_key = tuple(
+            (pos["line_start"], pos["line_end"]) for pos in _reference_positions(ref)
+        )
+        if key in seen_keys:
+            existing = seen_keys[key]
+            if existing.get("position_key") == position_key:
+                add("duplicate_reference", f"参考来源重复：{title or url}", "error", ref)
+            else:
+                add(
+                    "mergeable_reference",
+                    f"同一来源存在多条可进一步合并的引用：{title or url}",
                     "warning",
                     ref,
                 )
-        key = f"{canonical_reference_url(url)}|{file_path}"
-        if key in seen_keys:
-            add("duplicate_reference", f"参考来源重复：{title or url}", "error", ref)
-        seen_keys.add(key)
+        else:
+            seen_keys[key] = {"position_key": position_key}
 
     headings = re.findall(
         r"(?m)^#{2,4}\s*(?:参考来源|参考资料|参考链接)\s*$", str(content or "")
@@ -1395,13 +1987,28 @@ def validate_reference_quality(
             f"正文包含 {len(headings)} 个参考来源章节",
             "error",
         )
-    errors = sum(1 for issue in issues if issue.get("severity") == "error")
+    blockers = sum(1 for issue in issues if issue.get("level") == "BLOCKER")
+    warnings_count = len(issues) - blockers
+    claim_link_report = link_claims_to_references(claims or [], refs)
     return {
-        "ok": errors == 0,
+        "ok": blockers == 0,
         "checked": len(refs),
-        "errors": errors,
-        "warnings": len(issues) - errors,
+        "errors": blockers,
+        "warnings": warnings_count,
+        "blockers": blockers,
+        "issue_count": len(issues),
         "issues": issues,
+        "levels": {
+            "BLOCKER": blockers,
+            "WARNING": warnings_count,
+        },
+        "publishable": blockers == 0 and warnings_count == 0,
+        "can_publish": blockers == 0,
+        "requires_confirmation": blockers == 0 and warnings_count > 0,
+        "blocked": blockers > 0,
+        "claim_links": claim_link_report["links"],
+        "linked_claims": claim_link_report["linked_claims"],
+        "unlinked_claims": claim_link_report["unlinked_claims"],
     }
 
 

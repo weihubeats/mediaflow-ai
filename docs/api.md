@@ -212,7 +212,13 @@
 - 返回：`platform` / `provider` / `capability` / `publishable` / `format` / `title` /
   `content`（平台转换后的 HTML 或纯文本）/ `html`（本地导出 html 预览或独立文档）/
   `text`（pdf/docx/zip 文本预览）/ `char_count` / `length_unit`（`chars` 或 `weighted`）/
-  `errors` / `warnings`。不会真实发布。
+  `errors` / `warnings` / `reference_report` / `reference_status` /
+  `reference_blockers` / `reference_warnings` / `requires_confirmation` / `can_publish`。
+  不会真实发布。
+- 参考来源校验以最终数据库原文（非前端渲染结果）为准：`reference_status` 为
+  `blocked`（存在 BLOCKER，不可直接发布）/ `needs_confirmation`（仅 WARNING，可保存但需确认）/
+  `passed`（全部通过）。`publishable` 仅在平台能力允许且全部校验通过时为 true；
+  WARNING 需在真实发布时传 `options.confirm_warnings=true` 确认。
 
 ### POST `/publish/export`
 

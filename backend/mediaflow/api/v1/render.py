@@ -142,6 +142,17 @@ async def preview(request: Request, body: dict) -> dict:
     if await request.is_disconnected():
         return {}
     payload = result.to_dict()
+    reference_report = payload.get("reference_report") or {}
+    reference_blockers = int(reference_report.get("blockers") or 0)
+    reference_warnings = int(reference_report.get("warnings") or 0)
+    payload["reference_status"] = (
+        "blocked" if reference_blockers > 0
+        else "needs_confirmation" if reference_warnings > 0
+        else "passed"
+    )
+    payload["requires_confirmation"] = bool(
+        reference_warnings > 0 and reference_blockers == 0 and not payload.get("errors")
+    )
     payload["theme_source"] = theme_source
     payload["author_brand"] = {
         key: merged_brand.get(key)

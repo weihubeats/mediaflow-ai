@@ -87,6 +87,7 @@ class RenderResult:
     normalization: dict[str, Any] | None = None
     structure: dict[str, Any] | None = None
     image_report: dict[str, Any] | None = None
+    reference_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -103,6 +104,7 @@ class RenderResult:
             "normalization": self.normalization,
             "structure": self.structure,
             "image_report": self.image_report,
+            "reference_report": self.reference_report,
             "capabilities": self.capabilities.to_dict(),
             "degradations": list(self.capabilities.degradations),
             "warnings": list(self.warnings),
@@ -240,6 +242,7 @@ class ArticleRenderer:
             normalization=data.get("normalization"),
             structure=data.get("structure"),
             image_report=data.get("image_report"),
+            reference_report=data.get("reference_report"),
             capabilities=self.capabilities(),
             warnings=list(data.get("warnings") or []),
             errors=list(data.get("errors") or []),
@@ -313,6 +316,7 @@ class GenericRenderer(ArticleRenderer):
             normalization=data.get("normalization"),
             structure=data.get("structure"),
             image_report=data.get("image_report"),
+            reference_report=data.get("reference_report"),
             capabilities=self.capabilities(),
             warnings=list(data.get("warnings") or []),
             errors=list(data.get("errors") or []),

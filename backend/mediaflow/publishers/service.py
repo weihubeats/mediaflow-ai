@@ -290,6 +290,17 @@ class PublishService:
             ):
                 if optional_key in rendered:
                     preview[optional_key] = rendered[optional_key]
+        reference_report = preview.get("reference_report")
+        if not isinstance(reference_report, dict):
+            reference_report = analyze_markdown(article.content)["reference_report"]
+        reference_blockers = int(reference_report.get("blockers") or 0)
+        reference_warnings = int(reference_report.get("warnings") or 0)
+        preview_errors = list(preview.get("errors") or [])
+        reference_status = (
+            "blocked" if reference_blockers > 0
+            else "needs_confirmation" if reference_warnings > 0
+            else "passed"
+        )
         preview.update({
             "article_id": article.id,
             "article_title": article.title,
@@ -298,7 +309,17 @@ class PublishService:
             "platform": platform,
             "provider": cap["label"],
             "capability": cap,
-            "publishable": bool(cap["can_publish"]) and not preview.get("errors"),
+            "reference_report": reference_report,
+            "reference_status": reference_status,
+            "reference_blockers": reference_blockers,
+            "reference_warnings": reference_warnings,
+            "requires_confirmation": bool(
+                reference_warnings > 0 and reference_blockers == 0 and not preview_errors
+            ),
+            "can_publish": bool(cap["can_publish"]) and not preview_errors,
+            "publishable": bool(cap["can_publish"])
+            and not preview_errors
+            and reference_warnings == 0,
             "title": preview.get("title") if preview.get("title") is not None else article.title,
             "markdown": preview.get("markdown")
             or preview.get("normalized_markdown")
@@ -328,10 +349,25 @@ class PublishService:
             numbering=bool(options.get("numbering", False)),
             include_title=options.get("include_title") if "include_title" in options else None,
         )
+        reference_report = analyze_markdown(article.content)["reference_report"]
+        reference_blockers = int(reference_report.get("blockers") or 0)
+        reference_warnings = int(reference_report.get("warnings") or 0)
         result.update({
             "provider": cap["label"],
             "capability": cap,
-            "publishable": bool(cap["can_publish"]) and not result["errors"],
+            "reference_report": reference_report,
+            "reference_status": (
+                "blocked" if reference_blockers > 0
+                else "needs_confirmation" if reference_warnings > 0
+                else "passed"
+            ),
+            "requires_confirmation": bool(
+                reference_warnings > 0 and reference_blockers == 0 and not result["errors"]
+            ),
+            "can_publish": bool(cap["can_publish"]) and not result["errors"],
+            "publishable": bool(cap["can_publish"])
+            and not result["errors"]
+            and reference_warnings == 0,
             "article_id": article.id,
             "article_title": article.title,
         })
@@ -457,9 +493,21 @@ class PublishService:
         config = await self._settings.get(SETTING_PUBLISH)
         self._ensure_capability(platform, config)
         article = await self._articles.get(article_id)
-        pre_errors = await self._pre_publish_errors(article)
+        pre_analysis = await self._pre_publish_analysis(article)
+        pre_errors = list(pre_analysis["errors"])
         if pre_errors:
             raise ValidationError("发布前 Markdown 校验未通过：" + "；".join(pre_errors))
+        reference_report = pre_analysis.get("reference_report") or {}
+        reference_warnings = list(reference_report.get("issues") or [])
+        warning_items = [
+            issue for issue in reference_warnings if issue.get("level") == "WARNING"
+        ]
+        if warning_items and not (options or {}).get("confirm_warnings"):
+            messages = "；".join(str(issue.get("message") or "") for issue in warning_items[:3])
+            raise ValidationError(
+                "发布前参考来源存在 WARNING，请确认后重试（options.confirm_warnings=true）："
+                + messages
+            )
 
         if platform == "twitter":
             return await self._publish_twitter_single(
@@ -557,15 +605,20 @@ class PublishService:
 
     # ---- X / Twitter 单条推文（一致性流程） ----
 
-    async def _pre_publish_errors(self, article) -> list[str]:  # noqa: ANN001
-        """发布前与预览共用同一套 Markdown 规范化/结构/图片校验，非法内容不得发出。"""
+    async def _pre_publish_analysis(self, article) -> dict:  # noqa: ANN001
+        """发布前与预览共用同一套 Markdown 规范化/结构/图片/参考来源校验。"""
         image_ctx = await build_article_image_context(
             self._factory,
             article.id,
             article_type=getattr(article, "article_type", "") or "",
         )
         await apply_local_image_checks(article.content, image_ctx, self._storage)
-        return list(analyze_markdown(article.content, image_context=image_ctx)["errors"])
+        return analyze_markdown(article.content, image_context=image_ctx)
+
+    async def _pre_publish_errors(self, article) -> list[str]:  # noqa: ANN001
+        """BLOCKER 级问题（含参考来源伪来源/无效 URL/文件路径/行号）不得发出。"""
+        analysis = await self._pre_publish_analysis(article)
+        return list(analysis["errors"])
 
     async def _publish_twitter_single(
         self,
