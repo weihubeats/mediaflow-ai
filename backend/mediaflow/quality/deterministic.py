@@ -1074,6 +1074,17 @@ def run_deterministic_checks(
         "editorial_template_score": editorial_quality["ai_template_expressions"]["score"],
         "editorial_completeness_ok": editorial_quality["completeness"]["ok"],
         "editorial_must_fix_count": len(editorial_quality["must_fix_paragraphs"]),
+        "editorial_project_applicable": bool(
+            (editorial_quality.get("project_editorial") or {}).get("applicable")
+        ),
+        "editorial_project_score": (
+            (editorial_quality.get("project_editorial") or {}).get("score")
+            if (editorial_quality.get("project_editorial") or {}).get("applicable")
+            else None
+        ),
+        "editorial_project_issue_count": len(
+            (editorial_quality.get("project_editorial") or {}).get("issues") or []
+        ),
         "article_type_fit_warnings": len((type_checks or {}).get("warnings") or []),
         "sources_count": len(source_list),
         "tech_term_hits": tech_term_hits,

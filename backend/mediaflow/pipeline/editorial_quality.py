@@ -35,6 +35,7 @@ from mediaflow.pipeline.article_types import (
     quality_review_profile_for,
     review_checklist_for,
 )
+from mediaflow.pipeline.author_voice import author_style_metrics
 from mediaflow.pipeline.claims import CAUSAL_MARKERS, CERTAINTY_MARKERS, HEDGE_MARKERS
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -143,6 +144,80 @@ _STOP_SUBJECTS = {
     "因为", "所以", "因此", "但是", "然而", "如果", "没有", "不是", "只是", "以及",
     "进行", "通过", "使用", "支持", "实现", "功能", "问题", "方面", "情况", "时候",
 }
+
+# ---------------------------------------------------------------------------
+# 项目推荐专属编辑质量标准（仍属于 Editorial Quality Review，不另起检测系统）
+# ---------------------------------------------------------------------------
+_PROJECT_PAIN_MARKERS = (
+    "痛点", "麻烦", "卡住", "翻半天", "找不到", "搜不到", "散落", "东一块西一块",
+    "来回切换", "切换多个", "切半天", "来回找", "存过", "资料一多", "每次找",
+    "还在为", "总在", "找不到东西", "手工整理", "整理到崩溃", "费劲", "难受",
+    "你有没有", "你有没有这种", "是不是也", "开发者的日常",
+)
+_PROJECT_POSITIONING_MARKERS = (
+    "是一个", "是一款", "定位", "面向", "目标用户", "目标读者", "解决", "用于",
+    "致力于", "旨在", "帮你", "开源项目", "知识库", "工具", "平台", "系统",
+)
+_PROJECT_CAPABILITY_MARKERS = (
+    "支持", "多模态", "插件", "API", "搜索", "检索", "索引", "协作", "部署",
+    "集成", "分析", "生成", "管理", "同步", "导出", "导入", "架构",
+)
+_PROJECT_PERF_NUMBER_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|％|ms|毫秒|秒|s|倍|QPS|TPS|MB|GB|KB)", re.IGNORECASE
+)
+_PROJECT_QUALIFIER_MARKERS = (
+    "readme", "项目自述", "项目文档", "官方说明", "测试集", "节点", "条件下", "口径",
+    "实测", "基准", "benchmark", "测量", "测试环境", "样本", "并发", "规模", "热缓存",
+    "首次", "限制", "取决于", "约", "据", "称", "仅", "不能直接", "索引",
+)
+_PROJECT_PERFORMANCE_TITLE_MARKERS = (
+    "性能", "速度", "延迟", "快不快", "benchmark", "基准", "测速", "响应", "跑分",
+)
+_PROJECT_PLUGIN_TITLE_MARKERS = ("插件", "扩展", "生态", "plugin", "extension")
+_PROJECT_BOUNDARY_TITLE_MARKERS = (
+    "适合", "不适合", "谁适合", "谁先", "先等等", "值不值得", "值得试", "该不该",
+    "选不选", "采用", "建议", "结论", "判断", "边界", "最后", "下一步", "不该选", "别选",
+)
+_PROJECT_USAGE_TITLE_MARKERS = (
+    "安装", "上手", "使用", "部署", "接入", "门槛", "贵不贵", "启动", "配置", "运行", "怎么用",
+)
+_PROJECT_OPENING_TITLE_MARKERS = (
+    "解决什么问题", "解决什么问题", "痛点", "麻烦", "为什么", "场景", "资料散", "开头", "问题",
+)
+_PROJECT_CAPABILITY_TITLE_MARKERS = (
+    "能力", "功能", "亮点", "卖点", "核心", "搜索", "多模态", "检索",
+)
+_PROJECT_PERFORMANCE_CONDITION_MARKERS = (
+    "readme", "项目自述", "项目文档", "测试集", "节点", "条件下", "样本", "口径",
+    "实测", "基准", "benchmark", "测量", "测试环境", "并发", "规模", "热缓存",
+    "首次", "限制", "取决于", "仅在", "只覆盖", "不能直接", "测试条件",
+)
+_PROJECT_PLUGIN_CAPABILITY_MARKERS = (
+    "插件", "扩展", "api", "钩子", "hook", "注册", "第三方", "接入", "扩展点",
+)
+_PROJECT_PLUGIN_ECOSYSTEM_MARKERS = (
+    "生态", "社区", "市场", "成熟", "早期", "限制", "兼容", "文档", "示例", "维护",
+    "尚", "还在", "不足", "风险", "成本", "插件数量", "第三方", "开发者",
+)
+_PROJECT_ADOPTION_MARKERS = (
+    "适合", "不适合", "不值得", "值得试", "值得一试", "值得", "先等等", "先别",
+    "别急着", "不建议", "建议", "推荐给", "可以采用", "可以试", "先试", "观望",
+    "谨慎", "不该选", "别选",
+)
+_PROJECT_ENDING_ACTION_MARKERS = (
+    "适合", "不适合", "谁", "先等等", "先试", "下一步", "核对", "检查", "前提",
+    "条件", "边界", "门槛", "成本", "场景", "团队", "用户", "资料", "上线前",
+    "采用", "判断", "建议", "别急", "观望",
+)
+_PROJECT_TITLE_GENERIC_MARKERS = (
+    "一文读懂", "一文看懂", "全面解析", "深度解读", "干货满满", "建议收藏",
+    "硬核", "重磅", "天花板", "震撼", "神器", "颠覆", "最强", "必看",
+    "全网首发", "保姆级", "炸裂", "封神",
+)
+_PROJECT_TITLE_SPECIFIC_MARKERS = (
+    "延迟", "性能", "索引", "插件", "知识库", "部署", "协作", "检索", "多模态",
+    "开源", "团队", "本地", "安装", "上手", "成本", "边界", "测试", "搜索",
+)
 
 
 def _as_text(value: Any) -> str:
@@ -1692,6 +1767,8 @@ def _opening_pattern(text: str) -> str:
 def _analyze_template_expressions(
     sections: list[dict],
     paragraphs: list[dict],
+    *,
+    article_type: str = "",
 ) -> tuple[dict, list[dict]]:
     issues: list[dict] = []
     all_text = "\n".join(paragraph.get("text", "") for paragraph in paragraphs)
@@ -1832,6 +1909,11 @@ def _analyze_template_expressions(
             "must_fix": True,
         })
 
+    is_project = (
+        normalize_article_type(article_type) == "project_recommendation"
+        if article_type
+        else False
+    )
     for item in empty_transitions:
         issues.append({
             "issue_type": "empty_transition",
@@ -1843,9 +1925,10 @@ def _analyze_template_expressions(
             "excerpt": item["text"],
             "message": f"存在没有信息价值的过渡句：{item['text'][:50]}",
             "reason": "句子只承担过渡功能，没有事实、源码发现或判断",
-            "suggestion": "删除该过渡句，或补充具体信息后与相邻段落直接衔接",
+            "suggestion": "删除该过渡句，或补充具体信息后与相邻段落直接衔接；不要用总结句替代",
             "action": "delete",
-            "must_fix": False,
+            # 项目推荐明确要求删除没有信息增量的过渡段，进入 quality_revise 必须修复项。
+            "must_fix": is_project,
         })
 
     unique_issues: list[dict] = []
@@ -1878,6 +1961,568 @@ def _analyze_template_expressions(
             "empty_transitions": len(empty_transitions),
         },
     }, unique_issues
+
+
+_PROJECT_ROLE_LABELS = {
+    "opening": "开头：读者痛点与项目定位",
+    "capability": "核心能力/亮点",
+    "performance": "性能数据与测试口径",
+    "plugin": "插件能力与生态",
+    "usage": "安装/使用门槛",
+    "boundary": "适用边界与采用判断",
+    "other": "其他",
+}
+
+
+def _project_issue(
+    issue_type: str,
+    message: str,
+    *,
+    section: str = "",
+    paragraph_id: str = "",
+    line_start: int | None = None,
+    excerpt: str = "",
+    reason: str = "",
+    suggestion: str = "",
+    action: str = "rewrite",
+    severity: str = "major",
+    must_fix: bool = True,
+) -> dict:
+    return {
+        "issue_type": issue_type,
+        "dimension": "project_editorial",
+        "severity": severity,
+        "section": section,
+        "paragraph_id": paragraph_id,
+        "line_start": line_start,
+        "excerpt": excerpt[:160],
+        "message": message,
+        "reason": reason,
+        "suggestion": suggestion,
+        "action": action,
+        "must_fix": must_fix,
+        "forbid_synonym_rewrite": True,
+        "preserve_technical_accuracy": True,
+    }
+
+
+def _project_role_for_section(section: dict, *, is_last: bool = False) -> str:
+    title = _as_text(section.get("title"))
+    body = _as_text(section.get("content"))
+    title_lower = title.lower()
+    body_lower = body.lower()
+
+    def title_hit(markers: tuple[str, ...]) -> bool:
+        return any(marker.lower() in title_lower for marker in markers)
+
+    if title_hit(_PROJECT_PERFORMANCE_TITLE_MARKERS):
+        return "performance"
+    if title_hit(_PROJECT_PLUGIN_TITLE_MARKERS):
+        return "plugin"
+    if title_hit(_PROJECT_BOUNDARY_TITLE_MARKERS):
+        return "boundary"
+    if title_hit(_PROJECT_USAGE_TITLE_MARKERS):
+        return "usage"
+    if title_hit(_PROJECT_OPENING_TITLE_MARKERS):
+        return "opening"
+    if title_hit(_PROJECT_CAPABILITY_TITLE_MARKERS):
+        return "capability"
+
+    perf_hits = sum(
+        1 for marker in _PROJECT_PERFORMANCE_TITLE_MARKERS if marker.lower() in body_lower
+    )
+    if perf_hits >= 2 or (
+        bool(_PROJECT_PERF_NUMBER_RE.search(body))
+        and any(marker in body_lower for marker in _PROJECT_PERFORMANCE_CONDITION_MARKERS)
+    ):
+        return "performance"
+    if any(marker.lower() in body_lower for marker in ("插件", "扩展", "生态", "plugin")):
+        return "plugin"
+    if any(marker in body for marker in _PROJECT_ADOPTION_MARKERS) and (
+        is_last or any(marker in body for marker in ("适合", "不适合", "先等等", "值得") )
+    ):
+        return "boundary"
+    if any(marker.lower() in body_lower for marker in _PROJECT_USAGE_TITLE_MARKERS):
+        return "usage"
+    if any(marker in body for marker in _PROJECT_CAPABILITY_TITLE_MARKERS):
+        return "capability"
+    return "other"
+
+
+def _project_title_analysis(title: str, content: str) -> tuple[dict, list[dict]]:
+    value = _as_text(title)
+    if not value:
+        return {
+            "checked": False,
+            "title": "",
+            "specific": True,
+            "generic_markers": [],
+            "length": 0,
+            "issues": [],
+        }, []
+    compact = re.sub(r"\s+", "", value)
+    generic_markers = [
+        marker for marker in _PROJECT_TITLE_GENERIC_MARKERS if marker in value
+    ]
+    content_lower = (content or "").lower()
+    specific_tokens = [
+        marker for marker in _PROJECT_TITLE_SPECIFIC_MARKERS if marker.lower() in value.lower()
+    ]
+    has_number = bool(re.search(r"\d", value))
+    has_proper_noun = bool(re.search(r"[A-Za-z][A-Za-z0-9_.-]{1,}", value))
+    content_anchor = any(
+        token and token in content_lower
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{2,}", value)
+    )
+    specific = bool(
+        has_number
+        or specific_tokens
+        or (has_proper_noun and (content_anchor or len(compact) >= 8))
+        or (len(compact) >= 14 and content_anchor)
+    )
+    issues: list[dict] = []
+    if generic_markers:
+        issues.append(_project_issue(
+            "project_title_generic",
+            f"标题偏模板化/夸张，缺少具体信息：{value[:60]}",
+            excerpt=value,
+            reason="标题含「" + "、".join(generic_markers[:4]) + "」等模板或夸张词",
+            suggestion="标题具体到项目名、核心能力或关键数据（含必要限定），去掉模板词和营销词",
+        ))
+    elif not specific:
+        issues.append(_project_issue(
+            "project_title_not_specific",
+            f"标题信息量不足，读者难以判断文章具体讲什么：{value[:60]}",
+            excerpt=value,
+            reason="标题没有项目名/具体能力/关键数据或可核对主题词",
+            suggestion="把标题改具体：项目名 + 一个核心能力或关键数据 + 读者判断对象",
+            severity="minor",
+            must_fix=False,
+        ))
+    if len(compact) > 42:
+        issues.append(_project_issue(
+            "project_title_too_long",
+            f"标题偏长（{len(compact)} 字），公众号列表可能被截断：{value[:60]}",
+            excerpt=value,
+            reason="标题超过移动端列表的舒适阅读长度",
+            suggestion="压缩到 15-28 字，保留项目名与一个最有信息量的点",
+            severity="minor",
+            must_fix=False,
+        ))
+    return {
+        "checked": True,
+        "title": value,
+        "specific": specific,
+        "generic_markers": generic_markers,
+        "specific_markers": specific_tokens[:8],
+        "has_number": has_number,
+        "has_proper_noun": has_proper_noun,
+        "length": len(compact),
+        "issues": issues,
+    }, issues
+
+
+def _analyze_project_editorial(
+    content: str,
+    sections: list[dict],
+    *,
+    facts: list[dict],
+    claims: list[dict],
+    title: str = "",
+    repetition: dict | None = None,
+    increment: dict | None = None,
+    template_expressions: dict | None = None,
+    type_checks: dict | None = None,
+) -> tuple[dict, list[dict]]:
+    """项目推荐编辑质量：开头/章节职责/压缩/作者风格/标题结尾（复用既有指标）。"""
+    total_chars = len(re.sub(r"\s+", "", content or ""))
+    assessable = len(sections) >= 2 and total_chars >= 160
+    repetition = repetition or {}
+    increment = increment or {}
+    template_expressions = template_expressions or {}
+    type_checks = type_checks or {}
+    issues: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(issue: dict) -> None:
+        key = (
+            str(issue.get("issue_type") or ""),
+            str(issue.get("section") or ""),
+            str(issue.get("excerpt") or "")[:40],
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        issues.append(issue)
+
+    title_report, title_issues = _project_title_analysis(title, content)
+    for item in title_issues:
+        add(item)
+
+    style_metrics = author_style_metrics(content)
+    opening_report: dict = {
+        "pain_point_present": True,
+        "pain_markers": [],
+        "positioning_present": True,
+        "positioning_early": True,
+        "positioning_paragraph": -1,
+        "data_points": [],
+        "data_point_count": 0,
+        "data_qualified": True,
+        "feature_markers": [],
+        "feature_dump": False,
+    }
+    section_reports: list[dict] = []
+    performance_sections: list[dict] = []
+    plugin_sections: list[dict] = []
+    ending_report: dict = {}
+
+    if assessable:
+        first = sections[0]
+        first_paragraphs = first.get("paragraphs") or []
+        # 开头评估只看第一节前两段，不借用下一节内容，避免把后文限定误算成开头。
+        early_paragraphs = first_paragraphs[:2]
+        opening_text = "\n".join(
+            [str(first.get("title") or "")]
+            + [str(item.get("text") or "") for item in early_paragraphs]
+        )
+        opening_lower = opening_text.lower()
+        pain_markers = [m for m in _PROJECT_PAIN_MARKERS if m in opening_text]
+        pain_point_present = bool(pain_markers) or bool(
+            re.search(r"(?:你|团队|开发者).{0,24}(?:有没有|是不是|还在|每次|经常|总在)", opening_text)
+        )
+        positioning_paragraph = -1
+        for index, paragraph in enumerate(early_paragraphs):
+            paragraph_text = str(paragraph.get("text") or "")
+            if any(marker in paragraph_text for marker in _PROJECT_POSITIONING_MARKERS):
+                positioning_paragraph = index
+                break
+        positioning_early = positioning_paragraph >= 0
+        positioning_present = positioning_early or any(
+            any(marker in str(p.get("text") or "") for marker in _PROJECT_POSITIONING_MARKERS)
+            for p in first_paragraphs
+        )
+        data_points = list(dict.fromkeys(
+            match.group(0).strip() for match in _PROJECT_PERF_NUMBER_RE.finditer(opening_text)
+        ))
+        data_qualified = bool(data_points) and any(
+            marker in opening_lower for marker in _PROJECT_QUALIFIER_MARKERS
+        ) or not data_points
+        feature_markers = [
+            marker for marker in _PROJECT_CAPABILITY_MARKERS
+            if marker.lower() in opening_lower
+        ]
+        feature_dump = len(feature_markers) >= 4 or bool(
+            re.search(r"(?:支持|可以|还有)[^。！？]{0,24}(?:、|，|和|与)[^。！？]{0,24}(?:支持|可以|还有)", opening_text)
+        )
+        opening_report = {
+            "pain_point_present": bool(pain_point_present),
+            "pain_markers": pain_markers[:8],
+            "positioning_present": bool(positioning_present),
+            "positioning_early": bool(positioning_early),
+            "positioning_paragraph": positioning_paragraph,
+            "data_points": data_points[:6],
+            "data_point_count": len(data_points),
+            "data_qualified": bool(data_qualified),
+            "feature_markers": feature_markers[:8],
+            "feature_dump": bool(feature_dump),
+            "excerpt": opening_text[:240],
+        }
+        first_pid = (first_paragraphs[0] if first_paragraphs else {}).get("paragraph_id", "")
+        first_line = (first_paragraphs[0] if first_paragraphs else {}).get("line_start")
+        first_title = str(first.get("title") or "开头")
+        if not pain_point_present:
+            add(_project_issue(
+                "project_opening_pain_missing",
+                f"开头「{first_title}」没有从开发者/读者真实痛点切入",
+                section=first_title,
+                paragraph_id=first_pid,
+                line_start=first_line,
+                excerpt=opening_text[:140],
+                reason="前两段更像项目简介或功能说明，读者难以快速对号入座",
+                suggestion="用一个具体的开发/团队麻烦或场景开头（如资料散落、反复切换工具），再引出项目",
+                severity="major" if positioning_present else "minor",
+                must_fix=bool(positioning_present),
+            ))
+        if not positioning_early:
+            add(_project_issue(
+                "project_opening_positioning_late",
+                f"开头「{first_title}」没有尽早交代项目定位",
+                section=first_title,
+                paragraph_id=first_pid,
+                line_start=first_line,
+                excerpt=opening_text[:140],
+                reason="前三段内没有说明项目是什么、面向谁、解决什么问题",
+                suggestion="在前两段内用一句话交代项目定位，不要先铺功能或背景",
+                severity="major" if positioning_present else "minor",
+                must_fix=bool(positioning_present),
+            ))
+        if feature_dump:
+            add(_project_issue(
+                "project_opening_feature_dump",
+                "开头堆叠了过多功能/能力词，焦点不够集中",
+                section=first_title,
+                paragraph_id=first_pid,
+                line_start=first_line,
+                excerpt=opening_text[:140],
+                reason="开头出现多个功能卖点：" + "、".join(feature_markers[:5]),
+                suggestion="开头只保留读者痛点和项目定位，功能卖点留到各自章节展开",
+            ))
+        if len(data_points) >= 2:
+            add(_project_issue(
+                "project_opening_data_overload",
+                "开头同时塞入多个性能/结果数据，读者抓不住重点",
+                section=first_title,
+                paragraph_id=first_pid,
+                line_start=first_line,
+                excerpt=opening_text[:140],
+                reason="开头数据点：" + "、".join(data_points[:4]),
+                suggestion="只选一个最有吸引力且证据充分的数据；其他数据放到对应章节说明口径",
+            ))
+        elif len(data_points) == 1 and not data_qualified:
+            add(_project_issue(
+                "project_opening_data_unqualified",
+                f"开头数据「{data_points[0]}」缺少来源、测试条件或适用边界",
+                section=first_title,
+                paragraph_id=first_pid,
+                line_start=first_line,
+                excerpt=opening_text[:140],
+                reason="性能数字作为钩子时也需要让读者知道它来自 README/测试集还是实测，以及适用条件",
+                suggestion="补来源与条件（如按 README、100 个节点测试集），或把细节移到性能章节再完整说明",
+            ))
+
+        # 章节职责：性能、插件、结束判断分别承担唯一主要任务。
+        for index, section in enumerate(sections):
+            is_last = index == len(sections) - 1
+            role = _project_role_for_section(section, is_last=is_last)
+            title_value = str(section.get("title") or f"第 {index + 1} 节")
+            body = str(section.get("content") or "")
+            body_lower = body.lower()
+            paragraphs = section.get("paragraphs") or []
+            first_paragraph = paragraphs[0] if paragraphs else {}
+            report_item = {
+                "section_id": str(section.get("section_id") or f"section-{index + 1}"),
+                "title": title_value,
+                "role": role,
+                "role_label": _PROJECT_ROLE_LABELS.get(role, role),
+                "is_ending": bool(is_last),
+                "issues": [],
+            }
+            role_issues: list[dict] = []
+            if role == "performance":
+                performance_sections.append({"title": title_value, "section_id": report_item["section_id"]})
+                has_data = bool(_PROJECT_PERF_NUMBER_RE.search(body))
+                condition_present = any(
+                    marker in body_lower for marker in _PROJECT_PERFORMANCE_CONDITION_MARKERS
+                )
+                if has_data and not condition_present:
+                    role_issues.append(_project_issue(
+                        "project_performance_condition_missing",
+                        f"性能章节「{title_value}」给了数据，但没有说明测试条件或来源",
+                        section=title_value,
+                        paragraph_id=str(first_paragraph.get("paragraph_id") or ""),
+                        line_start=first_paragraph.get("line_start"),
+                        excerpt=body[:140],
+                        reason="性能数据脱离测试集、环境、样本、口径或来源，容易被读者当成普遍结论",
+                        suggestion="在同一章节写清数据、来源（README/项目自述/实测）、测试集/环境/样本与不能外推的边界",
+                    ))
+                plugin_hits = [
+                    marker for marker in _PROJECT_PLUGIN_CAPABILITY_MARKERS
+                    if marker in body_lower
+                ]
+                if has_data and len(plugin_hits) >= 2:
+                    role_issues.append(_project_issue(
+                        "project_section_role_mixed",
+                        f"性能章节「{title_value}」同时展开插件/生态内容，承担了两个任务",
+                        section=title_value,
+                        paragraph_id=str(first_paragraph.get("paragraph_id") or ""),
+                        line_start=first_paragraph.get("line_start"),
+                        excerpt=body[:140],
+                        reason="性能章节只负责性能与测试口径；插件能力与生态放到插件章节，避免重复结论",
+                        suggestion="把插件/生态判断移出性能章节，只保留与性能数据直接相关的限定",
+                    ))
+            if role == "plugin":
+                plugin_sections.append({"title": title_value, "section_id": report_item["section_id"]})
+                capability_present = any(
+                    marker in body_lower for marker in _PROJECT_PLUGIN_CAPABILITY_MARKERS
+                )
+                ecosystem_present = any(
+                    marker in body_lower for marker in _PROJECT_PLUGIN_ECOSYSTEM_MARKERS
+                )
+                if not capability_present and not ecosystem_present:
+                    role_issues.append(_project_issue(
+                        "project_plugin_scope_missing",
+                        f"插件章节「{title_value}」没有讲清插件能力或生态现状",
+                        section=title_value,
+                        paragraph_id=str(first_paragraph.get("paragraph_id") or ""),
+                        line_start=first_paragraph.get("line_start"),
+                        excerpt=body[:140],
+                        reason="插件章节的读者价值是说明插件能做什么、生态是否成熟、接入代价是什么",
+                        suggestion="补插件能力（能扩展什么/怎么接入）与生态边界（成熟度、示例、维护成本）",
+                    ))
+                elif not ecosystem_present:
+                    role_issues.append(_project_issue(
+                        "project_plugin_ecosystem_missing",
+                        f"插件章节「{title_value}」只讲了能力，没有交代生态/成熟度边界",
+                        section=title_value,
+                        paragraph_id=str(first_paragraph.get("paragraph_id") or ""),
+                        line_start=first_paragraph.get("line_start"),
+                        excerpt=body[:140],
+                        reason="读者需要知道插件生态是否成熟、是否值得现在投入接入",
+                        suggestion="补一句生态现状或限制（现成插件数量、文档示例、维护情况或仍在早期）",
+                    ))
+            report_item["issues"] = role_issues
+            for issue in role_issues:
+                add(issue)
+            section_reports.append(report_item)
+
+        # 重复职责：多个性能章节或多个插件章节应合并。
+        for role_name, items in (("performance", performance_sections), ("plugin", plugin_sections)):
+            if len(items) >= 2:
+                add(_project_issue(
+                    "project_section_responsibility_duplicate",
+                    f"有 {len(items)} 个章节都在承担「{_PROJECT_ROLE_LABELS[role_name]}」任务",
+                    section=items[-1]["title"],
+                    excerpt="、".join(item["title"] for item in items[:4]),
+                    reason="同一职责拆成多个章节容易反复解释同一个结论",
+                    suggestion="合并为一个章节，保留最完整的性能/插件信息，删除其他章节的重复解释",
+                    action="merge",
+                ))
+
+        last = sections[-1]
+        last_title = str(last.get("title") or "结尾")
+        last_body = str(last.get("content") or "")
+        last_text = last_title + "\n" + last_body
+        adoption_present = any(marker in last_text for marker in _PROJECT_ADOPTION_MARKERS)
+        action_present = any(marker in last_text for marker in _PROJECT_ENDING_ACTION_MARKERS)
+        ending_repeats = [
+            item for item in (repetition.get("repeated_conclusions") or [])
+            if isinstance(item, dict) and last_title in (item.get("sections") or [])
+        ]
+        last_paragraphs = last.get("paragraphs") or []
+        last_para = last_paragraphs[0] if last_paragraphs else {}
+        ending_report = {
+            "section": last_title,
+            "adoption_judgment_present": bool(adoption_present),
+            "action_or_boundary_present": bool(action_present),
+            "repeats_conclusion": bool(ending_repeats),
+            "repeated_conclusions": len(ending_repeats),
+            "excerpt": last_text[:200],
+        }
+        if not adoption_present or not action_present:
+            missing = []
+            if not adoption_present:
+                missing.append("明确的采用判断（适合/不适合/先等等/值得试）")
+            if not action_present:
+                missing.append("采用前要核对的条件或下一步动作")
+            add(_project_issue(
+                "project_ending_adoption_gap",
+                f"结尾「{last_title}」缺少有价值的采用判断：" + "；".join(missing),
+                section=last_title,
+                paragraph_id=str(last_para.get("paragraph_id") or ""),
+                line_start=last_para.get("line_start"),
+                excerpt=last_text[:140],
+                reason="结尾没有把前文取舍收束成读者可执行的采用判断",
+                suggestion="结尾明确谁适合试、谁先等等，并给出采用前要核对的一两个条件或下一步动作；不要复述正文结论",
+            ))
+        if not style_metrics["explicit_judgment_count"]:
+            add(_project_issue(
+                "project_author_judgment_missing",
+                "全文缺少明确的作者判断，读起来更像资料整理",
+                section=last_title,
+                excerpt=style_metrics.get("excerpt") or "",
+                reason="项目推荐需要作者基于事实给出有边界的取舍/推荐判断",
+                suggestion="保留作者判断（例如更适合谁、谁先等等、值得先试哪一步），并说明依据和适用条件",
+                action="add_info",
+            ))
+
+    # 压缩指标复用已有 Editorial Quality 结果，不重复检测一遍。
+    repeated_conclusions = repetition.get("repeated_conclusions") or []
+    duplicate_recommendations = sum(
+        1 for item in repeated_conclusions
+        if isinstance(item, dict)
+        and any(marker in str(item.get("conclusion") or "") for marker in _PROJECT_ADOPTION_MARKERS)
+    )
+    compression = {
+        "repeated_conclusions": len(repeated_conclusions),
+        "meaningless_repetitions": len(repetition.get("meaningless_repetitions") or []),
+        "section_topic_duplicates": len(repetition.get("section_topic_duplicates") or []),
+        "empty_transitions": len(template_expressions.get("empty_transitions") or []),
+        "low_increment_sections": len(increment.get("low_increment_sections") or []),
+        "duplicate_recommendation_judgments": duplicate_recommendations,
+        "chapter_repetition_degree": repetition.get("degree", 0),
+        "information_increment_score": increment.get("score", 0),
+    }
+
+    fact_retention: dict = {
+        "checked": bool(facts),
+        "facts_total": len(facts),
+        "facts_present": 0,
+        "ratio": 1.0,
+        "missing_fact_ids": [],
+        "missing_facts": [],
+        "qualifier_markers": [],
+        "qualifier_count": 0,
+    }
+    if facts:
+        present = 0
+        missing_ids: list[str] = []
+        missing_texts: list[str] = []
+        for fact in facts:
+            if _fact_matches(fact, content or ""):
+                present += 1
+            else:
+                missing_ids.append(_as_text(fact.get("fact_id")))
+                missing_texts.append(_fact_text(fact)[:120])
+        fact_retention.update({
+            "facts_present": present,
+            "ratio": round(present / len(facts), 3) if facts else 1.0,
+            "missing_fact_ids": missing_ids,
+            "missing_facts": missing_texts,
+        })
+    content_lower = (content or "").lower()
+    qualifier_hits = [
+        marker for marker in _PROJECT_QUALIFIER_MARKERS if marker in content_lower
+    ]
+    fact_retention["qualifier_markers"] = qualifier_hits
+    fact_retention["qualifier_count"] = len(qualifier_hits)
+
+    penalties = sum(15 if issue.get("must_fix") else 5 for issue in issues)
+    score = max(0.0, 100.0 - penalties)
+    report = {
+        "applicable": True,
+        "article_type": "project_recommendation",
+        "ok": not any(issue.get("must_fix") for issue in issues),
+        "score": round(score, 1),
+        "opening": opening_report,
+        "sections": section_reports,
+        "ending": ending_report,
+        "title": title_report,
+        "compression": compression,
+        "fact_retention": fact_retention,
+        "style": style_metrics,
+        "issues": issues,
+        "metrics": {
+            "issues": len(issues),
+            "must_fix": sum(1 for issue in issues if issue.get("must_fix")),
+            "opening_pain_point_present": bool(opening_report.get("pain_point_present")),
+            "opening_positioning_early": bool(opening_report.get("positioning_early")),
+            "opening_data_point_count": int(opening_report.get("data_point_count") or 0),
+            "opening_feature_dump": bool(opening_report.get("feature_dump")),
+            "performance_sections": len(performance_sections),
+            "plugin_sections": len(plugin_sections),
+            "ending_adoption_present": bool(ending_report.get("adoption_judgment_present")),
+            "title_specific": bool(title_report.get("specific")),
+            "repeated_conclusions": compression["repeated_conclusions"],
+            "empty_transitions": compression["empty_transitions"],
+            "low_increment_sections": compression["low_increment_sections"],
+            "fact_retention_ratio": fact_retention["ratio"],
+            "short_paragraph_ratio": style_metrics.get("short_paragraph_ratio", 0),
+            "explicit_judgment_count": style_metrics.get("explicit_judgment_count", 0),
+            "marketing_term_count": style_metrics.get("marketing_term_count", 0),
+        },
+    }
+    return report, issues
 
 
 def _build_required_revisions(issues: list[dict]) -> list[dict]:
@@ -1970,9 +2615,11 @@ def _all_issues(
     template_issues: list[dict],
     sections: list[dict],
     type_issues: list[dict] | None = None,
+    project_issues: list[dict] | None = None,
 ) -> list[dict]:
     issues: list[dict] = []
     issues.extend(type_issues or [])
+    issues.extend(project_issues or [])
     issues.extend(repetition_issues)
     issues.extend(argumentation_issues)
     issues.extend(completeness_issues)
@@ -2090,9 +2737,33 @@ def build_editorial_quality_review(
         article_title=title,
     )
     template_expressions, template_issues = _analyze_template_expressions(
-        article_sections, parsed["paragraphs"]
+        article_sections,
+        parsed["paragraphs"],
+        article_type=canonical_type,
     )
     type_issues = _type_fit_issues(type_checks, content or "")
+    if canonical_type == "project_recommendation":
+        project_editorial, project_issues = _analyze_project_editorial(
+            content or "",
+            article_sections,
+            facts=fact_list,
+            claims=claim_list,
+            title=title,
+            repetition=repetition,
+            increment=increment,
+            template_expressions=template_expressions,
+            type_checks=type_checks,
+        )
+    else:
+        project_editorial = {
+            "applicable": False,
+            "article_type": canonical_type,
+            "ok": True,
+            "score": 100.0,
+            "issues": [],
+            "metrics": {},
+        }
+        project_issues = []
     all_issues = _all_issues(
         repetition_issues,
         increment,
@@ -2101,28 +2772,32 @@ def build_editorial_quality_review(
         template_issues,
         article_sections,
         type_issues=type_issues,
+        project_issues=project_issues,
     )
     revisions = _build_required_revisions(all_issues)
     must_fix = [item for item in revisions if item.get("must_fix")]
     issue_messages = [item.get("message", "") for item in all_issues]
     ok = not must_fix and not completeness_issues
     counts = Counter(item.get("issue_type", "") for item in all_issues)
-    overall = round(
-        (
-            (100 - min(100, repetition["degree"]))
-            + float(increment.get("score") or 0)
-            + float(argumentation.get("score") or 0)
-            + float(template_expressions.get("score") or 0)
-            + (100 if completeness.get("ok") else max(0.0, 100 - len(completeness_issues) * 15))
-        )
-        / 5,
-        1,
-    )
+    quality_components = [
+        (100 - min(100, repetition["degree"])),
+        float(increment.get("score") or 0),
+        float(argumentation.get("score") or 0),
+        float(template_expressions.get("score") or 0),
+        (100 if completeness.get("ok") else max(0.0, 100 - len(completeness_issues) * 15)),
+    ]
+    if project_editorial.get("applicable"):
+        quality_components.append(float(project_editorial.get("score") or 0))
+    overall = round(sum(quality_components) / len(quality_components), 1)
     summary = (
         f"章节重复度 {repetition['degree']}%，信息增量 {increment['score']}/100，"
         f"论证质量 {argumentation['score']}/100，AI 模板化问题 {len(template_issues)} 处，"
         f"完整性错误 {len(completeness_issues)} 处，类型匹配问题 {len(type_issues)} 处，"
-        f"必须修改段落 {len(must_fix)} 处"
+        + (
+            f"项目推荐编辑问题 {len(project_issues)} 处，"
+            if project_editorial.get("applicable") else ""
+        )
+        + f"必须修改段落 {len(must_fix)} 处"
     )
     type_warnings = [
         f"文章类型（{type_checks.get('label') or article_type_label(canonical_type)}）：{item}"
@@ -2166,6 +2841,8 @@ def build_editorial_quality_review(
             "argumentation_score": argumentation["score"],
             "template_score": template_expressions["score"],
             "completeness_ok": bool(completeness.get("ok")),
+            "project_editorial_score": project_editorial.get("score") if project_editorial.get("applicable") else None,
+            "project_editorial_issues": len(project_issues) if project_editorial.get("applicable") else 0,
             "target_words": target_words,
         },
         "warnings": [
@@ -2182,4 +2859,5 @@ def build_editorial_quality_review(
             "review_checklist": checklist,
             "review_profile": quality_review_profile_for(canonical_type) if canonical_type else {},
         },
+        "project_editorial": project_editorial,
     }

@@ -7,6 +7,9 @@
 【润色权限】
 {{ style_polish_guidance }}
 {% endif %}
+{% if project_editorial_guidance %}
+{{ project_editorial_guidance }}
+{% endif %}
 {% if author_style_guidance %}
 【作者表达基线】
 {{ author_style_guidance }}
@@ -43,6 +46,9 @@
 4. 不得删除或改写性能数字、版本号、许可证、项目链接；不得把 README/项目自述写成源码已验证或实测确认；不得把推断写成确定事实。
 5. opening_instruction 只描述如何增强开头吸引力与读者问题，ending_instruction 只描述如何强化推荐判断与适用人群；不要写新的事实；
 6. 若提供全文编辑规划，优先按 merge/delete/rewrite 修复重复：同一事实/结论只保留承担完整分析的一处，无信息量过渡与机械总结直接删除，结尾复述改成新的判断；禁止通过增加总结段落消除重复。
+7. 项目推荐章节职责：性能章节只负责性能数据与测试口径，插件章节只负责插件能力与生态，结尾负责采用判断；不要保留多个重复承担同一职责的章节，也不要把插件/生态判断塞进性能章节。
+8. 开头与结尾：opening_instruction 要从真实痛点切入并尽早交代项目定位，只选一个证据充分的数据，不堆功能清单；ending_instruction 要给出谁适合试、谁先等等、下一步核对什么，不复述正文结论。
+9. 删除任何段落后必须确认：它不承载唯一事实/数字/性能数据/来源限定/README 自述/测试条件/适用边界/作者观点；不要为了压缩删除必要技术限定。
 
 只输出一个合法 JSON 对象（不要 Markdown 代码围栏、不要解释）：
 {

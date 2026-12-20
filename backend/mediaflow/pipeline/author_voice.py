@@ -25,6 +25,26 @@ _HEDGE_RE = re.compile(
 _EVIDENCE_RE = re.compile(r"\d|`[^`]+`|[A-Za-z][A-Za-z0-9_./-]{2,}|因为|依据|根据|数据|源码|测试|基准|benchmark")
 _SENTENCE_RE = re.compile(r"(?<=[。！？!?；;])|\n+")
 _OPINION_BLOCK_RE = re.compile(r":::\s*opinion\b[^\n]*\n([\s\S]*?)\n:::")
+# 仅用于作者风格/阅读节奏统计，不用于判断观点真假。
+_STYLE_JUDGMENT_MARKERS = (
+    *_OPINION_MARKERS,
+    "值得试", "值得一试", "先等等", "先别急", "别急着", "建议先", "推荐给",
+    "我的建议", "我会选", "我会先", "不建议", "观望", "谨慎", "先观察",
+)
+_COLLOQUIAL_MARKERS = (
+    "说白了", "用人话", "咱们", "别急", "其实", "你看", "有点", "挺",
+    "踩坑", "翻半天", "来回切换", "找东西", "这玩意儿", "不绕弯",
+)
+_METAPHOR_MARKERS = ("就像", "好比", "仿佛", "如同", "像是", "简直像", "像把", "像一条")
+_MARKETING_MARKERS = (
+    "革命性", "颠覆", "秒杀", "吊打", "碾压", "最强", "神器", "完美",
+    "绝对", "100%", "彻底解决", "无敌", "封神", "天花板", "震撼", "重磅",
+)
+_EMOJI_RE = re.compile(
+    "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF]"
+)
+_CODE_FENCE_BLOCK_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
 
 
 def _sentences(text: str) -> list[str]:
@@ -33,6 +53,97 @@ def _sentences(text: str) -> list[str]:
         for part in _SENTENCE_RE.split(text or "")
         if len(part.strip()) >= 8
     ]
+
+
+def _plain_style_text(text: str) -> str:
+    value = _CODE_FENCE_BLOCK_RE.sub("", text or "")
+    value = re.sub(r"(?m)^#{1,6}\s+.*$", "", value)
+    value = re.sub(r"(?m)^:::.*$", "", value)
+    return value
+
+
+def _style_paragraphs(text: str) -> list[str]:
+    plain = _plain_style_text(text)
+    return [
+        re.sub(r"\s+", "", part)
+        for part in _PARAGRAPH_SPLIT_RE.split(plain)
+        if re.sub(r"\s+", "", part)
+    ]
+
+
+def author_style_metrics(content: str) -> dict[str, Any]:
+    """确定性统计作者表达与公众号阅读节奏（不评分、不改稿）。
+
+    只记录可比较的原始指标：短段落比例、句长、反问/比喻/Emoji/口语标记、
+    明确判断、营销词与第一人称。供 Editorial Quality、回归测试与最终报告对比，
+    不替代事实审查，也不把“没有比喻/Emoji”当成错误。
+    """
+    text = content or ""
+    plain = _plain_style_text(text)
+    paragraphs = _style_paragraphs(text)
+    paragraph_lengths = [len(part) for part in paragraphs if part]
+    sentences = [
+        re.sub(r"\s+", "", part)
+        for part in _SENTENCE_RE.split(plain)
+        if len(re.sub(r"\s+", "", part)) >= 4
+    ]
+    sentence_lengths = [len(part) for part in sentences if part]
+    short_threshold = 100
+    long_threshold = 140
+    question_count = plain.count("？") + plain.count("?")
+    emoji_count = len(_EMOJI_RE.findall(plain))
+    metaphor_count = sum(plain.count(marker) for marker in _METAPHOR_MARKERS)
+    colloquial_count = sum(plain.count(marker) for marker in _COLLOQUIAL_MARKERS)
+    explicit_judgment_count = sum(
+        plain.count(marker) for marker in _STYLE_JUDGMENT_MARKERS
+    )
+    marketing_terms = [marker for marker in _MARKETING_MARKERS if marker in plain]
+    marketing_count = sum(plain.count(marker) for marker in marketing_terms)
+    first_person_count = len(re.findall(r"我(?:们)?|笔者", plain))
+    short_paragraphs = sum(
+        1 for length in paragraph_lengths if length <= short_threshold
+    )
+    long_paragraphs = sum(1 for length in paragraph_lengths if length > long_threshold)
+    short_paragraph_ratio = (
+        round(short_paragraphs / len(paragraph_lengths), 3) if paragraph_lengths else 0.0
+    )
+    natural_voice_present = bool(
+        explicit_judgment_count
+        or question_count
+        or metaphor_count
+        or colloquial_count
+        or first_person_count
+        or short_paragraph_ratio >= 0.5
+    )
+    return {
+        "paragraph_count": len(paragraph_lengths),
+        "avg_paragraph_chars": (
+            round(sum(paragraph_lengths) / len(paragraph_lengths), 1)
+            if paragraph_lengths
+            else 0.0
+        ),
+        "max_paragraph_chars": max(paragraph_lengths) if paragraph_lengths else 0,
+        "short_paragraph_threshold": short_threshold,
+        "short_paragraph_count": short_paragraphs,
+        "short_paragraph_ratio": short_paragraph_ratio,
+        "long_paragraph_count": long_paragraphs,
+        "sentence_count": len(sentence_lengths),
+        "avg_sentence_chars": (
+            round(sum(sentence_lengths) / len(sentence_lengths), 1)
+            if sentence_lengths
+            else 0.0
+        ),
+        "max_sentence_chars": max(sentence_lengths) if sentence_lengths else 0,
+        "question_count": question_count,
+        "emoji_count": emoji_count,
+        "metaphor_count": metaphor_count,
+        "colloquial_count": colloquial_count,
+        "explicit_judgment_count": explicit_judgment_count,
+        "first_person_count": first_person_count,
+        "marketing_term_count": marketing_count,
+        "marketing_terms": marketing_terms[:8],
+        "natural_voice_present": natural_voice_present,
+    }
 
 
 def _line_of(text: str, snippet: str) -> int:
@@ -121,12 +232,20 @@ def analyze_author_voice(
             "claim_id": claim.get("claim_id", ""),
         })
 
+    style_metrics = author_style_metrics(text)
     metrics = {
         "opinion_block_count": len(blocks),
         "opinion_passage_count": len(passages),
         "passages_with_evidence": sum(1 for item in passages if item.get("has_evidence")),
         "unsupported_opinion_as_fact_count": len(unsupported_as_fact),
-        "first_person_count": len(re.findall(r"我(?:们)?|笔者", _OPINION_BLOCK_RE.sub("", text))),
+        "first_person_count": style_metrics["first_person_count"],
+        "short_paragraph_ratio": style_metrics["short_paragraph_ratio"],
+        "avg_paragraph_chars": style_metrics["avg_paragraph_chars"],
+        "question_count": style_metrics["question_count"],
+        "emoji_count": style_metrics["emoji_count"],
+        "metaphor_count": style_metrics["metaphor_count"],
+        "explicit_judgment_count": style_metrics["explicit_judgment_count"],
+        "marketing_term_count": style_metrics["marketing_term_count"],
     }
     unsupported_texts = {item.get("text") for item in unsupported_as_fact}
     valid_passages = [
@@ -144,8 +263,9 @@ def analyze_author_voice(
         "opinion_passages": passages,
         "unsupported_opinion_as_fact": unsupported_as_fact[:6],
         "metrics": metrics,
+        "style_metrics": style_metrics,
         "narrative_type": str((narrative_plan or {}).get("narrative_type") or ""),
     }
 
 
-__all__ = ["analyze_author_voice"]
+__all__ = ["analyze_author_voice", "author_style_metrics"]

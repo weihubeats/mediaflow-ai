@@ -67,11 +67,20 @@ Claim 检查发现的未验证结论与前后冲突（JSON，可能为空数组�
 - 不得为了降低 AI 模板化痕迹而破坏技术准确性：原有数字、源码路径、函数名、代码块、引用来源必须保留，除非问题明确要求删除无依据结论。
 {% endif %}
 {% if quality_review_profile and quality_review_profile.key == "project_recommendation" %}
+{% if project_editorial_guidance %}
+{{ project_editorial_guidance }}
+{% endif %}
+{% if project_editorial_report %}
+【项目推荐编辑质量检测（确定性初判，与 issues 合并处理）】
+{{ project_editorial_report | tojson }}
+{% endif %}
 项目推荐修订边界：
 - 不要为了通过审查补充源码路径、函数调用链、Benchmark 实现细节或大量 Claim/Evidence ID；缺少这些不是项目推荐的问题；
-- 不得为了口语化、去 AI 味或压缩篇幅删除必要事实限定（如 README 自述、热缓存/开窗时间不等于索引就绪、部署方式与限制、规划中能力）；
+- 不得为了口语化、去 AI 味或压缩篇幅删除必要事实限定（如 README 自述、热缓存/开窗时间不等于索引就绪、部署方式与限制、规划中能力）；不得删除唯一承载事实的段落；
 - 发现正文写成深度分析/研究报告/功能清单时，按 article_type_mismatch 重新组织章节，回到项目定位、读者问题、核心卖点与适用边界；补回事实限定与准确使用方式；
-- 作者判断和使用建议保留为判断/观点，不包装成已验证事实。
+- 章节职责按「性能=性能与测试口径，插件=插件能力与生态，结尾=采用判断」收束；重复结论、无信息量过渡段和重复推荐判断优先合并或删除，不要换同义词；
+- 标题要具体有信息量；结尾给出谁适合试、谁先等等、下一步核对什么，避免连续复述同一结论；
+- 作者判断和使用建议保留为判断/观点，不包装成已验证事实；保留短段落、自然口语、适量比喻/反问/Emoji 和明确个人判断，不改写成营销软文，不强制每节总结。
 {% elif quality_review_profile and quality_review_profile.key == "deep_analysis" %}
 深度分析修订边界：
 - 不得因口语化或去 AI 味删除源码路径、函数/调用链、技术推理、性能口径、事实限定或作者观点；

@@ -48,6 +48,7 @@ from mediaflow.pipeline.article_types import (
     render_article_type_guidance,
     render_brief_strategy_guidance,
     render_outline_strategy_guidance,
+    render_project_editorial_guidance,
     render_quality_review_guidance,
     research_budget_for_type,
     research_dimensions_for_type,
@@ -4927,9 +4928,15 @@ def _style_polish_metrics(
     after_sections = parse_article_sections(after)["sections"]
     before_dup = duplicate_text_metrics(before)
     after_dup = duplicate_text_metrics(after)
+    before_ed: dict[str, Any] = {}
+    after_ed: dict[str, Any] = {}
     try:
-        before_ed = build_editorial_quality_review(before, article_type=ctx.article_type or "")
-        after_ed = build_editorial_quality_review(after, article_type=ctx.article_type or "")
+        before_ed = build_editorial_quality_review(
+            before, article_type=ctx.article_type or ""
+        )
+        after_ed = build_editorial_quality_review(
+            after, article_type=ctx.article_type or ""
+        )
         before_dup["chapter_repetition_degree"] = before_ed.get("chapter_repetition_degree", 0)
         after_dup["chapter_repetition_degree"] = after_ed.get("chapter_repetition_degree", 0)
     except Exception:  # noqa: BLE001 统计补充项不应让润色阶段失败
@@ -5021,6 +5028,18 @@ def _style_polish_metrics(
                 ),
             },
         },
+        "project_editorial": {
+            "before": {
+                "score": (before_ed.get("project_editorial") or {}).get("score"),
+                "ok": (before_ed.get("project_editorial") or {}).get("ok"),
+                "issues": (before_ed.get("project_editorial") or {}).get("metrics", {}).get("issues", 0),
+            },
+            "after": {
+                "score": (after_ed.get("project_editorial") or {}).get("score"),
+                "ok": (after_ed.get("project_editorial") or {}).get("ok"),
+                "issues": (after_ed.get("project_editorial") or {}).get("metrics", {}).get("issues", 0),
+            },
+        },
         "style_compliance": {
             "ok": bool(after_style.get("ok")),
             "before_ok": bool(before_style.get("ok")),
@@ -5070,6 +5089,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
     canonical_type = profile.get("article_type") or ""
     restructure_allowed = bool(profile.get("restructure_allowed"))
     style_polish_guidance = render_style_polish_guidance(ctx.article_type or "")
+    project_editorial_guidance = render_project_editorial_guidance(ctx.article_type or "")
 
     brand_config = _brand_config_for_ctx(ctx)
     brand_title = _brand_article_title(ctx)
@@ -5132,6 +5152,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ),
                 "style_polish_profile": profile,
                 "style_polish_guidance": style_polish_guidance,
+                "project_editorial_guidance": project_editorial_guidance,
                 "fulltext_edit_plan": render_fulltext_edit_plan(fulltext_plan),
                 "author_style_guidance": guidance,
                 "writing_context": writing_context,
@@ -5207,6 +5228,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "writing_context": writing_context,
                 "style_polish_profile": profile,
                 "style_polish_guidance": style_polish_guidance,
+                "project_editorial_guidance": project_editorial_guidance,
                 "structure_plan_summary": plan_summary,
                 "style_habits_guidance": style_habits_guidance,
                 "style_guard_guidance": style_guard_guidance,
@@ -5579,6 +5601,9 @@ async def stage_title_generation(ctx: GenerationContext, deps: StageDeps) -> dic
             "key_data": understanding.get("key_data", []),
             "user_requirements": ctx.instruction or "无特殊要求",
             "writing_context": _writing_identity(ctx, include_brand=False) or None,
+            "project_editorial_guidance": render_project_editorial_guidance(
+                ctx.article_type or ""
+            ),
             **_type_style_vars(ctx),
         },
         style_rules=ctx.style_rules,
@@ -5652,6 +5677,9 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
                 for key in ("summary", "must_edit", "edits", "warnings", "metrics", "narrative_fit")
             },
             "author_voice": whole_article_pre.get("author_voice") or {},
+            "project_editorial_guidance": render_project_editorial_guidance(
+                ctx.article_type or ""
+            ),
             **_type_style_vars(ctx),
         },
     )
@@ -5934,6 +5962,7 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
         "metrics": report["metrics"],
         "issues": report["issues"],
         "article_type": report.get("article_type") or {},
+        "project_editorial": report.get("project_editorial") or {},
         "report": report,
     }
 
@@ -6083,6 +6112,14 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                 key: whole_review.get(key)
                 for key in ("summary", "must_edit", "edits", "warnings", "metrics", "narrative_fit")
             },
+            "project_editorial_guidance": render_project_editorial_guidance(
+                ctx.article_type or ""
+            ),
+            "project_editorial_report": (
+                editorial.get("project_editorial")
+                or (editorial.get("report") or {}).get("project_editorial")
+                or {}
+            ),
             "author_voice": review.get("author_voice") or whole_review.get("author_voice") or {},
             "content": _ctx_truncate(
                 ctx, "quality_revise", original, ctx.budget("article_for_review"), "文章"
@@ -7505,6 +7542,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "metrics": editorial_quality["metrics"],
         "required_revisions": editorial_quality["must_fix_paragraphs"][:10],
         "article_type": editorial_quality.get("article_type") or {},
+        "project_editorial": editorial_quality.get("project_editorial") or {},
     }
     final_fulltext_plan = build_fulltext_edit_plan(
         content,
@@ -7568,6 +7606,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "independent_view_present": author_voice["independent_view_present"],
         "unsupported_opinion_as_fact": author_voice["unsupported_opinion_as_fact"],
         "metrics": author_voice["metrics"],
+        "style_metrics": author_voice.get("style_metrics") or {},
     }
     for item in whole_article_report.get("must_edit") or []:
         _add_warning_once(ctx, f"最终校验（整体阅读）：{item.get('message', '')}")
@@ -7693,6 +7732,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "repetition_report": repetition_report,
         "increment_report": increment_report,
         "editorial_quality_report": editorial_quality,
+        "project_editorial": editorial_quality.get("project_editorial") or {},
         "article_type_plan": ctx.article_type_plan or {
             "article_type": ctx.article_type,
             "source": ctx.article_type_source,

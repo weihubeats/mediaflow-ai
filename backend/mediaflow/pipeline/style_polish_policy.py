@@ -26,6 +26,9 @@ _STYLE_PROFILES: dict[str, dict[str, Any]] = {
             "增强开头吸引力",
             "强化项目亮点",
             "优化结尾推荐判断",
+            "删除重复结论、无信息量过渡段和重复推荐判断",
+            "重写开头：真实痛点 → 尽早定位 → 一个证据充分的数据",
+            "重写结尾：明确采用判断、适用人群与下一步检查项",
         ],
         "protected": [
             "全部事实、数字、性能数据、版本号、许可证、项目链接、图片、代码块、命令与行内代码原样保留",
@@ -33,11 +36,17 @@ _STYLE_PROFILES: dict[str, dict[str, Any]] = {
             "推断、估计、尚未核实的信息必须保留不确定性措辞，不得写成确定事实",
             "不得虚构作者个人体验、测试经历、对比数据、新事实或新结论",
             "作者 :::opinion 观点块和必要事实限定不得删除",
+            "唯一承载事实的段落不得删除；性能数字的测试条件/来源口径不得为压缩丢失",
         ],
         "guidance": (
             "先做一次整体结构规划，再按规划分块润色。优先保留项目定位、核心卖点、读者问题、"
             "使用方式、适用人群、限制与推荐判断；删除重复章节、无信息量段落和没有读者价值的技术细节。"
-            "章节调整必须服务公众号阅读逻辑，不能为了短而删除唯一事实、性能数字、版本号、许可证或项目链接。"
+            "每章只承担一个主要任务：性能章节只讲性能与测试口径，插件章节只讲插件能力与生态，"
+            "结尾给出采用判断；开头从真实痛点切入并尽早交代定位，只选一个最有吸引力的证据数据，"
+            "不在开头堆功能清单。保留短段落和自然口语，允许适量比喻、反问、Emoji 与明确个人判断，"
+            "不要机械套用固定开头/转折/结尾，不要改成营销软文，不强制每节写总结。"
+            "章节调整必须服务公众号阅读逻辑，不能为了短而删除唯一事实、性能数字、版本号、许可证或项目链接，"
+            "也不能删掉测试条件、来源或适用边界。"
         ),
     },
     "deep_analysis": {
@@ -211,6 +220,38 @@ def _section_has_opinion_block(section: dict[str, Any]) -> bool:
     return bool(re.search(r"^\s*:::\s*opinion\b", section.get("text") or "", re.MULTILINE))
 
 
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?(?:%|％|ms|毫秒|秒|s|倍|MB|GB|KB|QPS|TPS)?", re.IGNORECASE)
+
+
+def _clean_fact_text(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+def _fact_bigrams(text: str) -> set[str]:
+    clean = _clean_fact_text(text)
+    return {clean[i : i + 2] for i in range(len(clean) - 1)} if len(clean) >= 2 else set()
+
+
+def _fact_text(fact: dict[str, Any]) -> str:
+    return str(fact.get("fact_text") or fact.get("fact") or fact.get("value") or "").strip()
+
+
+def _fact_in_text(fact: dict[str, Any], text: str) -> bool:
+    fact_text = _fact_text(fact)
+    if not fact_text:
+        return False
+    numbers = set(_NUMBER_RE.findall(fact_text))
+    if numbers:
+        compact = _clean_fact_text(text)
+        hits = sum(1 for number in numbers if _clean_fact_text(number) in compact)
+        if hits / max(1, len(numbers)) >= 0.5:
+            return True
+    left, right = _fact_bigrams(fact_text), _fact_bigrams(text)
+    if not left or not right:
+        return False
+    return len(left & right) / max(1, min(len(left), len(right))) >= 0.55
+
+
 def apply_style_structure_plan(
     content: str,
     plan: dict[str, Any] | None,
@@ -291,13 +332,32 @@ def apply_style_structure_plan(
             for category, values in own_tokens.items()
             if values - kept_tokens.get(category, set())
         }
-        if _section_has_opinion_block(by_id[idx]) or unique:
+        remaining_text = "\n".join(
+            s["text"] for s in sections
+            if s["index"] not in remaining_delete and s["index"] != idx
+        )
+        unique_facts = [
+            fact for fact in (facts or [])
+            if isinstance(fact, dict)
+            and _fact_in_text(fact, by_id[idx]["text"])
+            and not _fact_in_text(fact, remaining_text)
+        ]
+        if _section_has_opinion_block(by_id[idx]) or unique or unique_facts:
             actions[idx] = "keep"
-            reason = "包含作者 :::opinion 观点块" if _section_has_opinion_block(by_id[idx]) else (
-                "包含只在本文章出现的受保护事实（"
-                + "、".join(f"{k}:{v[0]}" for k, v in unique.items() if v)
-                + "）"
-            )
+            if _section_has_opinion_block(by_id[idx]):
+                reason = "包含作者 :::opinion 观点块"
+            elif unique:
+                reason = (
+                    "包含只在本文章出现的受保护事实（"
+                    + "、".join(f"{k}:{v[0]}" for k, v in unique.items() if v)
+                    + "）"
+                )
+            else:
+                reason = (
+                    "包含唯一承载事实的段落（"
+                    + "、".join(_fact_text(fact)[:40] for fact in unique_facts[:2])
+                    + "）"
+                )
             warnings.append(f"结构规划尝试删除第 {idx} 节但被事实保护拦截：{reason}")
         else:
             deleted.add(idx)

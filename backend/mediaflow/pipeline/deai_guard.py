@@ -534,6 +534,9 @@ def validate_polished_facts(
         if len(_clean_text(fact_text)) < 8:
             continue
         supported, ratio = claim_supported_by_text(fact_text, revised or "")
+        before_supported, before_ratio = claim_supported_by_text(
+            fact_text, original or ""
+        )
         status = str(fact.get("verification_status") or "").upper()
         if status == "VERIFIED":
             verified_total += 1
@@ -546,7 +549,9 @@ def validate_polished_facts(
         elif str(fact.get("evidence_type") or "") in (
             "README", "DOCUMENTATION", "BLOG", "MANUAL_INPUT"
         ):
-            if not supported and ratio < 0.35:
+            # 只保护原文实际承载过的 README/文档自述，避免把未进入正文的素材事实当成丢失。
+            was_present = before_supported or before_ratio >= 0.35
+            if was_present and not supported and ratio < 0.35:
                 source_claims_missing.append({
                     "fact_id": fact.get("fact_id") or "",
                     "fact_text": fact_text[:120],
@@ -556,6 +561,12 @@ def validate_polished_facts(
         failures.extend(
             f"已核实事实在润色后无法对应：{item['fact_text'][:70]}"
             for item in lost_verified[:4]
+        )
+    if source_claims_missing and restructure:
+        # 项目推荐允许删重复/低价值细节，但不得删掉唯一承载事实的段落。
+        failures.extend(
+            f"唯一承载事实/来源限定的段落在润色后丢失：{item['fact_text'][:70]}"
+            for item in source_claims_missing[:4]
         )
 
     try:
@@ -577,7 +588,8 @@ def validate_polished_facts(
         warnings.append(f"事实复核：润色后出现 {len(new_conflicts)} 处待确认的 Claim 冲突")
     if source_claims_missing:
         warnings.append(
-            f"事实复核：{len(source_claims_missing)} 条 README/文档自述在润色后不再逐条对应（不阻断）"
+            f"事实复核：{len(source_claims_missing)} 条 README/文档自述在润色后不再逐条对应"
+            + ("（重组模式按唯一事实丢失拦截）" if restructure else "（不阻断）")
         )
     unique_failures = list(dict.fromkeys(failures))
     return {

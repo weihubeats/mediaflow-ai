@@ -1392,8 +1392,15 @@ _REVIEW_PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
             "不是做源码或性能审计。\n"
             "- 不要要求补充源码路径、函数调用链、Benchmark 实现细节、大量 Claim/Evidence ID "
             "或复杂技术推理过程；缺少这些不是项目推荐的质量问题，不得因此降低评分。\n"
-            "- 事实准确性是所有类型共同红线；不得为了口语化删除必要事实限定（如 README 自述、"
-            "热缓存/开窗时间不等于索引就绪、部署方式与限制、规划中能力）。\n"
+            "- 事实准确性是所有类型共同红线；不得为了口语化删除必要事实限定"
+            "（如 README 自述、热缓存/开窗时间不等于索引就绪、部署方式与限制、规划中能力），"
+            "也不得为了压缩篇幅删除这些限定或唯一承载事实的段落。\n"
+            "- 开头优先从开发者/读者真实痛点切入，尽早交代项目定位，只选一个证据充分的数据；"
+            "不要在开头堆叠功能清单。章节只承担一个主要任务：性能章节讲性能与测试口径，"
+            "插件章节讲插件能力与生态，结尾给出采用判断；不要跨章节反复解释同一个结论。\n"
+            "- 压缩只删除重复结论、无信息量过渡段和重复推荐判断；作者风格保留短段落与自然口语，"
+            "允许适量比喻、反问、Emoji 和明确个人判断，但不得改成营销软文、机械套用固定开头/"
+            "转折/结尾，也不强制每节写总结；标题要具体有信息量。\n"
             "- 若正文明显写成深度分析、源码拆解、研究报告或功能清单，必须明确写出 "
             "article_type_mismatch，并建议重新组织章节（增删、合并、调序、改标题或重写章节职责），"
             "不能只建议句子级修补。\n"
@@ -1496,6 +1503,36 @@ def render_quality_review_guidance(raw: str | None) -> str:
     lines.append("【本类型审查边界】")
     lines.append(profile["quality_guidance"])
     return "\n".join(lines)
+
+
+PROJECT_EDITORIAL_GUIDANCE = (
+    "【项目推荐最终编辑质量标准】\n"
+    "- 开头：优先从开发者/团队正在经历的真实痛点切入；前三段内交代项目定位；"
+    "只选一个最有吸引力且证据充分的数据，不在开头堆叠功能清单。\n"
+    "- 章节职责：每章只承担一个主要任务；性能章节讲清性能数据与测试口径；"
+    "插件章节讲清插件能力与生态；结尾给出采用判断；不要在其他章节重复同一结论。\n"
+    "- 内容压缩：删除重复结论、没有信息增量的过渡段和重复的推荐判断；"
+    "不得删除唯一承载事实的段落，不得为压缩字数丢失 README/测试条件/适用边界等技术限定。\n"
+    "- 作者风格：保留短段落和自然口语；允许适量比喻、反问和 Emoji；"
+    "允许明确表达个人判断；不要机械套用固定开头、转折和结尾句式，"
+    "不要把文章改成营销软文，不要强制每节都写总结。\n"
+    "- 标题与结尾：标题具体、有信息量；结尾给出有价值的采用判断"
+    "（谁适合试、谁先等等、下一步核对什么），避免连续重复相同结论。"
+)
+
+
+def render_project_editorial_guidance(raw: str | None = None) -> str:
+    """项目推荐的最终编辑质量标准；未指定类型时返回通用项目推荐标准。
+
+    显式传入空串或非项目推荐类型时返回空串，避免把项目推荐标准注入其他类型。
+    """
+    if raw is None:
+        return PROJECT_EDITORIAL_GUIDANCE
+    if not str(raw).strip():
+        return ""
+    if normalize_article_type(raw) != PROJECT_RECOMMENDATION:
+        return ""
+    return PROJECT_EDITORIAL_GUIDANCE
 
 
 # ---------------------------------------------------------------------------
@@ -1986,7 +2023,11 @@ _PROJECT_OUTLINE_STRATEGY: dict[str, Any] = {
         "限制与不适合谁",
         "现在值得试吗（明确判断）",
     ],
-    "expression_guidance": "口语化、第二人称「你」、短句、场景化小标题；可少量 Emoji；不写论文式摘要。",
+    "expression_guidance": (
+        "口语化、第二人称「你」、短段、场景化小标题；可少量 Emoji；"
+        "开头从真实痛点切入并尽早交代定位，只选一个证据充分的数据；"
+        "每章只承担一个主要任务，标题具体有信息量，不写论文式摘要。"
+    ),
     "avoid": [
         "连续章节讲性能评测方法、缺失基准、源码采样数量、证据缺口",
         "按 README 目录逐项翻译",
@@ -2695,6 +2736,8 @@ __all__ = [
     "quality_review_profile_for",
     "quality_claim_policy_for",
     "render_quality_review_guidance",
+    "PROJECT_EDITORIAL_GUIDANCE",
+    "render_project_editorial_guidance",
     "research_dimensions_for_type",
     "research_profile_for_type",
     "research_budget_for_type",
