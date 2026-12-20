@@ -3,7 +3,7 @@
 你是内容主编，正在为一次创作选择最合适的文章类型。
 
 创作模式：{{ mode }}（creative=二次创作 / faithful=忠实翻译 / technical=技术解析 / summary=摘要解读）
-用户指令/标题：{{ instruction | default("") }}
+用户指令：{{ instruction | default("") }}
 素材摘要：{{ summary }}
 素材摘录：{{ material_excerpt | default("") }}
 关键点：{{ key_points | tojson }}
@@ -16,12 +16,13 @@
 可选文章类型（article_type 必须从下列 key 中选择）：
 {{ type_catalog | tojson }}
 
-判断原则：
-- 按「素材能支撑什么」与「用户指令想要什么」选择，不要默认选技术项目推荐；
-- 有明确步骤/命令/配置/操作流程 → tutorial；源码、架构、性能证据充分 → deep_analysis；体验/评测/使用记录 → product_experience；发布/事件/行业动态 → hot_take；明确立场与论证 → opinion_commentary；机制/原理讲解 → technical_explainer；多方案/多产品对比 → product_comparison；其余 → project_recommendation；
-- 若用户指令已经明确文章类型，必须遵循用户指令；
-- 素材与该类型不匹配时，在 type_fit.warnings 中说明；
-- confidence 为 0-1 的小数；不确定时在 alternatives 中给出备选类型及不选原因。
+判断原则（按优先级）：
+1. 用户显式指定 article_type 或明确表达意图时最高优先：教程/安装/上手/使用步骤 → tutorial；源码/架构/实现原理/性能机制/原因拆解 → deep_analysis；行业趋势/热点解读/行业影响 → hot_take；亮点/使用价值/是否值得采用 → project_recommendation；
+2. 只有用户明确要求分析实现机制时才选 deep_analysis。GitHub 只是素材来源，不代表用户想要深度分析；README 内容丰富、源码数量多、研究证据充分、性能数据漂亮都不能单独提高文章类型的技术深度；
+3. 没有明确用户意图时，GitHub 开源项目默认 project_recommendation。同一素材必须按用户意图区分类型，不能因素材相同就固定为同一类型；
+4. 其余次要信号：体验/评测/使用记录 → product_experience；发布/事件/行业动态 → hot_take；明确立场与论证 → opinion_commentary；通用机制/原理讲解 → technical_explainer；多方案/多产品对比 → product_comparison；
+5. 素材与该类型不匹配时，在 type_fit.warnings 中说明；
+6. confidence 为 0-1 的小数；不确定时在 alternatives 中给出备选类型及不选原因。
 
 请输出严格 JSON：
 {

@@ -258,7 +258,7 @@ class SectionEvidenceSelection:
             )
             more = f" 等共 {len(not_injected)} 条" if len(not_injected) > 12 else ""
             blocks.append(
-                "[系统提示：以下相关源码证据因本章源码预算或缺少正文未注入 Prompt，"
+                "[系统提示：以下相关证据因本章证据预算或缺少正文未注入 Prompt，"
                 "不得视为模型已阅读，也不得引用其行号或内容："
                 f"{preview}{more}]"
             )
@@ -266,7 +266,12 @@ class SectionEvidenceSelection:
 
 
 def _render_injected_block(item: InjectedSourceEvidence) -> str:
-    header = f"[源码证据 {item.evidence_id}] `{item.path}`"
+    label = (
+        "文档证据"
+        if str(item.evidence_type or "").upper() in ("README", "DOCUMENTATION")
+        else "源码证据"
+    )
+    header = f"[{label} {item.evidence_id}] `{item.path}`"
     meta: list[str] = []
     if item.evidence_type:
         meta.append(item.evidence_type)
@@ -284,7 +289,8 @@ def _render_injected_block(item: InjectedSourceEvidence) -> str:
     lang = _language_hint(item.path)
     suffix = ""
     if item.excerpt_truncated:
-        suffix = f"\n（源码摘录已按预算截断，仅注入前 {item.excerpt_chars} 字符，未注入部分不得视为已阅读）"
+        what = "文档摘录" if label == "文档证据" else "源码摘录"
+        suffix = f"\n（{what}已按预算截断，仅注入前 {item.excerpt_chars} 字符，未注入部分不得视为已阅读）"
     return f"{header}\n```{lang}\n{item.excerpt}\n```{suffix}"
 
 
@@ -351,9 +357,10 @@ def extract_source_excerpt(
 class SectionEvidenceIndex:
     """从仓库分析报告构建的可检索源码证据索引（章节循环外只构建一次）。"""
 
-    def __init__(self, analysis: Any):
+    def __init__(self, analysis: Any, profile: dict[str, Any] | None = None):
         self.candidates: list[SourceEvidenceCandidate] = []
         self.by_id: dict[str, SourceEvidenceCandidate] = {}
+        self.profile: dict[str, Any] = profile or {}
         self._build(analysis)
 
     def _build(self, analysis: Any) -> None:
@@ -485,13 +492,20 @@ class SectionEvidenceIndex:
         section_total: int = 1,
         budget: int = 6000,
         per_evidence_chars: int = 2400,
+        max_items: int | None = None,
+        evidence_type_priority: tuple[str, ...] | list[str] | None = None,
     ) -> SectionEvidenceSelection | None:
         """为单个章节检索、排序并按独立预算注入源码摘录。"""
         if not self.candidates:
             return None
         section_id = str(section.get("section_id") or f"section-{section_index}")
         query = _section_query(section)
-        ranked = self._rank(query)
+        type_priority = evidence_type_priority or tuple(
+            self.profile.get("evidence_type_priority") or ()
+        )
+        ranked = self._rank(query, evidence_type_priority=type_priority)
+        if max_items is None:
+            max_items = int(self.profile.get("section_evidence_max_items") or 0)
         selection = SectionEvidenceSelection(
             section_id=section_id,
             section_index=section_index,
@@ -502,6 +516,8 @@ class SectionEvidenceIndex:
         )
         remaining = selection.budget
         for candidate in ranked:
+            if max_items and len(selection.injected) >= int(max_items):
+                break
             excerpt, start_line, end_line, truncated = extract_source_excerpt(
                 candidate.content or candidate.excerpt,
                 line_start=candidate.line_start,
@@ -555,21 +571,50 @@ class SectionEvidenceIndex:
             remaining -= cost
         return selection
 
-    def _rank(self, query: str) -> list[SourceEvidenceCandidate]:
+    def _rank(
+        self,
+        query: str,
+        *,
+        evidence_type_priority: tuple[str, ...] | list[str] | None = None,
+    ) -> list[SourceEvidenceCandidate]:
         query_keywords = _keywords([query])
+        type_order = {
+            str(name): index
+            for index, name in enumerate(evidence_type_priority or ())
+        }
+
+        def _type_rank(item: SourceEvidenceCandidate) -> int:
+            return type_order.get(str(item.evidence_type).upper(), len(type_order))
+
         if not query_keywords:
             return sorted(
                 self.candidates,
-                key=lambda item: (-float(item.relevance), item.path),
+                key=lambda item: (_type_rank(item), -float(item.relevance), item.path),
             )
-        scored: list[tuple[float, float, str, SourceEvidenceCandidate]] = []
+        source_deep = str(self.profile.get("mode") or "source_deep") == "source_deep"
+        if source_deep:
+            # 深度分析保持源码优先：类型优先级在前，相关度在同类证据内部排序。
+            scored_deep: list[tuple[int, float, float, str, SourceEvidenceCandidate]] = []
+            for candidate in self.candidates:
+                overlap = len(query_keywords & candidate.keywords)
+                matched = 1.0 if overlap > 0 else 0.0
+                score = overlap * 3 + float(candidate.relevance)
+                scored_deep.append(
+                    (_type_rank(candidate), -matched, -score, candidate.path, candidate)
+                )
+            scored_deep.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+            return [item[4] for item in scored_deep]
+        # 文档优先类型：证据类型只作为加权偏好，章节问题相关度更高的证据优先，
+        # 避免无关 README 挤掉真正回答章节问题的源码/文档证据。
+        scored_doc: list[tuple[float, int, int, str, SourceEvidenceCandidate]] = []
+        type_bonus = {0: 0.8, 1: 0.4, 2: 0.15}
         for candidate in self.candidates:
             overlap = len(query_keywords & candidate.keywords)
-            matched = 1.0 if overlap > 0 else 0.0
-            score = overlap * 3 + float(candidate.relevance)
-            scored.append((-matched, -score, candidate.path, candidate))
-        scored.sort(key=lambda item: (item[0], item[1], item[2]))
-        return [item[3] for item in scored]
+            rank = _type_rank(candidate)
+            score = overlap * 3 + float(candidate.relevance) + type_bonus.get(rank, 0.0)
+            scored_doc.append((-score, rank, candidate.path, candidate))
+        scored_doc.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in scored_doc]
 
 
 def _section_query(section: dict[str, Any]) -> str:
@@ -600,9 +645,11 @@ def _infer_evidence_type(path: str, category: str = "") -> str:
     return "SOURCE_CODE"
 
 
-def build_section_evidence_index(analysis: Any) -> SectionEvidenceIndex | None:
-    """构建章节级源码证据索引；没有可用分析时返回 None。"""
+def build_section_evidence_index(
+    analysis: Any, *, profile: dict[str, Any] | None = None
+) -> SectionEvidenceIndex | None:
+    """构建章节级证据索引；没有可用分析时返回 None。"""
     if not isinstance(analysis, dict) or not analysis:
         return None
-    index = SectionEvidenceIndex(analysis)
+    index = SectionEvidenceIndex(analysis, profile=profile)
     return index if index.has_evidence() else None

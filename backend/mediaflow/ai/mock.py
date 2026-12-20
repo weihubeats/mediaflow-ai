@@ -131,19 +131,31 @@ class MockProvider(AIProvider):
         return match.group(1) if match else ""
 
     def _article_type_select(self, prompt: str) -> str:
-        """离线 Mock：按素材特征给出确定性类型判断（不调用模型）。"""
+        """离线 Mock：只按用户意图判断类型，GitHub 素材本身不提升技术深度。"""
         pieces: list[str] = []
-        for label in ("用户指令/标题：", "素材摘要：", "素材摘录：", "关键点：", "用户要求："):
+        for label in ("用户指令：", "用户指令/标题：", "用户要求："):
             match = re.search(rf"{label}([^\n]*)", prompt)
             if match:
                 pieces.append(match.group(1))
         text = "\n".join(pieces)
-        if any(marker in text for marker in ("教程", "步骤", "安装", "pip install", "npm install")):
-            article_type, reason = "tutorial", "素材包含可执行的步骤/命令，适合写成技术教程"
-        elif "github" in text.lower() or "src/" in text or "源码" in text:
-            article_type, reason = "deep_analysis", "素材包含源码/实现线索，适合写成技术深度分析"
+        lowered = text.lower()
+        if any(marker in text for marker in ("教程", "章节教程", "安装", "部署", "上手", "使用步骤")) or any(
+            marker in lowered for marker in ("tutorial", "how to", "install", "setup", "get started")
+        ):
+            article_type, reason = "tutorial", "用户明确要求教程/安装/使用步骤"
+        elif any(marker in lowered for marker in ("行业趋势", "热点解读", "趋势解读", "行业影响", "hot_take")):
+            article_type, reason = "hot_take", "用户明确要求行业热点/趋势解读"
+        elif (
+            any(marker in text for marker in ("源码", "架构", "实现原理", "深度分析", "深入分析", "调用链", "性能机制"))
+            or any(marker in lowered for marker in ("deep_analysis", "deep dive", "source code", "architecture"))
+            or "为什么比" in text
+        ):
+            article_type, reason = "deep_analysis", "用户明确要求分析源码/架构/实现机制"
         else:
-            article_type, reason = "project_recommendation", "素材以项目介绍为主，适合写成技术项目推荐"
+            article_type, reason = (
+                "project_recommendation",
+                "用户未给出深度分析/教程意图，GitHub 开源项目默认按项目推荐处理",
+            )
         return json.dumps({
             "article_type": article_type,
             "confidence": 0.78,

@@ -15,8 +15,11 @@ import re
 from pathlib import PurePosixPath
 from typing import Any
 
+from mediaflow.pipeline.article_types import research_budget_for_type, research_profile_for_type
 from mediaflow.sources.github.research import (
+    AREA_FOCUS,
     AREA_LABELS,
+    RESEARCH_AREAS,
     build_repository_research,
     build_research_tasks,
     select_research_modules,
@@ -37,6 +40,20 @@ _BENCH_PATH_MARKERS = ("test", "spec", "bench", "perf")
 _CATEGORIES = {"source_implementation", "test_result", "author_inference", "unknown", "readme_claim"}
 _CLAIM_STATUSES = {"source_verified", "test_verified", "partial_source_evidence", "readme_only"}
 _NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?(?:%|ms|s|µs|us|ns|MB|GB|KB|x|倍)?")
+
+
+def _research_profile(profile: Any, article_type: str = "") -> dict[str, Any]:
+    """把调用方传入的 article_type/profile 归一化为同一份研究预算。"""
+    if isinstance(profile, dict) and profile:
+        canonical = str(profile.get("article_type") or article_type or "")
+        base = research_profile_for_type(canonical)
+        merged = {**base, **profile}
+        if merged.get("research_dimensions") and merged.get("dimension_limit") is not None:
+            merged["dimension_limit"] = min(
+                int(merged["dimension_limit"]), len(merged["research_dimensions"])
+            )
+        return merged
+    return research_profile_for_type(article_type)
 
 
 def _clean(text: Any) -> str:
@@ -113,14 +130,59 @@ def _find_excerpt_lines(
     return found_start, min(len(lines), found_start + excerpt_lines - 1), True
 
 
+_DOC_EXTS = {".md", ".rst", ".txt"}
+
+
+def _is_documentation_path(path: str, meta: dict[str, Any] | None = None) -> bool:
+    meta = meta or {}
+    category = str(meta.get("category") or "").lower()
+    evidence_type = str(meta.get("evidence_type") or "").upper()
+    if evidence_type in ("README", "DOCUMENTATION"):
+        return True
+    if category in ("readme", "doc"):
+        return True
+    lowered = str(path or "").lower()
+    name = lowered.rsplit("/", 1)[-1]
+    return name in ("readme", "readme.md", "readme.rst") or PurePosixPath(lowered).suffix in _DOC_EXTS
+
+
+def _documentation_evidence_type(path: str, meta: dict[str, Any] | None = None) -> str:
+    meta = meta or {}
+    evidence_type = str(meta.get("evidence_type") or "").upper()
+    if evidence_type in ("README", "DOCUMENTATION"):
+        return evidence_type
+    if str(meta.get("category") or "").lower() == "readme":
+        return "README"
+    name = str(path or "").lower().rsplit("/", 1)[-1]
+    return "README" if name in ("readme", "readme.md", "readme.rst") else "DOCUMENTATION"
+
+
+def _file_meta_by_path(analysis: Any) -> dict[str, dict[str, Any]]:
+    meta: dict[str, dict[str, Any]] = {}
+    if not isinstance(analysis, dict):
+        return meta
+    sampling = analysis.get("sampling") if isinstance(analysis.get("sampling"), dict) else {}
+    for item in sampling.get("files") or []:
+        if isinstance(item, dict) and item.get("path"):
+            meta[str(item["path"])] = {
+                "category": str(item.get("category") or ""),
+                "evidence_type": str(item.get("evidence_type") or ""),
+            }
+    return meta
+
+
 def _validate_evidence(
     raw_items: Any,
     files_by_path: dict[str, str],
+    *,
+    allow_documentation: bool = False,
+    file_meta_by_path: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     valid: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     if not isinstance(raw_items, list):
         return valid, rejected
+    meta_by_path = file_meta_by_path or {}
     for raw in raw_items:
         if not isinstance(raw, dict):
             continue
@@ -139,10 +201,14 @@ def _validate_evidence(
         if not found or start is None:
             rejected.append({"path": path, "reason": "excerpt_not_in_source", "excerpt": excerpt[:120]})
             continue
-        # 摘录必须真的来自源码文件；README/文档不能伪装成源码实现证据
-        if not _is_source_path(path) and not _is_test_path(path):
-            rejected.append({"path": path, "reason": "not_source_path", "excerpt": excerpt[:120]})
-            continue
+        meta = meta_by_path.get(path) or {}
+        is_source = _is_source_path(path) or (_is_test_path(path) and not _is_documentation_path(path, meta))
+        if not is_source:
+            # 源码深度分析不接受 README/文档冒充实现证据；文档优先类型可核验文档原文，
+            # 但会明确标注为 README/DOCUMENTATION，不能转成源码事实。
+            if not (allow_documentation and _is_documentation_path(path, meta)):
+                rejected.append({"path": path, "reason": "not_source_path", "excerpt": excerpt[:120]})
+                continue
         symbol = str(raw.get("symbol") or "").strip()
         if symbol:
             lines = content.splitlines()
@@ -151,14 +217,23 @@ def _validate_evidence(
             )
             if symbol not in nearby:
                 symbol = ""
+        if is_source:
+            evidence_type = "SOURCE_CODE"
+            is_documentation = False
+            is_test = _is_test_path(path)
+        else:
+            evidence_type = _documentation_evidence_type(path, meta)
+            is_documentation = True
+            is_test = False
         valid.append({
             "path": path,
             "line_start": start,
             "line_end": end or start,
             "symbol": symbol,
             "excerpt": excerpt[:500],
-            "evidence_type": "SOURCE_CODE",
-            "is_test": _is_test_path(path),
+            "evidence_type": evidence_type,
+            "is_test": is_test,
+            "is_documentation": is_documentation,
         })
     return valid, rejected
 
@@ -194,28 +269,364 @@ def _text_overlap(a: str, b: str) -> float:
     return len(grams_a & grams_b) / len(grams_a | grams_b)
 
 
-def _normalize_base_report(analysis: Any, *, topic_text: str = "", readme_text: str = "") -> dict[str, Any]:
+_DOC_FOCUS_TERMS: tuple[str, ...] = (
+    "安装", "使用", "配置", "运行", "启动", "快速开始", "功能", "特性", "亮点", "定位",
+    "面向", "目标", "用户", "性能", "延迟", "基准", "测试", "限制", "不支持", "许可",
+    "维护", "版本", "示例", "前置", "要求", "环境", "命令", "错误",
+    "install", "usage", "config", "run", "serve", "quickstart", "getting started",
+    "features", "overview", "performance", "benchmark", "limitation", "limitations",
+    "license", "maintain", "example", "prerequisite", "requirement", "demo", "release",
+)
+
+
+def _numbered_doc_excerpt(content: str, max_chars: int, focus_terms: tuple[str, ...]) -> str:
+    """生成带行号的文档摘录：优先标题与高频关注词附近行，受字符预算约束。"""
+    text = str(content or "")
+    if not text.strip() or max_chars <= 0:
+        return ""
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    indices: set[int] = set(range(min(len(lines), 32)))
+    matches: list[tuple[int, int]] = []
+    for index, line in enumerate(lines):
+        lowered = line.lower()
+        score = sum(1 for term in focus_terms if term and term in lowered)
+        if line.lstrip().startswith("#"):
+            score += 1
+        if score:
+            matches.append((score, index))
+    for _score, index in sorted(matches, key=lambda item: (-item[0], item[1]))[:16]:
+        for offset in range(max(0, index - 3), min(len(lines), index + 4)):
+            indices.add(offset)
+    out: list[str] = []
+    used = 0
+    previous = -1
+    for index in sorted(indices):
+        if index >= len(lines):
+            break
+        if previous >= 0 and index > previous + 1:
+            out.append("…")
+            used += 2
+        rendered = f"{index + 1:4d}| {lines[index]}"
+        if out and used + len(rendered) + 1 > max_chars:
+            out.append("…（文档摘录按预算截断）")
+            break
+        out.append(rendered)
+        used += len(rendered) + 1
+        previous = index
+    return "\n".join(out)
+
+
+def _build_documentation_context(
+    analysis: Any,
+    *,
+    report: dict[str, Any] | None = None,
+    budget: dict[str, Any] | None = None,
+    readme_text: str = "",
+) -> dict[str, Any]:
+    """为文档优先类型构造 README/官方文档/Release 的可定位摘录（受预算约束）。"""
+    budget = budget or {}
+    limit = int(budget.get("documentation_limit") or 0)
+    total_chars = int(budget.get("documentation_char_limit") or 0)
+    per_file = int(budget.get("documentation_per_file_chars") or 0) or total_chars
+    if limit <= 0 or total_chars <= 0:
+        return {"documents": [], "project_facts": []}
+    files: list[dict[str, Any]] = []
+    meta_by_path = _file_meta_by_path(analysis)
+    sampling = analysis.get("sampling") if isinstance(analysis, dict) and isinstance(analysis.get("sampling"), dict) else {}
+    for item in sampling.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not path:
+            continue
+        content = str(item.get("content") or item.get("excerpt") or "").strip()
+        if not content:
+            continue
+        meta = meta_by_path.get(path) or {
+            "category": str(item.get("category") or ""),
+            "evidence_type": str(item.get("evidence_type") or ""),
+        }
+        if not _is_documentation_path(path, meta):
+            continue
+        if _is_source_path(path):
+            continue
+        files.append({
+            "path": path,
+            "category": str(meta.get("category") or ""),
+            "evidence_type": _documentation_evidence_type(path, meta),
+            "content": content,
+        })
+    if not any(item["evidence_type"] == "README" for item in files) and str(readme_text or "").strip():
+        files.insert(0, {
+            "path": "README.md",
+            "category": "readme",
+            "evidence_type": "README",
+            "content": str(readme_text),
+        })
+    files.sort(key=lambda item: (0 if item["evidence_type"] == "README" else 1, item["path"]))
+    focus_terms = list(_DOC_FOCUS_TERMS)
+    for area in (budget.get("research_areas") or []):
+        if isinstance(area, dict):
+            focus_terms.extend(re.findall(r"[A-Za-z]{3,}|[\u4e00-\u9fff]{2,4}", str(area.get("focus") or "")))
+    for key in budget.get("research_dimensions") or []:
+        for token in re.findall(r"[A-Za-z]{3,}|[\u4e00-\u9fff]{2,4}", str(key)):
+            focus_terms.append(token.lower())
+    terms = tuple(dict.fromkeys(term for term in focus_terms if term))
+    documents: list[dict[str, Any]] = []
+    used = 0
+    for item in files:
+        if len(documents) >= limit:
+            break
+        remaining = min(per_file, total_chars - used)
+        if remaining < 160:
+            break
+        excerpt = _numbered_doc_excerpt(item["content"], remaining, terms)
+        if not excerpt.strip():
+            continue
+        documents.append({
+            "path": item["path"],
+            "category": item["category"],
+            "evidence_type": item["evidence_type"],
+            "excerpt": excerpt,
+            "chars": len(excerpt),
+        })
+        used += len(excerpt)
+    project_facts: list[str] = []
+    for section in (analysis.get("sections") if isinstance(analysis, dict) else []) or []:
+        if not isinstance(section, dict):
+            continue
+        if str(section.get("key") or "") in ("project_highlights", "limitations"):
+            content = _clean(section.get("content") or "")
+            if content:
+                project_facts.append(content[:800])
+    return {"documents": documents, "project_facts": project_facts}
+
+
+def _attach_documentation(
+    report: dict[str, Any],
+    analysis: Any,
+    budget: dict[str, Any],
+    *,
+    readme_text: str = "",
+) -> dict[str, Any]:
+    if not isinstance(report, dict) or not report:
+        return report
+    docs = _build_documentation_context(
+        analysis, report=report, budget=budget, readme_text=readme_text
+    )
+    report["documentation"] = docs["documents"]
+    report["project_facts"] = docs["project_facts"]
+    return report
+
+
+_DOC_AREA_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "adoption_usage": (
+        "install", "安装", "setup", "配置", "config", "usage", "使用", "快速开始",
+        "quickstart", "getting started", "prerequisite", "要求", "启动", "serve", "run", "命令",
+    ),
+    "setup_prerequisites": (
+        "install", "安装", "setup", "配置", "prerequisite", "要求", "环境", "require",
+        "依赖", "版本", "version", "windows", "linux", "macos", "支持",
+    ),
+    "usage_steps": (
+        "install", "安装", "usage", "使用", "serve", "run", "启动", "config", "配置",
+        "命令", "quickstart", "getting started", "example", "示例",
+    ),
+    "troubleshooting_examples": (
+        "error", "错误", "problem", "问题", "troubleshoot", "常见", "issue", "fix",
+        "失败", "limitation", "限制", "不支持", "example", "示例",
+    ),
+}
+
+
+def _analysis_doc_sources(analysis: Any) -> list[tuple[str, str, str]]:
+    """从分析结果的 sampling.files 提取 README/文档源文件。"""
+    sources: list[tuple[str, str, str]] = []
+    meta_by_path = _file_meta_by_path(analysis)
+    sampling = analysis.get("sampling") if isinstance(analysis, dict) and isinstance(analysis.get("sampling"), dict) else {}
+    for item in sampling.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not path:
+            continue
+        content = str(item.get("content") or item.get("excerpt") or "")
+        if not content.strip():
+            continue
+        meta = meta_by_path.get(path) or {
+            "category": str(item.get("category") or ""),
+            "evidence_type": str(item.get("evidence_type") or ""),
+        }
+        if _is_source_path(path) or not _is_documentation_path(path, meta):
+            continue
+        sources.append((path, _documentation_evidence_type(path, meta), content))
+    return sources
+
+
+def _doc_area_entry(
+    key: str,
+    area_def: dict[str, Any] | None,
+    doc_sources: list[tuple[str, str, str]],
+    claims: list[dict[str, Any]],
+) -> dict[str, Any]:
+    area_def = area_def or {}
+    label = str(area_def.get("label") or AREA_LABELS.get(key, key))
+    focus = str(area_def.get("focus") or AREA_FOCUS.get(key, ""))
+    keywords = list(_DOC_AREA_KEYWORDS.get(key) or ())
+    keywords.extend(re.findall(r"[A-Za-z]{3,}|[\u4e00-\u9fff]{2,4}", f"{label} {focus}".lower()))
+    keywords = [item for item in dict.fromkeys(keywords) if item]
+    evidence: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for path, evidence_type, content in doc_sources:
+        for line_no, line in enumerate(content.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("```", "~~~", "![", "[![")):
+                continue
+            lowered = stripped.lower()
+            if any(keyword in lowered for keyword in keywords):
+                if (path, line_no) in seen:
+                    continue
+                seen.add((path, line_no))
+                evidence.append({
+                    "path": path,
+                    "line_start": line_no,
+                    "line_end": line_no,
+                    "excerpt": stripped[:220],
+                    "kind": "readme_claim" if evidence_type == "README" else "documentation",
+                    "evidence_type": evidence_type,
+                })
+                if len(evidence) >= 6:
+                    break
+        if len(evidence) >= 6:
+            break
+    if len(evidence) < 4:
+        for claim in claims:
+            text = str(claim.get("text") or "")
+            if not text:
+                continue
+            lowered = text.lower()
+            if keywords and not any(keyword in lowered for keyword in keywords):
+                continue
+            line_no = int(claim.get("readme_line") or 1)
+            evidence.append({
+                "path": "README.md",
+                "line_start": line_no,
+                "line_end": line_no,
+                "excerpt": text[:220],
+                "kind": "readme_claim",
+                "evidence_type": "README",
+            })
+            if len(evidence) >= 6:
+                break
+    status = "readme_only" if evidence else "unknown"
+    if status == "readme_only":
+        summary = (
+            f"README/文档中定位到 {len(evidence)} 条相关说明；"
+            "这是文档自述，未经源码/实测验证（状态：readme_only）"
+        )
+        unknowns: list[str] = []
+    else:
+        summary = f"{label}：README/文档中没有足够证据（状态：unknown）"
+        unknowns = [f"{label}：README/文档中没有足够证据"]
+    return {
+        "key": key,
+        "label": label,
+        "focus": focus,
+        "status": status,
+        "summary": summary,
+        "evidence": evidence[:8],
+        "unknowns": unknowns,
+    }
+
+
+def _areas_for_profile(
+    report: dict[str, Any],
+    analysis: Any,
+    budget: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """按文章类型的研究维度重建报告 areas（标准维度复用源码分析，文档维度用文档定位）。"""
+    dims = [str(item) for item in (budget.get("research_dimensions") or []) if str(item)]
+    if not dims:
+        return [item for item in report.get("areas") or [] if isinstance(item, dict)]
+    existing_by_key = {
+        str(item.get("key")): item
+        for item in report.get("areas") or []
+        if isinstance(item, dict) and item.get("key")
+    }
+    defs_by_key = {
+        str(item.get("key")): item
+        for item in (budget.get("research_areas") or RESEARCH_AREAS)
+        if isinstance(item, dict) and item.get("key")
+    }
+    doc_sources = _analysis_doc_sources(analysis)
+    claims = [claim for claim in report.get("readme_claims") or [] if isinstance(claim, dict)]
+    areas: list[dict[str, Any]] = []
+    for key in dims:
+        area_def = defs_by_key.get(key)
+        # 自定义文档维度（adoption_usage 等）即使旧报告没有，也按文档定位重建；
+        # 标准源码/文档混合维度优先保留确定性分析摘要。
+        if key in existing_by_key and key not in _DOC_AREA_KEYWORDS:
+            areas.append(existing_by_key[key])
+        else:
+            areas.append(_doc_area_entry(key, area_def, doc_sources, claims))
+    return areas
+
+
+def _normalize_base_report(
+    analysis: Any,
+    *,
+    topic_text: str = "",
+    readme_text: str = "",
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(analysis, dict):
         return {}
+    budget = _research_profile(profile)
+    module_limit = max(1, int(budget.get("source_module_limit") or 5))
     existing = analysis.get("research")
-    if isinstance(existing, dict) and existing.get("modules"):
+    if isinstance(existing, dict) and (existing.get("modules") or existing.get("readme_claims")):
         report = dict(existing)
         modules = [module for module in report.get("modules") or [] if isinstance(module, dict)]
         claims = [claim for claim in report.get("readme_claims") or [] if isinstance(claim, dict)]
-        selected = select_research_modules(modules, topic_text, limit=5)
-        if selected:
-            report["selected_modules"] = [str(module.get("path")) for module in selected]
-            report["selected_module_details"] = [
-                {
-                    "path": module.get("path"),
-                    "selection_score": module.get("selection_score"),
-                    "selection_reason": module.get("selection_reason"),
-                }
-                for module in selected
-            ]
-            report["tasks"] = build_research_tasks(modules, claims, selected, topic_text=topic_text)
+        selected = select_research_modules(modules, topic_text, limit=module_limit)
+        report["selected_modules"] = [str(module.get("path")) for module in selected]
+        report["selected_module_details"] = [
+            {
+                "path": module.get("path"),
+                "selection_score": module.get("selection_score"),
+                "selection_reason": module.get("selection_reason"),
+            }
+            for module in selected
+        ]
+        # 研究任务按文章类型重建：项目推荐/教程不继承默认 7 个源码任务
+        report["tasks"] = build_research_tasks(
+            modules,
+            claims,
+            selected,
+            topic_text=topic_text,
+            areas=budget.get("research_areas"),
+            task_templates=budget.get("task_templates"),
+            dimension_keys=budget.get("research_dimensions"),
+            dimension_limit=budget.get("dimension_limit"),
+            evidence_per_task=budget.get("evidence_per_task", 4),
+        )
         report["topic"] = topic_text or str(report.get("topic") or "")
-        return report
+        report["research_dimensions"] = list(budget.get("research_dimensions") or [])
+        report["research_budget"] = research_budget_for_type(budget.get("article_type", ""))
+        report["areas"] = _areas_for_profile(report, analysis, budget)
+        coverage = dict(report.get("coverage") or {})
+        coverage["research_selected_modules"] = len(selected)
+        coverage["research_dimension_count"] = len(report.get("tasks") or [])
+        coverage["areas_with_source_evidence"] = sum(
+            1 for area in report["areas"] if area.get("status") == "source_supported"
+        )
+        coverage["areas_unknown"] = sum(
+            1 for area in report["areas"] if area.get("status") == "unknown"
+        )
+        report["coverage"] = coverage
+        return _attach_documentation(report, analysis, budget, readme_text=readme_text)
     # 旧分析/测试分析没有 research 字段：从 sampling.files 的 sampled 内容兜底构建
     sampling = analysis.get("sampling") if isinstance(analysis.get("sampling"), dict) else {}
     files = sampling.get("files") if isinstance(sampling.get("files"), list) else []
@@ -228,7 +639,7 @@ def _normalize_base_report(analysis: Any, *, topic_text: str = "", readme_text: 
         for item in files
         if isinstance(item, dict)
     ]
-    if not any(str(item.get("content") or "").strip() for item in sampled):
+    if not any(str(item.get("content") or "").strip() for item in sampled) and not str(readme_text or "").strip():
         return {}
     report = build_repository_research(
         repo={
@@ -241,8 +652,16 @@ def _normalize_base_report(analysis: Any, *, topic_text: str = "", readme_text: 
         readme=readme_text or "",
         sampled=sampled,
         topic_text=topic_text,
+        areas=budget.get("research_areas"),
+        task_templates=budget.get("task_templates"),
+        dimension_keys=budget.get("research_dimensions"),
+        dimension_limit=budget.get("dimension_limit"),
+        evidence_per_task=budget.get("evidence_per_task", 4),
+        module_limit=module_limit,
     )
-    return report
+    report["research_dimensions"] = list(budget.get("research_dimensions") or [])
+    report["research_budget"] = research_budget_for_type(budget.get("article_type", ""))
+    return _attach_documentation(report, analysis, budget, readme_text=readme_text)
 
 
 def enrich_analysis_with_research(
@@ -250,9 +669,12 @@ def enrich_analysis_with_research(
     *,
     topic_text: str = "",
     readme_text: str = "",
+    profile: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """返回 (enriched_analysis, deterministic_research_report)，并补齐可核验证据索引。"""
-    report = _normalize_base_report(analysis, topic_text=topic_text, readme_text=readme_text)
+    report = _normalize_base_report(
+        analysis, topic_text=topic_text, readme_text=readme_text, profile=profile
+    )
     if not report:
         return analysis, {}
     enriched = dict(analysis)
@@ -349,18 +771,37 @@ def build_research_prompt_payload(
     *,
     topic_text: str = "",
     module_char_limit: int = 1600,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """构造发给模型的研究任务与动态选择的源码模块（控制在独立预算内）。"""
+    """构造发给模型的研究任务与动态选择的源码模块（预算在任务/模块筛选阶段生效）。"""
+    budget = _research_profile(profile)
+    module_limit = max(1, int(budget.get("source_module_limit") or 5))
+    module_char_limit = max(200, int(budget.get("module_char_limit") or module_char_limit))
     modules = [module for module in report.get("modules") or [] if isinstance(module, dict)]
-    selected = select_research_modules(modules, topic_text, limit=5)
+    selected = select_research_modules(modules, topic_text, limit=module_limit)
     if not selected:
-        selected = [module for module in modules[:4]]
+        selected = [module for module in modules[: max(1, min(module_limit, 4))]]
     prompt_modules = _model_prompt_modules(report, selected)
     for module in prompt_modules:
         excerpt = str(module.get("excerpt") or "")
         if len(excerpt) > module_char_limit:
             module["excerpt"] = excerpt[:module_char_limit] + "\n…（摘录按预算截断）"
-    tasks = report.get("tasks") or []
+    tasks = (report.get("tasks") or [])[: max(1, int(budget.get("dimension_limit") or 7))]
+    claim_limit = int(budget.get("readme_claim_limit") or 12)
+    finding_limit = int(budget.get("finding_limit") or 12)
+    docs_limit = int(budget.get("documentation_limit") or 0)
+    documentation = [
+        {
+            "path": doc.get("path"),
+            "evidence_type": doc.get("evidence_type"),
+            "excerpt": doc.get("excerpt"),
+        }
+        for doc in (report.get("documentation") or [])[: max(0, docs_limit)]
+        if isinstance(doc, dict)
+    ]
+    project_facts = [
+        str(item) for item in (report.get("project_facts") or []) if str(item).strip()
+    ][:4]
     claims = [
         {
             "claim_id": claim.get("claim_id"),
@@ -369,7 +810,7 @@ def build_research_prompt_payload(
             "verification_status": claim.get("verification_status"),
             "note": claim.get("note"),
         }
-        for claim in (report.get("readme_claims") or [])
+        for claim in (report.get("readme_claims") or [])[:claim_limit]
         if isinstance(claim, dict)
     ]
     deterministic_findings = [
@@ -380,7 +821,7 @@ def build_research_prompt_payload(
             "why_it_matters": finding.get("why_it_matters"),
             "evidence": finding.get("evidence") or [],
         }
-        for finding in (report.get("findings") or [])
+        for finding in (report.get("findings") or [])[:finding_limit]
         if isinstance(finding, dict)
     ]
     return {
@@ -389,8 +830,17 @@ def build_research_prompt_payload(
         "selected_modules": [module.get("path") for module in prompt_modules],
         "readme_claims": claims,
         "deterministic_findings": deterministic_findings,
+        "documentation": documentation,
+        "project_facts": project_facts,
         "readme_claim_count": len(claims),
         "source_module_count": len(modules),
+        "research_dimensions": list(budget.get("research_dimensions") or []),
+        "source_module_limit": module_limit,
+        "source_sampling": {
+            "sampled_source_files": len(modules),
+            "selected_modules": len(prompt_modules),
+            "limit": module_limit,
+        },
     }
 
 
@@ -399,9 +849,18 @@ def validate_research_output(
     *,
     base_report: dict[str, Any],
     analysis: Any,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """校验模型对研究任务的回答、源码证据与独立发现，输出最终研究报告。"""
+    budget = _research_profile(profile)
+    evidence_per_answer = max(1, int(budget.get("evidence_per_task") or 8))
+    evidence_per_finding = max(1, int(budget.get("evidence_per_finding") or 4))
+    allow_documentation = str(budget.get("mode") or "source_deep") != "source_deep"
     files_by_path = _files_by_path(analysis)
+    file_meta_by_path = _file_meta_by_path(analysis)
+    area_labels = {str(k): str(v) for k, v in (budget.get("area_labels") or {}).items()}
+    allowed_areas = {str(item) for item in (budget.get("research_dimensions") or []) if str(item)}
+    default_area = next(iter(budget.get("research_dimensions") or []), "core_modules")
     tasks = [task for task in base_report.get("tasks") or [] if isinstance(task, dict)]
     task_by_id = {str(task.get("task_id")): task for task in tasks}
     data = data if isinstance(data, dict) else {}
@@ -420,7 +879,12 @@ def validate_research_output(
         category = str(raw.get("category") or raw.get("claim_category") or "unknown").strip()
         if category not in _CATEGORIES:
             category = "unknown"
-        evidence, bad = _validate_evidence(raw.get("evidence"), files_by_path)
+        evidence, bad = _validate_evidence(
+            raw.get("evidence"),
+            files_by_path,
+            allow_documentation=allow_documentation,
+            file_meta_by_path=file_meta_by_path,
+        )
         rejected_evidence.extend(bad)
         answer_text = _clean(raw.get("answer") or raw.get("conclusion") or "")
         unknowns: list[str] = []
@@ -428,11 +892,16 @@ def validate_research_output(
             unknowns.extend(_clean(item) for item in raw.get("unknowns") if _clean(item))
         valid_source_evidence = [
             item for item in evidence
-            if _is_source_path(item["path"]) and not item.get("is_test")
+            if item.get("evidence_type") == "SOURCE_CODE" and not item.get("is_test")
         ]
         test_evidence = [
             item for item in evidence
-            if _is_test_path(item["path"]) or _TEST_MARKERS.search(item.get("excerpt") or "")
+            if item.get("evidence_type") == "SOURCE_CODE"
+            and (
+                item.get("is_test")
+                or _is_test_path(item["path"])
+                or _TEST_MARKERS.search(item.get("excerpt") or "")
+            )
         ]
         note = ""
         if category in ("source_implementation", "test_result"):
@@ -460,22 +929,30 @@ def validate_research_output(
                 note = "回答中的数字/单位未能出现在引用的源码证据中，已降级为未知"
                 unknowns.append(note)
         elif category == "readme_claim":
-            note = "仅 README/文档声称，不作为源码实现证据"
+            note = (
+                "仅项目文档/README 自述，不作为源码实现证据，也不能写成源码已验证"
+                if allow_documentation
+                else "仅 README/文档声称，不作为源码实现证据"
+            )
         elif category == "author_inference":
             note = "作者推断，不是源码事实"
         else:
             if not unknowns:
                 unknowns.append("证据不足或源码无法确认，保持未知")
+        area_key = str(task.get("area") or "")
         answer_by_task[task_id] = {
             "task_id": task_id,
             "area": task.get("area"),
-            "area_label": task.get("area_label") or AREA_LABELS.get(str(task.get("area")), ""),
+            "area_label": task.get("area_label") or area_labels.get(area_key) or AREA_LABELS.get(area_key, ""),
             "question": task.get("question") or "",
             "answer": answer_text if category != "unknown" else (answer_text or "证据不足，无法回答"),
             "category": category,
             "claim_category": category,
             "confidence": _clamp_confidence(raw.get("confidence")),
-            "evidence": evidence[:8],
+            "evidence": evidence[:evidence_per_answer],
+            "evidence_types": [
+                item.get("evidence_type") for item in evidence[:evidence_per_answer]
+            ],
             "unknowns": list(dict.fromkeys(unknowns)),
             "note": note,
             "evidence_rejected": len(bad),
@@ -499,16 +976,18 @@ def validate_research_output(
         task_id = str(task.get("task_id"))
         answer = answer_by_task.get(task_id)
         if answer is None:
+            area_key = str(task.get("area") or "")
             answer = {
                 "task_id": task_id,
                 "area": task.get("area"),
-                "area_label": task.get("area_label") or AREA_LABELS.get(str(task.get("area")), ""),
+                "area_label": task.get("area_label") or area_labels.get(area_key) or AREA_LABELS.get(area_key, ""),
                 "question": task.get("question") or "",
                 "answer": "证据不足，无法回答",
                 "category": "unknown",
                 "claim_category": "unknown",
                 "confidence": 0.0,
                 "evidence": [],
+                "evidence_types": [],
                 "unknowns": ["模型未回答该研究任务，保持未知"],
                 "note": "未回答",
                 "evidence_rejected": 0,
@@ -541,9 +1020,16 @@ def validate_research_output(
         finding_seen.add(key)
         findings.append(finding)
 
-    # 确定性发现作为基础（来自源码解析/调用链/测试与 README 不一致）
+    # 确定性发现作为基础（来自源码解析/调用链/测试与 README 不一致）；
+    # 文档优先类型只保留属于本类型研究维度的发现，避免项目推荐被源码细节占据。
     for finding in base_report.get("findings") or []:
         if not isinstance(finding, dict):
+            continue
+        if (
+            allow_documentation
+            and allowed_areas
+            and str(finding.get("area") or "") not in allowed_areas
+        ):
             continue
         _add_finding({
             **finding,
@@ -558,19 +1044,48 @@ def validate_research_output(
         why = _clean(raw.get("why_it_matters") or raw.get("significance") or "")
         if not statement:
             continue
-        evidence, bad = _validate_evidence(raw.get("evidence"), files_by_path)
+        evidence, bad = _validate_evidence(
+            raw.get("evidence"),
+            files_by_path,
+            allow_documentation=allow_documentation,
+            file_meta_by_path=file_meta_by_path,
+        )
         rejected_evidence.extend(bad)
         source_evidence = [
-            item for item in evidence if _is_source_path(item["path"])
+            item for item in evidence if item.get("evidence_type") == "SOURCE_CODE"
         ]
-        if not source_evidence:
-            rejected_findings.append({"statement": statement[:160], "reason": "缺少可核验源码证据"})
-            continue
+        doc_evidence = [
+            item for item in evidence
+            if item.get("evidence_type") in ("README", "DOCUMENTATION")
+        ]
         if len(statement) < 12:
             rejected_findings.append({"statement": statement[:160], "reason": "发现过于空泛"})
             continue
         if not why:
             rejected_findings.append({"statement": statement[:160], "reason": "缺少独立解释/意义"})
+            continue
+        raw_area = str(raw.get("area") or "").strip()
+        if allow_documentation and allowed_areas and raw_area and raw_area not in allowed_areas:
+            rejected_findings.append(
+                {"statement": statement[:160], "reason": "研究维度不在本文章类型范围内"}
+            )
+            continue
+        finding_area = raw_area or str(default_area)
+        if not source_evidence:
+            if allow_documentation and doc_evidence:
+                # 文档优先类型的发现只能标为项目文档自述；build_research_facts 不会把它转成源码事实
+                _add_finding({
+                    "finding_id": str(raw.get("finding_id") or f"model-finding-{len(findings) + 1}"),
+                    "area": finding_area,
+                    "statement": statement,
+                    "why_it_matters": why,
+                    "evidence": doc_evidence[:evidence_per_finding],
+                    "confidence": _clamp_confidence(raw.get("confidence") or 0.75),
+                    "origin": "model_research",
+                    "claim_category": "readme_claim",
+                })
+                continue
+            rejected_findings.append({"statement": statement[:160], "reason": "缺少可核验源码证据"})
             continue
         if any(_text_overlap(statement, claim) >= 0.78 for claim in readme_claim_texts):
             rejected_findings.append({"statement": statement[:160], "reason": "只是复述 README 声称"})
@@ -580,10 +1095,10 @@ def validate_research_output(
             category = "source_finding"
         _add_finding({
             "finding_id": str(raw.get("finding_id") or f"model-finding-{len(findings) + 1}"),
-            "area": str(raw.get("area") or "core_modules"),
+            "area": finding_area,
             "statement": statement,
             "why_it_matters": why,
-            "evidence": source_evidence[:4],
+            "evidence": source_evidence[:evidence_per_finding],
             "confidence": _clamp_confidence(raw.get("confidence") or 0.75),
             "origin": "model_research",
             "claim_category": category,
@@ -639,7 +1154,13 @@ def validate_research_output(
         claim for claim in claims if claim.get("verification_status") == "partial_source_evidence"
     ]
     for claim in unverified_claims:
-        text = f"README 声称「{claim.get('text')}」源码无法完整验证，不能写成已实现"
+        if allow_documentation:
+            text = (
+                f"README/文档声称「{claim.get('text')}」属于项目文档自述，"
+                "未经源码或实测验证，不能写成源码已验证"
+            )
+        else:
+            text = f"README 声称「{claim.get('text')}」源码无法完整验证，不能写成已实现"
         if text not in unknowns:
             unknowns.append(text)
 
@@ -656,8 +1177,29 @@ def validate_research_output(
             if text not in unknowns:
                 unknowns.append(text)
 
+    # 研究结果进入写作的优先级：先按类型的来源/维度偏好排序，再按预算限量。
+    origin_order = {str(name): index for index, name in enumerate(budget.get("finding_origin_priority") or [])}
+    area_order = {str(name): index for index, name in enumerate(budget.get("finding_area_priority") or [])}
+
+    source_deep = str(budget.get("mode") or "source_deep") == "source_deep"
+
+    def _finding_rank(item: dict[str, Any]) -> tuple[int, int, float]:
+        origin = str(item.get("origin") or "")
+        area = str(item.get("area") or "")
+        origin_rank = origin_order.get(origin, len(origin_order))
+        area_rank = area_order.get(area, len(area_order))
+        if source_deep:
+            return (origin_rank, area_rank, -float(item.get("confidence") or 0))
+        # 文档优先类型先按类型研究维度排序，确保项目亮点/使用步骤优先于源码细节。
+        return (area_rank, origin_rank, -float(item.get("confidence") or 0))
+
+    finding_limit = max(1, int(budget.get("finding_limit") or 12))
+    findings = sorted(findings, key=_finding_rank)[:finding_limit]
+
     report = {
         **base_report,
+        "research_dimensions": list(budget.get("research_dimensions") or []),
+        "research_budget": research_budget_for_type(budget.get("article_type", "")),
         "tasks": tasks,
         "answers": answers,
         "findings": findings,
@@ -673,6 +1215,14 @@ def validate_research_output(
             "tasks_unknown": sum(1 for answer in answers if answer.get("category") == "unknown"),
             "source_answers": sum(
                 1 for answer in answers if answer.get("category") in ("source_implementation", "test_result")
+            ),
+            "documentation_answers": sum(
+                1 for answer in answers
+                if answer.get("category") == "readme_claim"
+                and any(
+                    item.get("evidence_type") in ("README", "DOCUMENTATION")
+                    for item in answer.get("evidence") or []
+                )
             ),
             "evidence_rejected": len(rejected_evidence),
             "findings_total": len(findings),
@@ -701,36 +1251,70 @@ def research_report_from_analysis(
     *,
     topic_text: str = "",
     readme_text: str = "",
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """读取或构造（未修改的）确定性研究报告。"""
     if not isinstance(analysis, dict):
         return {}
+    budget = _research_profile(profile)
     existing = analysis.get("research")
-    if isinstance(existing, dict) and existing.get("modules"):
+    if isinstance(existing, dict) and (existing.get("modules") or existing.get("readme_claims")):
         report = dict(existing)
         modules = [module for module in report.get("modules") or [] if isinstance(module, dict)]
         claims = [claim for claim in report.get("readme_claims") or [] if isinstance(claim, dict)]
-        selected = select_research_modules(modules, topic_text, limit=5)
-        if selected:
-            report["selected_modules"] = [str(module.get("path")) for module in selected]
-            report["selected_module_details"] = [
-                {
-                    "path": module.get("path"),
-                    "selection_score": module.get("selection_score"),
-                    "selection_reason": module.get("selection_reason"),
-                }
-                for module in selected
-            ]
-            report["tasks"] = build_research_tasks(modules, claims, selected, topic_text=topic_text)
+        module_limit = max(1, int(budget.get("source_module_limit") or 5))
+        selected = select_research_modules(modules, topic_text, limit=module_limit)
+        report["selected_modules"] = [str(module.get("path")) for module in selected]
+        report["selected_module_details"] = [
+            {
+                "path": module.get("path"),
+                "selection_score": module.get("selection_score"),
+                "selection_reason": module.get("selection_reason"),
+            }
+            for module in selected
+        ]
+        report["tasks"] = build_research_tasks(
+            modules,
+            claims,
+            selected,
+            topic_text=topic_text,
+            areas=budget.get("research_areas"),
+            task_templates=budget.get("task_templates"),
+            dimension_keys=budget.get("research_dimensions"),
+            dimension_limit=budget.get("dimension_limit"),
+            evidence_per_task=budget.get("evidence_per_task", 4),
+        )
         report["topic"] = topic_text or str(report.get("topic") or "")
-        return report
-    return _normalize_base_report(analysis, topic_text=topic_text, readme_text=readme_text)
+        report["research_dimensions"] = list(budget.get("research_dimensions") or [])
+        report["research_budget"] = research_budget_for_type(budget.get("article_type", ""))
+        report["areas"] = _areas_for_profile(report, analysis, budget)
+        coverage = dict(report.get("coverage") or {})
+        coverage["research_selected_modules"] = len(selected)
+        coverage["research_dimension_count"] = len(report.get("tasks") or [])
+        coverage["areas_with_source_evidence"] = sum(
+            1 for area in report["areas"] if area.get("status") == "source_supported"
+        )
+        coverage["areas_unknown"] = sum(
+            1 for area in report["areas"] if area.get("status") == "unknown"
+        )
+        report["coverage"] = coverage
+        return _attach_documentation(report, analysis, budget, readme_text=readme_text)
+    return _normalize_base_report(
+        analysis, topic_text=topic_text, readme_text=readme_text, profile=profile
+    )
 
 
-def build_research_facts(report: dict[str, Any], *, source_id: str = "", commit_sha: str = "") -> list[dict[str, Any]]:
+def build_research_facts(
+    report: dict[str, Any],
+    *,
+    source_id: str = "",
+    commit_sha: str = "",
+    profile: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """把已验证的源码研究回答/发现转换为可进入写作与质检的事实条目。"""
     if not isinstance(report, dict):
         return []
+    budget = _research_profile(profile)
     facts: list[dict[str, Any]] = []
     seen: set[str] = set()
     source_paths = {
@@ -739,7 +1323,15 @@ def build_research_facts(report: dict[str, Any], *, source_id: str = "", commit_
         if isinstance(module, dict) and module.get("path")
     }
 
-    def _add_fact(text: str, evidence: list[dict], *, fact_type: str, category: str, origin_id: str) -> None:
+    def _add_fact(
+        text: str,
+        evidence: list[dict],
+        *,
+        fact_type: str,
+        category: str,
+        origin_id: str,
+        area: str = "",
+    ) -> None:
         text = _clean(text)[:400]
         if not text or len(text) < 8:
             return
@@ -769,6 +1361,7 @@ def build_research_facts(report: dict[str, Any], *, source_id: str = "", commit_
             "commit_sha": commit_sha,
             "fact_evidence_source": "source_research",
             "research_origin": origin_id,
+            "research_area": area,
         })
 
     for answer in report.get("answers") or []:
@@ -785,6 +1378,7 @@ def build_research_facts(report: dict[str, Any], *, source_id: str = "", commit_
             fact_type=fact_type,
             category=category,
             origin_id=str(answer.get("task_id") or ""),
+            area=str(answer.get("area") or ""),
         )
     for finding in report.get("findings") or []:
         if not isinstance(finding, dict):
@@ -800,24 +1394,51 @@ def build_research_facts(report: dict[str, Any], *, source_id: str = "", commit_
             fact_type="architecture",
             category="source_implementation",
             origin_id=str(finding.get("finding_id") or ""),
+            area=str(finding.get("area") or ""),
         )
-    return facts[:16]
+    area_order = {str(name): index for index, name in enumerate(budget.get("finding_area_priority") or [])}
+    facts.sort(key=lambda item: area_order.get(str(item.get("research_area") or ""), len(area_order)))
+    return facts[: max(1, int(budget.get("fact_limit") or 16))]
 
 
-def render_research_findings(report: dict[str, Any], *, max_chars: int = 1800) -> str:
-    """生成注入 outline/writing 的简明源码研究发现（不是 README 摘要）。"""
+def render_research_findings(
+    report: dict[str, Any],
+    *,
+    max_chars: int = 1800,
+    profile: dict[str, Any] | None = None,
+) -> str:
+    """生成注入 outline/writing 的研究发现（按类型优先级，不是 README 摘要堆叠）。"""
     if not isinstance(report, dict) or not report:
         return ""
+    budget = _research_profile(profile)
+    max_chars = min(max_chars, int(budget.get("finding_chars") or max_chars))
     findings = [item for item in report.get("findings") or [] if isinstance(item, dict)]
-    # 优先保留带模型独立分析 + 源码证据的发现，其次确定性源码发现
+    origin_order = {str(name): index for index, name in enumerate(budget.get("finding_origin_priority") or [])}
+    area_order = {str(name): index for index, name in enumerate(budget.get("finding_area_priority") or [])}
+    # deep_analysis 保持原行为：模型独立发现 > 确定性发现 > 置信度；
+    # 文档优先类型先按类型研究维度排序（项目亮点/使用步骤优先），再按来源优先级。
+    source_deep = str(budget.get("mode") or "source_deep") == "source_deep"
     findings.sort(
         key=lambda item: (
-            0 if item.get("origin") == "model_research" else 1,
-            -(float(item.get("confidence") or 0)),
+            (
+                origin_order.get(str(item.get("origin") or ""), len(origin_order)),
+                area_order.get(str(item.get("area") or ""), len(area_order)),
+            )
+            if source_deep
+            else (
+                area_order.get(str(item.get("area") or ""), len(area_order)),
+                origin_order.get(str(item.get("origin") or ""), len(origin_order)),
+            )
         )
+        + (-(float(item.get("confidence") or 0)),)
     )
+    findings = findings[: max(1, int(budget.get("finding_limit") or len(findings) or 12))]
     lines: list[str] = []
-    lines.append("【源码研究发现（先回答研究任务，再写作；只可引用下列源码证据）】")
+    if budget.get("mode") == "source_deep":
+        lines.append("【源码研究发现（先回答研究任务，再写作；只可引用下列源码证据）】")
+    else:
+        lines.append("【研究发现（优先项目文档/使用价值；源码结论只在有采样证据时使用）】")
+    area_labels = {str(k): str(v) for k, v in (budget.get("area_labels") or {}).items()}
     for finding in findings:
         evidence = [
             f"{item.get('path')}:{item.get('line_start')}"
@@ -828,7 +1449,14 @@ def render_research_findings(report: dict[str, Any], *, max_chars: int = 1800) -
         if not statement:
             continue
         suffix = f"（证据：{'、'.join(evidence[:2])}）" if evidence else ""
-        lines.append(f"- [{AREA_LABELS.get(str(finding.get('area')), finding.get('area') or '发现')}] {statement}{suffix}")
+        area_key = str(finding.get("area") or "")
+        area_label = area_labels.get(area_key) or AREA_LABELS.get(area_key, area_key or "发现")
+        doc_tag = (
+            "【项目文档自述，未经源码验证】"
+            if str(finding.get("claim_category") or "") == "readme_claim"
+            else ""
+        )
+        lines.append(f"- [{area_label}]{doc_tag} {statement}{suffix}")
         if len("\n".join(lines)) >= max_chars * 0.65:
             break
 
@@ -842,7 +1470,10 @@ def render_research_findings(report: dict[str, Any], *, max_chars: int = 1800) -
             if isinstance(claim, dict) and claim.get("verification_status") == "readme_only"
         ]
     if unverified:
-        lines.append("【README 声称但源码无法验证（只能写成项目文档称/未验证，不得写成已实现）】")
+        if budget.get("mode") == "source_deep":
+            lines.append("【README 声称但源码无法验证（只能写成项目文档称/未验证，不得写成已实现）】")
+        else:
+            lines.append("【README/文档自述（只能写成项目文档称/未验证，不得写成源码已验证）】")
         for claim in unverified[:4]:
             lines.append(f"- {_clean(claim.get('text') or '')}")
     partial_claims = [
@@ -865,12 +1496,17 @@ def render_research_findings(report: dict[str, Any], *, max_chars: int = 1800) -
             lines.append(f"- {item}")
     selected = report.get("selected_modules") or []
     if selected:
-        lines.append("【本篇动态选择的源码模块】" + "、".join(str(path) for path in selected[:5]))
+        lines.append(
+            ("【本篇动态选择的源码模块】" if budget.get("mode") == "source_deep" else "【本篇补充的源码模块】")
+            + "、".join(str(path) for path in selected[:5])
+        )
     text = "\n".join(lines)
     if len(text) > max_chars:
         text = text[: max(0, max_chars - 1)] + "…"
     return text
 
 
-def research_prompt_context(report: dict[str, Any], **kwargs: Any) -> str:
-    return render_research_findings(report, **kwargs)
+def research_prompt_context(
+    report: dict[str, Any], *, profile: dict[str, Any] | None = None, **kwargs: Any
+) -> str:
+    return render_research_findings(report, profile=profile, **kwargs)

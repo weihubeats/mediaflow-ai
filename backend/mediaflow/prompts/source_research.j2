@@ -1,15 +1,41 @@
 [mediaflow-stage:source_research]
 
+{% if research_mode == 'source_deep' %}
 你是严谨的源码研究工程师。请先回答下面的研究任务，再进入文章写作；不要直接复述 README 或罗列功能。
+{% else %}
+你是内容研究编辑。请先回答下面的研究任务，再进入写作：优先 README、官方文档、Release、Demo 和使用说明；源码只在解释核心卖点确有必要且已采样时补充。
+{% endif %}
 
 文章主题：{{ title }}
 文章选题/用户要求：{{ instruction }}
 选题关键词：{{ topic }}
+研究维度：{{ research_dimensions | tojson }}
+研究预算：{{ research_budget | tojson }}
+
+{% if documentation %}
+【已采样的项目文档（优先据此回答文档型任务；只能作为项目自述，不得写成源码已验证）】
+{% for doc in documentation %}
+### {{ doc.path }}（{{ doc.evidence_type }}）
+```text
+{{ doc.excerpt }}
+```
+{% endfor %}
+{% endif %}
+{% if project_facts %}
+【项目/Release 元数据（API 事实）】
+{% for item in project_facts %}
+- {{ item }}
+{% endfor %}
+{% endif %}
 
 【研究任务（逐条回答，不得跳过；证据不足时必须回答 unknown）】
 {{ tasks | tojson(indent=2) }}
 
+{% if research_mode == 'source_deep' %}
 【动态选择的源码模块（只分析这些与选题相关的模块；未列出的文件不要假装阅读）】
+{% else %}
+【已采样的源码模块（仅用于解释核心卖点；未列出的文件不要假装阅读，不能替代文档证据）】
+{% endif %}
 {% for module in modules %}
 ### {{ module.path }}（{{ module.language }}）
 {{ module.summary }}
@@ -35,16 +61,16 @@
   "answers": [
     {
       "task_id": "task-1",
-      "answer": "对该研究问题的直接回答（只写源码证据能支撑的范围）",
-      "category": "source_implementation | test_result | author_inference | unknown",
+      "answer": "对该研究问题的直接回答（只写证据能支撑的范围）",
+      "category": "source_implementation | test_result | readme_claim | author_inference | unknown",
       "confidence": 0.0,
       "evidence": [
         {
-          "path": "所选模块中的真实源码路径",
+          "path": "真实采样到的源码/文档路径",
           "line_start": 1,
           "line_end": 5,
           "symbol": "函数/类/方法名（可选）",
-          "excerpt": "逐字来自上面源码摘录的代码片段，不得改写或编造"
+          "excerpt": "逐字来自上面模块摘录或文档的片段，不得改写或编造"
         }
       ],
       "unknowns": ["该问题中当前证据不足、不能确认的部分"]
@@ -53,24 +79,29 @@
   "findings": [
     {
       "finding_id": "finding-1",
-      "area": "positioning_features | stack_architecture | core_modules | key_design | performance_tests | extension_mechanism | maturity_limitations",
-      "statement": "独立技术发现：调用链/实现机制/设计取舍/测试与 README 不一致等，不是功能清单",
+      "area": "研究任务中的 area key",
+      "statement": "独立发现：调用链/实现机制/设计取舍/测试与 README 不一致，或经文档核对的项目亮点",
       "why_it_matters": "这个发现为什么重要、对读者判断有什么影响",
-      "claim_category": "source_finding | test_result | source_implementation | author_inference",
+      "claim_category": "source_finding | test_result | source_implementation | author_inference | readme_claim",
       "confidence": 0.0,
-      "evidence": [{"path": "源码路径", "line_start": 1, "line_end": 5, "symbol": "", "excerpt": "逐字源码片段"}]
+      "evidence": [{"path": "真实路径", "line_start": 1, "line_end": 5, "symbol": "", "excerpt": "逐字片段"}]
     }
   ],
   "unknowns": ["全局层面证据不足、不能写成已实现的问题"],
   "readme_claim_mismatches": [
-    {"claim": "README 原句", "verdict": "unverified | partial | contradicted", "reason": "为什么源码不能验证"}
+    {"claim": "README 原句", "verdict": "unverified | partial | contradicted", "reason": "为什么源码/文档不能验证"}
   ]
 }
 
 硬性规则：
+{% if research_mode == 'source_deep' %}
 - category=source_implementation/test_result 的回答必须至少有 1 条有效 evidence（真实采样路径、行号与逐字源码摘录）；没有源码证据就只能写 unknown，禁止用猜测补全实现细节。
-- 性能数字必须来自测试/基准代码或明确测量出处；README 里的宣传数字不能标为 test_result。
-- README 提到但源码中找不到实现的功能，不能写成已完整实现；在 answer 或 unknowns 中明确写「README 声称 / 源码未验证」。
 - findings 必须给出真实源码证据，并且说明调用链、实现机制、设计代价、测试缺失或 README 与源码差异；只复述 README 功能的发现会被丢弃。
-- 只允许引用上面列出的模块路径与行号；未注入的文件、函数或行号一律不得引用。
+{% else %}
+- 文档型任务优先用 category=readme_claim 记录 README/官方文档/Release/Demo 明确写出的亮点、安装步骤、限制与数字；evidence 必须引用上面列出的文档路径、行号与逐字摘录；必须标明这是项目自述，不得写成源码已验证。
+- category=source_implementation/test_result 的回答仍必须至少有 1 条真实采样源码路径 + 行号 + 逐字摘录；未采样源码不等于源码不存在，只能写「当前未采样/无法确认」。
+- 性能数字没有测试/基准出处时必须写成项目声称或未知，不能标为 test_result。
+- findings 可以引用已列出的文档证据，但只能标 claim_category=readme_claim，不能写成源码验证；源码发现仍须真实源码证据。
+{% endif %}
+- 只允许引用上面列出的模块/文档路径与行号；未注入的文件、函数或行号一律不得引用。
 - 不要输出任何文件摘要或大段 README；answer/finding 保持简洁、可核对。

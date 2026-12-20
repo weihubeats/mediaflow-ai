@@ -185,13 +185,14 @@ async def test_explicit_type_skips_model_selection_and_routes_template(
 
 
 async def test_auto_type_selection_uses_provider(client, mock_provider):
-    run_id = await _create_run(client)
+    # 用户明确要求教程才选 tutorial；素材里的 pip install 不能代替用户意图
+    run_id = await _create_run(client, instruction="写一篇安装和使用教程")
     run = await _wait_run(client, run_id)
     assert run["status"] == "SUCCESS", run.get("error_message")
     assert "article_type_select" in mock_provider.calls
     selection = run["stage_outputs"]["article_type_selection"]
     assert selection["source"] == "auto"
-    assert selection["article_type"] == "tutorial"  # 素材含 pip install 步骤
+    assert selection["article_type"] == "tutorial"
     assert selection["model_used"] is True
     assert selection["confidence"] > 0
     assert selection["alternatives"]

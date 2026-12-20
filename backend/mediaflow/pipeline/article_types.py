@@ -663,7 +663,9 @@ _PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
             "fit_boundary": "evaluation",
             "checklist": "conclusion",
         },
-        "research_dimensions": ["positioning_features", "maturity_limitations"],
+        "research_dimensions": [
+            "positioning_features", "adoption_usage", "performance_tests", "maturity_limitations",
+        ],
         "outline_guidance": (
             "3-5 个短章节：钩子 → 项目亮相 → 2-3 个亮点 → 门槛与限制 → 明确推荐判断；"
             "每章 300-700 字，小标题口语化，不写论文式摘要。"
@@ -713,10 +715,7 @@ _PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
             "next_steps": "conclusion",
         },
         "research_dimensions": [
-            "positioning_features",
-            "stack_architecture",
-            "core_modules",
-            "maturity_limitations",
+            "setup_prerequisites", "usage_steps", "troubleshooting_examples", "positioning_features",
         ],
         "outline_guidance": (
             "4-6 章：目标与前置条件 → 分步操作（每步可验证）→ 常见坑 → 下一步；每章 300-800 字。"
@@ -1357,13 +1356,405 @@ def review_checklist_for(raw: str | None) -> list[str]:
     return [str(item) for item in (meta.get("review_checklist") or []) if str(item).strip()]
 
 
+# ---------------------------------------------------------------------------
+# 按文章类型配置研究策略与预算（Phase 2 研究阶段）
+# ---------------------------------------------------------------------------
+# 说明：抓取时的源码采样仍由 GitHub Provider 的 DEFAULT_LIMITS 决定（发生在文章类型
+# 之前）；这里的预算控制「进入 source_research 任务、模型 Prompt、章节证据包和正文
+# 注入」的规模。deep_analysis 保持原有 7 维/5 模块/16 事实的完整能力。
+
+FULL_RESEARCH_PROFILE: dict[str, Any] = {
+    "mode": "source_deep",
+    "research_areas": None,  # None = sources/github/research.RESEARCH_AREAS 七维
+    "task_templates": {},
+    "area_labels": {},
+    "dimension_limit": 7,
+    "source_module_limit": 5,
+    "module_char_limit": 1600,
+    "evidence_per_task": 8,
+    "evidence_per_finding": 4,
+    "readme_claim_limit": 12,
+    "finding_limit": 12,
+    "fact_limit": 16,
+    "finding_chars": 1800,
+    "section_evidence_chars": 2400,
+    "section_evidence_per_item_chars": 2400,
+    "section_evidence_max_items": 4,
+    "evidence_type_priority": ("SOURCE_CODE", "DOCUMENTATION", "README"),
+    "finding_origin_priority": ("model_research", "deterministic_source_analysis"),
+    "finding_area_priority": (),
+    # 文档优先策略专用的研究文档预算；deep_analysis 保持 0（不向源码研究 Prompt 注入文档摘录）
+    "documentation_limit": 0,
+    "documentation_char_limit": 0,
+    "documentation_per_file_chars": 0,
+}
+
+# 非源码深度分析类型的通用文档优先预算：研究围绕 README/官方文档/Release/Demo/使用说明展开，
+# 只在解释核心卖点确有必要时补充少量已采样源码。
+DOCUMENTATION_FIRST_DEFAULTS: dict[str, Any] = {
+    "mode": "documentation_first",
+    "dimension_limit": 4,
+    "source_module_limit": 2,
+    "module_char_limit": 1000,
+    "evidence_per_task": 2,
+    "evidence_per_finding": 2,
+    "readme_claim_limit": 14,
+    "finding_limit": 4,
+    "fact_limit": 4,
+    "finding_chars": 1200,
+    "section_evidence_chars": 1100,
+    "section_evidence_per_item_chars": 850,
+    "section_evidence_max_items": 2,
+    "evidence_type_priority": ("DOCUMENTATION", "README", "SOURCE_CODE"),
+    "finding_origin_priority": ("model_research", "deterministic_source_analysis"),
+    "documentation_limit": 4,
+    "documentation_char_limit": 2200,
+    "documentation_per_file_chars": 850,
+}
+
+RESEARCH_PROFILES: dict[str, dict[str, Any]] = {
+    PROJECT_RECOMMENDATION: {
+        "mode": "documentation_first",
+        "dimension_limit": 4,
+        "source_module_limit": 1,  # 只在解释核心卖点确有必要采样时研究源码
+        "module_char_limit": 900,
+        "evidence_per_task": 2,
+        "evidence_per_finding": 2,
+        "readme_claim_limit": 16,
+        "finding_limit": 4,
+        "fact_limit": 3,
+        "finding_chars": 1200,
+        "section_evidence_chars": 900,
+        "section_evidence_per_item_chars": 700,
+        "section_evidence_max_items": 2,
+        "evidence_type_priority": ("README", "DOCUMENTATION", "SOURCE_CODE"),
+        "finding_origin_priority": ("model_research", "deterministic_source_analysis"),
+        "finding_area_priority": (
+            "positioning_features", "adoption_usage", "performance_tests", "maturity_limitations",
+        ),
+        "documentation_limit": 5,
+        "documentation_char_limit": 2600,
+        "documentation_per_file_chars": 900,
+        "research_areas": [
+            {"key": "positioning_features", "label": "项目定位与核心亮点", "focus": "定位、目标用户、核心功能与最有吸引力亮点"},
+            {"key": "adoption_usage", "label": "安装与使用入口", "focus": "前置条件、安装命令、最小使用示例与文档入口"},
+            {"key": "performance_tests", "label": "代表性性能数据", "focus": "README/Release/Demo 中的代表数字与测量口径"},
+            {"key": "maturity_limitations", "label": "许可维护与限制", "focus": "许可证、维护情况、已知限制与使用门槛"},
+        ],
+        "area_labels": {
+            "positioning_features": "项目定位与核心亮点",
+            "adoption_usage": "安装与使用入口",
+            "performance_tests": "代表性性能数据",
+            "maturity_limitations": "许可维护与限制",
+        },
+        "task_templates": {
+            "positioning_features": (
+                "这个项目解决什么问题、面向谁、最值得推荐的 2-3 个亮点是什么？"
+                "优先 README/官方文档/Release/Demo，给出可定位的文档出处；不要展开源码实现。",
+                "让推荐判断建立在可核对的项目自述与使用价值上，而不是源码路径堆砌。",
+                "documentation",
+            ),
+            "adoption_usage": (
+                "安装前置条件、环境要求、安装/配置/最小使用步骤是什么？"
+                "只记录文档明确给出的命令与入口，缺失项标注未知。",
+                "推荐文要告诉读者能否快速上手，以及下一步去哪里试。",
+                "documentation",
+            ),
+            "performance_tests": (
+                "README/Release/Demo 中有哪些代表性性能数字？测量方法或出处是否明确？"
+                "没有测试/基准证据时必须写成项目自述或未知，不得写成实测结论。",
+                "保留有吸引力的数字，同时不把宣传数据伪装成验证结果。",
+                "documentation",
+            ),
+            "maturity_limitations": (
+                "许可证、最近维护情况、已知限制与使用门槛有哪些可定位证据？",
+                "推荐判断必须包含读者 adoption 成本与适用边界。",
+                "documentation",
+            ),
+        },
+    },
+    TUTORIAL: {
+        "mode": "practical_documentation_first",
+        "dimension_limit": 4,
+        "source_module_limit": 2,
+        "module_char_limit": 1100,
+        "evidence_per_task": 3,
+        "evidence_per_finding": 2,
+        "readme_claim_limit": 14,
+        "finding_limit": 6,
+        "fact_limit": 5,
+        "finding_chars": 1400,
+        "section_evidence_chars": 1400,
+        "section_evidence_per_item_chars": 1100,
+        "section_evidence_max_items": 3,
+        "evidence_type_priority": ("DOCUMENTATION", "README", "SOURCE_CODE"),
+        "finding_origin_priority": ("model_research", "deterministic_source_analysis"),
+        "finding_area_priority": (
+            "setup_prerequisites", "usage_steps", "troubleshooting_examples", "positioning_features",
+        ),
+        "documentation_limit": 5,
+        "documentation_char_limit": 2800,
+        "documentation_per_file_chars": 1000,
+        "research_areas": [
+            {"key": "setup_prerequisites", "label": "前置条件与环境要求", "focus": "版本、依赖、系统与权限要求"},
+            {"key": "usage_steps", "label": "安装配置与使用步骤", "focus": "可复现命令、配置参数与验证方式"},
+            {"key": "troubleshooting_examples", "label": "常见错误与示例", "focus": "文档记录的报错、限制与最小示例"},
+            {"key": "positioning_features", "label": "教程目标与结果", "focus": "读者完成教程后能得到什么"},
+        ],
+        "area_labels": {
+            "setup_prerequisites": "前置条件与环境要求",
+            "usage_steps": "安装配置与使用步骤",
+            "troubleshooting_examples": "常见错误与示例",
+            "positioning_features": "教程目标与结果",
+        },
+        "task_templates": {
+            "setup_prerequisites": (
+                "按 README/官方文档，安装前需要哪些版本、依赖、系统环境和权限？"
+                "逐条标注文档出处，文档未写就标注未知，不得猜测命令。",
+                "教程第一步必须可复现，前置条件缺失会直接导致读者失败。",
+                "documentation",
+            ),
+            "usage_steps": (
+                "从安装、配置到跑通最小示例的完整步骤和验证方式是什么？"
+                "保留文档中的命令/参数原文，并区分必需步骤与可选配置。",
+                "教程研究要服务章节操作步骤，而不是展开项目架构。",
+                "documentation",
+            ),
+            "troubleshooting_examples": (
+                "文档/issue/测试中记录了哪些常见错误、限制和可复现示例？"
+                "没有明确出处的排障建议必须写未知。",
+                "常见错误能显著降低读者放弃率，但必须来自可定位素材。",
+                "mixed",
+            ),
+            "positioning_features": (
+                "这篇教程完成后读者会得到什么可验证的结果？适用边界是什么？",
+                "教程需要明确目标与结果，避免无方向的功能罗列。",
+                "documentation",
+            ),
+        },
+    },
+    DEEP_ANALYSIS: {
+        "mode": "source_deep",
+        # 不覆盖 research_areas/task_templates：保留 7 维源码研究原能力。
+    },
+    HOT_TAKE: {
+        **DOCUMENTATION_FIRST_DEFAULTS,
+        "dimension_limit": 2,
+        "source_module_limit": 1,
+        "finding_limit": 3,
+        "fact_limit": 2,
+        "finding_area_priority": ("positioning_features", "maturity_limitations"),
+        "research_areas": [
+            {
+                "key": "positioning_features",
+                "label": "变化信号与项目定位",
+                "focus": "可核对的事件/发布/数据信号、项目定位与影响对象",
+            },
+            {"key": "maturity_limitations", "label": "限制与不确定性", "focus": "已知限制、适用边界与证据薄弱环节"},
+        ],
+        "area_labels": {
+            "positioning_features": "变化信号与项目定位",
+            "maturity_limitations": "限制与不确定性",
+        },
+        "task_templates": {
+            "positioning_features": (
+                "有哪些可核对的变化/发布/项目定位信号？涉及谁、发生在什么时间或版本？"
+                "优先 Release/官方公告/README/文档，没有明确出处只能写未知。",
+                "热点解读必须从可验证信号出发，而不是功能罗列。",
+                "documentation",
+            ),
+            "maturity_limitations": (
+                "已知限制、风险、适用边界和证据缺口有哪些可定位说法？"
+                "预测或路线图必须标注为判断/计划，不得写成已发生事实。",
+                "让趋势判断同时说明反例与不确定性。",
+                "documentation",
+            ),
+        },
+    },
+    OPINION_COMMENTARY: {
+        **DOCUMENTATION_FIRST_DEFAULTS,
+        "dimension_limit": 2,
+        "source_module_limit": 1,
+        "finding_limit": 3,
+        "fact_limit": 2,
+        "finding_area_priority": ("positioning_features", "maturity_limitations"),
+        "research_areas": [
+            {"key": "positioning_features", "label": "论点相关事实", "focus": "支撑/反驳判断的项目事实、定位与使用场景"},
+            {"key": "maturity_limitations", "label": "反方依据与限制", "focus": "限制、代价、失败条件与尚不确定的部分"},
+        ],
+        "area_labels": {
+            "positioning_features": "论点相关事实",
+            "maturity_limitations": "反方依据与限制",
+        },
+        "task_templates": {
+            "positioning_features": (
+                "哪些项目事实/定位/使用场景可支撑或反驳本文判断？"
+                "优先 README/官方文档/Release/Demo，区分项目自述与源码事实。",
+                "观点评论的依据必须可核对，不能只堆立场。",
+                "documentation",
+            ),
+            "maturity_limitations": (
+                "有哪些限制、代价、失败条件或反对意见的证据？"
+                "证据不足的部分应明确写成待验证假设。",
+                "回应反方与说明边界能让观点判断更可信。",
+                "documentation",
+            ),
+        },
+    },
+    PRODUCT_EXPERIENCE: {
+        **DOCUMENTATION_FIRST_DEFAULTS,
+        "dimension_limit": 3,
+        "source_module_limit": 1,
+        "finding_area_priority": ("positioning_features", "maturity_limitations"),
+        "research_areas": [
+            {"key": "positioning_features", "label": "使用场景与亮点", "focus": "目标用户、核心功能、使用场景与上手入口"},
+            {"key": "core_modules", "label": "影响体验的关键机制", "focus": "只在文档不足以解释体验差异时补充已采样实现证据"},
+            {"key": "maturity_limitations", "label": "门槛、坑与限制", "focus": "已知限制、配置门槛、常见失败与替代选择"},
+        ],
+        "area_labels": {
+            "positioning_features": "使用场景与亮点",
+            "core_modules": "影响体验的关键机制",
+            "maturity_limitations": "门槛、坑与限制",
+        },
+        "task_templates": {
+            "positioning_features": (
+                "这个项目面向谁、在什么场景用、亮点和上手入口是什么？"
+                "优先 README/官方文档/Demo/使用说明，不展开源码分析。",
+                "体验分享要落到具体场景与可核对能力，而不是软文式夸赞。",
+                "documentation",
+            ),
+            "core_modules": (
+                "文档没有解释清楚、但会影响使用体验的关键机制/配置是什么？"
+                "只在已采样源码能直接说明问题时引用源码路径与行号，否则写未知。",
+                "适量技术细节帮助读者理解体验差异，不把体验文写成源码分析。",
+                "mixed",
+            ),
+            "maturity_limitations": (
+                "有哪些已知限制、配置门槛、常见失败和替代选择？",
+                "体验分享必须同时说明代价、坑与不适合谁。",
+                "documentation",
+            ),
+        },
+    },
+    TECHNICAL_EXPLAINER: {
+        **DOCUMENTATION_FIRST_DEFAULTS,
+        "dimension_limit": 2,
+        "source_module_limit": 2,
+        "finding_area_priority": ("positioning_features", "core_modules"),
+        "research_areas": [
+            {"key": "positioning_features", "label": "概念与适用边界", "focus": "核心概念、解决的问题、适用与失效边界"},
+            {"key": "core_modules", "label": "机制实现证据", "focus": "支撑机制讲解的关键实现、配置或官方示例"},
+        ],
+        "area_labels": {
+            "positioning_features": "概念与适用边界",
+            "core_modules": "机制实现证据",
+        },
+        "task_templates": {
+            "positioning_features": (
+                "这个项目/技术要解释的核心概念是什么、解决什么问题、适用边界在哪？"
+                "优先官方文档/README/示例，区分普遍原理与该项目实现。",
+                "原理解释要有清晰边界，不能把项目实现当成通用原理。",
+                "documentation",
+            ),
+            "core_modules": (
+                "支撑核心机制的关键实现、配置或官方示例有哪些？"
+                "引用已采样源码时必须给出真实路径、行号与逐字摘录；未采样写未知。",
+                "机制讲解需要可核对的最小证据而不是术语堆叠。",
+                "mixed",
+            ),
+        },
+    },
+    PRODUCT_COMPARISON: {
+        **DOCUMENTATION_FIRST_DEFAULTS,
+        "dimension_limit": 4,
+        "source_module_limit": 2,
+        "finding_area_priority": (
+            "positioning_features", "performance_tests", "maturity_limitations",
+        ),
+        "research_areas": [
+            {"key": "positioning_features", "label": "比较前提与定位", "focus": "比较对象、目标用户、核心功能与定位差异"},
+            {"key": "stack_architecture", "label": "技术与部署条件", "focus": "语言、依赖、部署/集成条件等选型事实"},
+            {"key": "performance_tests", "label": "性能与测量口径", "focus": "性能数字、测试条件与出处，区分自述与实测"},
+            {"key": "maturity_limitations", "label": "成本、限制与反例", "focus": "迁移/使用成本、已知限制与不适合场景"},
+        ],
+        "area_labels": {
+            "positioning_features": "比较前提与定位",
+            "stack_architecture": "技术与部署条件",
+            "performance_tests": "性能与测量口径",
+            "maturity_limitations": "成本、限制与反例",
+        },
+        "task_templates": {
+            "positioning_features": (
+                "各比较对象的目标用户、核心功能与定位差异是什么？"
+                "优先 README/官方文档/Release，保持双方口径一致。",
+                "对比必须先明确对象与维度，避免无维度功能罗列。",
+                "documentation",
+            ),
+            "stack_architecture": (
+                "各对象的技术栈、依赖、部署与集成条件有哪些可核对事实？",
+                "技术与部署条件直接影响选型成本和迁移难度。",
+                "documentation",
+            ),
+            "performance_tests": (
+                "有哪些性能数字、测量条件与出处？哪些只是项目自述、哪些有测试/基准证据？",
+                "对比性能必须对齐口径，不能把不同测试条件的数字直接比较。",
+                "mixed",
+            ),
+            "maturity_limitations": (
+                "各对象的维护情况、许可证、迁移成本、已知限制与反例场景是什么？",
+                "给出选择条件与双方共同局限，避免只捧一方。",
+                "documentation",
+            ),
+        },
+    },
+}
+
+
 def research_dimensions_for_type(raw: str | None) -> tuple[str, ...]:
-    """类型需要的源码研究维度子集；未知/未指定返回全部 7 维（保持旧行为）。"""
-    meta = get_article_type(raw)
-    if not meta:
+    """类型需要的研究维度；某些类型用面向文档/实操的维度替代纯源码七维。"""
+    resolution = resolve_article_type(raw)
+    canonical = resolution.canonical_key
+    profile = RESEARCH_PROFILES.get(canonical) or {}
+    custom = profile.get("research_areas")
+    if custom:
+        return tuple(str(item.get("key")) for item in custom if isinstance(item, dict))
+    if not resolution.known:
         return ALL_RESEARCH_DIMENSIONS
+    meta = get_article_type(canonical)
     dims = [str(item) for item in (meta.get("research_dimensions") or []) if str(item)]
     return tuple(dims)
+
+
+def research_profile_for_type(raw: str | None) -> dict[str, Any]:
+    """返回合并后的研究策略/预算；未知类型退化为 deep_analysis 旧行为。"""
+    canonical = get_article_type(raw)["canonical_key"] if get_article_type(raw) else ""
+    profile = {
+        **FULL_RESEARCH_PROFILE,
+        **RESEARCH_PROFILES.get(canonical, {}),
+    }
+    profile["article_type"] = canonical
+    profile["research_dimensions"] = list(research_dimensions_for_type(canonical))
+    profile["dimension_limit"] = min(
+        int(profile["dimension_limit"] or 0), len(profile["research_dimensions"])
+    )
+    return profile
+
+
+def research_budget_for_type(raw: str | None) -> dict[str, Any]:
+    """仅返回预算字段，便于阶段输出/审计，不暴露任务模板。"""
+    profile = research_profile_for_type(raw)
+    return {
+        key: profile[key]
+        for key in (
+            "article_type", "mode", "research_dimensions", "dimension_limit",
+            "source_module_limit", "module_char_limit", "evidence_per_task",
+            "evidence_per_finding", "readme_claim_limit", "finding_limit",
+            "fact_limit", "finding_chars", "section_evidence_chars",
+            "section_evidence_per_item_chars", "section_evidence_max_items",
+            "evidence_type_priority", "finding_origin_priority", "finding_area_priority",
+            "documentation_limit", "documentation_char_limit", "documentation_per_file_chars",
+        )
+    }
 
 
 def brief_extensions_for_type(raw: str | None) -> tuple[str, ...]:
@@ -1371,6 +1762,46 @@ def brief_extensions_for_type(raw: str | None) -> tuple[str, ...]:
     if not meta:
         return ()
     return tuple(str(item) for item in (meta.get("brief_extensions") or []) if str(item))
+
+
+# 用户意图关键词（只匹配 instruction，不从素材丰富度推断技术深度）。
+# 注意：这里刻意不包含「性能数据多」「源码文件多」「README 详细」等素材信号。
+_INTENT_TUTORIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:教程|指南|安装|部署|上手|入门|使用步骤|操作步骤|怎么用|如何使用|如何安装|如何部署|实操|step[- ]?by[- ]?step)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\btutorial\b|\bhow\s+to\b|\binstall(?:ation)?\b|\bsetup\b|\bget\s+started\b|\bquickstart\b|\busage\s+guide\b)",
+        re.IGNORECASE,
+    ),
+)
+_INTENT_HOT_TAKE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:行业热点|热点解读|趋势解读|行业趋势|行业变化|行业影响|意味着什么|对行业"
+        r"|news\s+brief|industry\s+trend|hot[_ -]?take)",
+        re.IGNORECASE,
+    ),
+)
+_INTENT_DEEP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:源码|源代码|架构|实现原理|底层实现|内核|调用链|实现细节|源码级|设计取舍|性能机制|深度分析|深入分析|深挖|技术解析)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:为什么(?:比|能|会)|.{0,8}(?:快|慢).{0,6}(?:原因|机制)|(?:原因|机制).{0,8}(?:快|慢))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\bdeep[_ -]?analysis\b|\bdeep[_ -]?dive\b|\bsource\s+code\b"
+        r"|\barchitecture\b|\bimplementation\b|\binternals\b|\bunder\s+the\s+hood\b)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _matches_any(patterns: tuple[re.Pattern[str], ...], text: str) -> bool:
+    return any(pattern.search(text) for pattern in patterns)
 
 
 def infer_article_type(
@@ -1381,17 +1812,31 @@ def infer_article_type(
     instruction: str = "",
     material_text: str = "",
 ) -> str:
-    """确定性默认类型（LLM 不可用/输出非法时的兜底）。"""
+    """确定性默认类型（LLM 不可用/输出非法/超时时的兜底）。
+
+    优先级：用户显式意图 > mode > 默认项目推荐。
+
+    - 只看 `instruction` 判断用户想要什么；GitHub 来源、README 丰富度、源码数量、
+      研究证据充分都只是素材属性，不能把类型提升为 deep_analysis；
+    - `has_github` / `source_type` / `material_text` 保留在签名中兼容既有调用方，
+      不参与类型判定。
+    """
+    del has_github, source_type, material_text  # 明确不参与判定，避免将来误用
+
+    intent = " ".join(str(instruction or "").split())
+    if intent:
+        if _matches_any(_INTENT_TUTORIAL_PATTERNS, intent):
+            return TUTORIAL
+        if _matches_any(_INTENT_HOT_TAKE_PATTERNS, intent):
+            return HOT_TAKE
+        if _matches_any(_INTENT_DEEP_PATTERNS, intent):
+            return DEEP_ANALYSIS
+
     normalized_mode = (mode or "creative").strip().lower()
     if normalized_mode == "technical":
         return DEEP_ANALYSIS
     if normalized_mode == "summary":
         return TECHNICAL_EXPLAINER
-    if normalized_mode == "faithful":
-        return PROJECT_RECOMMENDATION
-    # creative：默认公众号项目推荐；明确 GitHub 源码来源时走深度分析
-    if has_github or "github" in str(source_type or "").lower():
-        return DEEP_ANALYSIS
     return PROJECT_RECOMMENDATION
 
 
@@ -1641,6 +2086,11 @@ __all__ = [
     "role_legacy_map",
     "review_checklist_for",
     "research_dimensions_for_type",
+    "research_profile_for_type",
+    "research_budget_for_type",
+    "FULL_RESEARCH_PROFILE",
+    "DOCUMENTATION_FIRST_DEFAULTS",
+    "RESEARCH_PROFILES",
     "brief_extensions_for_type",
     "infer_article_type",
     "type_fit_warnings",

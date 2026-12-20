@@ -290,6 +290,7 @@ class PipelineRunner:
                             "article_type_source": ctx.article_type_source,
                             "article_type_profile": ctx.article_type_profile,
                             "article_type_plan": ctx.article_type_plan,
+                            "narrative_type": ctx.narrative_type,
                             "effective_style": ctx.effective_style,
                         },
                     )

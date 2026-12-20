@@ -38,8 +38,11 @@ from mediaflow.pipeline.article_types import (
     build_article_type_plan,
     get_article_type,
     infer_article_type,
+    narrative_type_for_article_type,
     render_article_type_guidance,
+    research_budget_for_type,
     research_dimensions_for_type,
+    research_profile_for_type,
     resolve_article_type,
     review_checklist_for,
     section_roles_catalog,
@@ -2554,11 +2557,16 @@ def _article_type_alternatives(raw: Any) -> list[dict[str, str]]:
 
 
 def _apply_article_type_plan(ctx: GenerationContext, plan: dict[str, Any]) -> None:
-    """把类型计划写回上下文，并重算结构化风格继承结果（类型基线随类型变化）。"""
+    """把类型计划写回上下文，并重算结构化风格/叙述维度（两者随类型变化）。"""
     ctx.article_type = str(plan.get("article_type") or "")
     ctx.article_type_source = str(plan.get("source") or "")
     ctx.article_type_profile = dict(plan.get("profile_snapshot") or {})
     ctx.article_type_plan = dict(plan)
+    # 运行创建时可能按「GitHub 素材」预填了 github_deep_dive；
+    # 文章类型确定后必须以最终类型为准，否则后续大纲/写作仍会按深度分析的叙述方式执行。
+    narrative_type = narrative_type_for_article_type(ctx.article_type)
+    if narrative_type:
+        ctx.narrative_type = narrative_type
     ctx.effective_style = resolve_effective_style(
         dict(ctx.author_brand or {}),
         article_type=ctx.article_type,
@@ -2631,26 +2639,34 @@ async def stage_article_type_selection(ctx: GenerationContext, deps: StageDeps) 
         stage_run_id = await deps.begin_ai(
             "article_type_selection", "article_type_select", version, prompt
         )
-        result = await deps.call_provider(
-            stage_run_id,
-            GenerateRequest(prompt=prompt, max_tokens=800, temperature=0.2, json_mode=True),
-        )
-        inp = int(result.input_tokens or 0)
-        outp = int(result.output_tokens or 0)
-        tokens = {"input": inp, "output": outp}
-        data: dict[str, Any] = {}
+        result = None
         try:
-            parsed = load_json_from_llm(result.text or "")
-            if isinstance(parsed, dict):
-                data = parsed
-            else:
-                fallback_reason = "模型输出不是 JSON 对象"
-        except ValueError as exc:
-            fallback_reason = f"模型输出无法解析为 JSON（{exc}）"
+            result = await deps.call_provider(
+                stage_run_id,
+                GenerateRequest(prompt=prompt, max_tokens=800, temperature=0.2, json_mode=True),
+            )
+        except Exception as exc:  # noqa: BLE001 - 类型选择失败不得阻断整条管线
+            # call_provider 已按失败/超时把 StageRun 标为终态，这里不再重复 end_ai
+            fallback_reason = f"模型调用失败（{str(exc) or exc.__class__.__name__}），使用确定性兜底"
+
+        data: dict[str, Any] = {}
+        if result is not None:
+            inp = int(result.input_tokens or 0)
+            outp = int(result.output_tokens or 0)
+            tokens = {"input": inp, "output": outp}
+            try:
+                parsed = load_json_from_llm(result.text or "")
+                if isinstance(parsed, dict):
+                    data = parsed
+                else:
+                    fallback_reason = "模型输出不是 JSON 对象"
+            except ValueError as exc:
+                fallback_reason = f"模型输出无法解析为 JSON（{exc}）"
         chosen = resolve_article_type(str(data.get("article_type") or "")) if data else None
         if data and (chosen is None or not chosen.known):
             fallback_reason = f"模型返回未知文章类型：{data.get('article_type')!r}"
-        if data and chosen is not None and chosen.known:
+            chosen = None
+        if chosen is not None and chosen.known:
             model_used = True
             canonical = chosen.canonical_key
             source = "auto"
@@ -2668,6 +2684,8 @@ async def stage_article_type_selection(ctx: GenerationContext, deps: StageDeps) 
                 if str(item).strip()
             )
         else:
+            if not fallback_reason:
+                fallback_reason = "模型未提供可用的文章类型"
             fallback_type = infer_article_type(
                 ctx.mode,
                 has_github=has_github,
@@ -2678,19 +2696,22 @@ async def stage_article_type_selection(ctx: GenerationContext, deps: StageDeps) 
             canonical = resolve_article_type(fallback_type).canonical_key
             source = "default"
             confidence = 0.5
-            rationale = fallback_reason or "按创作模式与素材特征使用默认文章类型"
-        await deps.end_ai(
-            stage_run_id,
-            status=STAGE_SUCCESS,
-            output={
-                "article_type": canonical,
-                "source": source,
-                "model_used": model_used,
-                **({"fallback": True, "fallback_reason": fallback_reason} if fallback_reason else {}),
-            },
-            input_tokens=inp,
-            output_tokens=outp,
-        )
+            rationale = fallback_reason
+        # 只有 Provider 调用成功时 StageRun 仍处于 RUNNING，需要显式收口；
+        # 调用失败/超时已由 deps.call_provider 标记为失败终态。
+        if result is not None:
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_SUCCESS,
+                output={
+                    "article_type": canonical,
+                    "source": source,
+                    "model_used": model_used,
+                    **({"fallback": True, "fallback_reason": fallback_reason} if fallback_reason else {}),
+                },
+                input_tokens=tokens["input"],
+                output_tokens=tokens["output"],
+            )
 
     fit_warnings = type_fit_warnings(
         canonical,
@@ -2720,6 +2741,11 @@ async def stage_article_type_selection(ctx: GenerationContext, deps: StageDeps) 
     }
 
 
+def _research_profile_for_ctx(ctx: GenerationContext) -> dict:
+    """当前文章类型的研究策略/预算（未指定类型时退化为 deep_analysis 旧行为）。"""
+    return research_profile_for_type(ctx.article_type)
+
+
 def _research_report_from_ctx(ctx: GenerationContext) -> dict:
     """读取源码研究报告（source_research 阶段输出优先，其次 ctx.material）。"""
     report = ctx.material.get("research_report")
@@ -2739,7 +2765,9 @@ def _research_findings_for_prompt(ctx: GenerationContext, *, max_chars: int = 18
     report = _research_report_from_ctx(ctx)
     if not report:
         return ""
-    return render_research_findings(report, max_chars=max_chars)
+    return render_research_findings(
+        report, max_chars=max_chars, profile=_research_profile_for_ctx(ctx)
+    )
 
 
 def _research_topic_text(ctx: GenerationContext, understanding: dict | None = None) -> str:
@@ -2762,11 +2790,14 @@ def _research_topic_text(ctx: GenerationContext, understanding: dict | None = No
 async def stage_source_research(ctx: GenerationContext, deps: StageDeps) -> dict:
     """源码研究：对重要技术问题建立任务，先让模型基于动态选择的源码模块回答，再进入写作。"""
     await deps.progress("source_research", "建立源码研究任务并核对证据")
+    research_profile = _research_profile_for_ctx(ctx)
     analysis = ctx.material.get("github_analysis")
     if not isinstance(analysis, dict):
         return {
             "skipped": True,
             "reason": "no_github_analysis",
+            "article_type": research_profile.get("article_type", ""),
+            "research_dimensions": list(research_profile.get("research_dimensions") or []),
             "selected_modules": [],
             "findings": [],
             "unknowns": [],
@@ -2781,15 +2812,26 @@ async def stage_source_research(ctx: GenerationContext, deps: StageDeps) -> dict
         analysis,
         topic_text=topic_text,
         readme_text=readme_text,
+        profile=research_profile,
     )
-    if not base_report or not base_report.get("modules"):
+    has_research_material = bool(
+        base_report
+        and (
+            base_report.get("modules")
+            or base_report.get("documentation")
+            or base_report.get("readme_claims")
+        )
+    )
+    if not has_research_material:
         ctx.material["github_analysis"] = enriched
         return {
             "skipped": True,
             "reason": "no_sampled_source",
+            "article_type": research_profile.get("article_type", ""),
+            "research_dimensions": list(research_profile.get("research_dimensions") or []),
             "selected_modules": [],
             "findings": [],
-            "unknowns": ["未采样到可分析的源码文件，无法形成源码级研究结论"],
+            "unknowns": ["未采样到可分析的源码/文档文件，无法形成研究结论"],
             "research_report": base_report or None,
         }
 
@@ -2803,7 +2845,9 @@ async def stage_source_research(ctx: GenerationContext, deps: StageDeps) -> dict
     if isinstance(source_row, dict) and isinstance(source_row.get("analysis"), dict):
         source_row["analysis"] = enriched
 
-    payload = build_research_prompt_payload(base_report, topic_text=topic_text)
+    payload = build_research_prompt_payload(
+        base_report, topic_text=topic_text, profile=research_profile
+    )
     prompt, version = await deps.prompts.render(
         "source_research",
         {
@@ -2814,6 +2858,11 @@ async def stage_source_research(ctx: GenerationContext, deps: StageDeps) -> dict
             "modules": payload.get("modules") or [],
             "readme_claims": payload.get("readme_claims") or [],
             "deterministic_findings": payload.get("deterministic_findings") or [],
+            "research_mode": research_profile.get("mode", "source_deep"),
+            "research_dimensions": list(research_profile.get("research_dimensions") or []),
+            "research_budget": research_budget_for_type(research_profile.get("article_type", "")),
+            "documentation": payload.get("documentation") or [],
+            "project_facts": payload.get("project_facts") or [],
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
@@ -2835,6 +2884,7 @@ async def stage_source_research(ctx: GenerationContext, deps: StageDeps) -> dict
         data,
         base_report=base_report,
         analysis=enriched,
+        profile=research_profile,
     )
     report["tokens"] = {"input": input_tokens, "output": output_tokens}
     report["model_used"] = True
@@ -2870,8 +2920,18 @@ async def stage_source_research(ctx: GenerationContext, deps: StageDeps) -> dict
             ctx,
             f"源码研究：{unknown_tasks} 个研究任务证据不足，已明确标注未知（不生成猜测内容）",
         )
+    coverage = report.get("coverage") or {}
     return {
         "skipped": False,
+        "article_type": research_profile.get("article_type", ""),
+        "research_dimensions": list(research_profile.get("research_dimensions") or []),
+        "research_budget": research_budget_for_type(research_profile.get("article_type", "")),
+        "source_sampling": {
+            "sampled_source_files": int(coverage.get("sampled_source_files") or len(base_report.get("modules") or [])),
+            "selected_modules": len(report.get("selected_modules") or []),
+            "limit": int(research_profile.get("source_module_limit") or 0),
+        },
+        "documentation_count": len(report.get("documentation") or []),
         "areas": report.get("areas") or [],
         "selected_modules": report.get("selected_modules") or [],
         "selected_module_details": report.get("selected_module_details") or [],
@@ -3098,6 +3158,7 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
             if isinstance(ctx.material.get("github_analysis"), dict)
             else ""
         ),
+        profile=_research_profile_for_ctx(ctx),
     )
     research_facts_added = 0
     if research_facts_raw:
@@ -3677,9 +3738,15 @@ async def stage_targeted_research(ctx: GenerationContext, deps: StageDeps) -> di
         for item in (plan.get("sections") or [])
         if isinstance(item, dict)
     }
-    evidence_index = build_section_evidence_index(ctx.material.get("github_analysis"))
+    research_profile = _research_profile_for_ctx(ctx)
+    evidence_index = build_section_evidence_index(
+        ctx.material.get("github_analysis"), profile=research_profile
+    )
     material_text = _writing_material_text(ctx)
-    evidence_budget = ctx.budget("targeted_evidence_per_section")
+    evidence_budget = min(
+        ctx.budget("targeted_evidence_per_section"),
+        int(research_profile.get("section_evidence_chars") or 2400),
+    )
     material_budget = ctx.budget("material_for_writing")
     total = len(sections)
     bundles: dict[str, dict] = {}
@@ -3745,6 +3812,10 @@ async def stage_targeted_research(ctx: GenerationContext, deps: StageDeps) -> di
                 section_index=index,
                 section_total=total,
                 budget=evidence_budget,
+                per_evidence_chars=int(
+                    research_profile.get("section_evidence_per_item_chars") or 2400
+                ),
+                max_items=int(research_profile.get("section_evidence_max_items") or 4),
             )
             if evidence_index is not None
             else None
@@ -3804,6 +3875,7 @@ async def stage_targeted_research(ctx: GenerationContext, deps: StageDeps) -> di
         "sections": rows,
         "by_section": bundles,
         "research_dimensions": list(research_dimensions_for_type(ctx.article_type)),
+        "research_budget": research_budget_for_type(ctx.article_type),
         "warnings": warnings,
         "local": True,
     }

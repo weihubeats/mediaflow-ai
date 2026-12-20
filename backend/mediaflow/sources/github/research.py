@@ -1194,14 +1194,35 @@ def build_research_tasks(
     selected_modules: list[dict[str, Any]],
     *,
     topic_text: str = "",
+    areas: list[dict[str, Any]] | None = None,
+    task_templates: dict[str, tuple[Any, ...]] | None = None,
+    dimension_keys: list[str] | tuple[str, ...] | None = None,
+    dimension_limit: int | None = None,
+    evidence_per_task: int = 4,
 ) -> list[dict[str, Any]]:
-    """把选题转化为必须先回答的技术研究任务（按维度，而非文件摘要）。"""
+    """把选题转化为必须先回答的研究任务（按维度，而非文件摘要）。
+
+    `areas/task_templates/dimension_keys` 由文章类型策略注入：project_recommendation/
+    tutorial 等文档优先类型使用面向文档与实操的维度，deep_analysis 继续使用默认 7 个
+    源码维度。预算在任务生成阶段生效（维度数、候选模块数、证据要求），不是靠事后截断。
+    """
     selected_paths = [str(module.get("path")) for module in selected_modules or []]
     module_paths = [str(module.get("path")) for module in modules or []]
     top_claim = ""
     if claims:
         top_claim = str(claims[0].get("text") or "")
     tasks: list[dict[str, Any]] = []
+    required_evidence_by_policy = {
+        "source": "源码文件路径 + 行号 + 实际代码/配置摘录（README 只能作为待验证声称）",
+        "documentation": (
+            "README/官方文档/Release/Demo 的可定位原文位置与摘录；"
+            "源码只在解释核心卖点确有必要且已采样时补充，README 声称不能写成源码验证"
+        ),
+        "mixed": (
+            "文档原文/Release/Demo 或源码路径+行号；必须标明证据类型，"
+            "README 声称不能写成源码验证"
+        ),
+    }
 
     def _paths_for(area: str) -> list[str]:
         scored = []
@@ -1224,9 +1245,9 @@ def build_research_tasks(
             if score > 0:
                 scored.append((score, path))
         scored.sort(key=lambda item: (-item[0], item[1]))
-        return [path for _score, path in scored[:4]]
+        return [path for _score, path in scored[: max(1, evidence_per_task)]]
 
-    templates = {
+    default_templates: dict[str, tuple[str, str]] = {
         "positioning_features": (
             f"README 声称的功能（例如「{top_claim or '核心功能'}」）在所选源码中由哪些文件、函数或接口实现？"
             "哪些声称没有源码证据？",
@@ -1258,39 +1279,272 @@ def build_research_tasks(
             "把成熟度判断建立在测试/issue/实现边界上",
         ),
     }
-    for area in RESEARCH_AREAS:
-        key = area["key"]
-        question, why = templates[key]
+    base_areas = list(areas or RESEARCH_AREAS)
+    if dimension_keys:
+        by_key = {str(item.get("key")): item for item in base_areas if isinstance(item, dict)}
+        selected_areas: list[dict[str, Any]] = []
+        for key in dimension_keys:
+            key = str(key)
+            if key in by_key:
+                selected_areas.append(by_key[key])
+            elif key in AREA_LABELS or key in (task_templates or {}):
+                selected_areas.append({
+                    "key": key,
+                    "label": AREA_LABELS.get(key, key),
+                    "focus": AREA_FOCUS.get(key, ""),
+                })
+    else:
+        selected_areas = base_areas
+    if dimension_limit is not None:
+        selected_areas = selected_areas[: max(1, int(dimension_limit))]
+    for area in selected_areas:
+        key = str(area.get("key") or "")
+        if not key:
+            continue
+        template = (task_templates or {}).get(key) or default_templates.get(key)
+        if not template:
+            continue
+        policy = "source"
+        if len(template) >= 3:
+            question, why, policy = template[0], template[1], str(template[2])
+        else:
+            question, why = template[0], template[1]
+        if policy not in required_evidence_by_policy:
+            policy = "source"
+        candidate_modules = (
+            _paths_for(key) or selected_paths[: max(1, evidence_per_task)]
+        ) if policy in ("source", "mixed") else []
         tasks.append({
             "task_id": f"task-{len(tasks) + 1}",
             "area": key,
-            "area_label": area["label"],
+            "area_label": str(area.get("label") or AREA_LABELS.get(key, key)),
             "question": question,
             "why_it_matters": why,
-            "required_evidence": "源码文件路径 + 行号 + 实际代码/配置摘录（README 只能作为待验证声称）",
-            "candidate_modules": _paths_for(key) or selected_paths[:2],
-            "all_module_candidates": module_paths[:12],
-            "importance": "high" if key in ("core_modules", "key_design", "performance_tests") else "medium",
+            "evidence_policy": policy,
+            "required_evidence": required_evidence_by_policy[policy],
+            "candidate_modules": candidate_modules[: max(1, evidence_per_task)],
+            "all_module_candidates": module_paths[: max(4, evidence_per_task * 2)],
+            "importance": (
+                "high" if policy == "source"
+                or key in ("performance_tests", "maturity_limitations", "usage_steps", "setup_prerequisites")
+                else "medium"
+            ),
             "status": "pending",
         })
     return tasks
 
 
+def _doc_source_items(
+    doc_files: list[Any] | None,
+    readme: str = "",
+) -> list[tuple[str, str, str]]:
+    """归一化 README/文档文件为 (path, evidence_type, content)。"""
+    items: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    if str(readme or "").strip():
+        items.append(("README.md", "README", str(readme)))
+        seen.add("README.md")
+    for raw in doc_files or []:
+        if isinstance(raw, dict):
+            path = str(raw.get("path") or "")
+            content = str(raw.get("content") or "")
+            category = str(raw.get("category") or "")
+        else:
+            path = str(getattr(raw, "path", "") or "")
+            content = str(getattr(raw, "content", "") or "")
+            category = str(getattr(raw, "category", "") or "")
+        if not path or not content.strip() or path in seen:
+            continue
+        lowered = path.lower()
+        evidence_type = (
+            "README"
+            if category == "readme" or lowered.rsplit("/", 1)[-1] in ("readme.md", "readme.rst", "readme")
+            else "DOCUMENTATION"
+        )
+        items.append((path, evidence_type, content))
+        seen.add(path)
+    return items
+
+
+def _doc_area_keywords(area: dict[str, Any]) -> tuple[str, ...]:
+    key = str(area.get("key") or "")
+    focus = str(area.get("focus") or "")
+    label = str(area.get("label") or "")
+    base = {
+        "adoption_usage": (
+            "install", "安装", "setup", "配置", "config", "usage", "使用", "快速开始",
+            "quickstart", "getting started", "prerequisite", "要求", "启动", "serve", "run", "命令",
+        ),
+        "setup_prerequisites": (
+            "install", "安装", "setup", "配置", "prerequisite", "要求", "环境", "require",
+            "依赖", "版本", "version", "windows", "linux", "macos", "支持",
+        ),
+        "usage_steps": (
+            "install", "安装", "usage", "使用", "serve", "run", "启动", "config", "配置",
+            "命令", "quickstart", "getting started", "example", "示例",
+        ),
+        "troubleshooting_examples": (
+            "error", "错误", "problem", "问题", "troubleshoot", "常见", "issue", "fix",
+            "失败", "limitation", "限制", "不支持", "example", "示例",
+        ),
+    }.get(key, ())
+    terms = list(base)
+    for token in _tokens(f"{label} {focus}"):
+        if len(token) >= 2:
+            terms.append(token)
+    return tuple(dict.fromkeys(terms))
+
+
+def _doc_area_evidence(
+    area: dict[str, Any],
+    doc_sources: list[tuple[str, str, str]],
+    claims: list[dict],
+    limit: int = 4,
+) -> list[dict[str, Any]]:
+    """从 README/文档中为文档型研究维度定位可核对的原文行。"""
+    keywords = _doc_area_keywords(area)
+    evidence: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for path, evidence_type, content in doc_sources:
+        for line_no, line in enumerate(content.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("```", "~~~", "![", "[![")):
+                continue
+            lowered = stripped.lower()
+            if any(keyword and keyword in lowered for keyword in keywords):
+                key = (path, line_no)
+                if key in seen:
+                    continue
+                seen.add(key)
+                evidence.append({
+                    "path": path,
+                    "line_start": line_no,
+                    "line_end": line_no,
+                    "excerpt": stripped[:220],
+                    "kind": "readme_claim" if evidence_type == "README" else "documentation",
+                    "evidence_type": evidence_type,
+                })
+                if len(evidence) >= limit:
+                    return evidence
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        text = str(claim.get("text") or "")
+        if not text:
+            continue
+        lowered = text.lower()
+        if keywords and not any(keyword and keyword in lowered for keyword in keywords):
+            continue
+        line_no = int(claim.get("readme_line") or 1)
+        evidence.append({
+            "path": "README.md",
+            "line_start": line_no,
+            "line_end": line_no,
+            "excerpt": text[:220],
+            "kind": "readme_claim",
+            "evidence_type": "README",
+        })
+        if len(evidence) >= limit:
+            break
+    return evidence
+
+
+def _documentation_area_entry(
+    area: dict[str, Any],
+    modules: list[dict[str, Any]],
+    claims: list[dict],
+    repo: dict,
+    doc_sources: list[tuple[str, str, str]],
+    call_graph: list[dict[str, Any]],
+    design_signals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    key = str(area.get("key") or "")
+    doc_evidence = _doc_area_evidence(area, doc_sources, claims)
+    if key in ("adoption_usage", "setup_prerequisites", "usage_steps", "troubleshooting_examples"):
+        status = "readme_only" if (doc_evidence or claims) else "unknown"
+        summary = (
+            f"README/文档中定位到 {len(doc_evidence)} 条相关说明；"
+            f"这是文档自述，未经源码/实测验证（状态：{status}）"
+            if status != "unknown"
+            else f"{area.get('label') or key}：文档中没有足够证据（状态：unknown）"
+        )
+        unknowns = [] if status != "unknown" else [f"{area.get('label') or key}：README/文档中没有足够证据"]
+        return {
+            "key": key,
+            "label": str(area.get("label") or AREA_LABELS.get(key, key)),
+            "focus": str(area.get("focus") or AREA_FOCUS.get(key, "")),
+            "status": status,
+            "summary": summary,
+            "evidence": doc_evidence[:8],
+            "unknowns": unknowns,
+        }
+    status = _area_status(key, modules, claims, repo, [item[0] for item in doc_sources])
+    files_for_area = {path: content for path, _etype, content in doc_sources}
+    files_for_area.update({str(module.get("path") or ""): "" for module in modules})
+    evidence = _area_evidence(key, modules, claims, files_for_area)
+    if not evidence and doc_evidence:
+        evidence = doc_evidence
+    unknowns: list[str] = []
+    if status == "unknown":
+        unknowns.append(f"{area.get('label') or key}：采样源码中没有足够证据")
+    if key == "performance_tests" and not any(module.get("benchmarks") for module in modules):
+        unknowns.append(
+            "性能与测试：未发现可核对的 Benchmark/性能测量代码，不得把 README 性能数字写成实测结论"
+        )
+    if key == "extension_mechanism" and not any(module.get("hooks") for module in modules):
+        unknowns.append("插件与扩展：未发现插件/钩子/中间件实现证据，README 的扩展能力声称需保持待验证")
+    if key == "maturity_limitations":
+        limitations = [
+            claim["text"] for claim in claims
+            if claim.get("area") == "maturity_limitations"
+            or any(marker in claim.get("text", "").lower() for marker in _LIMITATION_MARKERS)
+        ]
+        if limitations:
+            unknowns.append("已知限制（README 自述，需与源码/issue 交叉核验）：" + "；".join(limitations[:3]))
+        roadmap = [
+            claim["text"] for claim in claims
+            if any(marker in claim.get("text", "").lower() for marker in _ROADMAP_MARKERS)
+        ]
+        if roadmap:
+            unknowns.append("路线图/计划内容不得写成已实现：" + "；".join(roadmap[:3]))
+    return {
+        "key": key,
+        "label": str(area.get("label") or AREA_LABELS.get(key, key)),
+        "focus": str(area.get("focus") or AREA_FOCUS.get(key, "")),
+        "status": status,
+        "summary": _area_summary(key, status, modules, claims, repo, call_graph, design_signals, evidence),
+        "evidence": evidence[:8],
+        "unknowns": unknowns,
+    }
+
+
 def build_repository_research(
-    *,
-    repo: dict[str, Any] | None = None,
+    repo: dict | None = None,
     readme: str = "",
     sampled: list[Any] | None = None,
     sections: list[dict] | None = None,
     releases: list[dict] | None = None,
     commits: list[dict] | None = None,
     issues: list[dict] | None = None,
+    *,
     doc_files: list[Any] | None = None,
     tree_stats: dict | None = None,
     topic_text: str = "",
+    areas: list[dict[str, Any]] | None = None,
+    task_templates: dict[str, tuple[Any, ...]] | None = None,
+    dimension_keys: list[str] | tuple[str, ...] | None = None,
+    dimension_limit: int | None = None,
+    evidence_per_task: int = 4,
+    module_limit: int = 5,
 ) -> dict[str, Any]:
-    """从仓库采样源码构建确定性研究报告（7 个维度/模块/调用图/README 声称核验）。"""
-    repo = repo or {}
+    """从仓库采样源码构建确定性研究报告（默认 7 维；可按类型策略替换研究任务）。"""
+    repo = dict(repo or {})
+    if releases is not None:
+        repo["releases"] = list(releases)
+    if commits is not None:
+        repo["commits"] = list(commits)
+    if issues is not None:
+        repo["issues"] = list(issues)
     modules = _extract_modules(list(sampled or []))
     files_by_path = {
         str(_field(raw, "path", "")): str(_field(raw, "content", "") or "")
@@ -1301,49 +1555,50 @@ def build_repository_research(
         claim.update(_match_claim_evidence(claim, modules, files_by_path))
     call_graph = _extract_call_graph(modules)
     design_signals = _extract_design_signals(modules)
-    selected_modules = select_research_modules(modules, topic_text, limit=5)
-    tasks = build_research_tasks(modules, claims, selected_modules, topic_text=topic_text)
+    selected_modules = select_research_modules(modules, topic_text, limit=max(1, int(module_limit or 5)))
+
+    requested_areas = list(areas) if areas else list(RESEARCH_AREAS)
+    if dimension_keys:
+        by_key = {str(item.get("key")): item for item in requested_areas if isinstance(item, dict)}
+        ordered: list[dict[str, Any]] = []
+        for key in dimension_keys:
+            key = str(key)
+            if key in by_key:
+                ordered.append(by_key[key])
+            elif key in AREA_LABELS or key in (task_templates or {}):
+                ordered.append({
+                    "key": key,
+                    "label": AREA_LABELS.get(key, key),
+                    "focus": AREA_FOCUS.get(key, ""),
+                })
+        requested_areas = ordered
+    if dimension_limit is not None:
+        requested_areas = requested_areas[: max(1, int(dimension_limit))]
+
+    tasks = build_research_tasks(
+        modules,
+        claims,
+        selected_modules,
+        topic_text=topic_text,
+        areas=requested_areas,
+        task_templates=task_templates,
+        dimension_keys=dimension_keys,
+        dimension_limit=dimension_limit,
+        evidence_per_task=evidence_per_task,
+    )
     findings = _build_findings(modules, call_graph, claims, repo, files_by_path)
 
-    areas: list[dict[str, Any]] = []
-    for area in RESEARCH_AREAS:
-        key = area["key"]
-        status = _area_status(key, modules, claims, repo, list(doc_files or []))
-        evidence = _area_evidence(key, modules, claims, files_by_path)
-        unknowns: list[str] = []
-        if status == "unknown":
-            unknowns.append(f"{area['label']}：采样源码中没有足够证据")
-        if key == "performance_tests" and not any(
-            module.get("benchmarks") for module in modules
-        ):
-            unknowns.append(
-                "性能与测试：未发现可核对的 Benchmark/性能测量代码，不得把 README 性能数字写成实测结论"
+    doc_sources = _doc_source_items(doc_files, readme)
+    area_entries: list[dict[str, Any]] = []
+    for area in requested_areas:
+        key = str(area.get("key") or "")
+        if not key:
+            continue
+        area_entries.append(
+            _documentation_area_entry(
+                area, modules, claims, repo, doc_sources, call_graph, design_signals
             )
-        if key == "extension_mechanism" and not any(module.get("hooks") for module in modules):
-            unknowns.append("插件与扩展：未发现插件/钩子/中间件实现证据，README 的扩展能力声称需保持待验证")
-        if key == "maturity_limitations":
-            limitations = [
-                claim["text"] for claim in claims
-                if claim.get("area") == "maturity_limitations"
-                or any(marker in claim.get("text", "").lower() for marker in _LIMITATION_MARKERS)
-            ]
-            if limitations:
-                unknowns.append("已知限制（README 自述，需与源码/issue 交叉核验）：" + "；".join(limitations[:3]))
-            roadmap = [
-                claim["text"] for claim in claims
-                if any(marker in claim.get("text", "").lower() for marker in _ROADMAP_MARKERS)
-            ]
-            if roadmap:
-                unknowns.append("路线图/计划内容不得写成已实现：" + "；".join(roadmap[:3]))
-        areas.append({
-            "key": key,
-            "label": area["label"],
-            "focus": area["focus"],
-            "status": status,
-            "summary": _area_summary(key, status, modules, claims, repo, call_graph, design_signals, evidence),
-            "evidence": evidence[:8],
-            "unknowns": unknowns,
-        })
+        )
 
     evidence_entries: list[dict[str, Any]] = []
     seen_evidence: set[tuple[str, int, int, str]] = set()
@@ -1406,7 +1661,7 @@ def build_repository_research(
 
     return {
         "topic": topic_text,
-        "areas": areas,
+        "areas": area_entries,
         "modules": modules,
         "selected_modules": [str(module.get("path")) for module in selected_modules],
         "selected_module_details": [
@@ -1424,19 +1679,22 @@ def build_repository_research(
         "tasks": tasks,
         "coverage": {
             "sampled_source_files": len(modules),
+            "research_selected_modules": len(selected_modules),
+            "research_dimension_count": len(requested_areas),
             "analyzed_symbols": sum(len(module.get("symbols") or []) for module in modules),
             "call_edges": len(call_graph),
             "test_files": sum(1 for module in modules if module.get("is_test")),
             "benchmark_signals": sum(len(module.get("benchmarks") or []) for module in modules),
             "readme_claims": len(claims),
             "readme_claims_unverified": sum(1 for claim in claims if claim.get("verification_status") == "readme_only"),
-            "areas_with_source_evidence": sum(1 for area in areas if area["status"] == "source_supported"),
-            "areas_unknown": sum(1 for area in areas if area["status"] == "unknown"),
+            "areas_with_source_evidence": sum(1 for area in area_entries if area["status"] == "source_supported"),
+            "areas_unknown": sum(1 for area in area_entries if area["status"] == "unknown"),
         },
         "evidence_entries": evidence_entries,
         "notes": [
-            "研究任务必须由源码证据回答；README 声称与源码实现分开标注。",
+            "研究任务必须由证据回答；README 声称与源码实现分开标注。",
             "未在采样源码中找到证据的结论一律标记 unknown，不得编造实现细节。",
+            "文档优先类型以 README/官方文档/Release/Demo 为主，源码只解释核心卖点所需的实现细节。",
         ],
         "claims": {
             claim["claim_id"]: {
