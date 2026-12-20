@@ -60,6 +60,7 @@ from mediaflow.pipeline.article_types import (
 )
 from mediaflow.pipeline.author_voice import analyze_author_voice
 from mediaflow.pipeline.claims import (
+    attach_semantic_qualification,
     build_claim_report,
     detect_risky_deai_introductions,
     recheck_revision_claims,
@@ -150,6 +151,10 @@ from mediaflow.pipeline.research import (
     validate_research_output,
 )
 from mediaflow.pipeline.section_evidence import build_section_evidence_index
+from mediaflow.pipeline.semantic_protection import (
+    detect_semantic_regressions,
+    repair_semantic_regressions,
+)
 from mediaflow.pipeline.style_polish_policy import (
     apply_style_structure_plan,
     duplicate_text_metrics,
@@ -1022,6 +1027,25 @@ def _quality_trace_for_ctx(
     )
 
 
+def _semantic_stage_output(
+    stage: str,
+    regressions: list[dict[str, Any]] | None = None,
+    repairs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """阶段语义保护审计摘要：记录触发阶段、原始/修改文本、Claim 与修复动作。"""
+    regressions = [item for item in (regressions or []) if isinstance(item, dict)]
+    repairs = [item for item in (repairs or []) if isinstance(item, dict)]
+    return {
+        "stage": stage,
+        "trigger_stage": stage,
+        "blocked": bool(regressions),
+        "regression_count": len(regressions),
+        "repair_count": len(repairs),
+        "regressions": regressions[:30],
+        "repairs": repairs[:30],
+    }
+
+
 def _collect_quality_traces(
     outputs: dict[str, Any], final_trace: dict[str, Any] | None = None
 ) -> list[dict[str, Any]]:
@@ -1037,6 +1061,70 @@ def _collect_quality_traces(
     if final_trace and all(trace.get("stage") != final_trace.get("stage") for trace in traces):
         traces.append(final_trace)
     return traces
+
+
+def _collect_semantic_stage_logs(
+    outputs: dict[str, Any],
+    extra_regressions: list[dict[str, Any]] | None = None,
+    extra_repairs: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按阶段顺序聚合语义回归与段落回退记录，供 final_validation 展示完整链路。"""
+    regressions: list[dict[str, Any]] = []
+    repairs: list[dict[str, Any]] = []
+    seen_reg: set[tuple[str, str, str, str]] = set()
+    seen_rep: set[tuple[str, str, str, str]] = set()
+
+    def add_reg(item: dict[str, Any], stage: str) -> None:
+        if not isinstance(item, dict):
+            return
+        record = dict(item)
+        record.setdefault("trigger_stage", stage)
+        record.setdefault("stage", stage)
+        key = (
+            str(record.get("trigger_stage") or stage),
+            str(record.get("rule") or ""),
+            str(record.get("claim_id") or ""),
+            str(record.get("modified_text") or record.get("revised_text") or ""),
+        )
+        if key in seen_reg:
+            return
+        seen_reg.add(key)
+        regressions.append(record)
+
+    def add_repair(item: dict[str, Any], stage: str) -> None:
+        if not isinstance(item, dict):
+            return
+        record = dict(item)
+        record.setdefault("trigger_stage", stage)
+        record.setdefault("stage", stage)
+        key = (
+            str(record.get("trigger_stage") or stage),
+            str(record.get("rule") or ""),
+            str(record.get("claim_id") or ""),
+            str(record.get("modified_text") or record.get("revised_text") or ""),
+        )
+        if key in seen_rep:
+            return
+        seen_rep.add(key)
+        repairs.append(record)
+
+    for stage in STAGE_SEQUENCE:
+        output = outputs.get(stage)
+        if not isinstance(output, dict):
+            continue
+        semantic_guard = output.get("semantic_guard")
+        if isinstance(semantic_guard, dict):
+            for item in semantic_guard.get("regressions") or []:
+                add_reg(item, stage)
+            for item in semantic_guard.get("repairs") or []:
+                add_repair(item, stage)
+        for item in output.get("semantic_repairs") or []:
+            add_repair(item, stage)
+    for item in extra_regressions or []:
+        add_reg(item, "final_validation")
+    for item in extra_repairs or []:
+        add_repair(item, "final_validation")
+    return regressions, repairs
 
 
 def _assembled_content(ctx: GenerationContext) -> str:
@@ -5098,7 +5186,10 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
     outputs: list[str] = []
     failed_chunks = 0
     guarded_chunks = 0
+    repaired_chunks = 0
     guard_details: list[dict] = []
+    semantic_regressions: list[dict[str, Any]] = []
+    semantic_repairs: list[dict[str, Any]] = []
     for index, chunk in enumerate(chunks, start=1):
         prompt, version = await deps.prompts.render(
             "style_polish",
@@ -5182,10 +5273,64 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
             structure_policy="restructure" if restructure_allowed else "preserve",
             check_fact_snapshot=not restructure_allowed,
         )
-        if chunk_guard["blocked"]:
+        semantic = chunk_guard.get("semantic") or detect_semantic_regressions(
+            chunk, revised, all_facts, stage="style_polish"
+        )
+        semantic_regressions.extend(semantic.get("regressions") or [])
+        if chunk_guard["blocked"] or semantic.get("blocked"):
+            # 优先做句子/段落级回退：保留同段其他无问题改写，不因一个 Claim 丢弃整块/整篇。
+            repaired_content = ""
+            repair_records: list[dict[str, Any]] = []
+            if semantic.get("regressions"):
+                repair = repair_semantic_regressions(
+                    chunk, revised, semantic["regressions"], stage="style_polish"
+                )
+                candidate = _normalize_ai_markdown(repair["content"])
+                if repair["changed"] and candidate:
+                    recheck_guard = check_style_polish_preservation(
+                        chunk,
+                        candidate,
+                        facts=all_facts,
+                        article_type=ctx.article_type or "",
+                        structure_policy="restructure" if restructure_allowed else "preserve",
+                        check_fact_snapshot=not restructure_allowed,
+                    )
+                    recheck_semantic = detect_semantic_regressions(
+                        chunk, candidate, all_facts, stage="style_polish"
+                    )
+                    if not recheck_guard["blocked"] and not recheck_semantic["blocked"]:
+                        repaired_content = candidate
+                        repair_records = repair["repairs"]
+            if repaired_content:
+                repaired_chunks += 1
+                semantic_repairs.extend(repair_records)
+                outputs.append(repaired_content)
+                guard_details.append({
+                    "chunk_index": index,
+                    "paragraph_rollback": True,
+                    "repairs": repair_records,
+                    "semantic": semantic,
+                })
+                await deps.end_ai(
+                    stage_run_id,
+                    status=STAGE_SUCCESS,
+                    output={
+                        "chunk_index": index,
+                        "chars": len(repaired_content),
+                        "paragraph_rollback": True,
+                        "repairs_count": len(repair_records),
+                    },
+                    input_tokens=inp,
+                    output_tokens=outp,
+                )
+                ctx.warnings.append(
+                    f"风格润色第 {index}/{total_chunks} 段发现语义回归，已优先回退 "
+                    f"{len(repair_records)} 个问题句/段落，保留其余改写"
+                )
+                continue
             guarded_chunks += 1
             outputs.append(chunk)
-            guard_details.append({"chunk_index": index, **chunk_guard})
+            guard_details.append({"chunk_index": index, **chunk_guard, "semantic": semantic})
             await deps.end_ai(
                 stage_run_id,
                 status=STAGE_SUCCESS,
@@ -5193,8 +5338,20 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 input_tokens=inp,
                 output_tokens=outp,
             )
-            failure_text = "；".join(chunk_guard.get("failures", [])[:2])
-            if restructure_allowed:
+            failure_text = "；".join(
+                list(chunk_guard.get("failures", [])[:2])
+                + [
+                    str(item.get("reason") or item.get("rule") or "")
+                    for item in (semantic.get("regressions") or [])[:2]
+                    if item.get("reason")
+                ]
+            )
+            if semantic.get("blocked"):
+                ctx.warnings.append(
+                    f"风格润色第 {index}/{total_chunks} 段触发事实语义保护"
+                    f"（{failure_text}），已保留原文"
+                )
+            elif restructure_allowed:
                 ctx.warnings.append(
                     f"风格润色第 {index}/{total_chunks} 段未通过事实/来源限定保护"
                     f"（{failure_text}），已保留原文"
@@ -5235,7 +5392,12 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
             "chunks": total_chunks,
             "failed_chunks": failed_chunks,
             "guarded_chunks": guarded_chunks,
+            "repaired_chunks": repaired_chunks,
             "guard_details": guard_details,
+            "semantic_guard": _semantic_stage_output(
+                "style_polish", semantic_regressions, semantic_repairs
+            ),
+            "semantic_repairs": semantic_repairs,
             "structure_plan": _style_structure_plan_output(plan_report),
             "style_polish_profile": {
                 "article_type": canonical_type,
@@ -5253,30 +5415,72 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
         structure_policy="restructure" if restructure_allowed else "preserve",
     )
     if fact_validation["blocked"]:
-        guard_details.append({"chunk_index": 0, "residual": True, **fact_validation.get("guard", {})})
-        failure_text = "；".join(fact_validation.get("failures", [])[:3])
-        ctx.warnings.append(
-            "风格润色整篇事实复核发现事实、来源限定或关键论证丢失，已保留润色前原文："
-            + failure_text
+        # 整篇复核若仅因可定位的语义回归失败，先尝试回退问题句/段落，保留其它有效润色。
+        whole_semantic = detect_semantic_regressions(
+            body, base_content, all_facts, stage="style_polish"
         )
-        return {
-            "content": original,
-            "skipped": True,
-            "reason": "preservation_guard",
-            "template_version": version,
-            "chunks": total_chunks,
-            "failed_chunks": failed_chunks,
-            "guarded_chunks": guarded_chunks,
-            "guard_details": guard_details,
-            "fact_validation": fact_validation,
-            "structure_plan": _style_structure_plan_output(plan_report),
-            "style_polish_profile": {
-                "article_type": canonical_type,
-                "structure_policy": profile.get("structure_policy") or "preserve",
-                "restructure_allowed": restructure_allowed,
-            },
-            "tokens": {"input": tokens_in, "output": tokens_out},
-        }
+        if whole_semantic.get("regressions"):
+            semantic_regressions.extend(whole_semantic["regressions"])
+            whole_repair = repair_semantic_regressions(
+                body, base_content, whole_semantic["regressions"], stage="style_polish"
+            )
+            candidate = _normalize_ai_markdown(whole_repair["content"])
+            if whole_repair["changed"] and candidate:
+                candidate_validation = validate_polished_facts(
+                    body,
+                    candidate,
+                    all_facts,
+                    article_type=ctx.article_type or "",
+                    structure_policy="restructure" if restructure_allowed else "preserve",
+                )
+                candidate_semantic = detect_semantic_regressions(
+                    body, candidate, all_facts, stage="style_polish"
+                )
+                if not candidate_validation["blocked"] and not candidate_semantic["blocked"]:
+                    semantic_repairs.extend(whole_repair["repairs"])
+                    repaired_chunks += 1
+                    base_content = candidate
+                    fact_validation = candidate_validation
+                    guard_details.append({
+                        "chunk_index": 0,
+                        "paragraph_rollback": True,
+                        "repairs": whole_repair["repairs"],
+                        "semantic": whole_semantic,
+                    })
+                    ctx.warnings.append(
+                        f"风格润色整篇事实复核发现语义回归，已优先回退 "
+                        f"{len(whole_repair['repairs'])} 个问题句/段落并保留其它润色"
+                    )
+        if fact_validation["blocked"]:
+            guard_details.append({"chunk_index": 0, "residual": True, **fact_validation.get("guard", {})})
+            failure_text = "；".join(fact_validation.get("failures", [])[:3])
+            ctx.warnings.append(
+                "风格润色整篇事实复核发现事实、来源限定或关键论证丢失，已保留润色前原文："
+                + failure_text
+            )
+            return {
+                "content": original,
+                "skipped": True,
+                "reason": "preservation_guard",
+                "template_version": version,
+                "chunks": total_chunks,
+                "failed_chunks": failed_chunks,
+                "guarded_chunks": guarded_chunks,
+                "repaired_chunks": repaired_chunks,
+                "guard_details": guard_details,
+                "semantic_guard": _semantic_stage_output(
+                    "style_polish", semantic_regressions, semantic_repairs
+                ),
+                "semantic_repairs": semantic_repairs,
+                "fact_validation": fact_validation,
+                "structure_plan": _style_structure_plan_output(plan_report),
+                "style_polish_profile": {
+                    "article_type": canonical_type,
+                    "structure_policy": profile.get("structure_policy") or "preserve",
+                    "restructure_allowed": restructure_allowed,
+                },
+                "tokens": {"input": tokens_in, "output": tokens_out},
+            }
     effective_values = _effective_style_for_ctx(ctx).get("effective_style") or {}
     emoji_level = str(effective_values.get("emoji_level") or "")
     before_emoji = count_emoji(base_content)
@@ -5305,7 +5509,12 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
         "chunks": total_chunks,
         "failed_chunks": failed_chunks,
         "guarded_chunks": guarded_chunks,
+        "repaired_chunks": repaired_chunks,
         "guard_details": guard_details,
+        "semantic_guard": _semantic_stage_output(
+            "style_polish", semantic_regressions, semantic_repairs
+        ),
+        "semantic_repairs": semantic_repairs,
         "emoji_level": emoji_level,
         "emoji_adjusted": emoji_adjusted,
         "style_fields": sorted(effective_values.keys()),
@@ -5941,22 +6150,206 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             ),
         }
 
-    # 事实保护 + Claim 重检：允许删除/降调「证据不足」的结论，但禁止新增无来源事实，
-    # 且修订后冲突/未验证结论不得回归。回归时保留原文，不让修订把问题变得更糟。
-    claim_recheck = recheck_revision_claims(
-        original_content=original,
-        revised_content=revised,
-        before_claims=review.get("claims") or [],
-        revised_claims_raw=validate_claims(data.get("claims")),
-        facts=facts.get("facts", []),
-        sources=_ctx_sources(ctx),
-        before_report=review.get("claim_report") or {},
+    # 事实保护 + Claim 重检 + 语义限定保护：允许删除/降调「证据不足」的结论，
+    # 但禁止新增无来源事实，也禁止润色/压缩改变 README、推断、测试条件与未验证限制。
+    sources = _ctx_sources(ctx)
+    prompt_meta = deps.prompt_trace_meta("quality_revise")
+    all_facts = facts.get("facts", [])
+
+    def _revise_recheck(content: str) -> dict[str, Any]:
+        return recheck_revision_claims(
+            original_content=original,
+            revised_content=content,
+            before_claims=review.get("claims") or [],
+            revised_claims_raw=validate_claims(data.get("claims")),
+            facts=all_facts,
+            sources=sources,
+            before_report=review.get("claim_report") or {},
+        )
+
+    def _revise_trace(content: str) -> dict[str, Any]:
+        return _quality_trace_for_ctx(
+            ctx,
+            "quality_revise",
+            original,
+            content,
+            prompt_meta=prompt_meta,
+        )
+
+    claim_recheck = _revise_recheck(revised)
+    semantic_report = detect_semantic_regressions(
+        original,
+        revised,
+        all_facts,
+        claims=review.get("claims") or [],
+        stage="quality_revise",
     )
-    if claim_recheck["blocked"]:
-        # 兼容旧调用方：事实保护失败沿用既有 reason/告警文案，Claim 回归用新文案
+    semantic_regressions = list(semantic_report.get("regressions") or [])
+    quality_trace = _revise_trace(revised)
+    introduced_critical = [
+        item for item in quality_trace["introduced_issues"]
+        if item.get("code") in CRITICAL_ISSUE_CODES
+    ]
+    semantic_blocked = bool(semantic_regressions)
+    if claim_recheck["blocked"] or introduced_critical or semantic_blocked:
+        # 优先做句子/段落级回退：保留本阶段其它合格的修订，避免一个 Claim 出错丢掉整篇修订。
+        repair_records: list[dict[str, Any]] = []
+        repaired_candidate = ""
+        if semantic_regressions:
+            repair = repair_semantic_regressions(
+                original, revised, semantic_regressions, stage="quality_revise"
+            )
+            candidate = _normalize_ai_markdown(repair["content"])
+            if repair["changed"] and candidate:
+                candidate_recheck = _revise_recheck(candidate)
+                candidate_semantic = detect_semantic_regressions(
+                    original,
+                    candidate,
+                    all_facts,
+                    claims=review.get("claims") or [],
+                    stage="quality_revise",
+                )
+                candidate_trace = _revise_trace(candidate)
+                candidate_critical = [
+                    item for item in candidate_trace["introduced_issues"]
+                    if item.get("code") in CRITICAL_ISSUE_CODES
+                ]
+                if (
+                    not candidate_recheck["blocked"]
+                    and not candidate_semantic["blocked"]
+                    and not candidate_critical
+                ):
+                    repaired_candidate = candidate
+                    repair_records = repair["repairs"]
+        if repaired_candidate:
+            if re.sub(r"\s+", "", repaired_candidate) == re.sub(r"\s+", "", original):
+                # 修正后等价于原文（例如只删掉新追加的坏句）：沿用既有 skipped 语义，
+                # 但保留语义审计与段落修复记录，供最终校验追踪。
+                if introduced_critical or semantic_blocked:
+                    reason = "quality_regression"
+                elif claim_recheck["blocked"]:
+                    reason = (
+                        "fact_guard_failed"
+                        if claim_recheck["fact_guard_failures"]
+                        else "claim_guard_failed"
+                    )
+                else:
+                    reason = "quality_regression"
+                detail = "；".join(
+                    [item["message"] for item in introduced_critical[:3]]
+                    + [
+                        str(item.get("reason") or item.get("rule") or "")
+                        for item in semantic_regressions[:3]
+                    ]
+                )
+                ctx.warnings.append(
+                    "质量修订触发事实语义/质量回归保护，已回退问题句并保留原文："
+                    + detail
+                )
+                return {
+                    "content": original,
+                    "skipped": True,
+                    "reason": reason,
+                    "introduced_issues": [item["code"] for item in introduced_critical],
+                    "fact_failures": claim_recheck["fact_guard_failures"],
+                    "claim_recheck": claim_recheck,
+                    "semantic_guard": _semantic_stage_output(
+                        "quality_revise", semantic_regressions, repair_records
+                    ),
+                    "semantic_repairs": repair_records,
+                    "tokens": tokens,
+                    "issues_forwarded": len(issues_payload),
+                    "forwarded_issue_ids": [
+                        str(item.get("issue_id")) for item in issues_payload
+                    ],
+                    "quality_trace": _quality_trace_for_ctx(
+                        ctx,
+                        "quality_revise",
+                        original,
+                        original,
+                        prompt_meta=prompt_meta,
+                        attempted_after_content=revised,
+                        reverted=True,
+                    ),
+                }
+            for item in claim_recheck.get("fact_guard_warnings", []):
+                ctx.warnings.append(f"质量修订：{item}")
+            ctx.warnings.append(
+                f"质量修订发现语义回归，已优先回退 {len(repair_records)} 个问题句/段落，"
+                "保留其余修订"
+            )
+            return {
+                "content": repaired_candidate,
+                "skipped": False,
+                "summary": str(data.get("summary") or ""),
+                "applied_issue_ids": [
+                    str(i) for i in (data.get("applied_issue_ids") or [])
+                ],
+                "issues_forwarded": len(issues_payload),
+                "forwarded_issue_ids": [
+                    str(item.get("issue_id")) for item in issues_payload
+                ],
+                "fact_guard_warnings": claim_recheck["fact_guard_warnings"],
+                "claim_recheck": claim_recheck,
+                "semantic_guard": _semantic_stage_output(
+                    "quality_revise", semantic_regressions, repair_records
+                ),
+                "semantic_repairs": repair_records,
+                "quality_trace": _quality_trace_for_ctx(
+                    ctx,
+                    "quality_revise",
+                    original,
+                    repaired_candidate,
+                    prompt_meta=prompt_meta,
+                    attempted_after_content=revised,
+                    reverted=True,
+                ),
+                "template_version": version,
+                "tokens": tokens,
+            }
+        # 回退整篇（无法定位修复），兼容旧调用方的 reason/告警文案。
+        if introduced_critical or semantic_blocked:
+            reason = "quality_regression"
+            detail = "；".join(
+                [item["message"] for item in introduced_critical[:3]]
+                + [
+                    str(item.get("reason") or item.get("rule") or "")
+                    for item in semantic_regressions[:3]
+                ]
+            )
+            ctx.warnings.append(
+                f"质量修订引入新的质量/语义回归（保留原文）：{detail}"
+            )
+            return {
+                "content": original,
+                "skipped": True,
+                "reason": reason,
+                "introduced_issues": [item["code"] for item in introduced_critical],
+                "issues_forwarded": len(issues_payload),
+                "forwarded_issue_ids": [
+                    str(item.get("issue_id")) for item in issues_payload
+                ],
+                "semantic_guard": _semantic_stage_output(
+                    "quality_revise", semantic_regressions, []
+                ),
+                "semantic_repairs": [],
+                "quality_trace": _quality_trace_for_ctx(
+                    ctx,
+                    "quality_revise",
+                    original,
+                    original,
+                    prompt_meta=prompt_meta,
+                    attempted_after_content=revised,
+                    reverted=True,
+                ),
+                "claim_recheck": claim_recheck,
+                "tokens": tokens,
+            }
         guard_only = bool(claim_recheck["fact_guard_failures"])
         prefix = "质量修订未通过事实保护检查" if guard_only else "质量修订未通过 Claim 重检"
-        ctx.warnings.append(prefix + "（保留原文）：" + "；".join(claim_recheck["regressions"][:3]))
+        ctx.warnings.append(
+            prefix + "（保留原文）：" + "；".join(claim_recheck["regressions"][:3])
+        )
         reason = "fact_guard_failed" if guard_only else "claim_guard_failed"
         return {
             "content": original,
@@ -5964,46 +6357,23 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "reason": reason,
             "fact_failures": claim_recheck["fact_guard_failures"],
             "claim_recheck": claim_recheck,
+            "semantic_guard": _semantic_stage_output("quality_revise", [], []),
+            "semantic_repairs": [],
             "tokens": tokens,
             "issues_forwarded": len(issues_payload),
             "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
             "quality_trace": _quality_trace_for_ctx(
-                ctx, "quality_revise", original, original,
-                prompt_meta=deps.prompt_trace_meta("quality_revise"),
+                ctx,
+                "quality_revise",
+                original,
+                original,
+                prompt_meta=prompt_meta,
                 attempted_after_content=revised,
                 reverted=True,
             ),
         }
     for item in claim_recheck["fact_guard_warnings"]:
         ctx.warnings.append(f"质量修订：{item}")
-    prompt_meta = deps.prompt_trace_meta("quality_revise")
-    quality_trace = _quality_trace_for_ctx(
-        ctx, "quality_revise", original, revised, prompt_meta=prompt_meta
-    )
-    introduced_critical = [
-        item for item in quality_trace["introduced_issues"]
-        if item.get("code") in CRITICAL_ISSUE_CODES
-    ]
-    if introduced_critical:
-        # 修订稿引入新的高风险事实/限定问题：回退原文，避免问题流入 deai。
-        detail = "；".join(item["message"] for item in introduced_critical[:3])
-        ctx.warnings.append(f"质量修订引入新的质量回归（保留原文）：{detail}")
-        return {
-            "content": original,
-            "skipped": True,
-            "reason": "quality_regression",
-            "introduced_issues": [item["code"] for item in introduced_critical],
-            "issues_forwarded": len(issues_payload),
-            "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
-            "quality_trace": _quality_trace_for_ctx(
-                ctx, "quality_revise", original, original,
-                prompt_meta=prompt_meta,
-                attempted_after_content=revised,
-                reverted=True,
-            ),
-            "claim_recheck": claim_recheck,
-            "tokens": tokens,
-        }
     return {
         "content": revised,
         "skipped": False,
@@ -6013,6 +6383,8 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
         "fact_guard_warnings": claim_recheck["fact_guard_warnings"],
         "claim_recheck": claim_recheck,
+        "semantic_guard": _semantic_stage_output("quality_revise", [], []),
+        "semantic_repairs": [],
         "quality_trace": quality_trace,
         "template_version": version,
         "tokens": tokens,
@@ -6143,8 +6515,11 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     attempted_outputs: list[str] = []
     failed_chunks = 0
     guarded_chunks = 0
+    repaired_chunks = 0
     guard_details: list[dict] = []
     preservation_guards: list[dict] = []
+    semantic_regressions: list[dict[str, Any]] = []
+    semantic_repairs: list[dict[str, Any]] = []
     tokens_in = tokens_out = 0
     version = ""
     pre_review = ctx.outputs.get("quality_review") or {}
@@ -6227,18 +6602,89 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             )
             continue
         revised = soften_ai_cliches(revised)
-        # 去 AI 味改写守卫：改写不得新增原文/事实清单之外的数字，也不得引入
-        # 缺少证据的因果/性能/架构结论（否则该段回退原文，防止改写过程制造新事实）。
+        # 去 AI 味改写守卫：数字/因果 + 语义限定（README/实测/推断/测试条件/限定）双重复核。
         guard = detect_risky_deai_introductions(chunk, revised, all_facts)
-        if guard["blocked"]:
+        provenance_chunk = detect_provenance_or_certainty_upgrade(chunk, revised)
+        semantic = detect_semantic_regressions(
+            chunk, revised, all_facts, stage="deai"
+        )
+        semantic_regressions.extend(semantic.get("regressions") or [])
+        if guard["blocked"] or semantic.get("blocked") or provenance_chunk.get("blocked"):
+            # 优先回退有问题的句/段落，保留同一分块中其它合格的去 AI 味改写。
+            repaired_content = ""
+            repair_records: list[dict[str, Any]] = []
+            if semantic.get("regressions"):
+                repair = repair_semantic_regressions(
+                    chunk, revised, semantic["regressions"], stage="deai"
+                )
+                candidate = _normalize_ai_markdown(repair["content"])
+                if repair["changed"] and candidate:
+                    recheck_guard = detect_risky_deai_introductions(
+                        chunk, candidate, all_facts
+                    )
+                    recheck_provenance = detect_provenance_or_certainty_upgrade(
+                        chunk, candidate
+                    )
+                    recheck_semantic = detect_semantic_regressions(
+                        chunk, candidate, all_facts, stage="deai"
+                    )
+                    recheck_preservation = check_deai_preservation(
+                        chunk, candidate, key_claims=deai_key_claims
+                    )
+                    if (
+                        not recheck_guard["blocked"]
+                        and not recheck_provenance.get("blocked")
+                        and not recheck_semantic["blocked"]
+                        and not recheck_preservation["blocked"]
+                    ):
+                        repaired_content = candidate
+                        repair_records = repair["repairs"]
+            if repaired_content:
+                repaired_chunks += 1
+                semantic_repairs.extend(repair_records)
+                outputs.append(repaired_content)
+                attempted_outputs.append(revised)
+                guard_details.append({
+                    "chunk_index": index,
+                    "paragraph_rollback": True,
+                    "repairs": repair_records,
+                    "semantic": semantic,
+                })
+                await deps.end_ai(
+                    stage_run_id,
+                    status=STAGE_SUCCESS,
+                    output={
+                        "chunk_index": index,
+                        "chars": len(repaired_content),
+                        "paragraph_rollback": True,
+                        "repairs_count": len(repair_records),
+                    },
+                    input_tokens=inp,
+                    output_tokens=outp,
+                )
+                ctx.warnings.append(
+                    f"去 AI 味第 {index}/{total_chunks} 段发现语义回归，已优先回退 "
+                    f"{len(repair_records)} 个问题句/段落，保留其余改写"
+                )
+                continue
             guarded_chunks += 1
             outputs.append(soften_ai_cliches(chunk))
             attempted_outputs.append(revised)
-            guard_details.append({"chunk_index": index, **guard})
+            guard_details.append({
+                "chunk_index": index,
+                **guard,
+                "semantic": semantic,
+                "provenance": provenance_chunk,
+            })
             await deps.end_ai(
                 stage_run_id,
                 status=STAGE_SUCCESS,
-                output={"kept_original": True, "claim_guard": True, **guard},
+                output={
+                    "kept_original": True,
+                    "claim_guard": True,
+                    "semantic_guard": bool(semantic.get("blocked")),
+                    **guard,
+                },
                 input_tokens=inp,
                 output_tokens=outp,
             )
@@ -6246,10 +6692,20 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 str(item.get("sentence") or "")[:60]
                 for item in (guard["introduced_risky"] + guard.get("introduced_causal", []))[:2]
             ) or "、".join(guard["introduced_numbers"][:3])
-            ctx.warnings.append(
-                f"去 AI 味第 {index}/{total_chunks} 段改写引入未经核实的新数字/因果结论"
-                f"（{risk_preview}），已保留原文"
-            )
+            if semantic.get("blocked"):
+                semantic_preview = "；".join(
+                    str(item.get("reason") or item.get("rule") or "")
+                    for item in (semantic.get("regressions") or [])[:2]
+                )
+                ctx.warnings.append(
+                    f"去 AI 味第 {index}/{total_chunks} 段触发事实语义保护"
+                    f"（{semantic_preview}），已保留原文"
+                )
+            else:
+                ctx.warnings.append(
+                    f"去 AI 味第 {index}/{total_chunks} 段改写引入未经核实的新数字/因果结论"
+                    f"（{risk_preview}），已保留原文"
+                )
             continue
         # 技术细节/数据/关键论证保护：去 AI 味只改表达，不得删除技术内容或作者观点块。
         preservation = check_deai_preservation(chunk, revised, key_claims=deai_key_claims)
@@ -6323,24 +6779,32 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     # 重新引入，也不得删除事实限定、把 README 声称升级为已验证或把推断写成事实。
     sources = _ctx_sources(ctx)
     deai_prompt_meta = deps.prompt_trace_meta("deai")
+    chunk_guard_attempted = bool(guarded_chunks or repaired_chunks or preservation_guards)
     audit_content = attempted_content if chunk_guard_attempted else final_content
     before_report = build_claim_report(
         original, [], all_facts, sources, derived=True
     )
-    post_report = build_claim_report(
+    attempted_report = build_claim_report(
         audit_content, [], all_facts, sources, derived=True
     )
-    claim_recheck = recheck_revision_claims(
+    attempted_claim_recheck = recheck_revision_claims(
         original_content=original,
         revised_content=audit_content,
         before_claims=before_report["claims"],
-        revised_claims_raw=post_report["claims"],
+        revised_claims_raw=attempted_report["claims"],
         facts=all_facts,
         sources=sources,
         before_report=before_report,
     )
-    provenance_guard = detect_provenance_or_certainty_upgrade(original, audit_content)
-    residual_guard = detect_risky_deai_introductions(original, audit_content, all_facts)
+    attempted_provenance = detect_provenance_or_certainty_upgrade(
+        original, audit_content
+    )
+    attempted_residual_guard = detect_risky_deai_introductions(
+        original, audit_content, all_facts
+    )
+    attempted_semantic = detect_semantic_regressions(
+        original, audit_content, all_facts, stage="deai"
+    )
     attempted_trace = _quality_trace_for_ctx(
         ctx,
         "deai",
@@ -6352,64 +6816,134 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         item for item in attempted_trace["introduced_issues"]
         if item.get("code") in CRITICAL_ISSUE_CODES
     ]
-    semantic_failures: list[str] = []
+    attempted_failures: list[str] = []
     if introduced_critical:
-        semantic_failures.append(
+        attempted_failures.append(
             "引入质量回归：" + "；".join(item["message"] for item in introduced_critical[:3])
         )
-    if provenance_guard.get("blocked"):
-        semantic_failures.extend(provenance_guard.get("failures") or [])
-    if claim_recheck.get("introduced_risky_claims"):
-        semantic_failures.append(
+    if attempted_provenance.get("blocked"):
+        attempted_failures.extend(attempted_provenance.get("failures") or [])
+    if attempted_claim_recheck.get("introduced_risky_claims"):
+        attempted_failures.append(
             "改写引入未经核实的结论："
             + "；".join(
                 str(item.get("claim_text") or "")[:70]
-                for item in claim_recheck["introduced_risky_claims"][:3]
+                for item in attempted_claim_recheck["introduced_risky_claims"][:3]
             )
         )
-    if claim_recheck.get("introduced_numbers"):
-        semantic_failures.append(
-            "改写引入新数字：" + "、".join(claim_recheck["introduced_numbers"][:8])
+    if attempted_claim_recheck.get("introduced_numbers"):
+        attempted_failures.append(
+            "改写引入新数字：" + "、".join(attempted_claim_recheck["introduced_numbers"][:8])
         )
-    if claim_recheck.get("fact_guard_failures"):
-        semantic_failures.extend(
-            f"事实保护：{item}" for item in claim_recheck["fact_guard_failures"][:3]
+    if attempted_claim_recheck.get("fact_guard_failures"):
+        attempted_failures.extend(
+            f"事实保护：{item}" for item in attempted_claim_recheck["fact_guard_failures"][:3]
         )
-    if residual_guard.get("blocked"):
-        semantic_failures.append(
+    if attempted_residual_guard.get("blocked"):
+        attempted_failures.append(
             "新增未经核实数字/因果结论："
             + "；".join(
                 str(item.get("sentence") or "")[:70]
-                for item in (residual_guard["introduced_risky"] + residual_guard.get("introduced_causal", []))[:2]
+                for item in (
+                    attempted_residual_guard["introduced_risky"]
+                    + attempted_residual_guard.get("introduced_causal", [])
+                )[:2]
             )
-            + ("、".join(residual_guard["introduced_numbers"][:3]))
+            + ("、".join(attempted_residual_guard["introduced_numbers"][:3]))
         )
-    semantic_reverted = bool(semantic_failures)
-    guard_reverted = semantic_reverted or chunk_guard_attempted
-    if semantic_reverted:
+    if attempted_semantic.get("regressions"):
+        attempted_failures.extend(
+            f"语义保护：{item.get('reason') or item.get('rule')}"
+            for item in attempted_semantic["regressions"][:4]
+        )
+
+    # 实际交付正文再做一次最终语义审计；若局部回退已修复，不以 attempted 内容误判整篇回退。
+    final_report = build_claim_report(
+        final_content, [], all_facts, sources, derived=True
+    )
+    final_claim_recheck = recheck_revision_claims(
+        original_content=original,
+        revised_content=final_content,
+        before_claims=before_report["claims"],
+        revised_claims_raw=final_report["claims"],
+        facts=all_facts,
+        sources=sources,
+        before_report=before_report,
+    )
+    final_provenance = detect_provenance_or_certainty_upgrade(original, final_content)
+    final_residual_guard = detect_risky_deai_introductions(
+        original, final_content, all_facts
+    )
+    final_semantic = detect_semantic_regressions(
+        original, final_content, all_facts, stage="deai"
+    )
+    reverted_for_trace = bool(chunk_guard_attempted)
+    final_trace = _quality_trace_for_ctx(
+        ctx,
+        "deai",
+        original,
+        final_content,
+        prompt_meta=deai_prompt_meta,
+        attempted_after_content=attempted_content if chunk_guard_attempted else None,
+        reverted=reverted_for_trace,
+    )
+    final_critical = [
+        item for item in final_trace["introduced_issues"]
+        if item.get("code") in CRITICAL_ISSUE_CODES
+    ]
+    final_semantic_failures: list[str] = []
+    if final_critical:
+        final_semantic_failures.append(
+            "引入质量回归：" + "；".join(item["message"] for item in final_critical[:3])
+        )
+    if final_provenance.get("blocked"):
+        final_semantic_failures.extend(final_provenance.get("failures") or [])
+    if final_claim_recheck.get("introduced_risky_claims"):
+        final_semantic_failures.append(
+            "改写引入未经核实的结论："
+            + "；".join(
+                str(item.get("claim_text") or "")[:70]
+                for item in final_claim_recheck["introduced_risky_claims"][:3]
+            )
+        )
+    if final_claim_recheck.get("introduced_numbers"):
+        final_semantic_failures.append(
+            "改写引入新数字：" + "、".join(final_claim_recheck["introduced_numbers"][:8])
+        )
+    if final_claim_recheck.get("fact_guard_failures"):
+        final_semantic_failures.extend(
+            f"事实保护：{item}" for item in final_claim_recheck["fact_guard_failures"][:3]
+        )
+    if final_residual_guard.get("blocked"):
+        final_semantic_failures.append(
+            "新增未经核实数字/因果结论："
+            + "；".join(
+                str(item.get("sentence") or "")[:70]
+                for item in (
+                    final_residual_guard["introduced_risky"]
+                    + final_residual_guard.get("introduced_causal", [])
+                )[:2]
+            )
+            + ("、".join(final_residual_guard["introduced_numbers"][:3]))
+        )
+    if final_semantic.get("regressions"):
+        final_semantic_failures.extend(
+            f"语义保护：{item.get('reason') or item.get('rule')}"
+            for item in final_semantic["regressions"][:4]
+        )
+    whole_article_reverted = bool(final_semantic_failures)
+    guard_reverted = whole_article_reverted or chunk_guard_attempted
+    if whole_article_reverted:
         ctx.warnings.append(
             "去 AI 味改写未通过语义/事实限定复核（保留去 AI 味前原文）："
-            + "；".join(dict.fromkeys(semantic_failures))[:400]
+            + "；".join(dict.fromkeys(final_semantic_failures))[:400]
         )
         final_content = original
         brand_report = _apply_author_brand(ctx, final_content)
         final_content = brand_report["content"]
         brand_summary = _brand_report_summary(brand_report)
-    if semantic_reverted or chunk_guard_attempted:
-        quality_trace = _quality_trace_for_ctx(
-            ctx,
-            "deai",
-            original,
-            final_content,
-            prompt_meta=deai_prompt_meta,
-            attempted_after_content=attempted_content,
-            reverted=True,
-        )
-    else:
-        quality_trace = attempted_trace
-    if semantic_reverted:
-        # 最终正文已回退：供 technical_review 使用的 Claim 报告也必须是回退后的正文。
-        claim_recheck = recheck_revision_claims(
+        final_report = before_report
+        final_claim_recheck = recheck_revision_claims(
             original_content=original,
             revised_content=final_content,
             before_claims=before_report["claims"],
@@ -6418,57 +6952,78 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             sources=sources,
             before_report=before_report,
         )
-    elif chunk_guard_attempted:
-        # 局部块被守卫拦截：最终正文安全，但 Claim 报告必须基于最终正文而非被拦截块。
-        final_report = build_claim_report(
-            final_content, [], all_facts, sources, derived=True
+        final_semantic = {"blocked": False, "regressions": []}
+        final_provenance = {"blocked": False, "failures": []}
+        final_residual_guard = {
+            "blocked": False,
+            "introduced_risky": [],
+            "introduced_causal": [],
+            "introduced_numbers": [],
+        }
+        final_trace = _quality_trace_for_ctx(
+            ctx,
+            "deai",
+            original,
+            final_content,
+            prompt_meta=deai_prompt_meta,
+            attempted_after_content=attempted_content,
+            reverted=True,
         )
-        claim_recheck = recheck_revision_claims(
-            original_content=original,
-            revised_content=final_content,
-            before_claims=before_report["claims"],
-            revised_claims_raw=final_report["claims"],
-            facts=all_facts,
-            sources=sources,
-            before_report=before_report,
-        )
+    if guard_reverted:
+        quality_trace = final_trace
     else:
-        for item in (residual_guard["introduced_risky"] + residual_guard.get("introduced_causal", []))[:3]:
+        quality_trace = attempted_trace
+
+    # 实际交付正文中若仍有未关闭告警，给出可读提示。
+    for item in (final_residual_guard.get("introduced_risky", []) + final_residual_guard.get("introduced_causal", []))[:3]:
+        if not guard_reverted:
             _add_warning_once(
                 ctx, f"去 AI 味后仍存在未经核实的因果/性能结论：{item['sentence']}"
             )
-    for num in residual_guard["introduced_numbers"][:6]:
+    for num in final_residual_guard.get("introduced_numbers", [])[:6]:
         if not guard_reverted:
             _add_warning_once(ctx, f"去 AI 味后新增无来源数字：{num}")
-    for reg in claim_recheck["regressions"][:3]:
+    for reg in final_claim_recheck["regressions"][:3]:
         if not guard_reverted:
             _add_warning_once(ctx, f"去 AI 味 Claim 重检：{reg}")
+
+    semantic_failures = list(dict.fromkeys(final_semantic_failures or attempted_failures))
     deai_claim = {
-        "claim_recheck": claim_recheck,
-        "introduced_numbers": residual_guard["introduced_numbers"],
-        "introduced_risky": residual_guard["introduced_risky"],
-        "introduced_causal": residual_guard.get("introduced_causal", []),
+        "claim_recheck": final_claim_recheck,
+        "introduced_numbers": final_residual_guard.get("introduced_numbers", []),
+        "introduced_risky": final_residual_guard.get("introduced_risky", []),
+        "introduced_causal": final_residual_guard.get("introduced_causal", []),
         "guarded_chunks": guarded_chunks,
+        "repaired_chunks": repaired_chunks,
         "guard_details": guard_details,
         "preservation_guards": preservation_guards,
-        "semantic_reverted": semantic_reverted,
+        "semantic_reverted": whole_article_reverted,
         "chunk_guard_attempted": chunk_guard_attempted,
-        "semantic_failures": list(dict.fromkeys(semantic_failures)),
-        "provenance_guard": provenance_guard,
+        "semantic_failures": semantic_failures,
+        "provenance_guard": final_provenance,
     }
     semantic_guard = {
+        "stage": "deai",
+        "trigger_stage": "deai",
         "blocked": guard_reverted,
         "reverted": guard_reverted,
-        "whole_article_reverted": semantic_reverted,
+        "whole_article_reverted": whole_article_reverted,
         "chunk_guard_attempted": chunk_guard_attempted,
-        "failures": list(dict.fromkeys(semantic_failures)),
+        "repaired_chunks": repaired_chunks,
+        "regression_count": len(semantic_regressions) + len(final_semantic.get("regressions") or []),
+        "repair_count": len(semantic_repairs),
+        "failures": semantic_failures,
+        "attempted_failures": list(dict.fromkeys(attempted_failures)),
         "attempted_content_sha256": hashlib.sha256(
             attempted_content.encode()
         ).hexdigest(),
         "attempted_issue_codes": list(attempted_trace["after"]["issue_codes"]),
         "introduced_issue_codes": [item["code"] for item in introduced_critical],
-        "provenance": provenance_guard,
-        "claim_recheck": claim_recheck,
+        "provenance": final_provenance,
+        "attempted_provenance": attempted_provenance,
+        "regressions": semantic_regressions + list(final_semantic.get("regressions") or []),
+        "repairs": semantic_repairs,
+        "claim_recheck": final_claim_recheck,
     }
 
     if all_failed:
@@ -6480,6 +7035,8 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             "chunks": total_chunks,
             "failed_chunks": failed_chunks,
             "guarded_chunks": guarded_chunks,
+            "repaired_chunks": repaired_chunks,
+            "semantic_repairs": semantic_repairs,
             "claim_recheck": deai_claim,
             "semantic_guard": semantic_guard,
             "quality_trace": quality_trace,
@@ -6494,6 +7051,8 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         "chunks": total_chunks,
         "failed_chunks": failed_chunks,
         "guarded_chunks": guarded_chunks,
+        "repaired_chunks": repaired_chunks,
+        "semantic_repairs": semantic_repairs,
         "claim_recheck": deai_claim,
         "semantic_guard": semantic_guard,
         "quality_trace": quality_trace,
@@ -6695,7 +7254,32 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         derived=True,
     )
     final_claim_report = final_claim_recheck.get("report") or {}
-    # 不覆盖 claim_report：原报告是质检阶段对候选 Claim 的权威判定，供前端/统计沿用；
+    # 为展示层 Claim 补齐语义限定字段（历史 Run 缺失时按 facts 重新推导，不改判定）。
+    claim_report = {
+        **claim_report,
+        "claims": [
+            attach_semantic_qualification(c, all_facts, sources=sources)
+            if isinstance(c, dict) and not c.get("semantic_qualification") else c
+            for c in (claim_report.get("claims") or [])
+        ],
+    }
+    final_claim_report = {
+        **final_claim_report,
+        "claims": [
+            attach_semantic_qualification(c, all_facts, sources=sources)
+            if isinstance(c, dict) and not c.get("semantic_qualification") else c
+            for c in (final_claim_report.get("claims") or [])
+        ],
+    }
+    final_semantic = detect_semantic_regressions(
+        str(deai.get("content") or ""),
+        content,
+        all_facts,
+        claims=claim_report.get("claims") or [],
+        stage="final_validation",
+    )
+    final_semantic_regressions = list(final_semantic.get("regressions") or [])
+    # 不覆盖 claim_report 的统计：原报告是质检阶段对候选 Claim 的权威判定，供前端/统计沿用；
     # 最终重提取作为独立审计结果（final_claim_recheck / final_claim_review）并列展示，
     # 两者口径不同都保留，避免同一 run 内 Claim 数量在展示层前后漂移。
     brand_validation = validate_brand_application(
@@ -6784,9 +7368,50 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
                 "conclusion_domain": c.get("conclusion_domain"),
                 "hedging_required": bool(c.get("hedging_required")),
                 "evidence_gaps": list(c.get("evidence_gaps") or [])[:5],
+                "original_fact": c.get("original_fact") or "",
+                "fact_source": c.get("fact_source") or "",
+                "is_readme_claim": bool(c.get("is_readme_claim")),
+                "is_measured_result": bool(c.get("is_measured_result")),
+                "is_inference": bool(c.get("is_inference")),
+                "test_conditions": list(c.get("test_conditions") or []),
+                "unverified_limitations": list(c.get("unverified_limitations") or []),
+                "semantic_qualification": c.get("semantic_qualification") or {},
             }
             for c in (final_claim_report.get("claims") or [])
         ],
+    }
+    semantic_claims = [
+        {
+            "claim_id": c.get("claim_id"),
+            "claim_text": str(c.get("claim_text") or "")[:160],
+            "claim_type": c.get("claim_type"),
+            "conclusion_domain": c.get("conclusion_domain") or "",
+            "original_fact": c.get("original_fact") or "",
+            "fact_source": c.get("fact_source") or "",
+            "is_readme_claim": bool(c.get("is_readme_claim")),
+            "is_measured_result": bool(c.get("is_measured_result")),
+            "is_inference": bool(c.get("is_inference")),
+            "test_conditions": list(c.get("test_conditions") or []),
+            "has_test_conditions": bool(c.get("has_test_conditions")),
+            "unverified_limitations": list(c.get("unverified_limitations") or []),
+        }
+        for c in (claim_report.get("claims") or [])
+    ]
+    semantic_qualification_summary = {
+        "claims_total": len(semantic_claims),
+        "readme_claim_count": sum(1 for c in semantic_claims if c["is_readme_claim"]),
+        "measured_result_count": sum(1 for c in semantic_claims if c["is_measured_result"]),
+        "inference_count": sum(1 for c in semantic_claims if c["is_inference"]),
+        "claims_with_test_conditions": sum(
+            1 for c in semantic_claims if c["test_conditions"]
+        ),
+        "claims_without_test_conditions": sum(
+            1 for c in semantic_claims if not c["test_conditions"]
+        ),
+        "claims_with_unverified_limitations": sum(
+            1 for c in semantic_claims if c["unverified_limitations"]
+        ),
+        "claims": semantic_claims,
     }
     for regression in (final_claim_recheck.get("regressions") or [])[:4]:
         _add_warning_once(ctx, f"最终校验（Claim 重提取）：{regression}")
@@ -6938,6 +7563,21 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "required_actions_count": len(tech_review.get("required_actions") or []),
         "problems_count": len(tech_review.get("report", {}).get("problems") or []),
         "summary": tech_review.get("summary", ""),
+        "semantic_qualification": {
+            "claims_total": len(tech_review.get("report", {}).get("claims") or []),
+            "readme_claims": sum(
+                1 for c in (tech_review.get("report", {}).get("claims") or [])
+                if c.get("is_readme_claim")
+            ),
+            "measured_results": sum(
+                1 for c in (tech_review.get("report", {}).get("claims") or [])
+                if c.get("is_measured_result")
+            ),
+            "inferences": sum(
+                1 for c in (tech_review.get("report", {}).get("claims") or [])
+                if c.get("is_inference")
+            ),
+        },
     }
     for issue in repetition_report["issues"][:5]:
         _add_warning_once(ctx, f"最终校验：{issue}")
@@ -6954,6 +7594,33 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "errors": markdown_analysis["errors"],
         "warnings": markdown_analysis["warnings"],
     }
+    # 语义保护链路：汇总 style_polish / quality_revise / deai 的回归记录与段落回退，
+    # 并把 final_validation 对最终落稿正文的语义复核作为最后一道防线。
+    semantic_regression_log, semantic_repair_log = _collect_semantic_stage_logs(
+        ctx.outputs,
+        extra_regressions=final_semantic_regressions,
+        extra_repairs=[],
+    )
+    report["semantic_protection"] = {
+        "summary": (
+            f"语义限定 Claim {semantic_qualification_summary['claims_total']} 条，"
+            f"语义回归 {len(semantic_regression_log)} 条，"
+            f"段落/句子回退 {len(semantic_repair_log)} 条，"
+            f"最终校验未关闭 {len(final_semantic_regressions)} 条"
+        ),
+        "stage_log": semantic_regression_log,
+        "repair_log": semantic_repair_log,
+        "final_regressions": final_semantic_regressions,
+        "qualification_summary": semantic_qualification_summary,
+        "final_audit": final_semantic,
+        "ok": not final_semantic_regressions,
+    }
+    for item in final_semantic_regressions[:6]:
+        _add_warning_once(
+            ctx,
+            f"语义保护（最终校验）：{item.get('reason') or item.get('rule')}",
+        )
+
     # 阶段级质量回归：汇总各阶段 before/after Claim 与问题变化，定位首次引入/重新引入。
     final_quality_trace = _quality_trace_for_ctx(
         ctx, "final_validation", pre_final_content, content
@@ -6995,6 +7662,10 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "reference_quality": reference_quality,
         "fact_coverage": coverage,
         "claims": claim_report.get("claims", []),
+        "semantic_qualification_summary": semantic_qualification_summary,
+        "semantic_regressions": semantic_regression_log,
+        "semantic_repairs": semantic_repair_log,
+        "semantic_protection": report["semantic_protection"],
         "claim_coverage": report["claim_coverage"],
         "claim_report": {k: v for k, v in claim_report.items() if k != "claims"},
         "editorial_brief": brief,

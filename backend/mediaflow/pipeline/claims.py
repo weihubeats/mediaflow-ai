@@ -182,22 +182,31 @@ VERIFICATION_CLAIM_MARKERS = (
     "已经过实际验证", "经过实际验证", "实际验证", "实际验证过", "已验证", "验证通过",
     "源码验证", "源码已验证", "实测确认", "源码确认", "已经验证", "已经测试",
     "实际测试", "生产可用", "成熟产品", "可用产品能力", "稳定可用",
+    "用户侧验证", "用户验证", "用户实测", "用户已验证", "用户实际使用验证",
 )
 READINESS_TIME_MARKERS = (
-    "就绪时间", "项目就绪", "索引就绪", "可检索时间", "启动完成", "可用时间",
-    "即可就绪", "即可使用", "即可检索", "可以检索", "开始检索", "可检索",
-    "ready time", "index ready", "ready to search",
+    "就绪时间", "项目就绪", "索引就绪", "索引完成", "索引建立完成", "完成索引",
+    "索引构建完成", "项目可用", "可以开始使用", "可开始使用", "可检索时间",
+    "启动完成", "可用时间", "即可就绪", "即可使用", "即可检索", "可以检索",
+    "开始检索", "可检索", "ready time", "index ready", "ready to search",
 )
 WINDOW_OPEN_TIME_MARKERS = (
-    "窗口启动", "窗口打开", "开窗时间", "开窗耗时", "窗口耗时", "打开窗口",
-    "窗口打开耗时", "窗口启动耗时", "window launch", "window open",
+    "窗口启动", "窗口打开", "窗口出现", "项目窗口出现", "窗口显示", "窗口可见",
+    "开窗时间", "开窗耗时", "窗口耗时", "打开窗口", "窗口打开耗时",
+    "窗口启动耗时", "window launch", "window open", "window appears",
+)
+# 「复现入口/单项目方案」不能直接推导的普遍性结论
+UNIVERSALITY_MARKERS = (
+    "普遍性", "普遍适用", "普遍存在", "具有普适", "普适性", "适用于所有",
+    "适用于所有项目", "所有项目都", "所有场景都", "行业普遍", "通用结论",
+    "可以推广到", "放之四海",
 )
 # 成熟度升级：把 README/技术方案描述写成「成熟产品能力 / 生产可用 / 经过验证」
 MATURITY_MARKERS = (
     "成熟产品", "产品级", "生产可用", "生产级", "已经过验证", "经过实际验证",
     "实际验证过的", "实际验证", "已验证", "成熟可用", "成熟稳定", "稳定可用", "达到生产标准",
     "已是成熟", "成熟可靠", "可用的产品能力", "产品能力", "稳定版本", "正式版",
-    "正式可用", "GA 版本",
+    "正式可用", "GA 版本", "用户侧验证", "用户验证", "用户实测", "用户已验证",
 )
 # 稀有性/对比推断：从「提供复现入口」推导「性能声明在开源项目不多见」等跨项目比较
 RARITY_MARKERS = (
@@ -245,13 +254,14 @@ def _conclusion_domains(text: str) -> set[str]:
     if any(m in t for m in MECHANISM_DETAIL_MARKERS):
         domains.add("mechanism_detail")
     if (
-        (any(m in t for m in READINESS_TIME_MARKERS) and _numbers(t))
-        or (
-            any(m in t for m in WINDOW_OPEN_TIME_MARKERS)
-            and any(m in t for m in READINESS_TIME_MARKERS)
-        )
-    ):
+        any(m in t for m in WINDOW_OPEN_TIME_MARKERS)
+        and any(m in t for m in READINESS_TIME_MARKERS)
+    ) or (any(m in t for m in READINESS_TIME_MARKERS) and has_number):
         domains.add("time_scope")
+    if any(m in t for m in VERIFICATION_CLAIM_MARKERS):
+        domains.add("verification")
+    if any(m in t for m in UNIVERSALITY_MARKERS):
+        domains.add("universality")
     return domains
 
 
@@ -316,6 +326,16 @@ class Claim:
     conclusion_domain: str = ""       # 性能/资源/架构/因果/推导，用于分级证据检查
     derivation_record: dict[str, Any] = field(default_factory=dict)  # 数值推导的原始数据与计算过程
     background_knowledge: bool = False  # 技术常识背景解释（不得伪装成项目实测）
+    # ---- 事实语义限定（防止润色/去 AI 味/压缩改变原意与限定条件） ----
+    original_fact: str = ""            # 原始事实文本（优先取关联事实，其次原文）
+    fact_source: str = ""              # 事实来源（证据类型 + 文件/README 行号/URL/位置）
+    is_readme_claim: bool = False      # 是否属于 README/项目文档自述
+    is_measured_result: bool = False   # 是否有可定位的实测/Benchmark 证据
+    is_inference: bool = False         # 是否只能作为推断/观点/未知
+    test_conditions: list[str] = field(default_factory=list)  # 必要的测试条件（环境/数据/负载等）
+    has_test_conditions: bool = False
+    unverified_limitations: list[str] = field(default_factory=list)  # 尚未验证的限制
+    semantic_qualification: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -464,6 +484,19 @@ def coerce_claim(raw: Any, index: int, content: str = "") -> dict:
         declared_claim_type=declared,
         evidence_gaps=_as_list(raw.get("evidence_gaps")),
         hedging_required=bool(raw.get("hedging_required", False)),
+        original_fact=str(raw.get("original_fact") or raw.get("source_fact") or "").strip(),
+        fact_source=str(raw.get("fact_source") or raw.get("original_source") or "").strip(),
+        is_readme_claim=bool(raw.get("is_readme_claim", False)),
+        is_measured_result=bool(raw.get("is_measured_result", False)),
+        is_inference=bool(raw.get("is_inference", False)),
+        test_conditions=_as_list(raw.get("test_conditions")),
+        has_test_conditions=bool(raw.get("has_test_conditions", False))
+        or bool(_as_list(raw.get("test_conditions"))),
+        unverified_limitations=_as_list(raw.get("unverified_limitations")),
+        semantic_qualification=(
+            dict(raw.get("semantic_qualification") or {})
+            if isinstance(raw.get("semantic_qualification"), dict) else {}
+        ),
     )
     return claim.to_dict()
 
@@ -489,6 +522,223 @@ def _confuses_window_and_readiness(claim_text: str, evidence_full: str) -> bool:
     if claim_ready and has_time and (explicit_no_ready or (evidence_window and not evidence_ready)):
         return True
     return False
+
+
+_TEST_CONDITION_PATTERNS = (
+    re.compile(r"(?:测试|基准|压测|测量|运行|实验)(?:环境|条件|配置|平台|机器|设备|数据|样本|规模)[^。；;\n]{0,80}"),
+    re.compile(r"在[^。；;\n]{1,50}?(?:环境|配置|条件|机器|设备|平台|系统|版本)[^。；;\n]{0,50}(?:下|上|中|里)?"),
+    re.compile(r"(?:数据集|样本量|样本|数据规模|并发|负载|压力|输入规模|QPS|吞吐)[^。；;\n]{0,50}"),
+    re.compile(r"(?:版本|v\d+(?:\.\d+)+|commit|修复前|修复后|默认配置|单机|本地)[^。；;\n]{0,40}"),
+)
+
+
+
+def _extract_test_conditions(matched_facts: list[dict], existing: list[str] | None = None) -> list[str]:
+    conditions: list[str] = []
+    for item in existing or []:
+        text = str(item or "").strip()
+        if text and text not in conditions:
+            conditions.append(text[:160])
+    for fact in matched_facts or []:
+        explicit = fact.get("test_conditions")
+        if isinstance(explicit, (list, tuple, set)):
+            raw_conditions = [str(x) for x in explicit if str(x).strip()]
+        elif explicit:
+            raw_conditions = [str(explicit)]
+        else:
+            raw_conditions = []
+        for text in raw_conditions:
+            if text.strip() and text.strip() not in conditions:
+                conditions.append(text.strip()[:160])
+        corpus = " ".join(
+            str(fact.get(key) or "")
+            for key in ("fact_text", "source_excerpt", "verification_note")
+        )
+        for pattern in _TEST_CONDITION_PATTERNS:
+            for match in pattern.finditer(corpus):
+                candidate = re.sub(r"\s+", " ", match.group(0)).strip(" ，,；;。")
+                if 4 <= len(candidate) <= 120 and candidate not in conditions:
+                    conditions.append(candidate)
+                if len(conditions) >= 6:
+                    break
+            if len(conditions) >= 6:
+                break
+    return conditions[:6]
+
+
+def _format_fact_source(fact: dict) -> str:
+    prov = fact_evidence_provenance(fact)
+    evidence_type = str(prov.get("evidence_type") or "")
+    locator = (
+        prov.get("source_path_lines")
+        or (f"README:{prov['readme_lines']}" if prov.get("readme_lines") else "")
+        or prov.get("release")
+        or prov.get("doc_url")
+        or prov.get("api_data")
+        or prov.get("location")
+        or ""
+    )
+    if evidence_type and locator:
+        return f"{evidence_type}: {locator}"
+    return evidence_type or str(locator or "")
+
+
+def attach_semantic_qualification(
+    claim: dict,
+    facts: list[dict] | None = None,
+    *,
+    sources: list[dict] | None = None,
+) -> dict:
+    """为 Claim 附加原始事实/来源/README/实测/推断/测试条件/未验证限制（不改变判定）。
+
+    单独抽成公开函数，供 technical_review / final_validation 对已有 Claim 复用，
+    避免不同阶段出现两套语义口径。
+    """
+    result = dict(claim or {})
+    facts_list = [f for f in (facts or []) if isinstance(f, dict)]
+    by_id = {str(f.get("fact_id") or ""): f for f in facts_list}
+    matched: list[dict] = []
+    for evidence_id in result.get("evidence_ids") or []:
+        fact = by_id.get(str(evidence_id))
+        if fact is not None and fact not in matched:
+            matched.append(fact)
+    claim_text = str(result.get("claim_text") or "")
+    # source_paths 只是文件级线索：仅在缺少 evidence_ids 时使用，且只匹配与 Claim 文本
+    # 有实际对应的事实，避免把同一 README 下的无关事实（其它测试条件/来源）都挂到该 Claim。
+    if not matched:
+        path_candidates = [
+            fact
+            for fact in facts_list
+            if str(fact.get("source_file_path") or "")
+            and str(fact.get("source_file_path") or "")
+            in {str(path) for path in (result.get("source_paths") or [])}
+        ]
+        scored: list[tuple[float, dict]] = []
+        for fact in path_candidates:
+            fact_text = str(fact.get("fact_text") or "")
+            excerpt = str(fact.get("source_excerpt") or "")
+            if claim_supported_by_text(fact, claim_text) or (
+                excerpt and (excerpt in claim_text or claim_text in excerpt)
+            ):
+                scored.append((10.0, fact))
+                continue
+            overlap = len(
+                _subject_keywords(claim_text) & _subject_keywords(f"{fact_text} {excerpt}")
+            )
+            if overlap:
+                scored.append((float(overlap), fact))
+        if scored:
+            matched.append(max(scored, key=lambda item: item[0])[1])
+    claim_type = str(result.get("claim_type") or "UNKNOWN")
+    declared = str(result.get("declared_claim_type") or claim_type)
+    best = max(
+        matched,
+        key=lambda f: (
+            str(f.get("verification_status") or "") == "VERIFIED",
+            fact_evidence_strength(f) == "implementation",
+            fact_has_benchmark_provenance(f),
+            len(str(f.get("fact_text") or "")),
+        ),
+        default=None,
+    )
+    original_fact = (
+        str((best or {}).get("fact_text") or (best or {}).get("source_excerpt") or "").strip()
+        or str(result.get("original_fact") or "").strip()
+        or claim_text
+    )
+    fact_source = (
+        "；".join(
+            item for item in dict.fromkeys(_format_fact_source(f) for f in matched)
+            if item
+        )
+        or str(result.get("fact_source") or "").strip()
+    )
+    evidence_types = {
+        str(f.get("evidence_type") or "").upper()
+        for f in matched
+        if f.get("evidence_type")
+    }
+    provenance_text = f"{claim_text} {original_fact} {fact_source}"
+    is_readme_claim = bool(
+        result.get("is_readme_claim")
+        or claim_type == "SOURCE_CLAIM"
+        or declared == "SOURCE_CLAIM"
+        or any(
+            fact_claim_type_hint(f) == "SOURCE_CLAIM"
+            or str(f.get("evidence_type") or "").upper() in ("README", "DOCUMENTATION", "BLOG")
+            for f in matched
+        )
+        or any(marker in provenance_text for marker in ("README", "项目文档", "项目自述", "项目声称", "官方说明"))
+    )
+    benchmark_present = any(fact_has_benchmark_provenance(f) for f in matched)
+    is_measured_result = bool(
+        benchmark_present
+        and (claim_type == "MEASURED_RESULT" or declared == "MEASURED_RESULT")
+    )
+    # README/文档证据即使模型声明 MEASURED_RESULT，没有 benchmark 也不能算实测
+    if benchmark_present and claim_type in ("DIRECT_FACT", "MEASURED_RESULT"):
+        is_measured_result = True
+    is_inference = bool(
+        result.get("is_inference")
+        or claim_type in ("INFERENCE", "OPINION", "UNKNOWN")
+        or result.get("hedging_required")
+    )
+    existing_conditions = result.get("test_conditions") or []
+    test_conditions = _extract_test_conditions(matched, existing_conditions)
+    domains = _conclusion_domains(claim_text)
+    limitations: list[str] = []
+    for gap in result.get("evidence_gaps") or []:
+        if str(gap).strip() and str(gap).strip() not in limitations:
+            limitations.append(str(gap).strip())
+    if is_readme_claim:
+        limitations.append("来源为 README/项目文档自述，不等同于用户侧或独立验证")
+    if is_inference:
+        limitations.append("当前只能作为推断/待验证结论，必须保留不确定性措辞")
+    if (
+        (is_measured_result or "performance" in domains or "resource" in domains)
+        and not benchmark_present
+    ):
+        limitations.append("缺少可复核的 Benchmark 原始出处")
+    if (is_measured_result or "performance" in domains) and not test_conditions:
+        limitations.append("素材未记录测试环境、数据规模或负载等测试条件")
+    if "security" in domains:
+        limitations.append("方案设计不等同于安全审计或安全测试验证")
+    if "mechanism_detail" in domains:
+        limitations.append("具体机制实现超出当前素材可确认范围")
+    if "time_scope" in domains:
+        limitations.append("窗口出现/启动时间不等同于索引完成或项目就绪")
+    if domains & {"rarity", "universality"}:
+        limitations.append("缺少同类项目横向对比，不能推导稀有性或普遍性")
+    if result.get("background_knowledge"):
+        limitations.append("技术常识仅作为背景，不等同于本项目实测")
+    if not matched:
+        limitations.append("未定位到可核验的原始事实来源")
+    limitations = list(dict.fromkeys(item for item in limitations if item))[:10]
+    qualification = {
+        "original_fact": original_fact,
+        "fact_source": fact_source,
+        "is_readme_claim": is_readme_claim,
+        "is_source_claim": bool(claim_type == "SOURCE_CLAIM" or is_readme_claim),
+        "is_measured_result": is_measured_result,
+        "is_inference": is_inference,
+        "test_conditions": test_conditions,
+        "has_test_conditions": bool(test_conditions),
+        "unverified_limitations": limitations,
+        "matched_fact_ids": [str(f.get("fact_id") or "") for f in matched],
+        "matched_evidence_types": sorted(evidence_types),
+    }
+    result.update({
+        "original_fact": original_fact,
+        "fact_source": fact_source,
+        "is_readme_claim": is_readme_claim,
+        "is_measured_result": is_measured_result,
+        "is_inference": is_inference,
+        "test_conditions": test_conditions,
+        "has_test_conditions": bool(test_conditions),
+        "unverified_limitations": limitations,
+        "semantic_qualification": qualification,
+    })
+    return result
 
 
 def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None = None) -> dict:
@@ -834,24 +1084,41 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
             )
             note = note or "README/项目文档自述不能作为源码验证或实测确认"
 
-    # (k) 窗口打开时间不能直接写成项目就绪/可检索时间
-    if _confuses_window_and_readiness(claim_text, evidence_full):
+    # (k) 窗口出现/打开时间不能直接写成项目索引完成/可检索时间
+    if _confuses_window_and_readiness(claim_text, evidence_full) or "time_scope" in domains:
         if "time_scope" not in domains:
             domains.add("time_scope")
             result["conclusion_domain"] = "|".join(sorted(domains))
-        status, confidence = _downgrade_to_inference(
-            result, gaps, status, confidence,
-            "把窗口打开/启动时间当作项目就绪或可检索时间，缺少就绪时间证据",
-            "窗口启动耗时与索引/项目就绪时间不是同一口径，需保留限定或补充就绪测量",
+        if _confuses_window_and_readiness(claim_text, evidence_full) or not _has_explicit_negative_status(claim_text):
+            status, confidence = _downgrade_to_inference(
+                result, gaps, status, confidence,
+                "把窗口出现/打开时间当作项目索引完成或可检索时间，缺少就绪时间证据",
+                "窗口出现/启动耗时与索引完成/项目就绪时间不是同一口径，需保留限定或补充就绪测量",
+            )
+            note = note or "当前素材没有给出项目索引完成/可检索时间，不能与窗口出现时间混同"
+
+    # (l) README/项目自述/用户侧验证声明：没有独立验证证据时不得写成已验证
+    if any(marker in claim_text for marker in VERIFICATION_CLAIM_MARKERS):
+        independent = any(
+            fact_evidence_strength(f) == "implementation"
+            or fact_has_benchmark_provenance(f)
+            or str(f.get("evidence_type") or "").upper() in ("SOURCE_CODE", "RELEASE", "ISSUE")
+            for f in matched
         )
-        note = note or "当前素材没有给出项目就绪/可检索时间，不能与窗口打开时间混同"
+        if not independent:
+            status, confidence = _downgrade_to_inference(
+                result, gaps, status, confidence,
+                "README/项目自述或用户侧验证声明缺少独立源码/测试证据，不能写成已验证",
+                "项目自述不等于用户侧实际验证，需标注尚未独立验证或补充验证证据",
+            )
+            note = note or "README/项目文档自述不能作为用户侧验证或实测确认"
 
     result["verification_status"] = status
     result["confidence"] = round(float(confidence), 2)
     result["uncertainty_note"] = note
     result["reasoning"] = reasoning
     result["evidence_gaps"] = list(dict.fromkeys(gaps))
-    return result
+    return attach_semantic_qualification(result, matched, sources=sources)
 
 
 def _template(text: str) -> str:
@@ -1132,6 +1399,14 @@ def build_claim_report(
             "conclusion_domain": claim.get("conclusion_domain") or "",
             "background_knowledge": bool(claim.get("background_knowledge")),
             "derivation_record": claim.get("derivation_record") or {},
+            "semantic_qualification": claim.get("semantic_qualification") or {},
+            "original_fact": claim.get("original_fact") or "",
+            "fact_source": claim.get("fact_source") or "",
+            "is_readme_claim": bool(claim.get("is_readme_claim")),
+            "is_measured_result": bool(claim.get("is_measured_result")),
+            "is_inference": bool(claim.get("is_inference")),
+            "test_conditions": list(claim.get("test_conditions") or []),
+            "unverified_limitations": list(claim.get("unverified_limitations") or []),
             "reason": reason[:240],
             "source_paths": claim.get("source_paths"),
             "line": (str(claim.get("excerpt") or "")[:80] or claim.get("claim_text") or ""),
@@ -1302,7 +1577,8 @@ def recheck_revision_claims(
     # 证据；若已明确改写为带不确定性措辞的推断，则属于「降级为推断」的合规处理。
     risky_domains = {
         "performance", "architecture", "resource", "causality", "derivation",
-        "security", "maturity", "rarity", "mechanism_detail",
+        "security", "maturity", "rarity", "mechanism_detail", "time_scope",
+        "verification", "universality",
     }
     introduced_risky_claims = [
         item for item in introduced_claims
@@ -1376,8 +1652,9 @@ def detect_risky_deai_introductions(
     original_sentence_set = set(original_sentences)
     risky_domains = {
         "performance", "architecture", "resource", "causality", "derivation",
-        # 事实分层：安全/成熟度/稀有性/机制细节同样属于高风险改写领域
-        "security", "maturity", "rarity", "mechanism_detail",
+        # 事实分层：安全/成熟度/稀有性/机制细节/时间口径/验证声明同样属于高风险改写领域
+        "security", "maturity", "rarity", "mechanism_detail", "time_scope",
+        "verification", "universality",
     }
     original_risky = [
         (sentence, _conclusion_domains(sentence))

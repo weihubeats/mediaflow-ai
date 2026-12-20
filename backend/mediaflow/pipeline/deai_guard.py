@@ -368,6 +368,22 @@ def _snapshot_delta(before, after) -> dict[str, Any]:
     }
 
 
+def check_semantic_preservation(
+    original: str,
+    revised: str,
+    facts: list[dict[str, Any]] | None = None,
+    *,
+    claims: list[dict[str, Any]] | None = None,
+    stage: str = "",
+) -> dict[str, Any]:
+    """事实语义保护守卫：委托 semantic_protection，保持 deai_guard 的统一入口。"""
+    from mediaflow.pipeline.semantic_protection import detect_semantic_regressions
+
+    return detect_semantic_regressions(
+        original, revised, facts, claims=claims, stage=stage
+    )
+
+
 def check_style_polish_preservation(
     original: str,
     revised: str,
@@ -406,6 +422,9 @@ def check_style_polish_preservation(
         }
     risky = detect_risky_deai_introductions(original, revised, facts)
     provenance = detect_provenance_or_certainty_upgrade(original, revised)
+    semantic = check_semantic_preservation(
+        original, revised, facts, stage="style_polish"
+    )
     before_experience = detect_experience_fabrication(original or "")
     after_experience = detect_experience_fabrication(revised or "")
     introduced_experience = (
@@ -413,6 +432,10 @@ def check_style_polish_preservation(
     )
     failures: list[str] = list(preservation.get("failures") or [])
     failures.extend(provenance.get("failures") or [])
+    for regression in semantic.get("regressions") or []:
+        reason = str(regression.get("reason") or regression.get("rule") or "")
+        if reason:
+            failures.append(f"语义保护：{reason}")
     if risky.get("introduced_numbers"):
         failures.append(
             "润色引入新数字：" + "、".join(str(x) for x in risky["introduced_numbers"][:8])
@@ -436,6 +459,7 @@ def check_style_polish_preservation(
             "preservation": preservation,
             "risky": risky,
             "provenance": provenance,
+            "semantic": semantic,
             "experience": {
                 "before": before_experience,
                 "after": after_experience,
@@ -451,6 +475,7 @@ def check_style_polish_preservation(
         "preservation": preservation,
         "risky": risky,
         "provenance": provenance,
+        "semantic": semantic,
         "experience": {
             "before": before_experience,
             "after": after_experience,
@@ -574,6 +599,7 @@ def validate_polished_facts(
             "lost": lost_verified[:10],
             "source_claims_missing": source_claims_missing[:10],
         },
+        "semantic": guard.get("semantic") or {},
         "claim_revalidation": {
             "summary": after_claims.get("summary") or "",
             "claims_total": after_claims.get("claims_total", 0),

@@ -23,6 +23,7 @@ from mediaflow.pipeline.claims import (
     CAUSAL_MARKERS,
     HEDGE_MARKERS,
     PROJECT_MEASURED_MARKERS,
+    attach_semantic_qualification,
     build_claim_report,
     detect_claim_conflicts,
 )
@@ -306,7 +307,8 @@ def build_technical_review(
     inference_hedging: list[dict] = []
     verdict_counter = {"VERIFIED": 0, "INFERENCE": 0, "UNSUPPORTED": 0}
 
-    for claim in claim_list:
+    for raw_claim in claim_list:
+        claim = attach_semantic_qualification(raw_claim, facts, sources=normalized_sources)
         verdict = _verdict(claim)
         verdict_counter[verdict] += 1
         evidence_facts = _claim_evidence(claim, facts)
@@ -393,6 +395,50 @@ def build_technical_review(
             })
             claim_problems.append("common_knowledge_as_measured")
 
+        # 检查 7b：语义限定——README/项目自述不得写成客观事实或已验证产品能力
+        if claim.get("is_readme_claim") and (
+            claim.get("claim_type") in ("DIRECT_FACT", "MEASURED_RESULT")
+            or "verification" in domain
+            or "maturity" in domain
+        ):
+            problems.append({
+                "rule": "readme_claim_as_fact",
+                "claim_id": str(claim.get("claim_id") or ""),
+                "message": f"README/项目自述被写成已验证事实或成熟能力：{claim_text[:44]}",
+                "excerpt": excerpt[:120],
+            })
+            claim_problems.append("readme_claim_as_fact")
+
+        # 检查 7c：实测结论缺少测试条件/口径
+        if claim.get("is_measured_result") and not claim.get("test_conditions"):
+            problems.append({
+                "rule": "measurement_conditions_missing",
+                "claim_id": str(claim.get("claim_id") or ""),
+                "message": f"实测结论缺少测试环境/数据规模等条件：{claim_text[:44]}",
+                "excerpt": excerpt[:120],
+            })
+            claim_problems.append("measurement_conditions_missing")
+
+        # 检查 7d：推断/设计结论必须保留未验证限制（安全、时间口径、稀有性/普遍性）
+        limitations = list(claim.get("unverified_limitations") or [])
+        qualified_risk = bool(
+            (claim.get("is_inference") and not _has_hedge(excerpt))
+            or (
+                set(domain.split("|"))
+                & {"security", "maturity", "rarity", "time_scope", "universality", "verification"}
+                and not _has_hedge(excerpt)
+                and not claim.get("verification_status") == "VERIFIED"
+            )
+        )
+        if qualified_risk and limitations:
+            problems.append({
+                "rule": "semantic_limitation_missing",
+                "claim_id": str(claim.get("claim_id") or ""),
+                "message": f"结论缺少未验证限制：{limitations[0][:80]}",
+                "excerpt": excerpt[:120],
+            })
+            claim_problems.append("semantic_limitation_missing")
+
         # 检查 8：没有来源的因果关系
         if any(marker in claim_text for marker in CAUSAL_MARKERS) and not has_benchmark:
             problems.append({
@@ -446,6 +492,15 @@ def build_technical_review(
             "required_action": action,
             "hedging_required": bool(claim.get("hedging_required")),
             "background_knowledge": bool(claim.get("background_knowledge")),
+            "original_fact": claim.get("original_fact") or "",
+            "fact_source": claim.get("fact_source") or "",
+            "is_readme_claim": bool(claim.get("is_readme_claim")),
+            "is_measured_result": bool(claim.get("is_measured_result")),
+            "is_inference": bool(claim.get("is_inference")),
+            "test_conditions": list(claim.get("test_conditions") or []),
+            "has_test_conditions": bool(claim.get("has_test_conditions")),
+            "unverified_limitations": list(claim.get("unverified_limitations") or []),
+            "semantic_qualification": claim.get("semantic_qualification") or {},
             "derivation": derivation.get("detail") or [],
         })
 
