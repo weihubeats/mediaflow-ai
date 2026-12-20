@@ -2,8 +2,9 @@
 
 职责：
 - 识别 Markdown 语法上下文（围栏代码块、行内代码、数学公式、结构化块）；
-- 只修复**明确属于错误转义**的 Markdown 标记（``\\### 标题``、``!\\[alt\\]\\(url\\)`` 等）；
-- 代码块、行内代码、数学公式原样保留；
+- 只修复**明确属于错误转义**的 Markdown 标记（``\\### 标题``、``\\*\\*加粗\\*\\*``、
+  ``\\| 表格 \\|``、``!\\[alt\\]\\(url\\)`` 等）；
+- 代码块、行内代码、数学公式、链接地址与单字符字面量转义原样保留；
 - 规范换行与多余空行（不触碰代码块/公式块内部）；
 - 检查 ``:::`` 结构化块是否闭合、是否受支持；
 - 合并重复的「参考来源」章节并去重条目（记录变更，不静默删除独有内容）；
@@ -36,6 +37,12 @@ _DIRECTIVE_TYPE_RE = re.compile(
 _ESCAPED_HEADING_RE = re.compile(
     r"^(?P<prefix>[ \t]*(?:>[ \t]*)*)(?P<marks>(?:\\+#|#)+)(?P<space>[ \t]*)(?P<text>.*)$"
 )
+# 行首被反斜杠转义的列表标记：\- 项 / \* 项 / \+ 项 / 1\. 项 / \1. 项
+_ESCAPED_LIST_RE = re.compile(
+    r"^(?P<prefix>[ \t]*(?:>[ \t]*)*)"
+    r"(?P<marker>\\+(?:[-*+]|\d+[.)])|\d+\\+[.)])"
+    r"(?P<space>[ \t]+)(?P<text>\S.*)$"
+)
 # 图片/链接：分隔符可能被错误转义（\!、\[、\]、\(、\)）
 # URL 中排除反斜杠，确保结尾的 \) 被识别为转义的右括号而不是 URL 的一部分
 _ESCAPED_IMAGE_RE = re.compile(
@@ -47,7 +54,21 @@ _ESCAPED_LINK_RE = re.compile(
     r"(?P<ob>\\?)\[(?P<label>[^\[\]\n]+?)(?P<cb>\\?)\]"
     r"(?P<op>\\?)\((?P<url>[^()\\\s]+)(?:\s+(?P<title>\"[^\"\n]*\"|'[^'\n]*'))?(?P<cp>\\?)\)"
 )
+_GENERIC_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
+_GENERIC_LINK_RE = re.compile(r"(?<!!)\[[^\]\n]*\]\([^)\n]*\)")
 _INLINE_CODE_RE = re.compile(r"(`+)([^`\n]+?)\1")
+# 行内公式：单 $...$ 与同一行内的 $$...$$；显式 LaTeX 分隔符也保护
+_INLINE_DISPLAY_MATH_RE = re.compile(
+    r"(?<!\\)\$\$(?!\$)(?:\\.|[^\n])+?(?<!\\)\$\$(?!\$)"
+)
+_INLINE_MATH_RE = re.compile(
+    r"(?<!\\)(?<!\$)\$(?!\$)(?=\S)(?:\\.|[^$\n\\])+?(?<=\S)(?<!\\)\$(?![\d$])"
+)
+_LATEX_MATH_RE = re.compile(
+    r"(?<!\\)\\\((?:[^\\\n]|\\.)+?\\\)|(?<!\\)\\\[(?:[^\\\n]|\\.)+?\\\]"
+)
+# 两个星号的加粗分隔符，每一侧允许被 0..N 个反斜杠转义
+_ESCAPED_BOLD_DELIM_RE = re.compile(r"(?<!\*)(\\*\*\\*\*)(?!\*)")
 _TOKEN_PREFIX = "\x00MFNORM"
 
 
@@ -154,8 +175,11 @@ def _restore_tokens(text: str, tokens: list[str]) -> str:
     return text
 
 
-def _mask_inline_code(line: str, put: Any) -> str:
-    return _INLINE_CODE_RE.sub(lambda match: put(match.group(0)), line)
+def _mask_inline_protected(line: str, put: Any) -> str:
+    """用占位符保护行内代码与数学公式，避免后续转义修复改动其中内容。"""
+    masked = _INLINE_CODE_RE.sub(lambda match: put(match.group(0)), line)
+    masked = _INLINE_DISPLAY_MATH_RE.sub(lambda match: put(match.group(0)), masked)
+    return _INLINE_MATH_RE.sub(lambda match: put(match.group(0)), masked)
 
 
 def _repair_escaped_heading(line: str) -> tuple[str, str | None]:
@@ -177,7 +201,69 @@ def _repair_escaped_heading(line: str) -> tuple[str, str | None]:
     return repaired, repaired
 
 
-def _repair_escaped_links(line: str, line_no: int) -> tuple[str, list[NormalizationChange]]:
+def _repair_escaped_list_marker(line: str) -> tuple[str, str | None]:
+    """修复行首被整体转义的列表标记（\\- 项 / 1\\. 项），不动行内字面量。"""
+    match = _ESCAPED_LIST_RE.match(line)
+    if not match:
+        return line, None
+    marker = match.group("marker") or ""
+    cleaned = marker.replace("\\", "")
+    if cleaned == marker:
+        return line, None
+    repaired = (
+        f"{match.group('prefix')}{cleaned}{match.group('space')}{match.group('text')}"
+    )
+    if repaired == line:
+        return line, None
+    return repaired, repaired
+
+
+def _repair_escaped_bold(
+    masked: str,
+    line_no: int,
+    tokens: list[str],
+) -> tuple[str, list[NormalizationChange]]:
+    """成对修复被反斜杠转义的双星加粗分隔符，正文中的单星字面量保持不变。"""
+    matches = list(_ESCAPED_BOLD_DELIM_RE.finditer(masked))
+    if len(matches) < 2:
+        return masked, []
+    changes: list[NormalizationChange] = []
+    parts: list[str] = []
+    cursor = 0
+    index = 0
+    while index + 1 < len(matches):
+        opening, closing = matches[index], matches[index + 1]
+        body = masked[opening.end() : closing.start()]
+        delimiters = opening.group(1) + closing.group(1)
+        index += 2
+        if not body.strip() or "\\" not in delimiters:
+            continue
+        raw_before = _restore_tokens(
+            masked[opening.start() : closing.end()], tokens
+        )
+        repaired_snippet = f"**{body}**"
+        parts.append(masked[cursor : opening.start()])
+        parts.append(repaired_snippet)
+        cursor = closing.end()
+        changes.append(
+            NormalizationChange(
+                kind="bold_escape",
+                line=line_no,
+                before=raw_before,
+                after=_restore_tokens(repaired_snippet, tokens),
+                message="修复被错误转义的加粗 Markdown 标记",
+            )
+        )
+    if not changes:
+        return masked, []
+    parts.append(masked[cursor:])
+    return "".join(parts), changes
+
+
+def _repair_inline_escapes(
+    line: str, line_no: int
+) -> tuple[str, list[NormalizationChange]]:
+    """修复一行普通 Markdown 中的链接/图片与加粗转义，保护代码、公式和 URL。"""
     if "\\" not in line:
         return line, []
     tokens: list[str] = []
@@ -186,7 +272,7 @@ def _repair_escaped_links(line: str, line_no: int) -> tuple[str, list[Normalizat
         tokens.append(value)
         return f"{_TOKEN_PREFIX}{len(tokens) - 1}\x00"
 
-    masked = _mask_inline_code(line, put)
+    masked = _mask_inline_protected(line, put)
     changes: list[NormalizationChange] = []
 
     def image_repl(match: re.Match[str]) -> str:
@@ -206,8 +292,8 @@ def _repair_escaped_links(line: str, line_no: int) -> tuple[str, list[Normalizat
             NormalizationChange(
                 kind="image_escape",
                 line=line_no,
-                before=raw,
-                after=repaired,
+                before=_restore_tokens(raw, tokens),
+                after=_restore_tokens(repaired, tokens),
                 message="修复被错误转义的图片 Markdown 标记",
             )
         )
@@ -222,7 +308,7 @@ def _repair_escaped_links(line: str, line_no: int) -> tuple[str, list[Normalizat
         cp = match.group("cp") or ""
         raw = match.group(0)
         if "\\" not in (ob + cb + op + cp):
-            return raw
+            return put(raw)
         label = match.group("label") or ""
         url = match.group("url") or ""
         title = match.group("title") or ""
@@ -231,15 +317,127 @@ def _repair_escaped_links(line: str, line_no: int) -> tuple[str, list[Normalizat
             NormalizationChange(
                 kind="link_escape",
                 line=line_no,
-                before=raw,
-                after=repaired,
+                before=_restore_tokens(raw, tokens),
+                after=_restore_tokens(repaired, tokens),
                 message="修复被错误转义的链接 Markdown 标记",
             )
         )
         return put(repaired)
 
     masked = _ESCAPED_LINK_RE.sub(link_repl, masked)
+    # 兜底保护 URL 中带反斜杠等未被上面模式匹配的链接，避免被加粗修复改动地址
+    masked = _GENERIC_IMAGE_RE.sub(lambda match: put(match.group(0)), masked)
+    masked = _GENERIC_LINK_RE.sub(lambda match: put(match.group(0)), masked)
+    # 显式 LaTeX 公式行内分隔符同样保护，排在链接处理之后避免误吞转义链接
+    masked = _LATEX_MATH_RE.sub(lambda match: put(match.group(0)), masked)
+    masked, bold_changes = _repair_escaped_bold(masked, line_no, tokens)
+    changes.extend(bold_changes)
     return _restore_tokens(masked, tokens), changes
+
+
+def _mask_table_protected(line: str, put: Any) -> str:
+    masked = _mask_inline_protected(line, put)
+    masked = _ESCAPED_IMAGE_RE.sub(lambda match: put(match.group(0)), masked)
+    masked = _ESCAPED_LINK_RE.sub(lambda match: put(match.group(0)), masked)
+    masked = _GENERIC_IMAGE_RE.sub(lambda match: put(match.group(0)), masked)
+    return _GENERIC_LINK_RE.sub(lambda match: put(match.group(0)), masked)
+
+
+def _unescape_escaped_table_row(line: str) -> str | None:
+    """当一行表格的管道符全部被转义时恢复为表格分隔符；已有未转义管道符则不动。"""
+    if "\\|" not in line:
+        return None
+    tokens: list[str] = []
+
+    def put(value: str) -> str:
+        tokens.append(value)
+        return f"{_TOKEN_PREFIX}{len(tokens) - 1}\x00"
+
+    masked = _mask_table_protected(line, put)
+    if "\\|" not in masked or re.search(r"(?<!\\)\|", masked):
+        return None
+    repaired = re.sub(r"\\+\|", "|", masked)
+    if repaired == masked:
+        return None
+    return _restore_tokens(repaired, tokens)
+
+
+def _is_table_separator_line(line: str) -> bool:
+    cells = [cell.strip() for cell in (line or "").strip().strip("|").split("|")]
+    return bool(cells) and all(
+        re.fullmatch(r":?-{3,}:?", cell or "") for cell in cells
+    )
+
+
+def _repair_escaped_tables(
+    lines: list[str],
+    protected: list[bool],
+    changes: list[NormalizationChange],
+) -> None:
+    """按表头 + 分隔行上下文修复整张被转义管道符破坏的 Markdown 表格。"""
+    index = 0
+    total = len(lines)
+    while index + 1 < total:
+        if protected[index] or protected[index + 1]:
+            index += 1
+            continue
+        separator = lines[index + 1]
+        repaired_separator = _unescape_escaped_table_row(separator)
+        if repaired_separator is not None:
+            if not _is_table_separator_line(repaired_separator):
+                index += 1
+                continue
+        elif not _is_table_separator_line(separator):
+            index += 1
+            continue
+        header = lines[index]
+        if "|" not in header and "\\|" not in header:
+            index += 1
+            continue
+        repaired_header = _unescape_escaped_table_row(header)
+        if repaired_header is not None and repaired_header != header:
+            changes.append(
+                NormalizationChange(
+                    kind="table_escape",
+                    line=index + 1,
+                    before=header,
+                    after=repaired_header,
+                    message="修复被错误转义的表格管道符",
+                )
+            )
+            lines[index] = repaired_header
+        if repaired_separator is not None and repaired_separator != separator:
+            changes.append(
+                NormalizationChange(
+                    kind="table_escape",
+                    line=index + 2,
+                    before=separator,
+                    after=repaired_separator,
+                    message="修复被错误转义的表格管道符",
+                )
+            )
+            lines[index + 1] = repaired_separator
+        cursor = index + 2
+        while cursor < total:
+            if protected[cursor] or not lines[cursor].strip():
+                break
+            if "|" not in lines[cursor] and "\\|" not in lines[cursor]:
+                break
+            row = lines[cursor]
+            repaired_row = _unescape_escaped_table_row(row)
+            if repaired_row is not None and repaired_row != row:
+                changes.append(
+                    NormalizationChange(
+                        kind="table_escape",
+                        line=cursor + 1,
+                        before=row,
+                        after=repaired_row,
+                        message="修复被错误转义的表格管道符",
+                    )
+                )
+                lines[cursor] = repaired_row
+            cursor += 1
+        index = cursor
 
 
 def _directive_variant(name: str, rest: str) -> str | None:
@@ -481,8 +679,19 @@ class MarkdownNormalizer:
                         message="修复被错误转义的标题标记",
                     )
                 )
-            repaired, link_changes = _repair_escaped_links(repaired, line_no)
-            changes.extend(link_changes)
+            repaired, list_after = _repair_escaped_list_marker(repaired)
+            if list_after is not None:
+                changes.append(
+                    NormalizationChange(
+                        kind="list_escape",
+                        line=line_no,
+                        before=line,
+                        after=repaired,
+                        message="修复被错误转义的列表标记",
+                    )
+                )
+            repaired, inline_changes = _repair_inline_escapes(repaired, line_no)
+            changes.extend(inline_changes)
             out_lines.append(repaired)
             protected.append(False)
 
@@ -517,6 +726,7 @@ class MarkdownNormalizer:
                 }
             )
 
+        _repair_escaped_tables(out_lines, protected, changes)
         out_lines, protected = _merge_duplicate_references(out_lines, protected, changes)
 
         # 规范化多余空行/首尾空行（仅普通文本区域；代码块与公式块内部原样保留）

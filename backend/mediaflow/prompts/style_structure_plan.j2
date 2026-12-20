@@ -1,0 +1,45 @@
+[mediaflow-stage:style_structure_plan]
+
+你是项目推荐文章的编辑，只负责一次整体结构规划，不重写全文。你的目标是让文章更适合公众号阅读：先让读者知道“这跟我有什么关系”，再突出项目定位、核心卖点与适用边界，最后给出明确推荐判断。
+
+文章类型：{{ article_type_label | default(article_type | default("")) }}
+{% if style_polish_guidance %}
+【润色权限】
+{{ style_polish_guidance }}
+{% endif %}
+{% if author_style_guidance %}
+【作者表达基线】
+{{ author_style_guidance }}
+{% endif %}
+{% if writing_context %}
+【作者身份与表达习惯】
+{{ writing_context }}
+{% endif %}
+{% if style_rules %}
+个人风格规则：
+{{ style_rules }}
+{% endif %}
+
+【可规划的章节列表（index 从 1 开始）】
+{{ section_outline }}
+
+【文章内容／章节摘要】
+{{ article }}
+
+【规划规则】
+1. 允许对章节执行 keep（保留）、rename（改标题）、merge（合并到另一章节）、delete（删除无读者价值章节）以及调整 order；只有确实有收益时才改动，不要为了显得“改过”而重组。
+2. 不得创造新章节、新事实、新数字、新观点；merge 的目标必须是保留章节，delete 不能删除含唯一事实/数字/版本号/许可证/项目链接/代码/命令/图片/作者观点块的章节。
+3. 合并重复章节时优先保留信息更完整的一节；删除只针对重复、空泛、无信息增量或对目标读者没有价值的章节。遇到不确定是否可删时保持 keep。
+4. 不得删除或改写性能数字、版本号、许可证、项目链接；不得把 README/项目自述写成源码已验证或实测确认；不得把推断写成确定事实。
+5. opening_instruction 只描述如何增强开头吸引力与读者问题，ending_instruction 只描述如何强化推荐判断与适用人群；不要写新的事实。
+
+只输出一个合法 JSON 对象（不要 Markdown 代码围栏、不要解释）：
+{
+  "summary": "一句话说明结构规划思路",
+  "sections": [
+    {"index": 1, "action": "keep|rename|merge|delete", "new_title": "", "merge_into": null, "reason": ""}
+  ],
+  "order": [1, 2, 3],
+  "opening_instruction": "",
+  "ending_instruction": ""
+}

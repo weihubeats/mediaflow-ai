@@ -16,6 +16,12 @@ _NUMBER_RE = re.compile(
 _VERSION_RE = re.compile(r"\bv\d+(?:\.\d+)+\b")
 _DATE_RE = re.compile(r"\b\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\b")
 _URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
+# 许可证是硬事实：不能把 MIT 改成 Apache，也不能在润色时凭空加入许可证。
+_LICENSE_RE = re.compile(
+    r"(?<![A-Za-z])(?:MIT|Apache(?:[- ]2\.0)?|GPL-?[23](?:\.\d)?|LGPL-?[23](?:\.\d)?|"
+    r"AGPL-?3(?:\.\d)?|BSD-[23]-Clause|MPL-2\.0|ISC|Unlicense|CC-BY-(?:4\.0|SA-4\.0))(?![A-Za-z])",
+    re.IGNORECASE,
+)
 
 
 def _split_code_blocks(text: str) -> tuple[list[str], str]:
@@ -40,6 +46,7 @@ class FactSnapshot:
     code_blocks: list[str] = field(default_factory=list)
     inline_code: list[str] = field(default_factory=list)
     commands: list[str] = field(default_factory=list)
+    licenses: list[str] = field(default_factory=list)
     headings: list[str] = field(default_factory=list)          # 含层级（## x）
     tables: int = 0
     blockquotes: list[str] = field(default_factory=list)
@@ -58,6 +65,7 @@ class FactSnapshot:
             code_blocks=list(data.get("code_blocks") or []),
             inline_code=list(data.get("inline_code") or []),
             commands=list(data.get("commands") or []),
+            licenses=list(data.get("licenses") or []),
             headings=list(data.get("headings") or []),
             tables=int(data.get("tables") or 0),
             blockquotes=list(data.get("blockquotes") or []),
@@ -115,6 +123,10 @@ def extract_snapshot(text: str) -> FactSnapshot:
             for line in remaining.split("\n")
             if line.strip().startswith("$ ")
         ][:30],
+        licenses=list(dict.fromkeys(
+            re.sub(r"\s+", " ", match.group(0)).strip()
+            for match in _LICENSE_RE.finditer(remaining)
+        ))[:30],
         headings=headings[:80],
         tables=tables,
         blockquotes=blockquotes,
@@ -122,9 +134,18 @@ def extract_snapshot(text: str) -> FactSnapshot:
 
 
 def compare_snapshots(
-    before: FactSnapshot, after: FactSnapshot
+    before: FactSnapshot,
+    after: FactSnapshot,
+    *,
+    allow_structure: bool = False,
+    allow_tables: bool = False,
+    allow_blockquotes: bool = False,
 ) -> tuple[bool, list[str], list[str]]:
-    """比对修订前后快照。返回 (是否通过, 失败列表, 警告列表)。"""
+    """比对修订前后快照。返回 (是否通过, 失败列表, 警告列表)。
+
+    默认严格保护标题层级/表格/引用；项目推荐的整体结构重组可显式允许这些结构变化，
+    但数字、版本号、许可证、链接、图片、代码与命令等事实始终严格比对。
+    """
     failures: list[str] = []
     warnings: list[str] = []
 
@@ -142,22 +163,32 @@ def compare_snapshots(
     _missing("代码块", before.code_blocks, after.code_blocks)
     _missing("行内代码", before.inline_code, after.inline_code)
     _missing("命令", before.commands, after.commands)
-    _missing("引用内容", before.blockquotes, after.blockquotes)
+    before_licenses = {item.lower() for item in before.licenses}
+    after_licenses = {item.lower() for item in after.licenses}
+    for item in before.licenses:
+        if item.lower() not in after_licenses:
+            failures.append(f"许可证丢失或变化: {item[:80]}")
+    for item in after.licenses:
+        if item.lower() not in before_licenses:
+            failures.append(f"新增或改变许可证: {item[:80]}")
+    if not allow_blockquotes:
+        _missing("引用内容", before.blockquotes, after.blockquotes)
 
-    if before.tables != after.tables:
+    if not allow_tables and before.tables != after.tables:
         failures.append(f"表格数量变化: {before.tables} -> {after.tables}")
 
-    # 标题层级保护（第五节）：各级数量一致、顺序非空
-    before_levels: dict[int, int] = {}
-    after_levels: dict[int, int] = {}
-    for heading in before.headings:
-        level = len(heading) - len(heading.lstrip("#"))
-        before_levels[level] = before_levels.get(level, 0) + 1
-    for heading in after.headings:
-        level = len(heading) - len(heading.lstrip("#"))
-        after_levels[level] = after_levels.get(level, 0) + 1
-    if before_levels != after_levels:
-        failures.append(f"标题层级结构变化: {before_levels} -> {after_levels}")
+    # 标题层级保护（第五节）：各级数量一致、顺序非空；重组模式可显式放行
+    if not allow_structure:
+        before_levels: dict[int, int] = {}
+        after_levels: dict[int, int] = {}
+        for heading in before.headings:
+            level = len(heading) - len(heading.lstrip("#"))
+            before_levels[level] = before_levels.get(level, 0) + 1
+        for heading in after.headings:
+            level = len(heading) - len(heading.lstrip("#"))
+            after_levels[level] = after_levels.get(level, 0) + 1
+        if before_levels != after_levels:
+            failures.append(f"标题层级结构变化: {before_levels} -> {after_levels}")
 
     # 新增数字告警（AI 不应新增数据；放宽为警告而非失败——改写可能合理展开）
     before_set = set(before.numbers)

@@ -329,8 +329,22 @@ def _is_uncertain(claim: dict) -> bool:
     )
 
 
+def _has_explicit_negative_status(text: str) -> bool:
+    value = str(text or "")
+    return any(
+        marker in value
+        for marker in (
+            "不支持", "尚未支持", "未实现", "尚未实现", "待实现", "无法", "不能",
+            "尚未核实", "未核实", "尚不确定", "不足以确认", "仍待验证",
+            "规划中", "还在规划", "仍在规划", "限制", "暂不支持",
+        )
+    )
+
+
 def _is_certain(claim: dict) -> bool:
     text = str(claim.get("claim_text") or "")
+    if _has_explicit_negative_status(text):
+        return False
     declared = claim.get("declared_claim_type") or claim.get("claim_type")
     # 用声明类型判定「后文把它写成确定结论」，避免核查降调后漏检原文本的表述问题
     is_fact_claim = (
@@ -450,6 +464,23 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
         confidence = 0.5
         note = note or "不同来源存在冲突，不能作为确定结论"
         reasoning = f"关联事实存在来源冲突：{conflicted[0].get('fact_text', '')[:60]}"
+    elif ctype == "SOURCE_CLAIM":
+        # 模型已明确标为项目/README/文档自述：保留 SOURCE_CLAIM，不误降为 UNKNOWN；
+        # 有可定位来源时算部分核实，但仍不能当作已验证的独立事实。
+        strong = [f for f in matched if f.get("verification_status") == "VERIFIED"]
+        if matched and (strong or supported or partial):
+            status = "PARTIALLY_VERIFIED" if strong else "UNVERIFIED"
+            confidence = 0.55 if status == "PARTIALLY_VERIFIED" else 0.3
+            reasoning = "项目/文档自述：" + ("；".join(reasoning_parts[:2]) or "已关联素材中的来源")
+            if not strong:
+                gaps.append("SOURCE_CLAIM 仅关联到未完全核实的事实来源")
+        else:
+            status = "UNVERIFIED"
+            confidence = 0.2
+            note = note or "当前素材不足以确认这条项目/文档自述"
+            if matched:
+                gaps.append("SOURCE_CLAIM 缺少可定位的已核实来源")
+            reasoning = reasoning or "项目/文档自述，尚未定位到可核实来源"
     elif ctype == "MEASURED_RESULT" and matched:
         # 实测结论硬门槛：只要有关联证据就执行（不要求整句完全命中，避免漏判），
         # 源码实现不能充当「测量数据」，只有 Benchmark/Release 原始出处才算实测。
@@ -762,8 +793,12 @@ def detect_claim_conflicts(
             for e in (claim.get("evidence_ids") or []) if e in by_id
         )
 
-        # 3) 计划/路线图写成已实现
-        if any(m in text for m in ROADMAP_MARKERS) and any(m in text for m in IMPLEMENTED_MARKERS):
+        # 3) 计划/路线图写成已实现（明确写「规划中/尚未实现/不支持」时不误报）
+        if (
+            any(m in text for m in ROADMAP_MARKERS)
+            and any(m in text for m in IMPLEMENTED_MARKERS)
+            and not _has_explicit_negative_status(text)
+        ):
             add(
                 "roadmap_as_done", [cid],
                 f"把计划/路线图内容写成已实现：{text[:50]}",
@@ -805,10 +840,13 @@ def detect_claim_conflicts(
                 text,
             )
 
-        # 6) 推断/观点写成确定结论
-        if claim.get("claim_type") in ("INFERENCE", "OPINION", "UNKNOWN") and any(
-            m in text for m in CERTAINTY_MARKERS
-        ) and not _has_hedge(text):
+        # 6) 推断/观点写成确定结论（明确写限制/规划/不支持的不算确定结论）
+        if (
+            claim.get("claim_type") in ("INFERENCE", "OPINION", "UNKNOWN")
+            and any(m in text for m in CERTAINTY_MARKERS)
+            and not _has_hedge(text)
+            and not _has_explicit_negative_status(text)
+        ):
             add(
                 "uncertainty_then_certainty", [cid],
                 f"推断/观点缺少不确定性措辞：{text[:50]}",
@@ -946,6 +984,7 @@ def build_claim_report(
         if c.get("claim_type") in ("INFERENCE", "OPINION", "UNKNOWN")
         and any(m in str(c.get("claim_text") or "") for m in CERTAINTY_MARKERS)
         and not _has_hedge(str(c.get("claim_text") or ""))
+        and not _has_explicit_negative_status(str(c.get("claim_text") or ""))
     ]
 
     type_counts = Counter(str(c.get("claim_type")) for c in claims)
@@ -1186,18 +1225,22 @@ def detect_risky_deai_introductions(
         domains = _conclusion_domains(text)
         if not (domains & risky_domains):
             continue
-        if _numbers(text):
-            introduced_risky.append({
-                "sentence": text[:160],
-                "domains": sorted(domains),
-            })
-            continue
-        # 无数字的因果/性能/架构结论：若原文已有同主题句子，视为改写；否则视为新结论
+        sentence_numbers = _numbers(text)
+        # 同主题、同数字的口径改写属于润色；只有引入新数字或把原数字挪到新结论时才拦截。
         rephrased = any(
             (domains & original_domains)
             and _same_subject({"claim_text": original_text}, {"claim_text": text})
+            and (not sentence_numbers or sentence_numbers <= allowed_numbers)
             for original_text, original_domains in original_risky
         )
+        if sentence_numbers:
+            if not rephrased or (sentence_numbers - allowed_numbers):
+                introduced_risky.append({
+                    "sentence": text[:160],
+                    "domains": sorted(domains),
+                })
+            continue
+        # 无数字的因果/性能/架构结论：若原文已有同主题句子，视为改写；否则视为新结论
         if not rephrased:
             introduced_causal.append({
                 "sentence": text[:160],

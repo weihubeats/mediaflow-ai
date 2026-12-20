@@ -4,6 +4,13 @@
 文章标题：{{ title }}
 目标字数：{{ target_words }}
 
+{% if article_type_guidance %}
+{{ article_type_guidance }}
+{% endif %}
+{% if quality_review_guidance %}
+{{ quality_review_guidance }}
+{% endif %}
+
 确定性检查指标（JSON）：
 {{ metrics_json }}
 
@@ -58,7 +65,12 @@
 3. 十个维度 key 必须全部出现在 dimension_feedback 中，score 为 0-100 的整数；
 4. 不得编造文章或事实清单中不存在的数据、来源或结论；事实准确性以事实清单的核验状态（VERIFIED / PARTIALLY_VERIFIED / UNVERIFIED / CONFLICTED）为准；
 5. need_regenerate=true 仅用于必须重写整段/整章才能解决的问题（如内容空洞、结构缺失）；
+{% if quality_review_profile and quality_review_profile.key == "project_recommendation" %}
+6. 事实准确性是共同红线：没有来源的具体数字、未核实性能数据、冲突来源被写成确定结论都属于严重问题；但不要因为项目推荐缺少源码路径、函数调用链、Benchmark 实现细节或大量 Claim/Evidence ID 就判为严重问题，也不要降低来源覆盖评分来变相要求这些内容。
+7. 项目推荐按类型审查清单检查：项目定位、核心卖点、读者实际问题、事实错误、夸大宣传、使用方式、适用人群、公众号阅读感、重复段落与作者风格；若正文明显写成深度分析/源码拆解/功能清单/研究报告，明确指出 article_type_mismatch 并建议重新组织章节（need_regenerate=true），不能只做句子级修补。Claim 只标记 0-6 条关键事实/核心判断，作者建议与适用人群标为 OPINION，无需强行填写 evidence_ids。
+{% else %}
 6. 事实准确性、来源覆盖两个维度要特别关注：没有来源的具体数字、未核实的性能数据、冲突来源被写成确定结论都属于严重问题。
 7. 结论证据链（Claim）检查：把每条重要结论归为「已证实事实 / 项目作者声称 / AI 推断 / 作者观点 / 未知 / 证据冲突」。DIRECT_FACT、MEASURED_RESULT 必须有可定位证据（README 行号、源码路径+行号、官方文档链接、Release/API 数据、Benchmark 原始出处），仅凭关键词命中不算证明；「使用 Rust」不能单独证明性能提升归因，「协议允许」不能证明产品已实现，「支持手机连接」不能证明手机端完整开发。
+{% endif %}
 8. 前后矛盾检查：先说未核实后说确定、同一功能不同状态、数值/单位/对象不一致、计划被写成已实现、相关性被写成因果。把发现的问题写进 issues（dimension 用 factual_accuracy 或 logical_coherence，severity 用 major/critical），excerpt 仍必须逐字来自正文。
 9. 重复与信息增量检查：章节主题是否重复、段落/句子是否语义重复、同一结论是否多次出现、段落是否没有新增信息、标题句式是否重复、是否只是 README 翻译或功能清单堆砌；发现重复优先建议删减，不要建议为凑字数扩写。

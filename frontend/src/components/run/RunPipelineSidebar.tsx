@@ -70,7 +70,7 @@ export function RunPipelineSidebar({
   const [tab, setTab] = useState<CenterTab>("stages");
 
   const outlineData = run.stage_outputs?.outline as
-    | { sections: OutlineSection[]; estimated_total?: number }
+    | { sections: OutlineSection[]; estimated_total?: number; target_reader?: string }
     | undefined;
   const writtenSections =
     ((run.stage_outputs?.writing as { sections?: WrittenSection[] } | undefined)?.sections) ?? [];
@@ -540,9 +540,24 @@ export function RunPipelineSidebar({
                         </span>
                         <Badge tone="muted">~{sec.estimated_length}字</Badge>
                       </div>
-                      {sec.purpose && (
+                      {(sec.section_purpose || sec.purpose) && (
                         <div className="mt-0.5 text-[11px] text-primary/80">
-                          目标：{sec.purpose}
+                          目标：{sec.section_purpose || sec.purpose}
+                        </div>
+                      )}
+                      {sec.core_message && (
+                        <div className="mt-0.5 text-[11px] text-foreground">
+                          核心信息：{sec.core_message}
+                        </div>
+                      )}
+                      {sec.necessary_facts && sec.necessary_facts.length > 0 && (
+                        <div className="mt-0.5 text-[11px] text-muted">
+                          必要事实：{sec.necessary_facts.join("；")}
+                        </div>
+                      )}
+                      {sec.recommended_expression && (
+                        <div className="mt-0.5 text-[11px] text-muted">
+                          表达：{sec.recommended_expression}
                         </div>
                       )}
                       {sec.key_points.length > 0 && (

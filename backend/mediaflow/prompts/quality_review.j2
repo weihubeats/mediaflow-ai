@@ -1,6 +1,6 @@
 [mediaflow-stage:quality_review]
 
-你是苛刻但建设性的审稿人。审查这篇文章的质量。
+你是苛刻但建设性的审稿人。先确认文章类型，再按该类型的审查标准检查；不要把深度分析的必备项套给项目推荐，也不要把项目推荐的阅读标准套给深度分析。
 
 文章全文：
 {{ article }}
@@ -17,12 +17,14 @@
 【当前文章类型定位（检查结构、深度、读者价值是否真的符合该类型）】
 {{ article_type_guidance }}
 {% endif %}
-{% if author_style_guidance %}
-{{ author_style_guidance }}
-{% endif %}
-{% if review_checklist %}
+{% if quality_review_guidance %}
+{{ quality_review_guidance }}
+{% elif review_checklist %}
 【本文章类型的质量审查清单（逐条检查并写进 issues）】
 {{ review_checklist }}
+{% endif %}
+{% if author_style_guidance %}
+{{ author_style_guidance }}
 {% endif %}
 {% if author_voice %}
 【作者独立观点与证据边界检测（确定性初判，需结合全文核实）】
@@ -32,41 +34,74 @@
 文章策划报告 EditorialBrief（全文应服务其核心问题与核心判断）：{{ brief | default({}) | tojson }}
 目标字数：{{ target_words }}
 
-检查项：
-1. 数字/参数/版本号是否与事实清单一致（列出不一致处，包括单位/对象语义被改写的情况）
-2. 是否存在明显的 AI 套话、空洞排比、重复表述
-3. 章节衔接是否自然
-4. 是否出现「事实清单和素材原文都没有依据」的编造数据（数字在事实清单中但状态为 UNVERIFIED 的，属于第 5 项，不要重复算作编造；事实清单已完整提供，不要声称"清单里没有"除非确实不存在）
-5. 是否把 UNVERIFIED/CONFLICTED 的事实写成了确定结论（应使用不确定性措辞或删除）
-6. 是否有 AI 味万能句式（不是…而是…/不仅…更是…/真正的…是/核心逻辑在于/边界不在…而在…/这为…提供了可复用的模板）和每节强行升华、重复结论
-7. 图片是否全部为 Markdown 原图引用（![说明](地址)）：不得出现模型自行生成/编造的图片地址；同时检查文章末尾没有多余句读标点（如「。」）
-8. 结构化排版块（:::callout/opinion/info/warning/takeaway）是否只在真正有价值处使用：是否每个段落都套卡片、作者观点是否与素材事实混淆、风险提示是否有依据、普通段落是否被强行包装成重点块、是否出现未闭合的 ::: 块
-9. 前后结论是否冲突：先说「尚未核实/不确定」后面又写成确定结论；同一功能出现不同状态描述；数值、单位、对象不一致；计划/路线图被写成已实现；协议能力被写成产品能力；相关性被写成因果
-10. 区分「已证实事实 / 项目作者声称 / AI 推断 / 作者观点 / 未知」：推断和观点必须使用不确定性措辞，不得伪装成确定事实
-11. 重复与信息增量：章节主题是否重复、段落/句子是否语义重复、同一结论是否多次出现、段落是否没有新增信息、标题句式是否重复；发现重复优先建议删减，不要建议扩写凑字数
-12. 是否只是 README 翻译或功能清单堆砌：章节结构是否照搬 README 目录，是否只有事实罗列而没有分析、取舍与作者判断
-13. 是否符合 EditorialBrief 的核心问题与核心判断；观点是否有推理过程（是否只是用「我认为」包装事实复述）；是否为了凑字数重复或空泛扩写
-14. 整体阅读：章节之间是否有推进/承接，是否只是独立的单章拼接；开头是否直接进入本文要解决的问题，结尾是否落到具体判断/边界而不是空洞升华
-15. 叙述类型匹配：当前文章类型的叙述方式是否得到体现（项目介绍看定位/适用边界，开源深挖看源码证据/设计代价，技术原理解释看机制/例子/边界，产品对比看维度/成本/选择条件，行业趋势看信号/情景/不确定性，个人观点看论点/推理/反方/改变条件）；是否强行套用「开头→论证→opinion 总结」的固定章节结构
-16. 作者风格是否影响选题角度、关注的技术细节、观点形成方式、事实与观点组织以及开头结尾，而不仅仅是替换措辞；同时检查是否把历史文章句式机械复制到本文，或把所有文章强行写成同一种风格
-17. 作者独立观点是否保留：个人观点/评价不能被删成纯资料介绍；但无证据的观点不得用「已经/必然/完全/证明」等确定措辞包装成事实，应保留为判断/推断并说明边界或补充证据
+通用检查项（所有文章类型共同红线）：
+1. 事实准确性：数字/参数/版本号/功能状态是否与事实清单和素材一致；是否把「项目作者声称/README 自述/计划/规划/推断/观点」写成已证实事实；是否出现事实清单和素材原文都没有依据的编造数据。事实清单中 UNVERIFIED/CONFLICTED 的项不要写成确定结论，也不要重复算作编造；事实清单已完整提供，不要声称「清单里没有」除非确实不存在。
+2. 表述冲突：前后结论是否矛盾，同一功能是否出现不同状态，数值/单位/对象是否不一致，计划/路线图是否被写成已实现，协议能力是否被写成产品能力，相关性是否被写成因果。
+3. 事实限定：是否为了口语化、去 AI 味或压缩篇幅删除了必要限定（来源、条件、版本、部署前提、测量口径、规划中能力）；口语化不能牺牲事实准确性。
+4. 编造与无依据观点：是否有素材和事实清单都没有依据的具体数字、经历、测试、竞品对比或绝对化结论；作者判断是否保留为判断/观点并写明边界。
+5. 重复与信息增量：章节主题是否重复、段落/句子是否语义重复、同一结论是否多次出现、段落是否没有新增信息、标题句式是否重复；发现重复优先建议删减或合并，不要建议扩写凑字数。
+6. 模板与 AI 味：是否有 AI 套话、空洞排比、「不是…而是…」「不仅…更是…」「真正的…是」「核心逻辑在于」等万能句式，是否每节强行升华或机械总结。
+7. 章节衔接与整体阅读：章节之间是否有推进/承接，是否只是独立段落拼接；开头是否进入文章要解决的问题，结尾是否落到具体判断/边界而不是空洞升华。
+8. 图片与 Markdown：图片是否全部为 Markdown 原图引用（![说明](地址)），不得出现模型自行生成/编造的图片地址；文章末尾没有多余句读标点（如「。」）。
+9. 结构化排版块：:::callout/opinion/info/warning/takeaway 是否只在真正有价值处使用，是否每段都套卡片、作者观点是否与素材事实混淆、普通段落是否被强行包装成重点块、是否有未闭合的 ::: 块。
+10. 是否只是 README 翻译或功能清单堆砌：章节是否照搬 README 目录，是否只有功能罗列而没有取舍、适用边界或作者判断。
+11. 作者风格：作者风格是否影响选题角度、关注细节、观点形成方式、事实与观点组织、开头结尾，而不是只替换措辞；不得机械复制历史文章句式或把不同文章强行写成同一种风格。
+12. 作者独立观点：个人观点/评价不能被删成纯资料介绍；无证据的观点不得用「已经/必然/完全/证明」等确定措辞包装成事实，应保留为判断/推断并说明边界或补充证据。
+{% if quality_review_profile and quality_review_profile.key == "project_recommendation" %}
+13. 项目推荐专项检查：项目定位是否清楚；核心卖点是否突出；是否解决读者实际问题；是否存在事实错误；是否存在夸大宣传或绝对化表述；使用方式是否准确；适用人群是否明确；是否具有公众号阅读感；是否有重复和无意义段落；是否符合作者风格。发现内容写成深度分析/源码拆解/研究报告/功能清单/软文时，必须明确指出 article_type_mismatch，并建议重新组织章节（增删、合并、调序、改标题或重写章节职责），不能只建议句子级修补。
+{% elif quality_review_profile and quality_review_profile.key == "deep_analysis" %}
+13. 深度分析专项检查：关键结论是否有证据；源码路径、函数/类、调用链与实现描述是否准确；技术推理是否完整；性能数据是否可比（条件、口径、基准、样本）；事实与推断是否区分；是否存在源码堆砌；是否存在逻辑漏洞。允许适度口语化辅助解释，但不得因口语化删除技术细节、证据、数据口径或把推断写成事实；若过度口语化失去技术严谨性，指出 article_type_mismatch 或 technical_rigor_gap，并允许重新组织章节补回证据与推理。
+{% else %}
+13. 文章类型匹配：正文结构、内容深度、读者价值是否符合当前文章类型；发现明显写成另一类型时，明确指出 article_type_mismatch，并建议重新组织章节而不是只修句子。
+{% endif %}
 
-并为文章中每条重要结论建立 Claim（最多 15 条）：
+{% if quality_review_profile and quality_review_profile.key == "project_recommendation" %}
+项目推荐 Claim 要求（从简，不要求每个卖点建 Claim）：
+- 只需识别最多 6 条关键事实或核心判断，优先检查事实错误、夸大宣传、无依据数字/性能数据、使用方式错误；没有关键事实 Claim 时返回空数组 []。
+- 不要把作者推荐判断、适用人群、使用建议列为 DIRECT_FACT 或 MEASURED_RESULT；这些标为 OPINION，可以不填 evidence_ids。
+- README/项目自述标为 SOURCE_CLAIM；没有源码路径、函数调用链、Benchmark 原始实现或大量 Evidence ID 不是项目推荐的问题，不得因此提出 issue 或降低 score。
+- DIRECT_FACT / MEASURED_RESULT 如确实无证据、UNVERIFIED / CONFLICTED 项被写成确定结论、出现事实错误或冲突，仍须按共同红线写进 issues。
+- evidence_ids 仅在事实清单中有对应 fact_id 时填写，否则为空数组；不要为了凑证据强行编造 id。
+请输出严格 JSON：
+{
+  "score": 1-10,
+  "issues": ["问题（注明位置；类型不匹配可写 article_type_mismatch：...，没有则空数组）"],
+  "suggestions": ["具体修改建议（最多 5 条；结构不匹配时建议重新组织章节）"],
+  "whole_article_edits": [
+    {"issue_type": "整体编辑问题类型", "message": "全文层面问题", "excerpt": "原文片段", "action": "rewrite_flow | restructure | hedge | add_info | adjust_narrative | adjust_article_type_fit", "suggestion": "具体修改建议"}
+  ],
+  "claims": [
+    {
+      "claim_id": "claim-1",
+      "claim_text": "文章中的关键事实或核心判断原文",
+      "claim_type": "DIRECT_FACT | MEASURED_RESULT | SOURCE_CLAIM | INFERENCE | OPINION | UNKNOWN | CONFLICT",
+      "evidence_ids": ["fact-1，可空"],
+      "source_ids": ["来源 id，可空"],
+      "verification_status": "VERIFIED | PARTIALLY_VERIFIED | UNVERIFIED | CONFLICTED",
+      "confidence": 0.0,
+      "reasoning": "判定依据",
+      "uncertainty_note": "不确定说明；确定事实留空",
+      "excerpt": "文章中逐字存在的原文片段"
+    }
+  ]
+}
+{% else %}
+Claim 要求：
+- 为文章中每条重要结论建立 Claim（最多 {{ quality_review_profile.max_claims if quality_review_profile and quality_review_profile.max_claims else 15 }} 条）：
 - claim_type 只能是：DIRECT_FACT（可定位的直接事实）、MEASURED_RESULT（有原始出处的实测结果）、SOURCE_CLAIM（项目作者/README/文档自述）、INFERENCE（AI 推断）、OPINION（作者观点）、UNKNOWN（素材不足）、CONFLICT（证据冲突）
 - 把「README 写着支持 X」「作者声称提升 X%」标为 SOURCE_CLAIM，不要标成 DIRECT_FACT
 - 把「使用 Rust 因此快 40%」「协议允许所以产品支持」这类归因/能力推断标为 INFERENCE，并写 uncertainty_note
 - 性能归因、资源消耗、数值推导：没有 Benchmark 原始出处或未写明计算过程与原始数据来源时一律标为 INFERENCE；不能仅凭 crate 拆分/模块注释推导并行初始化或性能提升，不能仅凭 Preview/实验性 API 推导具体内存节省比例；技术常识只能作背景解释，不得当作本项目实测结果
-- evidence_ids 填关联的事实清单 fact_id（没有就空数组）；source_ids/source_paths 填来源 id 与文件路径；evidence 不足时宁可标 UNKNOWN，不要编造 id
+- evidence_ids 填关联的事实清单 fact_id（没有就空数组）；source_ids/source_paths 只在有真实来源时填写，不得编造 id 或文件路径
 - excerpt 必须是文章中逐字存在的原文片段（系统会定位校验）
 - 系统会对 Claim 做确定性复核，可能降级 claim_type 并标出证据缺口
-
 请输出严格 JSON：
 {
   "score": 1-10,
-  "issues": ["问题（注明位置，没有则空数组）"],
-  "suggestions": ["具体修改建议（最多 5 条）"],
+  "issues": ["问题（注明位置；类型不匹配可写 article_type_mismatch：...，没有则空数组）"],
+  "suggestions": ["具体修改建议（最多 5 条；结构不匹配时建议重新组织章节）"],
   "whole_article_edits": [
-    {"issue_type": "整体编辑问题类型", "message": "全文层面问题", "excerpt": "原文片段", "action": "rewrite_flow | hedge | add_info | adjust_narrative", "suggestion": "具体修改建议"}
+    {"issue_type": "整体编辑问题类型", "message": "全文层面问题", "excerpt": "原文片段", "action": "rewrite_flow | restructure | hedge | add_info | adjust_narrative | adjust_article_type_fit", "suggestion": "具体修改建议"}
   ],
   "claims": [
     {
@@ -84,3 +119,4 @@
     }
   ]
 }
+{% endif %}

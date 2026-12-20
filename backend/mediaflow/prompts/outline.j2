@@ -1,6 +1,10 @@
 [mediaflow-stage:outline]
 
+{% if outline_strategy and outline_strategy.mode == "reader_value" %}
+你是公众号项目推荐文架构师。为读者设计一篇 3 分钟能看懂、能判断「值不值得试」的项目推荐大纲。
+{% else %}
 你是技术文章架构师。为文章设计大纲。
+{% endif %}
 
 标题/主题：{{ title }}
 写作角度：{{ angle }}
@@ -11,8 +15,13 @@
 【文章策划报告 EditorialBrief（大纲必须服务它，不得偏离）】
 {{ brief | default({}) | tojson }}
 
-可用事实清单（每章必须绑定 fact_ids；只能引用其中 VERIFIED/PARTIALLY_VERIFIED 条目作为确定事实，UNVERIFIED/CONFLICTED 条目只能写成推测/待核实）：{{ facts | tojson }}
+可用事实清单（只能引用其中 VERIFIED/PARTIALLY_VERIFIED 条目作为确定事实；UNVERIFIED/CONFLICTED 条目只能写成推测/待核实）：
+{{ facts | tojson }}
 目标字数：{{ target_words }} 字左右
+{% if target_words_guidance %}
+【篇幅控制】
+{{ target_words_guidance }}
+{% endif %}
 {% if narrative_guidance %}
 【文章叙述类型与动态结构（章节组织按类型变化，不固定套用开头-正文-总结）】
 {{ narrative_guidance }}
@@ -39,13 +48,19 @@
 用户要求：{{ user_requirements }}
 {% endif %}
 {% if research_findings %}
+{% if outline_strategy and outline_strategy.mode == "reader_value" %}
+【可参考的源码研究线索（仅在支撑读者亮点/限制时使用；不要单独写源码实现、采样数量、评测方法或证据缺口章节）】
+{% else %}
 【源码研究先验结论（章节研究问题与 must_study 必须使用这些源码发现/模块，不能把 README 声称写成实现）】
+{% endif %}
 {{ research_findings }}
+{% endif %}
+{% if outline_strategy_guidance %}
+{{ outline_strategy_guidance }}
 {% endif %}
 
 素材节选（供大纲引用出处）：
 {{ material }}
-
 {% if review_issues %}
 【上次大纲审查发现的问题（必须逐条修正，不得重复同样错误）】
 {% for issue in review_issues %}
@@ -53,6 +68,46 @@
 {% endfor %}
 {% endif %}
 
+{% if outline_strategy and outline_strategy.mode == "reader_value" %}
+项目推荐文大纲要求：
+- 全文服务 EditorialBrief 的核心读者问题与推荐判断；excluded_topics 中的素材不得单独成章或展开
+- 章节围绕读者问题、使用场景、亮点、与现有做法的差别、上手门槛、限制、值不值得试来组织；可按素材增删、合并、调序，不是固定模板
+- 允许把相关亮点合并成一章，也允许删掉对读者没有价值的技术细节；每个卖点只讲一次，**禁止为凑章节数拆内容**，也不要重复扩写
+- **每章只需要一个读者价值点，允许只由 1-2 个事实支撑**；不要为了看起来“有研究感”给每章堆事实、堆证据或拆章
+- **研究字段不是必填**：research_question、main_question、required_evidence、must_study、allowed_evidence、new_information、information_gain_target、depends_on、avoid_repeating、author_analysis、source_references 都可选；不要求每章填写，也不需要输出 source_path/源码采样数量
+- **每章必须填写**：
+  - section_purpose：这一章对读者的作用（如“用熟悉场景让读者对号入座”“用 1-2 个事实证明亮点”）
+  - core_message：本章核心信息（一句话说清读者要记住什么）
+  - necessary_facts：本章必要事实 1-2 条（可写 fact_id 或短事实描述；事实清单里没有的不要编）
+  - recommended_expression：推荐表达方式（如“口语化场景开头+第二人称短句”“一个亮点+一个数字+适用条件”“先给判断再给理由”）
+  - estimated_length：本章参考字数
+  - section_role 可选，可用：{{ section_role_options | default("opening / problem / capability_evidence / tradeoff / fit_boundary / checklist") }}
+- **大纲顶层必须填写 target_reader**（这本书/这篇推荐文面向的具体读者）
+- 禁止把「先看数字，再看口径」「基准代码在源码里缺席」「采用前先跑一遍这张表」「源码采样了多少文件」「证据缺口」这类研究/评测方法论内容当作章节；有性能数字时，只在亮点章用一两句话说明测试条件和适用边界
+- 不强制每章套用「开头 → 论证 → opinion 总结」，不要每章先背景后总结；章节按读者阅读节奏衔接
+- 不要把 README 目录（核心功能/安装说明/架构设计/社区/赞助）逐项翻译成章节
+- 章节标题口语化、具体、有画面感（6-16 字），可用少量 Emoji 或问句，但所有标题不要用同一个句式；标题不要出现事实清单之外的数字或规模
+- key_points / core_message / necessary_facts 中的数字和结论必须能在事实清单或素材找到依据
+- 篇幅按目标字数控制：建议 3-5 章，总字数以目标字数为准；内容少时 2-4 章即可，禁止注水
+
+请输出严格 JSON：
+{
+  "target_reader": "目标读者（具体到正在为什么问题困扰、当前做法）",
+  "sections": [
+    {
+      "section_id": "section-1",
+      "title": "章节标题",
+      "section_role": "opening",
+      "section_purpose": "本章对读者的作用",
+      "core_message": "本章核心信息（一句话）",
+      "necessary_facts": ["fact-1", "fact-2"],
+      "recommended_expression": "推荐表达方式",
+      "key_points": ["本章要展开的 1-3 个要点（可选）"],
+      "estimated_length": 350
+    }
+  ]
+}
+{% else %}
 要求：
 - 全文只回答 EditorialBrief.core_question，并围绕 central_thesis 推进；excluded_topics 中的素材不得单独成章或展开
 - 章节结构与叙述顺序必须服务当前文章叙述类型与文章类型（见上方类型定位），不同文章类型应产生不同的章节组织、技术关注点与观点形成方式；不要所有文章固定使用同一种章节模板
@@ -114,3 +169,4 @@
     }
   ]
 }
+{% endif %}

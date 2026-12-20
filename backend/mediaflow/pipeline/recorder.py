@@ -105,6 +105,12 @@ class StageRecorder:
             snapshot = dict(run.config_snapshot or {})
             snapshot.update(patch)
             run.config_snapshot = snapshot
+            if "target_words" in patch:
+                # 未显式指定字数时类型阶段可能调整默认篇幅；run 行与快照保持一致
+                try:
+                    run.target_words = int(patch["target_words"])
+                except (TypeError, ValueError):
+                    pass
             run.updated_at = utcnow()
             await session.commit()
 

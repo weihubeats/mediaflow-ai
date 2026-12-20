@@ -31,6 +31,7 @@ class GenerationContext:
     article_id: str | None = None
     instruction: str = ""
     target_words: int = 3000
+    target_words_explicit: bool = False
     style_rules: str = ""
     style_context: str = ""   # 风格画像（第九节：规则+语料片段，来自 StyleContextBuilder）
     writing_context: WritingContext | None = None  # 作者身份与表达习惯（运行快照，改动配置不影响历史）

@@ -36,6 +36,11 @@ from mediaflow.models.quality import (
     STATUS_REVISED,
     QualityReport,
 )
+from mediaflow.pipeline.article_types import (
+    quality_review_profile_for,
+    render_article_type_guidance,
+    render_quality_review_guidance,
+)
 from mediaflow.pipeline.claims import build_claim_report, recheck_revision_claims
 from mediaflow.pipeline.fact_evidence import check_fact_coverage, compact_facts_for_prompt
 from mediaflow.pipeline.prompts import PromptManager
@@ -286,6 +291,19 @@ class QualityService:
                     ),
                     "facts_json": _facts_json(ctx.facts),
                     "sources_json": _sources_summary(ctx.sources),
+                    "article_type": ctx.article_type or "",
+                    "article_type_guidance": (
+                        render_article_type_guidance(ctx.article_type)
+                        if ctx.article_type else ""
+                    ),
+                    "quality_review_guidance": (
+                        render_quality_review_guidance(ctx.article_type)
+                        if ctx.article_type else ""
+                    ),
+                    "quality_review_profile": (
+                        quality_review_profile_for(ctx.article_type)
+                        if ctx.article_type else {}
+                    ),
                     "content": _truncate_content(content),
                 },
                 style_rules=style_rules,

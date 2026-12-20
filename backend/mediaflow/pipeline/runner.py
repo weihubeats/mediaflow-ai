@@ -283,6 +283,11 @@ class PipelineRunner:
                     await self._sync_fact_evidences(run_id, output.get("facts") or [])
                 if stage_key == "article_type_selection":
                     # 类型结论回写快照：恢复/重生成/落库都以最终确定的类型为准
+                    if ctx.article_type_source in ("auto", "default"):
+                        # auto 运行时初始快照可能按素材预填了别的类型（例如 GitHub 预填
+                        # deep_analysis）；最终类型确定后必须按最终类型重新解析作者品牌
+                        # 与结构化风格，否则类型级作者配置/风格基线会注入错层。
+                        await self._refresh_author_context_for_type(ctx)
                     await self._recorder.update_config_snapshot(
                         run_id,
                         {
@@ -292,6 +297,12 @@ class PipelineRunner:
                             "article_type_plan": ctx.article_type_plan,
                             "narrative_type": ctx.narrative_type,
                             "effective_style": ctx.effective_style,
+                            "author_brand_snapshot": dict(ctx.author_brand or {}),
+                            "writing_context": (
+                                ctx.writing_context.to_dict() if ctx.writing_context else {}
+                            ),
+                            "target_words": ctx.target_words,
+                            "target_words_explicit": ctx.target_words_explicit,
                         },
                     )
                 prompt_versions = await self._collect_versions(run_id)
@@ -823,6 +834,7 @@ class PipelineRunner:
             article_id=run.article_id,
             instruction=run.instruction,
             target_words=run.target_words,
+            target_words_explicit=bool(config.get("target_words_explicit", True)),
             style_rules=str(config.get("style_rules") or ""),
             style_context=str(config.get("style_context") or ""),
             writing_context=WritingContext.from_dict(config.get("writing_context")),
@@ -1031,6 +1043,39 @@ class PipelineRunner:
                 "images": image_refs,
             }
 
+    async def _refresh_author_context_for_type(self, ctx: GenerationContext) -> None:
+        """按最终文章类型重新解析作者品牌、写作上下文与结构化风格（auto 类型）。"""
+        if not ctx.article_type:
+            return
+        try:
+            from mediaflow.branding.service import load_effective_brand
+            from mediaflow.branding.style_inheritance import resolve_effective_style
+            from mediaflow.branding.writing_context import build_writing_context
+
+            effective_brand = await load_effective_brand(
+                self._settings,
+                platform=ctx.platform or None,
+                article_type=ctx.article_type,
+                article_id=ctx.article_id,
+            )
+            ctx.author_brand = dict(effective_brand)
+            ctx.writing_context = build_writing_context(
+                effective_brand,
+                mode=ctx.mode,
+                platform=ctx.platform or "generic",
+                article_type=ctx.article_type,
+                narrative_type=ctx.narrative_type,
+            )
+            ctx.effective_style = resolve_effective_style(
+                effective_brand,
+                article_type=ctx.article_type,
+                platform=ctx.platform or None,
+                article_id=ctx.article_id,
+                mode=ctx.mode,
+            )
+        except Exception as exc:  # noqa: BLE001 作者上下文刷新失败不阻断生成
+            logger.warning("按最终文章类型刷新作者上下文失败（run=%s）：%s", ctx.run_id, exc)
+
     async def _build_provider(self, ctx: GenerationContext):
         from mediaflow.ai.config import pin_provider_config, resolve_provider_entry
 
@@ -1221,6 +1266,14 @@ class PipelineRunner:
                 snapshot_article_type = normalize_article_type(
                     str(snapshot.get("article_type") or "")
                 )
+                if not snapshot_article_type:
+                    selection = outputs.get("article_type_selection") or {}
+                    if isinstance(selection, dict):
+                        snapshot_article_type = normalize_article_type(
+                            str(selection.get("article_type") or "")
+                        )
+                    if snapshot_article_type:
+                        snapshot["article_type"] = snapshot_article_type
                 effective = await load_effective_brand(
                     self._settings,
                     platform=snapshot.get("platform"),

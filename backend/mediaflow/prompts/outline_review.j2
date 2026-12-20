@@ -4,11 +4,16 @@
 
 写作角度：{{ angle }}
 文章策划报告 EditorialBrief：{{ brief | default({}) | tojson }}
+{% if target_reader %}目标读者：{{ target_reader }}{% endif %}
 大纲：{{ outline | tojson }}
 事实清单：{{ facts | tojson }}
 目标字数：{{ target_words }}
 {% if research_findings %}
+{% if outline_strategy and outline_strategy.mode == "reader_value" %}
+【可参考的源码研究线索（只用于核对亮点/限制是否有依据，不要求写成研究章节）】
+{% else %}
 【源码研究先验结论（审查章节是否建立在源码发现/证据上，是否把 README 声称写成已实现）】
+{% endif %}
 {{ research_findings }}
 {% endif %}
 {% if article_type_guidance %}
@@ -23,6 +28,28 @@
 {{ outline_quality | tojson }}
 {% endif %}
 
+{% if outline_strategy and outline_strategy.mode == "reader_value" %}
+本项目推荐文大纲的检查项：
+1. 大纲顶层是否有 target_reader；每章是否有 section_purpose、core_message、necessary_facts、recommended_expression；necessary_facts 是否能在事实清单或素材中找到依据（每章 1-2 条即可，不要求堆事实）
+2. **章节是否围绕读者问题、场景、亮点、价值组织**：读者问题的钩子 → 项目是什么/解决什么问题 → 2-3 个亮点 → 与现有做法的差别 → 上手门槛 → 限制与不适合谁 → 值不值得试；允许按素材增删、合并、调序，不固定模板
+3. **是否出现连续的研究型章节**：如果连续章节在讲性能评测方法、测试口径、缺失基准、源码采样数量、源码实现细节、证据缺口等，判定不通过，要求改成读者问题/亮点/价值，技术细节只在支撑亮点时一句话说明条件
+4. 是否把同一卖点拆成多章重复解释；两章 core_message/主题高度相似时应合并为一章
+5. 是否按 README 目录（核心功能/安装说明/架构/社区/赞助）逐项翻译，或堆砌源码路径/架构术语；这类章节应删除或改写为读者价值章节
+6. 是否为了显得专业而保留对读者无价值的技术细节；允许合并相关内容、删掉细节，章节数由读者价值点决定
+7. 每章是否只承担一个读者价值点，key_points/core_message 是否与 EditorialBrief 的核心问题、亮点、推荐判断一致，是否偏离读者问题
+8. 章节标题是否口语化、具体、有画面感，是否避免所有标题同一句式，是否避免出现事实清单之外的数字或规模描述
+9. 是否每章都强行写背景、论证、opinion 总结；不要求固定结构
+10. estimated_length 合计是否符合目标字数（项目推荐默认 1200-1800 字），是否存在为凑字数虚增章节/字数
+
+请输出严格 JSON：
+{
+  "ok": true 或 false,
+  "issues": ["问题清单（每条一句，注明章节）"],
+  "revised_outline": null 或 修订后的完整大纲 JSON（有问题才给）
+}
+
+规则：小问题（措辞/顺序）直接给 revised_outline（ok=true）；结构性缺陷（连续研究型章节、按 README 目录翻译、重复卖点未合并、偏离读者问题、亮点无事实依据、缺少推荐判断）ok=false。修订大纲必须保留 target_reader，以及每章的 section_purpose/core_message/necessary_facts/recommended_expression/estimated_length；研究字段（research_question/required_evidence/must_study/allowed_evidence/new_information/information_gain_target/depends_on/avoid_repeating/author_analysis/source_references）均为可选，不必补齐，也不要为了“研究完整性”新增评测方法/基准缺失/源码采样章节。
+{% else %}
 检查项：
 1. 每章 key_points / key_claims / required_evidence 是否都能在事实清单或素材中找到依据（防编造）；素材不足的章节必须缩小研究问题或明确标注信息不足，不允许用猜测填充
 2. **每章是否定义独立研究问题（research_question / main_question）**：问题必须是可判断的研究问题，不能只写标题或写作主题；两章研究问题相同或高度相似时必须合并，而不是让模型分别扩写
@@ -43,3 +70,4 @@
 }
 
 规则：小问题（措辞/顺序）直接给 revised_outline（ok=true）；结构性缺陷（编造要点、章节职责重复、同题章节未合并、无信息增量、偏离核心问题、缺少核心价值）ok=false。修订大纲必须保留每章的职责字段（section_purpose/research_question/main_question/section_role/key_claims/required_evidence/must_study/allowed_evidence/new_information/information_gain_target/previous_section_dependency/depends_on/avoid_repeating/author_analysis）；如果两章研究问题高度相似，修订时合并为一章并保留双方有效证据，不得为了章节数拆分。
+{% endif %}

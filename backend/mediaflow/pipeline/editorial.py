@@ -20,6 +20,8 @@ from mediaflow.pipeline.article_types import (
     allowed_section_roles,
     article_type_label,
     brief_extensions_for_type,
+    brief_strategy_for_type,
+    outline_strategy_for_type,
     role_legacy_map,
     section_roles_catalog,
 )
@@ -214,7 +216,14 @@ def validate_editorial_brief(data: Any, *, article_type: str = "") -> dict:
             extensions[key] = value[:300]
     brief["type_extensions"] = extensions
     brief["article_type"] = article_type or ""
-    missing = [field for field in REQUIRED_BRIEF_FIELDS if not brief.get(field)]
+    # 项目推荐可以用「推荐判断/亮点/受众」替代技术文章的作者独立分析字段；
+    # 研究式文章（含 deep_analysis）仍要求完整 EditorialBrief 字段。
+    strategy = brief_strategy_for_type(article_type)
+    if strategy.get("mode") == "reader_value":
+        required_fields = ("core_question", "target_reader", "central_thesis", "article_angle")
+    else:
+        required_fields = REQUIRED_BRIEF_FIELDS
+    missing = [field for field in required_fields if not brief.get(field)]
     if missing:
         raise ValueError(f"文章策划报告缺少必填字段: {', '.join(missing)}")
     return brief
@@ -239,37 +248,73 @@ def brief_quality_checks(
         warnings.append(
             "文章类型建议补充的策划字段未填写：" + "、".join(extension_missing)
         )
+    strategy = brief_strategy_for_type(article_type)
+    reader_value_mode = strategy.get("mode") == "reader_value"
     thesis = str(brief.get("central_thesis") or "")
     insight = str(brief.get("author_insight") or "")
     core_question = str(brief.get("core_question") or "")
 
-    readme_like = (
-        len(thesis) < 12
-        or (
-            not any(marker in thesis for marker in ANALYTICAL_MARKERS)
-            and any(pattern in thesis for pattern in README_PATTERNS)
+    if reader_value_mode:
+        recommendation_markers = (
+            "值得", "适合", "解决", "痛点", "省", "推荐", "先等", "边界", "代价", "取舍",
+            "判断", "提效", "不必", "告别", "不想", "麻烦", "门槛", "场景",
         )
-    )
-    if readme_like:
-        warnings.append(
-            "核心判断像 README 复述（缺少分析/取舍/判断），应改成可争论的观点而非项目简介"
+        readme_like = len(thesis) < 12 or (
+            any(pattern in thesis for pattern in README_PATTERNS)
+            and not any(marker in thesis for marker in recommendation_markers)
         )
+        if readme_like:
+            warnings.append(
+                "推荐判断像项目简介（缺少读者价值/适用边界），应写清「谁值得试、为什么、什么情况先等等」"
+            )
+    else:
+        readme_like = (
+            len(thesis) < 12
+            or (
+                not any(marker in thesis for marker in ANALYTICAL_MARKERS)
+                and any(pattern in thesis for pattern in README_PATTERNS)
+            )
+        )
+        if readme_like:
+            warnings.append(
+                "核心判断像 README 复述（缺少分析/取舍/判断），应改成可争论的观点而非项目简介"
+            )
 
     insight_body = insight
     for prefix in ("我认为", "我觉得", "在我看来"):
         if insight_body.startswith(prefix):
             insight_body = insight_body[len(prefix) :].lstrip("，,：: ")
             break
-    insight_ok = (
-        len(insight) >= 12
-        and not (insight.startswith(("我认为", "我觉得")) and len(insight_body) < 15)
-        and not (
-            not any(marker in insight for marker in INSIGHT_REASONING_MARKERS)
-            and len(insight) < 30
+    if reader_value_mode:
+        if not insight.strip():
+            # 项目推荐允许用 highlight_points/verdict 代替作者独立分析，不强制写 insight
+            insight_ok = True
+        else:
+            reasoning_markers = (
+                *INSIGHT_REASONING_MARKERS,
+                "值得", "适合", "解决", "痛点", "亮点", "门槛", "成本", "场景", "限制", "省",
+            )
+            insight_ok = (
+                len(insight) >= 10
+                and not (insight.startswith(("我认为", "我觉得")) and len(insight_body) < 8)
+                and not (
+                    not any(marker in insight for marker in reasoning_markers)
+                    and len(insight) < 24
+                )
+            )
+            if not insight_ok:
+                warnings.append("author_insight 需要说明「为什么值得试/为什么先等等」的依据")
+    else:
+        insight_ok = (
+            len(insight) >= 12
+            and not (insight.startswith(("我认为", "我觉得")) and len(insight_body) < 15)
+            and not (
+                not any(marker in insight for marker in INSIGHT_REASONING_MARKERS)
+                and len(insight) < 30
+            )
         )
-    )
-    if not insight_ok:
-        warnings.append("author_insight 缺少推理过程（不能只用「我认为」包装事实复述）")
+        if not insight_ok:
+            warnings.append("author_insight 缺少推理过程（不能只用「我认为」包装事实复述）")
     if insight and thesis and _jaccard(_bigrams(insight), _bigrams(thesis)) >= 0.75:
         warnings.append("author_insight 与 central_thesis 高度重复，没有提供独立分析")
         insight_ok = False
@@ -281,10 +326,18 @@ def brief_quality_checks(
 
     excluded = brief.get("excluded_topics") or []
     if not excluded:
-        warnings.append("excluded_topics 为空：未排除任何素材，容易写成功能清单堆砌")
+        warnings.append(
+            "excluded_topics 为空：未排除源码细节/评测方法等无读者价值内容，容易写成功能清单或技术报告"
+            if reader_value_mode
+            else "excluded_topics 为空：未排除任何素材，容易写成功能清单堆砌"
+        )
 
     if not str(brief.get("competing_view") or "").strip():
-        warnings.append("competing_view 为空：缺少反方观点/不同角度，观点容易一边倒")
+        warnings.append(
+            "competing_view 为空：缺少替代做法或使用门槛对比，读者难判断是否值得换"
+            if reader_value_mode
+            else "competing_view 为空：缺少反方观点/不同角度，观点容易一边倒"
+        )
 
     key_evidence = [str(item) for item in (brief.get("key_evidence") or [])]
     matched_evidence: list[str] = []
@@ -393,6 +446,34 @@ def _text_similarity(left: str, right: str) -> float:
     )
 
 
+def section_topic_similarity(
+    left: dict,
+    right: dict,
+    *,
+    article_type: str = "",
+) -> float:
+    """章节主题相似度：研究式大纲比较研究问题；项目推荐比较核心信息/标题卖点。"""
+    left_question = str(
+        left.get("research_question") or left.get("main_question") or ""
+    )
+    right_question = str(
+        right.get("research_question") or right.get("main_question") or ""
+    )
+    question_sim = question_similarity(left_question, right_question)
+    if outline_strategy_for_type(article_type).get("mode") != "reader_value":
+        return question_sim
+    values = [question_sim]
+    left_core = str(left.get("core_message") or "")
+    right_core = str(right.get("core_message") or "")
+    if len(left_core) >= 6 and len(right_core) >= 6:
+        values.append(_text_similarity(left_core, right_core))
+    title_sim = _jaccard(
+        _bigrams(str(left.get("title") or "")), _bigrams(str(right.get("title") or ""))
+    )
+    values.append(title_sim)
+    return max(values)
+
+
 def _section_role(section: dict, index: int, total: int, article_type: str = "") -> tuple[str, bool]:
     raw = str(
         section.get("section_role")
@@ -446,6 +527,8 @@ def _normalize_depends_on(
     section: dict,
     index: int,
     section_ids: list[str],
+    *,
+    allow_default_previous: bool = True,
 ) -> tuple[list[str], bool, list[str]]:
     raw = section.get("depends_on") or section.get("dependency_sections") or []
     if isinstance(raw, str):
@@ -477,7 +560,12 @@ def _normalize_depends_on(
                 for candidate in section_ids[max(0, index - ordinal) : index]:
                     if candidate not in deps:
                         deps.append(candidate)
-        if not deps and index > 0 and section_ids[index - 1] != section_ids[index]:
+        if (
+            allow_default_previous
+            and not deps
+            and index > 0
+            and section_ids[index - 1] != section_ids[index]
+        ):
             deps = [section_ids[index - 1]]
     self_id = section_ids[index] if index < len(section_ids) else ""
     deps = [dep for dep in deps if dep != self_id and dep in known]
@@ -525,6 +613,8 @@ def _normalize_outline_section(
     article_type: str = "",
 ) -> dict:
     section = section if isinstance(section, dict) else {}
+    strategy = outline_strategy_for_type(article_type)
+    reader_value_mode = strategy.get("mode") == "reader_value"
     purpose = str(section.get("section_purpose") or section.get("purpose") or "").strip()
     main_question = str(section.get("research_question") or section.get("main_question") or "").strip()
     if not main_question:
@@ -561,13 +651,59 @@ def _normalize_outline_section(
         or section.get("increment_target")
         or new_information
     ).strip()
+    key_claims = _as_str_list(section.get("key_claims"), limit=6)
+    key_points = _as_str_list(section.get("key_points"), limit=8)
+    core_message = str(
+        section.get("core_message")
+        or section.get("key_message")
+        or section.get("main_message")
+        or section.get("core_point")
+        or section.get("main_point")
+        or ""
+    ).strip()
+    if not core_message:
+        core_message = (
+            (key_claims[0] if key_claims else "")
+            or new_information
+            or information_gain_target
+            or ""
+        )
+    necessary_facts = _as_str_list(
+        section.get("necessary_facts")
+        or section.get("required_facts")
+        or section.get("must_use_facts")
+        or [],
+        limit=6,
+    )
     fact_ids = [
         str(fid).strip()
         for fid in (section.get("fact_ids") or section.get("required_fact_ids") or [])
         if str(fid).strip()
     ]
+    for item in necessary_facts:
+        for found in re.findall(r"fact-\d+", item):
+            if found not in fact_ids:
+                fact_ids.append(found)
+    if not necessary_facts and fact_ids:
+        necessary_facts = list(fact_ids)
+    recommended_expression = str(
+        section.get("recommended_expression")
+        or section.get("recommended_style")
+        or section.get("expression_style")
+        or section.get("expression")
+        or ""
+    ).strip()
+    if reader_value_mode:
+        if not required_evidence and necessary_facts:
+            required_evidence = list(necessary_facts[:4])
+        if not must_study and necessary_facts:
+            must_study = list(necessary_facts[:4])
+        if not allowed_evidence:
+            allowed_evidence = list(necessary_facts[:6] or fact_ids)
     ids = section_ids or []
-    depends_on, depends_declared, invalid_depends_on = _normalize_depends_on(section, index, ids)
+    depends_on, depends_declared, invalid_depends_on = _normalize_depends_on(
+        section, index, ids, allow_default_previous=not reader_value_mode
+    )
     return {
         "section_id": str(section.get("section_id") or (ids[index] if index < len(ids) else "") or ""),
         "title": str(section.get("title") or "").strip(),
@@ -579,7 +715,10 @@ def _normalize_outline_section(
         "section_role_type": type_role,
         "section_role_type_label": catalog.get(type_role, "") if type_role else "",
         "section_role_inferred": role_inferred,
-        "key_claims": _as_str_list(section.get("key_claims"), limit=6),
+        "key_claims": key_claims,
+        "core_message": core_message,
+        "necessary_facts": necessary_facts,
+        "recommended_expression": recommended_expression,
         "required_evidence": required_evidence,
         "must_study": must_study,
         "allowed_evidence": allowed_evidence,
@@ -591,7 +730,7 @@ def _normalize_outline_section(
         "depends_on_declared": depends_declared,
         "avoid_repeating": _as_str_list(section.get("avoid_repeating"), limit=6),
         "author_analysis": str(section.get("author_analysis") or "").strip(),
-        "key_points": _as_str_list(section.get("key_points"), limit=8),
+        "key_points": key_points,
         "fact_ids": fact_ids,
         "source_references": _as_str_list(section.get("source_references"), limit=8),
         "estimated_length": int(section.get("estimated_length") or 0),
@@ -659,6 +798,16 @@ def merge_similar_outline_sections(
         merged = dict(left)
         merged["section_purpose"] = _join_text(left["section_purpose"], right["section_purpose"])
         merged["key_claims"] = _union(left["key_claims"], right["key_claims"], limit=10)
+        merged["core_message"] = _join_text(
+            left.get("core_message") or "", right.get("core_message") or ""
+        )
+        merged["necessary_facts"] = _union(
+            left.get("necessary_facts") or [], right.get("necessary_facts") or []
+        )
+        merged["recommended_expression"] = _join_text(
+            left.get("recommended_expression") or "",
+            right.get("recommended_expression") or "",
+        )
         merged["required_evidence"] = _union(left["required_evidence"], right["required_evidence"])
         merged["must_study"] = _union(left["must_study"], right["must_study"])
         merged["allowed_evidence"] = _union(left["allowed_evidence"], right["allowed_evidence"])
@@ -691,13 +840,14 @@ def merge_similar_outline_sections(
         merged["merged_similarity"] = round(similarity, 3)
         return merged
 
+    def _topic_similarity(left: dict, right: dict) -> float:
+        return section_topic_similarity(left, right, article_type=article_type)
+
     while True:
         found = False
         for i in range(len(items)):
             for j in range(i + 1, len(items)):
-                similarity = question_similarity(
-                    items[i]["research_question"], items[j]["research_question"]
-                )
+                similarity = _topic_similarity(items[i], items[j])
                 if similarity < threshold:
                     continue
                 left, right = items[i], items[j]
@@ -731,6 +881,8 @@ def build_section_research_plan(
     """章节研究规划：独立研究问题、信息依赖、证据范围、信息增量目标与防重复清单。"""
     raw_sections = [s for s in (sections or []) if isinstance(s, dict)]
     ids = _outline_section_ids(raw_sections)
+    strategy = outline_strategy_for_type(article_type)
+    reader_value_mode = strategy.get("mode") == "reader_value"
     facts = [f for f in (facts or []) if isinstance(f, dict)]
     fact_by_id = {
         str(f.get("fact_id") or ""): f for f in facts if str(f.get("fact_id") or "")
@@ -753,8 +905,8 @@ def build_section_research_plan(
 
     for i in range(len(items)):
         for j in range(i + 1, len(items)):
-            similarity = question_similarity(
-                items[i]["research_question"], items[j]["research_question"]
+            similarity = section_topic_similarity(
+                items[i], items[j], article_type=article_type
             )
             if similarity >= 0.75:
                 pair = {
@@ -765,10 +917,16 @@ def build_section_research_plan(
                     "similarity": round(similarity, 3),
                 }
                 similar_question_pairs.append(pair)
-                issues.append(
-                    f"章节「{items[i]['title']}」与「{items[j]['title']}」核心研究问题高度相似"
-                    f"（相似度 {similarity:.2f}），应在生成前合并而非分别扩写"
-                )
+                if reader_value_mode:
+                    issues.append(
+                        f"章节「{items[i]['title']}」与「{items[j]['title']}」重复讲同一个卖点/主题"
+                        f"（相似度 {similarity:.2f}），应合并为一章，不要重复解释同一卖点"
+                    )
+                else:
+                    issues.append(
+                        f"章节「{items[i]['title']}」与「{items[j]['title']}」核心研究问题高度相似"
+                        f"（相似度 {similarity:.2f}），应在生成前合并而非分别扩写"
+                    )
 
     prior_conclusions: list[str] = []
     prior_gain_targets: list[tuple[str, str]] = []
@@ -781,24 +939,42 @@ def build_section_research_plan(
         title = item["title"]
         role = item["section_role"]
 
-        # 1) 独立研究问题
-        if not item["research_question"]:
-            issues.append(f"章节「{title}」没有定义独立研究问题（main_question/research_question）")
-        if not item["must_study"] and not item["required_evidence"]:
-            issues.append(f"章节「{title}」没有声明必须研究的素材（must_study）")
-        if not item["allowed_evidence"] and not item["fact_ids"]:
-            issues.append(f"章节「{title}」没有声明允许使用的事实与证据（allowed_evidence/fact_ids）")
-        if not item["information_gain_target"]:
-            issues.append(f"章节「{title}」没有定义信息增量目标（information_gain_target/new_information）")
+        # 1) 独立研究问题（项目推荐允许省略研究字段，改用章节目的/核心信息/必要事实）
+        if reader_value_mode:
+            if not item["section_purpose"]:
+                warnings.append(f"章节「{title}」缺少 section_purpose（本章目的）")
+            if not item["core_message"]:
+                warnings.append(f"章节「{title}」缺少 core_message（本章核心信息）")
+            if not item["recommended_expression"]:
+                warnings.append(f"章节「{title}」缺少 recommended_expression（推荐表达方式）")
+            if not item["necessary_facts"] and not item["fact_ids"]:
+                warnings.append(
+                    f"章节「{title}」没有列出必要事实（necessary_facts/fact_ids），建议 1-2 条即可"
+                )
+        else:
+            if not item["research_question"]:
+                issues.append(f"章节「{title}」没有定义独立研究问题（main_question/research_question）")
+            if not item["must_study"] and not item["required_evidence"]:
+                issues.append(f"章节「{title}」没有声明必须研究的素材（must_study）")
+            if not item["allowed_evidence"] and not item["fact_ids"]:
+                issues.append(f"章节「{title}」没有声明允许使用的事实与证据（allowed_evidence/fact_ids）")
+            if not item["information_gain_target"]:
+                issues.append(f"章节「{title}」没有定义信息增量目标（information_gain_target/new_information）")
         if item["section_role_inferred"]:
             warnings.append(
                 f"章节「{title}」未显式声明 section_role，已按内容推断为「{SECTION_ROLE_LABELS.get(role, role)}」"
             )
 
-        # 2) 证据与素材范围
+        # 2) 证据与素材范围（项目推荐以 necessary_facts/fact_ids 为准，允许 1-2 条事实）
         declared_evidence = list(
             dict.fromkeys(
-                [*item["required_evidence"], *item["must_study"], *item["allowed_evidence"]]
+                [
+                    *item["required_evidence"],
+                    *item["must_study"],
+                    *item["allowed_evidence"],
+                    *item["necessary_facts"],
+                    *item["fact_ids"],
+                ]
             )
         )
         matched_fact_ids: list[str] = []
@@ -821,7 +997,16 @@ def build_section_research_plan(
         required_evidence_declared = bool(
             item["required_evidence"] or item["must_study"] or item["allowed_evidence"] or item["fact_ids"]
         )
-        if not required_evidence_declared:
+        if reader_value_mode:
+            if not required_evidence_declared:
+                evidence_status = "supported"
+            elif evidence_found and not unmatched_evidence and not missing_fact_ids:
+                evidence_status = "supported"
+            elif not evidence_found:
+                evidence_status = "insufficient"
+            else:
+                evidence_status = "partial"
+        elif not required_evidence_declared:
             evidence_status = "insufficient"
         elif evidence_found and not unmatched_evidence and not missing_fact_ids:
             evidence_status = "supported"
@@ -866,7 +1051,11 @@ def build_section_research_plan(
 
         # 3) 信息增量目标不能只是换一种说法
         increment_issues_here: list[dict] = []
-        gain_target = item["information_gain_target"] or item["new_information"]
+        gain_target = (
+            item["information_gain_target"]
+            or item["new_information"]
+            or (item["core_message"] if reader_value_mode else "")
+        )
         for prev_id, prev_target in prior_gain_targets:
             similarity = _text_similarity(gain_target, prev_target)
             if similarity >= 0.78:
@@ -956,6 +1145,9 @@ def build_section_research_plan(
             "scope_instruction": scope_instruction,
             "suggested_length": suggested_length,
             "information_gain_target": gain_target,
+            "core_message": item["core_message"],
+            "necessary_facts": item["necessary_facts"],
+            "recommended_expression": item["recommended_expression"],
             "increment_ok": not increment_issues_here,
             "depends_on": depends_on,
             "depends_on_declared": item["depends_on_declared"],
@@ -1022,6 +1214,8 @@ def analyze_outline_quality(
     """大纲质量分析：职责重复、研究问题独立性、信息增量、标题句式、README 翻译、是否偏离核心问题。"""
     raw_sections = [sec for sec in (sections or []) if isinstance(sec, dict)]
     ids = _outline_section_ids(raw_sections)
+    strategy = outline_strategy_for_type(article_type)
+    reader_value_mode = strategy.get("mode") == "reader_value"
     items = [
         _normalize_outline_section(
             sec, index, len(raw_sections), ids, article_type=article_type
@@ -1046,8 +1240,8 @@ def analyze_outline_quality(
         if warning not in warnings:
             warnings.append(warning)
     for issue in research_plan.get("issues") or []:
-        # 研究问题相似由下面 pair 逻辑统一输出，避免重复条目
-        if "核心研究问题高度相似" in issue:
+        # 研究问题/卖点相似由下面 pair 逻辑统一输出，避免重复条目
+        if "核心研究问题高度相似" in issue or "重复讲同一个卖点/主题" in issue:
             continue
         add_issue(issue)
 
@@ -1073,16 +1267,24 @@ def analyze_outline_quality(
     for index, left in enumerate(items):
         for right in items[index + 1 :]:
             title_sim = _jaccard(_bigrams(left["title"]), _bigrams(right["title"]))
-            question_sim = question_similarity(
-                left["research_question"], right["research_question"]
+            question_sim = section_topic_similarity(
+                left, right, article_type=article_type
             )
             purpose_sim = _jaccard(
                 _bigrams(left["section_purpose"]), _bigrams(right["section_purpose"])
             )
+            core_sim = (
+                _text_similarity(left["core_message"], right["core_message"])
+                if reader_value_mode and left["core_message"] and right["core_message"]
+                else 0.0
+            )
             claims_left = set(left["key_claims"])
             claims_right = set(right["key_claims"])
             claims_overlap = len(claims_left & claims_right)
-            if left["research_question"] and right["research_question"] and question_sim >= 0.75:
+            has_question_pair = bool(
+                left["research_question"] and right["research_question"]
+            ) or (reader_value_mode and left["core_message"] and right["core_message"])
+            if has_question_pair and question_sim >= 0.75:
                 similar_question_pairs.append({
                     "left": left["section_id"],
                     "right": right["section_id"],
@@ -1092,43 +1294,63 @@ def analyze_outline_quality(
                 })
             if (
                 title_sim >= 0.55
-                or (left["research_question"] and right["research_question"] and question_sim >= 0.75)
+                or (has_question_pair and question_sim >= 0.75)
                 or (left["section_purpose"] and right["section_purpose"] and purpose_sim >= 0.7)
                 or (claims_overlap >= 2 and _jaccard(claims_left, claims_right) >= 0.5)
+                or (reader_value_mode and core_sim >= 0.72)
             ):
                 detail = (
                     "职责/主题重复"
-                    if (title_sim >= 0.55 or purpose_sim >= 0.7 or claims_overlap >= 2)
+                    if (
+                        title_sim >= 0.55
+                        or purpose_sim >= 0.7
+                        or claims_overlap >= 2
+                        or (reader_value_mode and core_sim >= 0.72)
+                    )
                     else "核心研究问题高度相似，应在生成前合并"
                 )
                 add_pair("responsibility_duplicate", left, right, detail)
-            # 信息增量：后一章的 claims 全部被前一章覆盖
+            # 信息增量：后一章的 claims 全部被前一章覆盖（项目推荐也检查重复卖点）
             if claims_right and claims_right <= claims_left:
                 add_pair("no_information_gain", left, right, "后一章没有新增信息（论点已被前一章覆盖）")
+            elif reader_value_mode and core_sim >= 0.9:
+                add_pair("no_information_gain", left, right, "后一章核心信息与前一章重复，没有新增卖点")
 
     missing_fields: list[dict] = []
     for item in items:
         missing = []
-        if not item["research_question"]:
-            missing.append("research_question")
-        if not item["new_information"]:
-            missing.append("new_information")
-        if not item["information_gain_target"]:
-            missing.append("information_gain_target")
-        if not item["must_study"]:
-            missing.append("must_study")
-        if not item["allowed_evidence"] and not item["fact_ids"]:
-            missing.append("allowed_evidence")
-        if not item["author_analysis"]:
-            missing.append("author_analysis")
-        if not item["required_evidence"] and not item["must_study"]:
-            missing.append("required_evidence")
-        if not item["section_purpose"]:
-            missing.append("section_purpose")
+        if reader_value_mode:
+            # 项目推荐只要求读者价值字段；研究问题/证据链字段均为可选
+            if not item["section_purpose"]:
+                missing.append("section_purpose")
+            if not item["core_message"]:
+                missing.append("core_message")
+            if not item["recommended_expression"]:
+                missing.append("recommended_expression")
+            if not item["necessary_facts"] and not item["fact_ids"]:
+                missing.append("necessary_facts")
+        else:
+            if not item["research_question"]:
+                missing.append("research_question")
+            if not item["new_information"]:
+                missing.append("new_information")
+            if not item["information_gain_target"]:
+                missing.append("information_gain_target")
+            if not item["must_study"]:
+                missing.append("must_study")
+            if not item["allowed_evidence"] and not item["fact_ids"]:
+                missing.append("allowed_evidence")
+            if not item["author_analysis"]:
+                missing.append("author_analysis")
+            if not item["required_evidence"] and not item["must_study"]:
+                missing.append("required_evidence")
+            if not item["section_purpose"]:
+                missing.append("section_purpose")
         if missing:
             missing_fields.append({"section_id": item["section_id"], "fields": missing})
+            label = "项目推荐大纲字段" if reader_value_mode else "章节职责字段"
             warnings.append(
-                f"章节「{item['title']}」缺少章节职责字段：{'、'.join(missing)}"
+                f"章节「{item['title']}」缺少{label}：{'、'.join(missing)}"
             )
 
     # 标题句式重复
@@ -1180,8 +1402,17 @@ def analyze_outline_quality(
         )
         outline_text = " ".join(
             " ".join(
-                [item["title"], item["main_question"], item["new_information"], item["author_analysis"]]
-                + item["key_claims"] + item["key_points"]
+                [
+                    item["title"],
+                    item["main_question"],
+                    item["new_information"],
+                    item["author_analysis"],
+                    item["core_message"],
+                    item["recommended_expression"],
+                ]
+                + item["key_claims"]
+                + item["key_points"]
+                + item["necessary_facts"]
             )
             for item in items
         )
@@ -1190,6 +1421,48 @@ def analyze_outline_quality(
         if items and shared < 4:
             off_brief = True
             issues.append("大纲与 EditorialBrief 的核心问题/核心判断几乎没有关联，疑似偏离主线")
+
+    # 项目推荐不应连续出现性能评测方法/缺失基准/源码采样等研究型章节
+    research_report_sections: list[dict] = []
+    research_report_consecutive: list[list[str]] = []
+    if reader_value_mode:
+        research_markers = (
+            "性能评测", "评测方法", "测试口径", "测量口径", "基准方法", "缺失基准",
+            "没有基准", "基准代码", "源码采样", "采样数量", "采样文件", "源码里缺席",
+            "先看数字", "先跑一遍", "证据缺口", "研究问题", "证据链",
+        )
+        for item in items:
+            blob = " ".join(
+                [item["title"], item["section_purpose"], item["core_message"]]
+            )
+            if any(marker in blob for marker in research_markers):
+                research_report_sections.append({
+                    "section_id": item["section_id"],
+                    "title": item["title"],
+                })
+        for left, right in zip(items, items[1:], strict=False):
+            left_blob = " ".join(
+                [left["title"], left["section_purpose"], left["core_message"]]
+            )
+            right_blob = " ".join(
+                [right["title"], right["section_purpose"], right["core_message"]]
+            )
+            if any(m in left_blob for m in research_markers) and any(
+                m in right_blob for m in research_markers
+            ):
+                research_report_consecutive.append([left["title"], right["title"]])
+        if research_report_consecutive:
+            add_issue(
+                "项目推荐大纲出现连续研究型章节（性能评测方法/缺失基准/源码采样等）："
+                + " / ".join(
+                    f"「{pair[0]}」→「{pair[1]}」" for pair in research_report_consecutive[:3]
+                )
+                + "；应改为读者问题、亮点与价值，技术细节只在支撑亮点时简述"
+            )
+        elif len(research_report_sections) >= 2:
+            warnings.append(
+                "多个章节偏研究/评测视角，建议改成读者问题、亮点与价值组织"
+            )
 
     # 禁止凑数：明显超出目标字数/重复观点导致章节虚多（由 validate_outline 字数告警补充）
     ok = not issues
@@ -1215,6 +1488,8 @@ def analyze_outline_quality(
         "evidence_gaps": research_plan.get("evidence_gaps") or [],
         "role_counts": research_plan.get("role_counts") or {},
         "type_role_counts": research_plan.get("type_role_counts") or {},
+        "research_report_style_sections": research_report_sections,
+        "research_report_consecutive": research_report_consecutive,
         "article_type": article_type or "",
         "allowed_section_roles": list(allowed_section_roles(article_type)),
     }

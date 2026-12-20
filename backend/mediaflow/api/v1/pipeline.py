@@ -24,7 +24,7 @@ async def create_run(request: Request, body: dict) -> dict:
         source_ids=source_ids,
         article_id=body.get("article_id"),
         instruction=str(body.get("instruction") or ""),
-        target_words=int(body.get("target_words") or 3000),
+        target_words=body.get("target_words"),
         manual_text=body.get("manual_text"),
         manual_title=str(body.get("manual_title") or ""),
         style_rules=str(body.get("style_rules") or ""),

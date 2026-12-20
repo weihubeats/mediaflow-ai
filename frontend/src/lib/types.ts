@@ -1411,6 +1411,9 @@ export interface OutlineSection {
   research_question?: string;
   section_role?: "background" | "principle" | "implementation" | "comparison" | "evaluation" | "conclusion" | string;
   key_claims?: string[];
+  core_message?: string;
+  necessary_facts?: string[];
+  recommended_expression?: string;
   required_evidence?: string[];
   must_study?: string[];
   allowed_evidence?: string[];

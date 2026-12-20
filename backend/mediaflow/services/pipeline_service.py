@@ -84,7 +84,7 @@ class PipelineService:
         source_ids: list[str] | None = None,
         article_id: str | None = None,
         instruction: str = "",
-        target_words: int = DEFAULT_TARGET_WORDS,
+        target_words: int | None = None,
         manual_text: str | None = None,
         manual_title: str = "",
         style_rules: str = "",
@@ -115,8 +115,14 @@ class PipelineService:
 
         if not normalized_source_ids and not article_id and not (manual_text or "").strip():
             raise ValidationError("必须提供 source_id(s)、article_id 或手动粘贴素材之一")
-        if target_words < 300 or target_words > 20000:
-            raise ValidationError("目标字数必须在 300-20000 之间")
+        target_words_explicit = target_words is not None
+        if target_words_explicit:
+            try:
+                target_words = int(target_words)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError("目标字数必须是 300-20000 之间的整数") from exc
+            if target_words < 300 or target_words > 20000:
+                raise ValidationError("目标字数必须在 300-20000 之间")
 
         # 图片预算严格校验：非法配置返回 422，不创建任务、不静默使用不合理预算
         from mediaflow.pipeline.image_budget import budget_to_dict, resolve_image_budget
@@ -130,6 +136,7 @@ class PipelineService:
         from mediaflow.pipeline.article_types import (
             article_type_profile_snapshot,
             build_article_type_plan,
+            default_target_words_for_type,
             is_known_article_type,
             normalize_article_type,
             type_fit_warnings,
@@ -139,6 +146,12 @@ class PipelineService:
         article_type_known = bool(resolved_article_type) and is_known_article_type(
             resolved_article_type
         )
+        if target_words is None:
+            # 未显式指定字数时按类型取默认篇幅（项目推荐 1500 字，其余沿用 3000）
+            target_words = default_target_words_for_type(
+                resolved_article_type if article_type_known else "",
+                fallback=DEFAULT_TARGET_WORDS,
+            )
         # 显式指定已知类型 → explicit（阶段零模型调用）；未指定/未知 → auto（由阶段判定）
         article_type_source = "explicit" if article_type_known else "auto"
 
@@ -278,6 +291,7 @@ class PipelineService:
             "mode": mode,
             "instruction": instruction,
             "target_words": target_words,
+            "target_words_explicit": target_words_explicit,
             "platform": platform,
             "article_type": resolved_article_type,
             "article_type_source": article_type_source,

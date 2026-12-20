@@ -304,3 +304,78 @@ async def test_api_preview_reports_blocked_image_and_does_not_render_it(client):
     assert "javascript:" not in data["platform_html"]
     assert data["image_report"]["invalid"] == 1
     assert data["structure"]["ok"] is True
+
+
+
+def test_escaped_bold_and_heading_formatting_are_repaired():
+    markdown = "\\## \\*\\*启动数字\\*\\*怎么读\n\n这是\\*\\*加粗\\*\\*文本，另一个 \\**强调\\**。"
+    result = normalize_markdown(markdown)
+    assert result.normalized == "## **启动数字**怎么读\n\n这是**加粗**文本，另一个 **强调**。"
+    assert [change.kind for change in result.changes] == [
+        "heading_escape",
+        "bold_escape",
+        "bold_escape",
+        "bold_escape",
+    ]
+    html = render_wechat_html(result.normalized)
+    assert "<h2" in html and "<strong>启动数字</strong>" in html
+    assert "<strong>加粗</strong>" in html and "<strong>强调</strong>" in html
+
+
+def test_escaped_table_pipes_are_repaired_as_a_table_block():
+    markdown = """\\| 指标 \\| 数值 \\|
+\\| --- \\| --- \\|
+\\| 文件数 \\| 770 \\|
+\\| 启动耗时 \\| 0.9 秒 \\|"""
+    result = normalize_markdown(markdown)
+    assert result.normalized == """| 指标 | 数值 |
+| --- | --- |
+| 文件数 | 770 |
+| 启动耗时 | 0.9 秒 |"""
+    assert [change.kind for change in result.changes] == ["table_escape"] * 4
+    html = render_wechat_html(result.normalized)
+    assert "<table" in html and "<th" in html and "0.9 秒" in html
+
+
+def test_escaped_list_markers_are_repaired_but_inline_literals_are_preserved():
+    markdown = """\\- 无序项
+\\* 星号项
+\\+ 加号项
+1\\. 有序项
+\\2. 另一种有序项
+
+正文里的 \\*字面量星号\\*、C\\# 与 x \\| y 保持原样。"""
+    result = normalize_markdown(markdown)
+    assert result.normalized == """- 无序项
+* 星号项
++ 加号项
+1. 有序项
+2. 另一种有序项
+
+正文里的 \\*字面量星号\\*、C\\# 与 x \\| y 保持原样。"""
+    assert [change.kind for change in result.changes] == ["list_escape"] * 5
+    html = render_wechat_html(result.normalized)
+    assert "<ul" in html and "<ol" in html
+
+
+def test_valid_table_escaped_pipe_and_code_math_are_preserved():
+    markdown = """| 表达式 | 结果 |
+| --- | --- |
+| A \\| B | 保留 |
+| `a \\*\\* b` | 行内代码 |
+| $x \\| y$ | 行内公式 |
+
+正文保留 \\*单星字面量\\*、C\\# 与 x \\| y，代码块保留原文：
+
+```text
+\\## 代码标题
+\\*\\*代码加粗\\*\\*
+\\| 代码表格 \\|
+```
+
+$$
+\\*\\*公式块\\*\\*
+$$"""
+    result = normalize_markdown(markdown)
+    assert result.changed is False
+    assert result.normalized == markdown

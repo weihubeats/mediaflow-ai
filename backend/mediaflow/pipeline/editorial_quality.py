@@ -32,6 +32,7 @@ from mediaflow.pipeline.article_types import (
     article_type_content_checks,
     article_type_label,
     normalize_article_type,
+    quality_review_profile_for,
     review_checklist_for,
 )
 from mediaflow.pipeline.claims import CAUSAL_MARKERS, CERTAINTY_MARKERS, HEDGE_MARKERS
@@ -86,6 +87,11 @@ _JUDGMENT_MARKERS = (
     "我认为", "我的判断", "作者认为", "判断", "结论是", "更适合", "不适合",
     "值得", "不值得", "取舍", "应该", "不应该", "取决于", "关键在于", "问题在于",
     "优势在于", "风险在于", "代价是", "本质上",
+)
+_PROJECT_VALUE_MARKERS = (
+    "定位", "解决", "问题", "场景", "适合", "不适合", "值得", "建议", "推荐",
+    "亮点", "卖点", "核心能力", "使用", "安装", "上手", "成本", "限制", "边界",
+    "先等等", "判断", "对比", "帮你", "找不到", "搜不到", "翻半天", "效率",
 )
 _STRONG_CONCLUSION_MARKERS = (
     "因此", "所以", "可见", "由此", "这说明", "这表明", "这意味着", "说明",
@@ -528,6 +534,8 @@ def _analyze_information_increment(
     sections: list[dict],
     facts: list[dict],
     claims: list[dict],
+    *,
+    article_type: str = "",
 ) -> dict:
     seen_numbers: set[str] = set()
     seen_identifiers: set[str] = set()
@@ -535,9 +543,12 @@ def _analyze_information_increment(
     seen_sentence_norms: set[str] = set()
     seen_analysis_norms: set[str] = set()
     seen_finding_norms: set[str] = set()
+    seen_value_norms: set[str] = set()
     seen_prior_sentences: list[dict] = []
     section_reports: list[dict] = []
     low_sections: list[dict] = []
+    canonical_type = normalize_article_type(article_type) if article_type else ""
+    is_project = canonical_type == "project_recommendation"
 
     for index, section in enumerate(sections):
         section["_index"] = index
@@ -556,6 +567,7 @@ def _analyze_information_increment(
             "new_source_findings": [],
             "new_analysis": [],
             "new_judgments": [],
+            "new_value_points": [],
             "novel_sentences": [],
             "paraphrase_overlap": 0,
             "paragraph_ids": section.get("paragraph_ids", []),
@@ -566,6 +578,7 @@ def _analyze_information_increment(
         new_source_findings: list[str] = []
         new_analysis: list[str] = []
         new_judgments: list[str] = []
+        new_value_points: list[str] = []
         novel_sentences: list[str] = []
         paraphrase_overlap = 0
 
@@ -616,6 +629,12 @@ def _analyze_information_increment(
                 if norm and norm not in seen_analysis_norms:
                     new_judgments.append(text[:120])
                     seen_analysis_norms.add(norm)
+            # 项目推荐的读者问题、项目定位、使用场景与适用边界本身就是有效信息增量，
+            # 不能按深度分析要求「必须新增源码发现/技术分析」来算低增量。
+            if is_project and any(marker in text for marker in _PROJECT_VALUE_MARKERS):
+                if norm and norm not in seen_value_norms:
+                    new_value_points.append(text[:120])
+                    seen_value_norms.add(norm)
 
             is_template = _PURE_TRANSITION_RE.match(norm) is not None or bool(
                 _TRANSITION_START_RE.match(text) and len(_compact(text)) <= 12
@@ -640,6 +659,7 @@ def _analyze_information_increment(
         new_source_findings = list(dict.fromkeys(new_source_findings))
         new_analysis = list(dict.fromkeys(new_analysis))
         new_judgments = list(dict.fromkeys(new_judgments))
+        new_value_points = list(dict.fromkeys(new_value_points))
         novel_sentences = list(dict.fromkeys(novel_sentences))
 
         total_sentences = max(1, len(sentences))
@@ -649,12 +669,15 @@ def _analyze_information_increment(
             len(new_facts) * 20 + min(20, len(new_numbers) * 10) + min(20, len(new_identifiers) * 10),
         )
         source_points = min(20, len(new_source_findings) * 10)
-        analysis_points = min(25, len(new_analysis) * 10 + len(new_judgments) * 8)
+        analysis_points = min(
+            25,
+            len(new_analysis) * 10 + len(new_judgments) * 8 + len(new_value_points) * 6,
+        )
         novel_points = round(15 * novel_ratio)
         score = min(100, evidence_points + source_points + analysis_points + novel_points)
         no_new_signal = not (
             new_facts or new_numbers or new_identifiers or new_source_findings
-            or new_analysis or new_judgments
+            or new_analysis or new_judgments or new_value_points
         )
         if no_new_signal:
             score = min(score, 15 if paraphrase_overlap else 25)
@@ -666,12 +689,16 @@ def _analyze_information_increment(
             score < 30 and paraphrase_overlap >= max(1, len(sentences) // 2)
         )
         reasons: list[str] = []
-        if not new_facts and not new_numbers:
-            reasons.append("没有新增事实或可核对数字")
-        if not new_source_findings and not new_identifiers:
-            reasons.append("没有新增源码发现或技术细节")
-        if not new_analysis and not new_judgments:
-            reasons.append("没有新增技术分析或独立判断")
+        if not new_facts and not new_numbers and not new_value_points:
+            reasons.append("没有新增事实、可核对数字或读者价值信息")
+        if is_project:
+            if not new_value_points and not new_judgments and not new_analysis:
+                reasons.append("没有新增项目定位、适用边界或作者判断")
+        else:
+            if not new_source_findings and not new_identifiers:
+                reasons.append("没有新增源码发现或技术细节")
+            if not new_analysis and not new_judgments:
+                reasons.append("没有新增技术分析或独立判断")
         if paraphrase_overlap and not novel_sentences:
             reasons.append("章节内容是对前文的改写/复述")
         section_report.update({
@@ -681,6 +708,7 @@ def _analyze_information_increment(
             "new_source_findings": new_source_findings,
             "new_analysis": new_analysis,
             "new_judgments": new_judgments,
+            "new_value_points": new_value_points,
             "novel_sentences": novel_sentences,
             "paraphrase_overlap": paraphrase_overlap,
             "score": round(score, 1),
@@ -689,7 +717,8 @@ def _analyze_information_increment(
             "reasons": reasons,
             "new_fact_count": len(new_facts),
             "new_source_finding_count": len(new_source_findings),
-            "new_analysis_count": len(new_analysis) + len(new_judgments),
+            "new_analysis_count": len(new_analysis) + len(new_judgments) + len(new_value_points),
+            "new_value_point_count": len(new_value_points),
             "novel_sentence_count": len(novel_sentences),
         })
         section_reports.append(section_report)
@@ -735,6 +764,7 @@ def _section_prior_has_new_info(section_report: dict | None) -> bool:
         or section_report.get("new_source_findings")
         or section_report.get("new_analysis")
         or section_report.get("new_judgments")
+        or section_report.get("new_value_points")
         or section_report.get("new_numbers")
         or section_report.get("new_identifiers")
     )
@@ -1026,14 +1056,44 @@ def _is_conditional_sentence(text: str) -> bool:
     return bool(re.search(r"(?:如果|若|假如|假设|当[^。]{1,12}时|在[^。]{1,12}场景|在[^。]{1,12}情况下)", text))
 
 
+_PROJECT_ADVICE_MARKERS = (
+    "值得试", "值得", "不值得", "建议", "推荐", "适合", "不适合", "先等等",
+    "先别", "可以先", "别急", "我会", "我认为", "我的判断", "我的建议", "你该",
+    "该不该", "下一步", "别把", "不急着", "可以试试", "放心",
+)
+_PROJECT_HARD_FACT_MARKERS = (
+    "README", "支持", "实现", "部署", "版本", "性能", "速度", "内存", "磁盘",
+    "成本", "索引", "搜不到", "安装", "命令", "项目地址", "限制", "规划",
+)
+_TECH_CLAIM_MARKERS = (
+    "源码", "实现", "函数", "调用链", "模块", "架构", "机制", "线程", "内存",
+    "算法", "接口", "并发", "性能", "延迟", "吞吐", "QPS", "TPS", "测试", "基准",
+)
+
+
+def _is_project_opinion_sentence(text: str) -> bool:
+    return any(marker in text for marker in _PROJECT_ADVICE_MARKERS)
+
+
+def _project_hard_fact_sentence(text: str) -> bool:
+    return bool(re.search(r"\d", text)) or any(
+        marker.lower() in text.lower() for marker in _PROJECT_HARD_FACT_MARKERS
+    )
+
+
 def _analyze_argumentation(
     sections: list[dict],
     paragraphs: list[dict],
     facts: list[dict],
     claims: list[dict],
+    *,
+    article_type: str = "",
 ) -> tuple[dict, list[dict]]:
     issues: list[dict] = []
     sentences_with_context: list[dict] = []
+    canonical_type = normalize_article_type(article_type) if article_type else ""
+    is_project = canonical_type == "project_recommendation"
+    is_deep = canonical_type == "deep_analysis"
     for section in sections:
         for paragraph in section.get("paragraphs", []):
             for sentence in paragraph["sentences"]:
@@ -1053,6 +1113,10 @@ def _analyze_argumentation(
             continue
         has_conclusion = any(marker in text for marker in _STRONG_CONCLUSION_MARKERS)
         if not has_conclusion:
+            continue
+        # 项目推荐的「适合/建议/先等等」属于作者推荐判断，不按技术结论要求源码/基准论据；
+        # 只有同时含硬事实、数字或性能/使用条件时才按事实/因果结论核查。
+        if is_project and _is_project_opinion_sentence(text) and not _project_hard_fact_sentence(text):
             continue
         supported = _sentence_has_support(
             item, item["paragraph"], item["section"], facts, claims
@@ -1099,12 +1163,59 @@ def _analyze_argumentation(
                     })
                     break
 
+    # 1b) 深度分析：带技术结论但缺少可定位源码/测试/事实证据的，单独标出技术推理缺口。
+    if is_deep:
+        for item in sentences_with_context:
+            text = item["text"]
+            if len(_compact(text)) < 10 or _is_conditional_sentence(text) or _has_hedge(text):
+                continue
+            if not any(marker in text for marker in _STRONG_CONCLUSION_MARKERS):
+                continue
+            if not any(marker in text for marker in _TECH_CLAIM_MARKERS):
+                continue
+            strong_support = bool(
+                _PATH_RE.search(text)
+                or any(marker.lower() in text.lower() for marker in _EVIDENCE_SUPPORT_MARKERS)
+                or any(
+                    _fact_matches(fact, text) and _is_verified_fact(fact)
+                    for fact in facts
+                )
+                or any(
+                    _claim_matches_sentence(claim, text) and _claim_verified(claim)
+                    for claim in claims
+                )
+            )
+            if strong_support:
+                continue
+            if any(
+                issue.get("paragraph_id") == item["paragraph_id"]
+                and issue.get("issue_type") in ("insufficient_evidence", "unsupported_causality")
+                for issue in issues
+            ):
+                continue
+            issues.append({
+                "issue_type": "technical_reasoning_gap",
+                "dimension": "argumentation",
+                "severity": "major",
+                "section": item["section"].get("title", ""),
+                "paragraph_id": item["paragraph_id"],
+                "line_start": item["line_start"],
+                "excerpt": text[:140],
+                "message": f"技术结论缺少可定位的证据链或推理过程：{text[:60]}",
+                "reason": "深度分析的技术结论需要源码路径/实现、测试数据或已验证事实支撑，不能只给判断",
+                "suggestion": "补充源码路径、函数/调用链、测试口径或已验证事实；无法补充则降为推断措辞",
+                "action": "add_info",
+                "must_fix": True,
+            })
+
     # 2) 相关性直接写成因果 / 无证据归因
     for item in sentences_with_context:
         text = item["text"]
         if len(_compact(text)) < 10 or _is_conditional_sentence(text):
             continue
         if re.search(r"(?:不等于|不能说明|无法证明|并非因果|相关不等于)", text):
+            continue
+        if is_project and _is_project_opinion_sentence(text) and not _project_hard_fact_sentence(text):
             continue
         causal = any(marker in text for marker in CAUSAL_MARKERS)
         correlation = any(marker in text for marker in _CORRELATION_MARKERS) or bool(
@@ -1807,6 +1918,50 @@ def _build_required_revisions(issues: list[dict]) -> list[dict]:
     return revisions
 
 
+def _type_fit_issues(type_checks: dict, content: str) -> list[dict]:
+    """把类型特征检查转为可执行的编辑修订项；类型明显不匹配时允许重组章节。"""
+    issues: list[dict] = []
+    excerpt = (content or "").strip().replace("\n", " ")[:140]
+    for gap in type_checks.get("fit_gaps") or []:
+        if not isinstance(gap, dict):
+            continue
+        kind = str(gap.get("kind") or "type_fit_gap")
+        mismatch = bool(gap.get("mismatch")) or kind in {
+            "type_mismatch", "technical_rigor_loss",
+        }
+        severity = str(gap.get("severity") or "minor")
+        if mismatch:
+            action = "restructure"
+            suggestion = str(gap.get("suggestion") or "")
+            if "重新组织" not in suggestion:
+                suggestion = "重新组织章节（增删、合并、调序、改标题/章节职责）后重写受影响段落：" + suggestion
+        elif kind in {"exaggeration", "missing_measurement_context"}:
+            action = "hedge"
+            suggestion = str(gap.get("suggestion") or "补回限定条件、来源或可核对证据")
+        else:
+            action = "add_info"
+            suggestion = str(gap.get("suggestion") or "按本文章类型审查清单补齐对应内容")
+        issue_type = "article_type_mismatch" if mismatch else f"article_type_{kind}"
+        issues.append({
+            "issue_type": issue_type,
+            "dimension": "article_type",
+            "severity": severity,
+            "section": "全文",
+            "paragraph_id": "",
+            "line_start": None,
+            "excerpt": excerpt,
+            "message": str(gap.get("message") or "正文特征与当前文章类型不匹配"),
+            "reason": (
+                "正文特征与当前文章类型不匹配，需要重新组织章节"
+                if mismatch else "正文缺少当前文章类型的必要内容特征"
+            ),
+            "suggestion": suggestion,
+            "action": action,
+            "must_fix": severity in ("major", "critical"),
+        })
+    return issues
+
+
 def _all_issues(
     repetition_issues: list[dict],
     increment: dict,
@@ -1814,8 +1969,10 @@ def _all_issues(
     completeness_issues: list[dict],
     template_issues: list[dict],
     sections: list[dict],
+    type_issues: list[dict] | None = None,
 ) -> list[dict]:
     issues: list[dict] = []
+    issues.extend(type_issues or [])
     issues.extend(repetition_issues)
     issues.extend(argumentation_issues)
     issues.extend(completeness_issues)
@@ -1903,10 +2060,27 @@ def build_editorial_quality_review(
     fact_list = [fact for fact in (facts or []) if isinstance(fact, dict)]
     claim_list = [claim for claim in (claims or []) if isinstance(claim, dict)]
 
-    increment = _analyze_information_increment(article_sections, fact_list, claim_list)
+    canonical_type = normalize_article_type(article_type) if article_type else ""
+    type_checks = (
+        article_type_content_checks(content or "", canonical_type)
+        if canonical_type
+        else {"article_type": "", "label": "", "ok": True, "warnings": [], "fit_gaps": [], "metrics": {}}
+    )
+    checklist = (
+        [str(item) for item in review_checklist if str(item).strip()]
+        if review_checklist
+        else review_checklist_for(canonical_type)
+    )
+    increment = _analyze_information_increment(
+        article_sections, fact_list, claim_list, article_type=canonical_type
+    )
     repetition, repetition_issues = _analyze_repetition(article_sections, increment)
     argumentation, argumentation_issues = _analyze_argumentation(
-        article_sections, parsed["paragraphs"], fact_list, claim_list
+        article_sections,
+        parsed["paragraphs"],
+        fact_list,
+        claim_list,
+        article_type=canonical_type,
     )
     completeness, completeness_issues = _analyze_completeness(
         parsed,
@@ -1918,6 +2092,7 @@ def build_editorial_quality_review(
     template_expressions, template_issues = _analyze_template_expressions(
         article_sections, parsed["paragraphs"]
     )
+    type_issues = _type_fit_issues(type_checks, content or "")
     all_issues = _all_issues(
         repetition_issues,
         increment,
@@ -1925,6 +2100,7 @@ def build_editorial_quality_review(
         completeness_issues,
         template_issues,
         article_sections,
+        type_issues=type_issues,
     )
     revisions = _build_required_revisions(all_issues)
     must_fix = [item for item in revisions if item.get("must_fix")]
@@ -1945,18 +2121,8 @@ def build_editorial_quality_review(
     summary = (
         f"章节重复度 {repetition['degree']}%，信息增量 {increment['score']}/100，"
         f"论证质量 {argumentation['score']}/100，AI 模板化问题 {len(template_issues)} 处，"
-        f"完整性错误 {len(completeness_issues)} 处，必须修改段落 {len(must_fix)} 处"
-    )
-    canonical_type = normalize_article_type(article_type) if article_type else ""
-    type_checks = (
-        article_type_content_checks(content or "", canonical_type)
-        if canonical_type
-        else {"article_type": "", "label": "", "ok": True, "warnings": [], "metrics": {}}
-    )
-    checklist = (
-        [str(item) for item in review_checklist if str(item).strip()]
-        if review_checklist
-        else review_checklist_for(canonical_type)
+        f"完整性错误 {len(completeness_issues)} 处，类型匹配问题 {len(type_issues)} 处，"
+        f"必须修改段落 {len(must_fix)} 处"
     )
     type_warnings = [
         f"文章类型（{type_checks.get('label') or article_type_label(canonical_type)}）：{item}"
@@ -2011,6 +2177,9 @@ def build_editorial_quality_review(
             "key": canonical_type,
             "label": article_type_label(canonical_type) if canonical_type else "",
             "content_checks": type_checks,
+            "fit_gaps": type_checks.get("fit_gaps") or [],
+            "mismatch": bool(type_checks.get("mismatch")),
             "review_checklist": checklist,
+            "review_profile": quality_review_profile_for(canonical_type) if canonical_type else {},
         },
     }

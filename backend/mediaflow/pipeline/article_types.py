@@ -251,21 +251,26 @@ _ARTICLE_TYPES: dict[str, dict[str, Any]] = {
             "部署/接入前提", "维护成本与限制", "竞品/替代方案差异",
         ],
         "review_checklist": [
-            "是否清楚回答项目解决什么问题、不解决什么问题",
-            "核心能力是否有可核对证据，而非只复述 README",
-            "是否给出明确适用人群与不适用场景",
-            "是否区分事实、项目自述与作者判断",
-            "是否避免按功能清单逐项翻译",
+            "项目定位是否清楚：解决什么问题、不解决什么问题、面向谁",
+            "核心卖点是否突出，是否聚焦而不是功能清单堆砌",
+            "是否回到读者实际问题或使用场景，而不是罗列参数",
+            "是否存在事实错误：数字、版本、功能、部署前提与素材/事实清单不一致",
+            "是否存在夸大宣传或绝对化表述，是否保留 README 自述与条件限定",
+            "使用方式是否准确：安装、启动、配置、导入步骤没有编造或省略关键前提",
+            "适用人群与不适用场景是否明确，是否说明采用前要验证什么",
+            "是否具有公众号阅读感：短段落、自然承接、有场景或比喻，不像研究报告",
+            "是否有重复段落、无意义扩写或为凑字数重复同一个卖点",
+            "是否符合作者风格与作者判断边界，且不虚构亲历或实测",
         ],
         "default_style_baseline": {
-            "colloquial_level": "medium",
+            "colloquial_level": "high",
             "paragraph_length_preference": "short",
             "emoji_level": "low",
-            "heading_style": "question",
-            "metaphor_tendency": "low",
+            "heading_style": "mixed",
+            "metaphor_tendency": "medium",
             "rhetorical_question_tendency": "medium",
             "opinion_strength": "moderate",
-            "technical_simplification": "balanced",
+            "technical_simplification": "accessible",
             "title_style_preference": "concrete",
         },
         "writing_template": "article_type/project_recommendation",
@@ -347,11 +352,13 @@ _ARTICLE_TYPES: dict[str, dict[str, Any]] = {
             "基准/测试原始数据与测量条件", "设计取舍与失败模式", "README 声称与源码证据差异",
         ],
         "review_checklist": [
-            "是否给出真实源码路径/符号/调用链证据",
-            "性能与测试数据是否标明口径与条件",
-            "是否区分源码事实、README 声称与作者推断",
-            "是否说明设计代价、风险与不适用场景",
-            "是否避免只复述 README 或未看源码就推断性能",
+            "关键结论是否有可核对证据，是否区分源码事实、README 声称、推断与作者观点",
+            "源码路径、函数/类/模块与调用链描述是否准确，能否在素材/源码证据中定位",
+            "技术推理是否完整：问题→机制/实现→结果→边界，是否跳过关键推导",
+            "性能/测试数据是否可比：条件、口径、基准、样本与环境是否说明，是否把 README 声称当实测",
+            "事实与推断是否明确区分，推断/观点是否使用不确定性措辞",
+            "是否存在源码堆砌：堆叠路径/符号/代码却缺少解释与取舍",
+            "是否存在逻辑漏洞：无证据因果、相关性当因果、前后矛盾、范围越界",
         ],
         "default_style_baseline": {
             "colloquial_level": "low",
@@ -621,13 +628,14 @@ _PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
         "short_label": "项目推荐",
         "description": "3 分钟讲清项目解决什么烦恼、2-3 个亮点、值不值得试的公众号推荐文。",
         "opening_strategies": [
-            "从读者熟悉的日常场景/工作痛点切入（「你有没有遇到过…」）",
+            "第一段从读者熟悉的日常场景/工作痛点切入（「你有没有遇到过…」），前三段内说清项目解决什么问题",
             "从一个反常识现象或具体工作画面切入",
             "直接抛出项目解决的那个具体麻烦",
         ],
         "closing_strategies": [
             "明确判断：如果你正在…值得试；如果你…先等等",
             "给一个可执行的下一步（看 demo / 跑最小示例 / 核对某个限制）",
+            "素材提供了项目地址时在结尾自然给出；没有提供则不编造",
         ],
         "language_features": [
             "口语化、第二人称「你」、短句为主",
@@ -667,8 +675,9 @@ _PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
             "positioning_features", "adoption_usage", "performance_tests", "maturity_limitations",
         ],
         "outline_guidance": (
-            "3-5 个短章节：钩子 → 项目亮相 → 2-3 个亮点 → 门槛与限制 → 明确推荐判断；"
-            "每章 300-700 字，小标题口语化，不写论文式摘要。"
+            "3-5 个短章节（全文建议 1200-1800 字，可按素材合并/删减）：钩子 → 项目亮相 → "
+            "2-3 个亮点 → 门槛与限制 → 明确推荐判断；每章 300-600 字，小标题口语化，"
+            "不写论文式摘要，不为凑章节数重复同一卖点。"
         ),
         "brief_extensions": ["reader_hook", "highlight_points", "verdict"],
     },
@@ -1357,6 +1366,139 @@ def review_checklist_for(raw: str | None) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# 文章类型专属质量审查标准（quality_review / quality_revise / editorial_quality）
+# ---------------------------------------------------------------------------
+# 事实准确性是所有类型的共同红线；但「源码路径 / 调用链 / Benchmark 实现 /
+# 大量 Claim 与 Evidence ID / 复杂技术推理」只属于深度分析的必需项，不能作为
+# 项目推荐等其他类型的通用标准。
+
+_REVIEW_PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
+    PROJECT_RECOMMENDATION: {
+        "claim_policy": "brief",
+        "max_claims": 6,
+        "requires_source_paths": False,
+        "requires_benchmark": False,
+        "requires_technical_reasoning": False,
+        "allow_section_reorganization": True,
+        "do_not_require": [
+            "源码路径",
+            "函数调用链",
+            "Benchmark 实现细节",
+            "大量 Claim 和 Evidence ID",
+            "复杂技术推理过程",
+        ],
+        "quality_guidance": (
+            "- 项目推荐的审查目标是帮助读者判断「这是什么、解决什么问题、值不值得试、适合谁」，"
+            "不是做源码或性能审计。\n"
+            "- 不要要求补充源码路径、函数调用链、Benchmark 实现细节、大量 Claim/Evidence ID "
+            "或复杂技术推理过程；缺少这些不是项目推荐的质量问题，不得因此降低评分。\n"
+            "- 事实准确性是所有类型共同红线；不得为了口语化删除必要事实限定（如 README 自述、"
+            "热缓存/开窗时间不等于索引就绪、部署方式与限制、规划中能力）。\n"
+            "- 若正文明显写成深度分析、源码拆解、研究报告或功能清单，必须明确写出 "
+            "article_type_mismatch，并建议重新组织章节（增删、合并、调序、改标题或重写章节职责），"
+            "不能只建议句子级修补。\n"
+            "- 项目推荐的 Claim 从简：最多 0-6 条关键事实或核心判断，只关注事实错误、夸大宣传、"
+            "无依据数字/性能数据、使用方式错误；作者推荐判断和适用人群标为 OPINION，"
+            "无需强行填写 evidence_ids；README/项目自述标为 SOURCE_CLAIM。"
+        ),
+    },
+    DEEP_ANALYSIS: {
+        "claim_policy": "strict",
+        "max_claims": 15,
+        "requires_source_paths": True,
+        "requires_benchmark": True,
+        "requires_technical_reasoning": True,
+        "allow_section_reorganization": True,
+        "do_not_require": [],
+        "quality_guidance": (
+            "- 深度分析继续严格执行：关键结论必须有证据；源码路径、函数/类、模块与调用链描述"
+            "必须准确；技术推理要完整；性能数据必须说明口径与可比条件；事实与推断必须区分；"
+            "同时检查源码堆砌与逻辑漏洞。\n"
+            "- 事实准确性是所有类型共同红线；允许适度口语化或比喻帮助理解，但不得因口语化删除"
+            "源码路径、技术推理、数据口径、事实限定或把推断写成事实。\n"
+            "- 若正文过度口语化导致技术严谨性丢失，或只剩功能罗列/项目推荐式介绍而缺少证据链、"
+            "源码实现与逻辑推导，必须明确指出 article_type_mismatch（或 technical_rigor_gap），"
+            "并允许重新组织章节补回证据、推理与边界，而不是只做句子级修补。\n"
+            "- Claim 最多 15 条：DIRECT_FACT、MEASURED_RESULT 必须有可定位证据；"
+            "源码实现不能冒充实测结果，性能归因/资源消耗必须有 Benchmark 原始出处或明确推导过程；"
+            "推断/观点使用不确定性措辞并写入 uncertainty_note。"
+        ),
+    },
+}
+
+
+def quality_review_profile_for(raw: str | None) -> dict[str, Any]:
+    """返回文章类型专属质量审查 profile（含清单、边界与 Claim 策略）。
+
+    未知类型返回通用 profile：保留原有通用检查行为，不强行套用深度分析或项目推荐标准。
+    """
+    meta = get_article_type(raw)
+    if not meta:
+        return {
+            "key": normalize_article_type(raw) if raw else "",
+            "label": "",
+            "claim_policy": "standard",
+            "max_claims": 15,
+            "requires_source_paths": False,
+            "requires_benchmark": False,
+            "requires_technical_reasoning": False,
+            "allow_section_reorganization": True,
+            "do_not_require": [],
+            "review_checklist": [],
+            "quality_guidance": (
+                "- 按上方通用检查项审查；事实准确性是共同红线。\n"
+                "- 不要把深度分析专属的源码路径、调用链或 Benchmark 要求套用到所有文章类型；"
+                "若发现正文与当前文章类型不匹配，明确指出 article_type_mismatch 并建议重新组织章节。"
+            ),
+        }
+    key = meta["canonical_key"]
+    extra = dict(_REVIEW_PROFILE_EXTRAS.get(key) or {})
+    return {
+        "key": key,
+        "label": meta["display_name"],
+        "claim_policy": extra.get("claim_policy", "standard"),
+        "max_claims": int(extra.get("max_claims", 15)),
+        "requires_source_paths": bool(extra.get("requires_source_paths", False)),
+        "requires_benchmark": bool(extra.get("requires_benchmark", False)),
+        "requires_technical_reasoning": bool(extra.get("requires_technical_reasoning", False)),
+        "allow_section_reorganization": bool(extra.get("allow_section_reorganization", True)),
+        "do_not_require": list(extra.get("do_not_require") or []),
+        "review_checklist": review_checklist_for(key),
+        "quality_guidance": str(extra.get("quality_guidance") or (
+            "- 按本类型审查清单检查；事实准确性是共同红线，不得为了表达风格删除必要事实限定。\n"
+            "- 不要把深度分析专属的源码路径、调用链、Benchmark 或大量 Claim 要求套用到本类型。\n"
+            "- 若正文明显写成另一文章类型的结构或内容，明确指出 article_type_mismatch，"
+            "并建议重新组织章节，而不是只做句子级修补。"
+        )),
+    }
+
+
+def quality_claim_policy_for(raw: str | None) -> dict[str, Any]:
+    """质量审查的 Claim 策略：项目推荐从简、深度分析从严、其他类型标准。"""
+    profile = quality_review_profile_for(raw)
+    return {
+        "mode": profile["claim_policy"],
+        "max_claims": profile["max_claims"],
+        "requires_source_paths": profile["requires_source_paths"],
+        "requires_benchmark": profile["requires_benchmark"],
+        "requires_technical_reasoning": profile["requires_technical_reasoning"],
+        "do_not_require": list(profile["do_not_require"]),
+    }
+
+
+def render_quality_review_guidance(raw: str | None) -> str:
+    """渲染质量审查 Prompt 的类型专属标准块；未知类型返回通用说明。"""
+    profile = quality_review_profile_for(raw)
+    lines = ["【本文章类型的质量审查清单】"]
+    lines.extend(f"- {item}" for item in profile["review_checklist"])
+    if profile["do_not_require"]:
+        lines.append("【本类型不要求】" + "、".join(profile["do_not_require"]))
+    lines.append("【本类型审查边界】")
+    lines.append(profile["quality_guidance"])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # 按文章类型配置研究策略与预算（Phase 2 研究阶段）
 # ---------------------------------------------------------------------------
 # 说明：抓取时的源码采样仍由 GitHub Provider 的 DEFAULT_LIMITS 决定（发生在文章类型
@@ -1764,6 +1906,243 @@ def brief_extensions_for_type(raw: str | None) -> tuple[str, ...]:
     return tuple(str(item) for item in (meta.get("brief_extensions") or []) if str(item))
 
 
+# ---------------------------------------------------------------------------
+# 按文章类型分流的 EditorialBrief / Outline 策略
+# ---------------------------------------------------------------------------
+
+PROJECT_RECOMMENDATION_TARGET_WORDS = 1500
+PROJECT_RECOMMENDATION_TARGET_RANGE: tuple[int, int] = (1200, 1800)
+DEFAULT_TARGET_WORDS_BY_TYPE: dict[str, int] = {
+    PROJECT_RECOMMENDATION: PROJECT_RECOMMENDATION_TARGET_WORDS,
+}
+
+_PROJECT_BRIEF_STRATEGY: dict[str, Any] = {
+    "mode": "reader_value",
+    "role": "你是公众号项目推荐主编，擅长用 3 分钟让读者判断一个项目和自己有没有关系、值不值得试。",
+    "core_question": (
+        "文章只回答一个读者问题：这个项目解决什么烦恼、为什么值得试（或不值得）、"
+        "适合谁？写成读者能直接判断的问题，不要写成「全面介绍 X」。"
+    ),
+    "target_reader": "具体到正在被某个问题困扰、正在选工具的人（岗位/场景/当前做法），不要写泛泛的开发者。",
+    "reader_pain": "读者现在遇到的具体麻烦或旧做法的成本；用场景写，不要写行业背景。",
+    "central_thesis": (
+        "明确推荐判断：它替谁解决了什么问题、最值得试的 1-2 个理由、什么情况下别急着上；"
+        "可以是「适合谁、为什么值得试、边界在哪」，不必强行写成可争论的架构观点，也禁止 README 复述。"
+    ),
+    "competing_view": "替代方案或现有做法是什么、与它相比差在哪（不是硬造学术反方；没有对比就写使用门槛与代价）。",
+    "author_insight": (
+        "推荐理由与边界背后的依据：哪些能力/事实支持「值得试」，哪些事实说明「先等等」；"
+        "写成从事实到判断的简短推理，不需要源码架构取舍。"
+    ),
+    "key_evidence": ["2-3 条能支撑亮点的关键事实（来自事实清单或素材，尽量带 fact_id）"],
+    "article_angle": "面向读者的推荐角度（从哪个烦恼/场景切入、重点讲哪 2-3 个亮点）。",
+    "excluded_topics": [
+        "不值得写给读者看的技术细节（源码模块、调用链、基准方法、采样数量、安装命令清单等；至少列 1 项）"
+    ],
+    "article_value": "读者读完能拿到的具体判断：适不适合自己、先试什么、上手前看哪一点（不要写「了解项目」）。",
+    "extensions": {
+        "reader_hook": "开头钩子：一个具体场景/烦恼或反常识画面（一句话）。",
+        "highlight_points": "2-3 个核心亮点（每个一句话，尽量绑定事实）。",
+        "verdict": "明确的推荐判断：谁值得试、谁先等等。",
+    },
+    "rules": [
+        "全文只服务一个读者问题；目标是帮读者做「要不要试」的决定，不是做技术评测。",
+        "central_thesis 写推荐判断与适用边界，不要写成项目简介或架构取舍分析。",
+        "author_insight 不必讨论源码架构，重点写「为什么值得试/为什么先等等」的依据。",
+        "competing_view 写替代做法或使用门槛，不要求学术反方。",
+        "excluded_topics 至少列出 1 项，特别要排除源码实现细节、性能评测方法、基准缺失、采样统计等无读者价值内容。",
+        "优先填写 type_extensions.reader_hook / highlight_points / verdict；不确定的字段可留空，不要编造。",
+    ],
+}
+
+_PROJECT_OUTLINE_STRATEGY: dict[str, Any] = {
+    "article_type": PROJECT_RECOMMENDATION,
+    "mode": "reader_value",
+    "research_fields_required": False,
+    "required_section_fields": [
+        "title",
+        "section_purpose",
+        "core_message",
+        "necessary_facts",
+        "recommended_expression",
+        "estimated_length",
+    ],
+    "optional_research_fields": [
+        "section_role", "research_question", "main_question", "key_claims", "required_evidence",
+        "must_study", "allowed_evidence", "new_information", "information_gain_target",
+        "previous_section_dependency", "depends_on", "avoid_repeating", "author_analysis",
+        "source_references",
+    ],
+    "target_reader_required": True,
+    "max_facts_per_section": 2,
+    "target_words_range": list(PROJECT_RECOMMENDATION_TARGET_RANGE),
+    "default_target_words": PROJECT_RECOMMENDATION_TARGET_WORDS,
+    "reader_flow": [
+        "读者正在遇到的麻烦/场景",
+        "项目是什么、解决什么问题",
+        "2-3 个亮点（每个亮点绑定 1-2 个事实）",
+        "与现有做法/产品的差别",
+        "安装/使用门槛",
+        "限制与不适合谁",
+        "现在值得试吗（明确判断）",
+    ],
+    "expression_guidance": "口语化、第二人称「你」、短句、场景化小标题；可少量 Emoji；不写论文式摘要。",
+    "avoid": [
+        "连续章节讲性能评测方法、缺失基准、源码采样数量、证据缺口",
+        "按 README 目录逐项翻译",
+        "每章堆砌源码路径/架构术语",
+        "为凑章节数拆分同一卖点或重复扩写",
+    ],
+}
+
+_DEEP_OUTLINE_STRATEGY: dict[str, Any] = {
+    "article_type": DEEP_ANALYSIS,
+    "mode": "research",
+    "research_fields_required": True,
+    "required_section_fields": [
+        "title", "section_purpose", "research_question", "key_claims", "required_evidence",
+        "must_study", "allowed_evidence", "new_information", "information_gain_target",
+        "depends_on", "avoid_repeating", "author_analysis", "estimated_length",
+    ],
+    "optional_research_fields": [],
+    "target_reader_required": False,
+    "max_facts_per_section": 0,
+    "target_words_range": [],
+    "default_target_words": 3000,
+    "reader_flow": [],
+    "expression_guidance": "精确、克制、证据密度高；作者判断与源码事实分开标注。",
+    "avoid": ["只复述 README 功能", "未看源码就推断性能提升", "每节结尾固定写总结或 opinion 块"],
+}
+
+
+def default_target_words_for_type(raw: str | None, *, fallback: int = 3000) -> int:
+    """未显式指定 target_words 时按文章类型取默认篇幅；项目推荐默认 1500 字。"""
+    resolution = resolve_article_type(raw)
+    if resolution.known:
+        return int(DEFAULT_TARGET_WORDS_BY_TYPE.get(resolution.canonical_key, fallback))
+    return fallback
+
+
+def target_words_guidance_for_type(raw: str | None, target_words: int = 0) -> str:
+    """给 Prompt 的篇幅提示；仅项目推荐有明确默认区间，其余类型保持空白。"""
+    resolution = resolve_article_type(raw)
+    if not resolution.known or resolution.canonical_key != PROJECT_RECOMMENDATION:
+        return ""
+    low, high = PROJECT_RECOMMENDATION_TARGET_RANGE
+    current = int(target_words or 0)
+    text = (
+        f"建议篇幅 {low}-{high} 字（公众号 3 分钟项目推荐）；不要为凑章节数注水，"
+        "同一个卖点只讲一次；用户显式指定长度时以用户要求为准。"
+    )
+    if current:
+        text = f"当前目标字数：{current} 字（由用户指定时优先按用户要求；未指定时默认 {low}-{high} 字）。" + text
+    return text
+
+
+def brief_strategy_for_type(raw: str | None) -> dict[str, Any]:
+    """EditorialBrief 的类型策略；项目推荐用读者问题/亮点/推荐判断，深度分析沿用研究式策划。"""
+    resolution = resolve_article_type(raw)
+    if resolution.known and resolution.canonical_key == PROJECT_RECOMMENDATION:
+        return {
+            **_PROJECT_BRIEF_STRATEGY,
+            "article_type": PROJECT_RECOMMENDATION,
+            "target_words_range": list(PROJECT_RECOMMENDATION_TARGET_RANGE),
+            "default_target_words": PROJECT_RECOMMENDATION_TARGET_WORDS,
+            "extensions": dict(_PROJECT_BRIEF_STRATEGY["extensions"]),
+            "rules": list(_PROJECT_BRIEF_STRATEGY["rules"]),
+        }
+    return {
+        "mode": "research",
+        "article_type": resolution.canonical_key if resolution.known else "",
+        "target_words_range": [],
+        "default_target_words": default_target_words_for_type(raw),
+    }
+
+
+def outline_strategy_for_type(raw: str | None) -> dict[str, Any]:
+    """Outline 的类型策略：决定必需/可选章节字段与是否保留研究契约。"""
+    resolution = resolve_article_type(raw)
+    key = resolution.canonical_key if resolution.known else ""
+    if key == PROJECT_RECOMMENDATION:
+        return dict(_PROJECT_OUTLINE_STRATEGY)
+    if key == DEEP_ANALYSIS:
+        return dict(_DEEP_OUTLINE_STRATEGY)
+    return {
+        "article_type": key,
+        "mode": "research",
+        "research_fields_required": True,
+        "required_section_fields": list(_DEEP_OUTLINE_STRATEGY["required_section_fields"]),
+        "optional_research_fields": [],
+        "target_reader_required": False,
+        "max_facts_per_section": 0,
+        "target_words_range": [],
+        "default_target_words": default_target_words_for_type(raw),
+        "reader_flow": [],
+        "expression_guidance": "",
+        "avoid": [],
+    }
+
+
+def render_brief_strategy_guidance(raw: str | None) -> str:
+    """EditorialBrief 类型策略的中文 Prompt 文本；项目推荐单独说明，其他类型返回空。"""
+    strategy = brief_strategy_for_type(raw)
+    if strategy.get("mode") != "reader_value":
+        return ""
+    lines = [
+        f"【项目推荐 EditorialBrief 策略】{strategy['role']}",
+        f"- core_question：{strategy['core_question']}",
+        f"- target_reader：{strategy['target_reader']}",
+        f"- reader_pain：{strategy['reader_pain']}",
+        f"- central_thesis：{strategy['central_thesis']}",
+        f"- competing_view：{strategy['competing_view']}",
+        f"- author_insight：{strategy['author_insight']}",
+        f"- key_evidence：{'；'.join(strategy['key_evidence'])}",
+        f"- article_angle：{strategy['article_angle']}",
+        f"- excluded_topics：{'；'.join(strategy['excluded_topics'])}",
+        f"- article_value：{strategy['article_value']}",
+        "- type_extensions（建议填写）：" + "；".join(
+            f"{key}={value}" for key, value in strategy["extensions"].items()
+        ),
+        "【规则】",
+    ]
+    lines.extend(f"- {rule}" for rule in strategy["rules"])
+    return "\n".join(lines)
+
+
+def render_outline_strategy_guidance(raw: str | None) -> str:
+    """Outline 类型策略的中文 Prompt 文本，明确研究字段是否必填与结构自由度。"""
+    strategy = outline_strategy_for_type(raw)
+    if strategy.get("mode") == "reader_value":
+        low, high = strategy["target_words_range"]
+        lines = [
+            "【项目推荐大纲策略】",
+            "- 组织顺序（可按素材增删/合并/调序，不是固定模板）：" + " → ".join(strategy["reader_flow"]),
+            "- 每章围绕一个读者问题/亮点/价值，允许一章只由 1-2 个事实支撑；不要把同一卖点拆成多章，也不要为了章节数注水。",
+            "- 每章必须填写：section_purpose（章节目的）、core_message（核心信息）、"
+            "necessary_facts（1-2 条必要事实，可写 fact_id 或短事实）、"
+            "recommended_expression（推荐表达方式）；全文顶层填写 target_reader。",
+            "- 研究字段为可选字段，不必每章填写：" + "、".join(strategy["optional_research_fields"]),
+            "- 允许合并相关内容，删除对读者无价值的技术细节；源码路径、调用链、基准方法、采样数量不要单独成章。",
+            "- 禁止出现连续章节讲性能评测方法、缺失基准、源码采样数量、证据缺口等研究内容；"
+            "有数字时只在亮点章用一两句话说明测试条件与边界。",
+            f"- 建议 {low}-{high} 字，通常 3-5 章（内容少时 2-4 章即可）；用户显式指定长度时以用户为准。",
+            f"- 表达方式：{strategy['expression_guidance']}",
+            "- 本类型避免：" + "；".join(strategy["avoid"]),
+        ]
+        return "\n".join(lines)
+    if strategy.get("article_type") == DEEP_ANALYSIS:
+        return (
+            "【深度分析大纲策略】\n"
+            "- 保留研究问题、证据与技术论证结构：每章需有 research_question、"
+            "required_evidence、must_study、allowed_evidence、new_information/information_gain_target、"
+            "depends_on、avoid_repeating、author_analysis；可保留源码实现、性能测试方法、"
+            "证据边界与适用性判断章节。\n"
+            "- 章节按问题/设计选择 → 关键实现证据 → 性能/测试可信度 → 边界与判断推进，"
+            "不要把源码路径、调用链、基准条件删成营销文案。"
+        )
+    return ""
+
+
 # 用户意图关键词（只匹配 instruction，不从素材丰富度推断技术深度）。
 # 注意：这里刻意不包含「性能数据多」「源码文件多」「README 详细」等素材信号。
 _INTENT_TUTORIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -1884,8 +2263,8 @@ def type_fit_warnings(
     return warnings
 
 
-def render_article_type_guidance(raw: str | None, *, max_chars: int = 900) -> str:
-    """把文章类型 profile 渲染为 Prompt 指引（≤ 900 字）。"""
+def render_article_type_guidance(raw: str | None, *, max_chars: int = 1100) -> str:
+    """把文章类型 profile 渲染为 Prompt 指引（默认 ≤ 1100 字，避免截断末尾章节建议）。"""
     meta = get_article_type(raw)
     if not meta:
         return ""
@@ -1919,7 +2298,11 @@ def render_article_type_guidance(raw: str | None, *, max_chars: int = 900) -> st
 
 
 def article_type_content_checks(content: str, raw: str | None) -> dict[str, Any]:
-    """正文是否符合文章类型特征的确定性检查（只提示，不阻断）。"""
+    """正文是否符合文章类型特征的确定性检查（只提示，不阻断）。
+
+    项目推荐不因缺少源码路径/调用链/Benchmark 被判质量差；深度分析则继续检查源码证据、
+    测量口径、源码堆砌与口语化导致的严谨性风险。
+    """
     meta = get_article_type(raw)
     if not meta:
         return {
@@ -1927,56 +2310,280 @@ def article_type_content_checks(content: str, raw: str | None) -> dict[str, Any]
             "label": "",
             "ok": True,
             "warnings": [],
+            "fit_gaps": [],
+            "mismatch": False,
             "metrics": {},
         }
     key = meta["canonical_key"]
     text = content or ""
     warnings: list[str] = []
+    fit_gaps: list[dict[str, Any]] = []
+
+    def add_gap(
+        kind: str,
+        message: str,
+        severity: str = "minor",
+        *,
+        mismatch: bool = False,
+        suggestion: str = "",
+    ) -> None:
+        if message not in warnings:
+            warnings.append(message)
+        fit_gaps.append({
+            "kind": kind,
+            "message": message,
+            "severity": severity,
+            "mismatch": mismatch,
+            "suggestion": suggestion,
+        })
+
     headings = re.findall(r"^#{1,6}\s+(.+?)\s*$", text, flags=re.MULTILINE)
     code_blocks = text.count("```") // 2
     source_paths = re.findall(
         r"[\w./-]+\.(?:py|js|ts|tsx|go|rs|java|kt|c|cc|cpp|h|rb|php|cs|swift|md|json|ya?ml|toml|sh)\b",
         text,
     )
+    unique_paths = list(dict.fromkeys(source_paths))
+    paragraphs = [
+        re.sub(r"\s+", "", part)
+        for part in re.split(r"\n\s*\n", text)
+        if part.strip() and not part.strip().startswith(("#", "```", ":::", "|"))
+    ]
+    avg_paragraph_chars = (
+        round(sum(len(part) for part in paragraphs) / len(paragraphs), 1)
+        if paragraphs
+        else 0.0
+    )
+    colloquial_markers = (
+        "说白了", "用人话", "咱们", "别急", "真香", "神器", "吊打", "碾压", "秒杀",
+        "绝了", "哈哈", "老铁", "翻半天", "挺香", "踩坑", "这玩意儿", "搞不定",
+    )
+    colloquial_count = sum(text.count(marker) for marker in colloquial_markers)
+    technical_markers = (
+        "源码", "实现", "函数", "调用链", "模块", "架构", "机制", "线程", "内存",
+        "算法", "接口", "配置", "基准", "benchmark", "测试", "并发", "协议",
+    )
+    technical_hits = [marker for marker in technical_markers if marker.lower() in text.lower()]
     metrics = {
         "chars": len(re.sub(r"\s+", "", text)),
         "heading_count": len(headings),
         "question_heading_count": sum(1 for h in headings if "？" in h or "?" in h),
         "code_block_count": code_blocks,
         "source_path_mentions": len(source_paths),
+        "unique_source_paths": len(unique_paths),
+        "avg_paragraph_chars": avg_paragraph_chars,
+        "colloquial_marker_count": colloquial_count,
+        "technical_marker_count": len(technical_hits),
     }
-    if key == TUTORIAL and code_blocks == 0:
-        warnings.append("技术教程正文未包含代码块/命令示例，读者难以照做")
-    if key == DEEP_ANALYSIS and not source_paths:
-        warnings.append("技术深度分析正文未引用源码文件路径，缺少源码级证据")
-    if key == PRODUCT_COMPARISON and not any(
+
+    if key == PROJECT_RECOMMENDATION:
+        has_positioning = any(
+            marker in text
+            for marker in ("项目定位", "定位", "解决", "面向", "目标用户", "帮你", "想收", "收拢")
+        )
+        has_selling_point = any(
+            marker in text
+            for marker in ("亮点", "核心能力", "核心卖点", "卖点", "特点", "优势", "功能", "能力")
+        )
+        has_reader_problem = any(
+            marker in text
+            for marker in ("痛点", "麻烦", "问题", "场景", "需求", "翻半天", "找不到", "搜不到", "存过")
+        )
+        has_usage = any(
+            marker in text
+            for marker in ("使用", "安装", "上手", "pip install", "命令", "部署", "启动", "运行")
+        )
+        has_audience = any(
+            marker in text
+            for marker in ("适合", "不适合", "适用", "先等等", "推荐给", "值得试", "该不该")
+        )
+        if not has_positioning:
+            add_gap(
+                "missing_positioning",
+                "项目推荐缺少清晰的项目定位（解决什么问题、不解决什么问题、面向谁）",
+                suggestion="用一两段交代项目定位与目标读者，不要直接进入功能清单",
+            )
+        if not has_selling_point:
+            add_gap(
+                "missing_selling_point",
+                "项目推荐缺少突出的核心卖点，读者难以快速记住项目价值",
+                suggestion="提炼 1-3 个核心卖点，一章只讲一个，不要逐项罗列功能",
+            )
+        if not has_reader_problem:
+            add_gap(
+                "missing_reader_problem",
+                "项目推荐没有回到读者实际问题或使用场景，容易变成功能介绍",
+                suggestion="开头和卖点段落先讲读者会遇到的麻烦，再引出项目能力",
+            )
+        if not has_usage:
+            add_gap(
+                "missing_usage",
+                "项目推荐缺少准确的使用方式或上手前提",
+                suggestion="按素材说明安装、启动、配置或使用前提，不编造命令",
+            )
+        if not has_audience:
+            add_gap(
+                "missing_audience",
+                "项目推荐缺少适用人群或不适用场景说明",
+                suggestion="结尾明确谁适合试、谁先等等，以及采用前要验证什么",
+            )
+        marketing_terms = (
+            "革命性", "颠覆", "秒杀", "吊打", "碾压", "最强", "神器", "完美",
+            "绝对", "100%", "彻底解决", "无敌", "封神", "天花板",
+        )
+        marketing_hits = [term for term in marketing_terms if term in text]
+        if marketing_hits:
+            add_gap(
+                "exaggeration",
+                "可能存在夸大宣传或绝对化表述（" + "、".join(marketing_hits[:4]) + "），需要核对依据并补回条件限定",
+                severity="major",
+                suggestion="改为素材可核对的表述，并补上适用条件、来源（如 README 自述）或限定范围",
+            )
+        deep_markers = (
+            "调用链", "函数调用", "benchmark", "基准测试", "源码实现", "源码路径",
+            "实现原理", "模块初始化", "类图", "测试方法", "采样方法", "性能归因",
+        )
+        deep_signal_count = sum(1 for marker in deep_markers if marker.lower() in text.lower())
+        if (len(source_paths) >= 3 or deep_signal_count >= 3) and not (
+            has_positioning and has_reader_problem and has_audience
+        ):
+            add_gap(
+                "type_mismatch",
+                "正文偏重源码/性能实现分析，与项目推荐类型不匹配：建议重新组织章节，"
+                "回到项目定位、读者问题、核心卖点与适用边界",
+                severity="major",
+                mismatch=True,
+                suggestion="重新组织章节：减少源码路径/调用链/基准细节，先讲读者问题与项目价值，"
+                "保留支撑卖点的必要证据和事实限定",
+            )
+        number_tokens = re.findall(
+            r"\d+(?:\.\d+)?\s*(?:秒|ms|毫秒|倍|%|MB|GB|条|人)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        qualifier_markers = (
+            "readme", "自述", "口径", "条件", "限制", "规划", "取决于",
+            "不等于", "没有给出", "未给出", "实测", "样本", "来源",
+        )
+        if number_tokens and not any(
+            marker in text.lower() for marker in qualifier_markers
+        ):
+            add_gap(
+                "missing_fact_qualifiers",
+                "项目推荐使用数字/性能数据时缺少来源、测量条件或限制说明，容易把局部数据写成普遍结论",
+                severity="major",
+                suggestion="明确标注 README/项目自述来源、测量条件、限制或适用范围，不得为了口语化删除必要事实限定",
+            )
+        if avg_paragraph_chars > 140 and len(paragraphs) >= 2:
+            add_gap(
+                "long_paragraphs",
+                "项目推荐段落偏长，公众号阅读节奏可能不足",
+                suggestion="把长段拆成 1-3 句的短段，一段只说一个意思",
+            )
+    elif key == TUTORIAL and code_blocks == 0:
+        add_gap(
+            "missing_code",
+            "技术教程正文未包含代码块/命令示例，读者难以照做",
+            suggestion="补充可执行代码或命令示例，并与素材保持一致",
+        )
+    elif key == DEEP_ANALYSIS:
+        deep_tech_tokens = (
+            "源码", "实现", "函数", "调用", "模块", "架构", "机制", "线程",
+            "算法", "接口", "设计", "原理",
+        )
+        if not source_paths:
+            add_gap(
+                "missing_source_evidence",
+                "技术深度分析正文未引用源码文件路径，缺少源码级证据",
+                severity="major",
+                suggestion="补充真实源码路径、函数/类与调用链证据；不要用未定位的推断代替实现证据",
+            )
+        if not any(marker in text for marker in deep_tech_tokens):
+            add_gap(
+                "missing_technical_reasoning",
+                "技术深度分析缺少技术推理或实现分析，接近功能/项目介绍",
+                severity="major",
+                suggestion="补充问题→机制/实现→结果→边界的推理链，并给出对应源码或测试证据",
+            )
+        perf_numbers = re.findall(
+            r"\d+(?:\.\d+)?\s*(?:ms|毫秒|s|秒|倍|%|QPS|TPS|MB|GB)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        condition_markers = (
+            "基准", "benchmark", "测试环境", "测试条件", "热缓存", "冷启动",
+            "口径", "条件下", "对比", "样本", "多次", "平均", "测量", "实测",
+        )
+        if perf_numbers and not any(marker.lower() in text.lower() for marker in condition_markers):
+            add_gap(
+                "missing_measurement_context",
+                "深度分析中的性能/资源数据缺少测量条件、口径或基准说明，数据不可比",
+                severity="major",
+                suggestion="补充测量环境、输入规模、对比对象与口径；无法补充时降为 README 自述或推断",
+            )
+        if len(source_paths) >= 8 or (
+            len(source_paths) >= 5
+            and metrics["chars"] > 0
+            and len(source_paths) / max(1.0, metrics["chars"] / 1000) > 4
+        ):
+            add_gap(
+                "source_stacking",
+                "源码路径/符号密集，可能存在源码堆砌，影响可读性与证据解释",
+                severity="major" if len(source_paths) >= 10 else "minor",
+                suggestion="只保留支撑结论的关键路径与符号，并解释其作用、调用关系与设计取舍",
+            )
+        if colloquial_count >= 4 and (len(technical_hits) < 3 or not source_paths):
+            add_gap(
+                "technical_rigor_loss",
+                "深度分析口语化表达过多且技术细节/源码证据不足，可能削弱技术严谨性",
+                severity="major",
+                mismatch=True,
+                suggestion="保留必要术语、源码证据、推理链与数据口径；口语化只作辅助表达，不能替代技术论证",
+            )
+    elif key == PRODUCT_COMPARISON and not any(
         marker in text for marker in ("对比", "相比", "维度", "vs", "VS", "比较")
     ):
-        warnings.append("产品对比正文缺少明确的对比对象或比较维度表述")
-    if key == HOT_TAKE and not re.search(
+        add_gap(
+            "missing_comparison_dimension",
+            "产品对比正文缺少明确的对比对象或比较维度表述",
+        )
+    elif key == HOT_TAKE and not re.search(
         r"(?:发布|宣布|更新|融资|增长|下降|%|亿|万|\d{4}\s*年)", text
     ):
-        warnings.append("行业热点解读正文缺少可核对的事件/数据/时间信号")
-    if key == OPINION_COMMENTARY and not any(
+        add_gap(
+            "missing_event_signal",
+            "行业热点解读正文缺少可核对的事件/数据/时间信号",
+        )
+    elif key == OPINION_COMMENTARY and not any(
         marker in text for marker in ("我认为", "我的判断", "判断", "观点", "反方", "我倾向")
     ):
-        warnings.append("个人观点评论正文缺少明确判断或反方回应")
-    if key == TECHNICAL_EXPLAINER and not any(
+        add_gap(
+            "missing_judgment",
+            "个人观点评论正文缺少明确判断或反方回应",
+        )
+    elif key == TECHNICAL_EXPLAINER and not any(
         marker in text for marker in ("例如", "比如", "举个例子", "例子", "假设")
     ):
-        warnings.append("技术原理解释正文缺少例子说明")
-    if key == PRODUCT_EXPERIENCE and not any(
+        add_gap(
+            "missing_example",
+            "技术原理解释正文缺少例子说明",
+        )
+    elif key == PRODUCT_EXPERIENCE and not any(
         marker in text for marker in ("场景", "体验", "使用", "上手")
     ):
-        warnings.append("产品体验分享正文缺少具体使用场景描述")
+        add_gap(
+            "missing_scene",
+            "产品体验分享正文缺少具体使用场景描述",
+        )
     return {
         "article_type": key,
         "label": meta["display_name"],
         "ok": not warnings,
         "warnings": warnings,
+        "fit_gaps": fit_gaps,
+        "mismatch": any(bool(gap.get("mismatch")) for gap in fit_gaps),
         "metrics": metrics,
     }
-
 
 def build_article_type_plan(
     article_type: str | None,
@@ -2085,6 +2692,9 @@ __all__ = [
     "section_roles_catalog",
     "role_legacy_map",
     "review_checklist_for",
+    "quality_review_profile_for",
+    "quality_claim_policy_for",
+    "render_quality_review_guidance",
     "research_dimensions_for_type",
     "research_profile_for_type",
     "research_budget_for_type",
@@ -2092,6 +2702,14 @@ __all__ = [
     "DOCUMENTATION_FIRST_DEFAULTS",
     "RESEARCH_PROFILES",
     "brief_extensions_for_type",
+    "brief_strategy_for_type",
+    "outline_strategy_for_type",
+    "default_target_words_for_type",
+    "target_words_guidance_for_type",
+    "render_brief_strategy_guidance",
+    "render_outline_strategy_guidance",
+    "PROJECT_RECOMMENDATION_TARGET_WORDS",
+    "PROJECT_RECOMMENDATION_TARGET_RANGE",
     "infer_article_type",
     "type_fit_warnings",
     "render_article_type_guidance",

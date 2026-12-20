@@ -68,6 +68,11 @@ const PLATFORM_OPTIONS: Array<{ value: PlatformKey; label: string }> = [
 ];
 
 const WORD_PRESETS = [1500, 3000, 5000, 8000];
+const DEFAULT_TARGET_WORDS_BY_TYPE: Record<string, number> = {
+  project_recommendation: 1500,
+};
+const defaultTargetWords = (articleType: string) =>
+  DEFAULT_TARGET_WORDS_BY_TYPE[articleType] ?? 3000;
 
 const REQUIREMENT_CHIPS = [
   "面向一线后端工程师，开头直接给结论",
@@ -130,7 +135,8 @@ export function StudioPage() {
   const [articleType, setArticleType] = useState<ArticleTypeKey>("project_recommendation");
   const [platform, setPlatform] = useState<PlatformKey>("wechat");
   const [instruction, setInstruction] = useState("");
-  const [targetWords, setTargetWords] = useState(3000);
+  const [targetWords, setTargetWords] = useState(1500);
+  const [targetWordsTouched, setTargetWordsTouched] = useState(false);
   const [useStyle, setUseStyle] = useState(true);
   const [autoDeai, setAutoDeai] = useState(true);
   const [autoTitle, setAutoTitle] = useState(true);
@@ -164,7 +170,7 @@ export function StudioPage() {
         manual_text: hasManual ? manualText.trim() : undefined,
         manual_title: hasManual ? manualTitle.trim() : undefined,
         instruction: instruction.trim(),
-        target_words: targetWords,
+        target_words: targetWordsTouched ? targetWords : undefined,
         platform,
         article_type: articleType,
         use_style: useStyle,
@@ -263,7 +269,11 @@ export function StudioPage() {
               <label className="mb-1 block text-xs font-medium text-muted">文章类型</label>
               <Select
                 value={articleType}
-                onChange={(e) => setArticleType(e.target.value as ArticleTypeKey)}
+                onChange={(e) => {
+                  const next = e.target.value as ArticleTypeKey;
+                  setArticleType(next);
+                  if (!targetWordsTouched) setTargetWords(defaultTargetWords(next));
+                }}
                 aria-label="文章类型"
               >
                 {ARTICLE_TYPE_OPTIONS.map((opt) => (
@@ -303,7 +313,10 @@ export function StudioPage() {
                   min={300}
                   max={20000}
                   value={targetWords}
-                  onChange={(e) => setTargetWords(Number(e.target.value) || 3000)}
+                  onChange={(e) => {
+                    setTargetWordsTouched(true);
+                    setTargetWords(Number(e.target.value) || defaultTargetWords(articleType));
+                  }}
                   aria-label="目标字数"
                 />
                 <div className="flex shrink-0 gap-1">
@@ -311,7 +324,10 @@ export function StudioPage() {
                     <button
                       key={num}
                       type="button"
-                      onClick={() => setTargetWords(num)}
+                      onClick={() => {
+                        setTargetWordsTouched(true);
+                        setTargetWords(num);
+                      }}
                       className={`cursor-pointer rounded border px-1.5 py-1 text-[11px] ${
                         targetWords === num
                           ? "border-primary bg-primary text-white"
@@ -323,6 +339,11 @@ export function StudioPage() {
                   ))}
                 </div>
               </div>
+              {articleType === "project_recommendation" ? (
+                <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                  项目推荐默认 1500 字（建议 1200-1800 字）；手动修改后按你指定的字数生成。
+                </p>
+              ) : null}
             </div>
           </div>
 

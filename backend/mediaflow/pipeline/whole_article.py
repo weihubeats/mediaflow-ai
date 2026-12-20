@@ -263,16 +263,27 @@ def build_whole_article_review(
         if review_checklist
         else review_checklist_for(canonical_type)
     )
-    for warning in type_checks.get("warnings") or []:
+    for gap in type_checks.get("fit_gaps") or []:
+        if not isinstance(gap, dict):
+            continue
+        warning = str(gap.get("message") or "")
+        mismatch = bool(gap.get("mismatch")) or gap.get("kind") in {
+            "type_mismatch", "technical_rigor_loss",
+        }
         edits.append({
             "issue_id": f"whole-type-{len(edits) + 1}",
-            "issue_type": "article_type_fit_gap",
+            "issue_type": "article_type_mismatch" if mismatch else "article_type_fit_gap",
             "dimension": "article_type",
-            "severity": "info",
+            "severity": "major" if mismatch else "info",
             "message": f"文章类型（{type_checks.get('label') or article_type_label(canonical_type)}）：{warning}",
             "excerpt": _first_sentence(text)[:120],
-            "action": "adjust_article_type_fit",
-            "suggestion": "按文章类型的特征补齐对应内容（可参考类型审查清单）",
+            "action": "restructure" if mismatch else "adjust_article_type_fit",
+            "suggestion": (
+                "重新组织章节（增删、合并、调序、改标题/章节职责）后重写受影响段落，"
+                "不能只做句子级修补"
+                if mismatch else
+                str(gap.get("suggestion") or "按文章类型的特征补齐对应内容（可参考类型审查清单）")
+            ),
         })
 
     metrics = {

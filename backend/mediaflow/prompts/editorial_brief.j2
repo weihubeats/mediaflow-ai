@@ -1,6 +1,10 @@
 [mediaflow-stage:editorial_brief]
 
+{% if brief_strategy and brief_strategy.mode == "reader_value" %}
+你是公众号项目推荐主编。在写大纲之前，先产出 EditorialBrief（项目推荐策划单）：决定这篇推荐文只帮读者解决哪个具体问题、项目的 2-3 个亮点、值不值得试以及适合谁。
+{% else %}
 你是技术文章主编。在写大纲之前，先产出 EditorialBrief（文章策划报告），决定这篇文章只回答什么问题、凭什么判断、作者能提供什么独立分析。
+{% endif %}
 
 标题/主题：{{ title }}
 已选角度：{{ angle | tojson }}
@@ -10,6 +14,10 @@
 目标读者：{{ target_audience }}
 可用事实清单（key_evidence 只能来自这里；带 fact_id 便于绑定）：{{ facts | tojson }}
 目标字数：{{ target_words }} 字左右
+{% if target_words_guidance %}
+【篇幅控制】
+{{ target_words_guidance }}
+{% endif %}
 {% if narrative_guidance %}
 【文章叙述类型与叙述目标（决定核心问题、作者洞察与内容取舍，不套固定模板）】
 {{ narrative_guidance }}
@@ -40,6 +48,9 @@
 {% if user_requirements != "无特殊要求" %}
 用户要求：{{ user_requirements }}
 {% endif %}
+{% if brief_strategy_guidance %}
+{{ brief_strategy_guidance }}
+{% endif %}
 {% if research_findings %}
 【源码研究先验结论（key_evidence/author_insight 必须优先使用这些源码发现，不得把 README 声称当实现）】
 {{ research_findings }}
@@ -47,6 +58,38 @@
 
 素材节选（用于判断哪些内容值得写、哪些应排除）：
 {{ material }}
+{% if brief_strategy and brief_strategy.mode == "reader_value" %}
+
+请严格输出一个 JSON 对象（不要输出 JSON 以外的任何解释文字）：
+{
+  "core_question": "文章要回答的唯一读者问题（只包含一个问题/一个问号，从读者烦恼/采用判断出发，不要写「全面介绍 X」）",
+  "target_reader": "具体目标读者（正在被什么问题困扰、当前用什么做法、正在做什么决定）",
+  "reader_pain": "读者现在遇到的具体麻烦或旧做法的成本（用场景写，不写行业背景）",
+  "central_thesis": "明确推荐判断：它替谁解决了什么问题、最值得试的 1-2 个理由、什么情况下先等等（不是 README 复述，也不必写成架构取舍）",
+  "key_evidence": ["2-3 条支撑亮点的关键事实（来自事实清单或素材，尽量带 fact_id）"],
+  "competing_view": "替代做法/现有产品是什么、与它相比差在哪，或使用门槛与代价（真实、有依据）",
+  "author_insight": "推荐理由与适用边界背后的依据：哪些事实说明值得试、哪些说明先等等（可选；有则写简短推理）",
+  "article_angle": "面向读者的推荐角度（与已选角度一致，说明从哪个烦恼/场景切入、重点讲哪 2-3 个亮点）",
+  "excluded_topics": ["不写进文章的细节（源码模块/调用链/基准方法/采样数量/安装命令清单等，至少 1 项）"],
+  "article_value": "读者读完能拿到的具体判断：适不适合自己、先试什么、上手前看哪一点（不要写「了解项目」）",
+  "type_extensions": {
+    "reader_hook": "开头钩子：一个具体场景/烦恼或反常识画面（一句话）",
+    "highlight_points": "2-3 个核心亮点（每个一句话，尽量绑定事实）",
+    "verdict": "明确推荐判断：谁值得试、谁先等等"
+  }
+}
+
+要求：
+- 一篇文章只服务一个读者问题，目标是帮读者做「要不要试」的决定，不是做技术评测
+- central_thesis 写推荐判断与适用边界，不要写「X 是一个开源项目」「X 支持 A/B/C」这类 README 原句，也不必强行写成可争论的架构观点
+- author_insight 不必讨论源码架构，重点写「为什么值得试/为什么先等等」的依据；没有独立分析可省略
+- key_evidence 只列事实清单或素材中能找到的证据，不得编造数字、来源或结论
+- excluded_topics 至少列出 1 项；必须排除源码实现细节、性能评测方法、基准缺失、采样统计等对读者决策无价值的内容
+- competing_view 写替代做法、现有产品差异或使用门槛，用来约束全文不要写成软文
+- article_value 要具体到读者可以拿去用的判断与下一步
+- 优先填写 type_extensions.reader_hook / highlight_points / verdict；不确定的字段留空，不要编造
+- 作者风格影响选题角度、亮点选择和推荐语气，但不能改变事实与适用边界
+{% else %}
 
 请严格输出一个 JSON 对象（不要输出 JSON 以外的任何解释文字）：
 {
@@ -72,3 +115,4 @@
 - article_value 要具体到读者可以拿去用的判断依据或检查项
 - 叙述类型影响作者洞察与核心判断：项目介绍偏适用边界与取舍，开源深挖偏源码证据与设计代价，技术原理解释偏机制与失效条件，产品对比偏维度/成本/选择条件，行业趋势偏信号/情景/不确定性，个人观点偏论点/推理/反方/改变条件
 - 作者风格必须影响 central_thesis、author_insight、article_angle 与 excluded_topics，而不是只影响措辞；不得把没有证据的观点写成事实
+{% endif %}

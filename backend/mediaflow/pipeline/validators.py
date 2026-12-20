@@ -323,6 +323,9 @@ def validate_outline(
             "section_role_type": section.get("section_role_type", ""),
             "section_role_type_label": section.get("section_role_type_label", ""),
             "key_claims": section["key_claims"],
+            "core_message": section["core_message"],
+            "necessary_facts": section["necessary_facts"],
+            "recommended_expression": section["recommended_expression"],
             "required_evidence": section["required_evidence"],
             "must_study": section["must_study"],
             "allowed_evidence": section["allowed_evidence"],
@@ -377,10 +380,12 @@ def validate_outline(
                 f"大纲估算总字数 {total} 低于目标 {target_words}；"
                 "不强制扩写凑字数，请保持章节信息增量与观点密度"
             )
+    target_reader = str(data.get("target_reader") or "").strip()
     return {
         "sections": normalized,
         "estimated_total": total,
         "drift_warning": drift,
+        "target_reader": target_reader,
         "article_type": article_type or "",
     }
 
@@ -393,6 +398,9 @@ _EXPERIENCE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"我的项目(?:里|中)"),
     re.compile(r"上次我(?:用|试|测试|写)"),
     re.compile(r"我(?:在|用).{0,12}(?:踩坑|翻车|实测)"),
+    re.compile(r"我(?:实际|亲自|自己)?(?:测试|实测|试用|体验|尝试)(?:了|过)?"),
+    re.compile(r"我(?:实际|亲自|自己)?(?:跑|部署|安装|验证)了"),
+    re.compile(r"我(?:实际|亲自|自己)?(?:使用|用)了"),
 )
 
 

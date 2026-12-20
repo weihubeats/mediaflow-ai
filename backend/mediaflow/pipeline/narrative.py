@@ -436,32 +436,39 @@ def render_narrative_guidance(
     plan: dict[str, Any] | None,
     *,
     section_id: str | None = None,
+    include_overview: bool = True,
 ) -> str:
-    """把叙述规划渲染成 Prompt 文本；强调不同文章类型使用不同叙述方式。"""
+    """把叙述规划渲染成 Prompt 文本；强调不同文章类型使用不同叙述方式。
+
+    `include_overview=False` 只输出章节级建议，供已经单独注入全局叙述指引的
+    写作模板使用，避免同一份类型叙述说明重复进入 Prompt。
+    """
     if not isinstance(plan, dict) or not plan.get("narrative_type"):
         return ""
     label = str(plan.get("label") or "")
     ntype = str(plan.get("narrative_type") or "")
-    lines = [
-        f"【文章叙述类型】{label}（{ntype}）",
-        f"【读者目标】{plan.get('reader_goal', '')}",
-        "【整体叙述流向（可按内容取舍，不是固定章节模板）】",
-    ]
-    lines.extend(f"- {item}" for item in (plan.get("structure_flow") or []))
-    lines.extend([
-        "【开头可选策略】" + "；".join(str(x) for x in (plan.get("opening_strategies") or [])),
-        "【结尾可选策略】" + "；".join(str(x) for x in (plan.get("closing_strategies") or [])),
-        "【论证方式】" + str(plan.get("argument_strategy") or ""),
-        "【观点表达】" + str(plan.get("opinion_policy") or ""),
-        "【关注的技术细节】" + "；".join(str(x) for x in (plan.get("technical_focus") or [])),
-        "【本类型避免】" + "；".join(str(x) for x in (plan.get("avoid") or [])),
-        "【作者风格适配】" + str(plan.get("style_adaptation") or ""),
-        (
-            "【章节结构自由度】不强制每一章都使用固定的「开头 → 论证 → opinion 总结」结构；"
-            "不要为了格式在每章末尾写总结、升华或 :::opinion 块。作者独立判断只在确实形成判断时出现，"
-            "并明确标注为观点/推断，不能包装成无证据事实。"
-        ),
-    ])
+    lines: list[str] = []
+    if include_overview:
+        lines.extend([
+            f"【文章叙述类型】{label}（{ntype}）",
+            f"【读者目标】{plan.get('reader_goal', '')}",
+            "【整体叙述流向（可按内容取舍，不是固定章节模板）】",
+        ])
+        lines.extend(f"- {item}" for item in (plan.get("structure_flow") or []))
+        lines.extend([
+            "【开头可选策略】" + "；".join(str(x) for x in (plan.get("opening_strategies") or [])),
+            "【结尾可选策略】" + "；".join(str(x) for x in (plan.get("closing_strategies") or [])),
+            "【论证方式】" + str(plan.get("argument_strategy") or ""),
+            "【观点表达】" + str(plan.get("opinion_policy") or ""),
+            "【关注的技术细节】" + "；".join(str(x) for x in (plan.get("technical_focus") or [])),
+            "【本类型避免】" + "；".join(str(x) for x in (plan.get("avoid") or [])),
+            "【作者风格适配】" + str(plan.get("style_adaptation") or ""),
+            (
+                "【章节结构自由度】不强制每一章都使用固定的「开头 → 论证 → opinion 总结」结构；"
+                "不要为了格式在每章末尾写总结、升华或 :::opinion 块。作者独立判断只在确实形成判断时出现，"
+                "并明确标注为观点/推断，不能包装成无证据事实。"
+            ),
+        ])
     if section_id:
         for item in plan.get("section_narratives") or []:
             if str(item.get("section_id")) == str(section_id):

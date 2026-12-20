@@ -105,6 +105,7 @@ class MockProvider(AIProvider):
             "outline_review": self._outline_review,
             "writing": self._writing,
             "style_polish": self._style_polish,
+            "style_structure_plan": self._style_structure_plan,
             "title_generation": self._titles,
             "quality_review": self._quality,
             "deai": self._deai,
@@ -172,6 +173,27 @@ class MockProvider(AIProvider):
         if tail.endswith("直接输出润色后的 Markdown。"):
             tail = tail[: -len("直接输出润色后的 Markdown。")].strip()
         return tail if tail else "### 兜底\n\n风格润色输出异常"
+
+    def _style_structure_plan(self, prompt: str) -> str:
+        """离线 Mock：项目推荐结构规划保持现有章节，不虚构新章节或新事实。"""
+        indices: list[int] = []
+        for match in re.finditer(r"^\s*(\d+)\.\s+#{1,4}\s+", prompt, re.MULTILINE):
+            try:
+                value = int(match.group(1))
+            except ValueError:
+                continue
+            if value not in indices:
+                indices.append(value)
+        return json.dumps({
+            "summary": "离线 Mock 保持现有章节结构，不做额外重组",
+            "sections": [
+                {"index": idx, "action": "keep", "new_title": "", "merge_into": None, "reason": ""}
+                for idx in indices
+            ],
+            "order": indices,
+            "opening_instruction": "保持原文开头信息，不新增事实",
+            "ending_instruction": "保持原文推荐判断，不新增事实",
+        }, ensure_ascii=False)
 
     def _understand(self, prompt: str) -> str:
         material = _extract_material(prompt)
@@ -368,7 +390,7 @@ class MockProvider(AIProvider):
         }
         if article_type in type_angle:
             angle = type_angle[article_type]
-        return json.dumps({
+        payload = {
             "core_question": question,
             "target_reader": "正在评估或学习该主题的技术开发者与内容创作者",
             "reader_pain": "信息很多，但难以判断哪些结论有证据、哪些只是介绍或推测",
@@ -379,7 +401,31 @@ class MockProvider(AIProvider):
             "article_angle": angle,
             "excluded_topics": ["安装步骤与命令清单", "与核心问题无关的功能罗列", "赞助推广与社区活动"],
             "article_value": "读者能得到与本文叙述类型匹配的判断依据、证据边界或验证清单",
-        }, ensure_ascii=False)
+        }
+        if article_type == "project_recommendation":
+            payload.update({
+                "target_reader": "正在被具体问题困扰、正在选工具的技术读者",
+                "central_thesis": (
+                    f"{title} 最适合被具体麻烦困扰、愿意先小范围验证的人试；"
+                    "它的价值在于把核心流程变简单，但接入前提和适用边界要先看清"
+                ),
+                "reader_pain": "现有做法步骤多、信息散，想找一个能马上试的工具又怕踩坑",
+                "competing_view": "继续用现有工具或手工流程也能解决，差别在效率提升是否值得付出接入成本",
+                "author_insight": (
+                    "从素材给出的能力与测试数据来看，它值得在匹配的场景里先试，"
+                    "但素材没有覆盖的限制需要读者上手前自行核对"
+                ),
+                "excluded_topics": [
+                    "源码实现细节与调用链", "性能评测方法与基准缺失讨论",
+                    "源码采样数量与证据缺口", "安装步骤与命令清单", "赞助推广与社区活动",
+                ],
+                "type_extensions": {
+                    "reader_hook": "如果你也在为这件事反复折腾，先看看有没有更省事的做法",
+                    "highlight_points": "省步骤、上手快、在给定场景下效果可核对",
+                    "verdict": "正在被这类问题困扰、愿意小范围验证的人值得试；只需要轻量方案的人先等等",
+                },
+            })
+        return json.dumps(payload, ensure_ascii=False)
 
     def _outline(self, prompt: str) -> str:
         title = _extract_title(prompt)
@@ -387,6 +433,67 @@ class MockProvider(AIProvider):
         target_match = re.search(r"目标字数：(\d+) 字", prompt)
         target = int(target_match.group(1)) if target_match else 3000
         fact_ids = re.findall(r'"fact_id":\s*"(fact-\d+)"', prompt)
+        article_type = self._article_type(prompt)
+        if article_type == "project_recommendation":
+            target_match = re.search(r'"target_reader":\s*"([^"]+)"', prompt)
+            target_reader = (
+                target_match.group(1)
+                if target_match
+                else "正在被具体问题困扰、正在选工具的技术读者"
+            )
+            project_items = [
+                ("你是否也在为这件事折腾", "opening",
+                 "用读者熟悉的场景/烦恼让读者对号入座",
+                 "如果这件事也让你反复折腾，这篇推荐可以先看结论",
+                 "口语化场景开头+第二人称短句"),
+                (f"{title} 是什么", "problem",
+                 "用一句话说清项目是什么、解决什么问题",
+                 f"{title} 是用来解决前面这个麻烦的工具，先看它和你的场景是否匹配",
+                 "一句话定位+一个具体使用画面"),
+                ("这几个亮点值得看一眼", "capability_evidence",
+                 "用 2-3 个亮点和关键事实证明它为什么值得试",
+                 "它的价值不在功能数量，而在几个关键亮点能否对上你的问题",
+                 "一个亮点+一个事实+适用条件"),
+                ("上手前先看这几道门槛", "tradeoff",
+                 "说明接入/使用门槛、限制与不适合谁",
+                 "先确认上手门槛和限制，再决定要不要花时间试",
+                 "直接列门槛+一句提醒"),
+                ("现在值得试吗", "fit_boundary",
+                 "给出谁适合试、谁先等等的明确判断",
+                 "正在被这个问题困扰的人值得小范围试，只需要轻量方案的人先等等",
+                 "明确判断+下一步小行动"),
+            ]
+            weights = [0.18, 0.16, 0.34, 0.18, 0.14]
+            per_section = max(1, len(fact_ids) // len(project_items)) if fact_ids else 0
+
+            def _project_facts(index: int) -> list[str]:
+                if not fact_ids:
+                    return []
+                start = min(index * per_section, len(fact_ids) - 1)
+                chunk = fact_ids[start:start + 2]
+                return chunk or [fact_ids[min(index, len(fact_ids) - 1)]]
+
+            project_sections = []
+            for index, (section_title, role, purpose, core, expression) in enumerate(project_items):
+                facts_for_section = _project_facts(index)
+                project_sections.append({
+                    "section_id": f"section-{index + 1}",
+                    "title": section_title,
+                    "section_role": role,
+                    "section_role_type": role,
+                    "section_purpose": purpose,
+                    "core_message": core,
+                    "necessary_facts": facts_for_section or ["素材正文"],
+                    "fact_ids": facts_for_section,
+                    "recommended_expression": expression,
+                    "key_points": [core],
+                    "source_references": ["素材正文"],
+                    "estimated_length": max(200, int(target * weights[index])),
+                })
+            return json.dumps(
+                {"target_reader": target_reader, "sections": project_sections},
+                ensure_ascii=False,
+            )
         templates = {
             "project_intro": [
                 ("project_intro_problem", f"{title}：它解决什么问题", "background",
@@ -450,7 +557,6 @@ class MockProvider(AIProvider):
             "technical_explainer": "原理解释", "product_comparison": "产品对比",
             "industry_trend": "趋势分析", "personal_opinion": "个人观点",
         }
-        article_type = self._article_type(prompt)
         type_titles = {
             "project_recommendation": ["项目解决什么问题", "核心能力与关键数据", "接入前提与使用代价", "谁适合用，谁应该再等等"],
             "product_experience": ["使用场景与前提", "实际体验与关键细节", "体验中的代价与限制", "谁适合、谁不适合"],
