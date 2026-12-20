@@ -34,6 +34,7 @@ from mediaflow.services.ai_service import AIService
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.asset_service import AssetService
 from mediaflow.services.backup_service import BackupService
+from mediaflow.services.model_eval_service import ModelEvalService
 from mediaflow.services.pipeline_service import PipelineService
 from mediaflow.services.settings_service import SettingsService
 from mediaflow.services.source_service import SourceService
@@ -109,6 +110,7 @@ class Container:
         self.publish_service: PublishService | None = None
         self.source_service: SourceService | None = None
         self.pipeline_service: PipelineService | None = None
+        self.model_eval_service: ModelEvalService | None = None
         self.prompt_manager: PromptManager | None = None
         self.deai_service: DeAIService | None = None
         self.quality_service: QualityService | None = None
@@ -183,6 +185,7 @@ class Container:
         self.pipeline_service = PipelineService(
             self.session_factory, task_service=self.task_service
         )
+        self.model_eval_service = ModelEvalService(self.session_factory)
         self.prompt_manager = PromptManager(self.session_factory)
         self.deai_service = DeAIService(self.session_factory)
         self.quality_service = QualityService(self.session_factory)

@@ -41,6 +41,16 @@ Claim 检查发现的未验证结论与前后冲突（JSON，可能为空数组�
 
 独立编辑质量修订项（Editorial Quality Review，独立于事实审查；JSON，可能为空数组）：
 {{ editorial_revisions | default([]) | tojson }}
+{% if fulltext_edit_plan %}
+【全文编辑规划（写作完成后；优先于逐条局部修补）】
+{{ fulltext_edit_plan }}
+全文编辑硬性策略：
+- 同一事实/数据或同一结论重复时，优先合并到承担完整分析的一处，删除其余重复解释；禁止只做同义词替换；
+- 无信息量过渡段落、机械总结句和结尾复述段直接删除或重写为新的判断，不要新增总结段落；
+- 开头用一个核心数据作钩子、正文再完整分析属于合理重复，应保留；正文不要再重复完整数据，只补口径和边界；
+- 结尾允许新的归纳、取舍判断或下一步建议；如果只是复述正文观点，应删除或重写；
+- 项目推荐优先保留读者最关心的信息，主动删除低价值技术细节；深度分析保留必要论证、证据与性能口径，不套用项目推荐的精简规则。
+{% endif %}
 {% if whole_article_review and whole_article_review.whole_article_guidance %}
 整体阅读与编辑指导：
 {% for item in whole_article_review.whole_article_guidance %}

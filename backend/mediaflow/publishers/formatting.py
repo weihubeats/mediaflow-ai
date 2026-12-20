@@ -633,7 +633,10 @@ def render_blocks_html(
     reference_mode = False
     for block in blocks:
         if block.kind == "heading":
-            reference_mode = block.level == 2 and block.text.strip() in REFERENCE_HEADINGS
+            reference_mode = (
+                block.level in (2, 3, 4)
+                and block.text.strip().rstrip("：:") in REFERENCE_HEADINGS
+            )
             tag = f"h{max(1, min(6, block.level + heading_offset))}"
             inner = inline_html(
                 block.text,

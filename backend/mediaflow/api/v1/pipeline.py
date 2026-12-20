@@ -69,6 +69,23 @@ async def get_run(run_id: str, request: Request) -> dict:
     return await container.pipeline_service.get_run(run_id)
 
 
+@router.get("/pipeline/runs/{run_id}/model-eval")
+async def model_eval_run(run_id: str, request: Request) -> dict:
+    """单 run 的跨模型统一质量评测（确定性，不用模型自评分）。"""
+    container = get_container(request)
+    return await container.model_eval_service.evaluate_run(run_id)
+
+
+@router.post("/pipeline/runs/model-compare")
+async def model_compare(request: Request, body: dict) -> dict:
+    """同一素材/配置下多个 run 的并排质量对比。body: {"run_ids": [...]}。"""
+    container = get_container(request)
+    run_ids = (body or {}).get("run_ids")
+    if not isinstance(run_ids, list):
+        raise ValidationError("run_ids 必须是字符串数组")
+    return await container.model_eval_service.compare([str(x) for x in run_ids])
+
+
 @router.get("/pipeline/articles/{article_id}/cost")
 async def get_article_cost(article_id: str, request: Request) -> dict:
     """单篇文章累计 Token 与估算费用（跨所有生成 run；未配置价格时 estimated_cost 为 null）。"""

@@ -93,14 +93,23 @@ from mediaflow.pipeline.fact_evidence import (
     build_fact_index,
     build_fact_references,
     build_global_summary,
+    canonical_reference_url,
     check_fact_coverage,
     compact_facts_for_prompt,
     dedupe_facts_global,
     detect_fact_conflicts,
     format_reference_line,
     normalize_sources,
+    resolve_reference_url,
     retrieve_facts_for_query,
+    validate_reference_quality,
     verify_facts,
+)
+from mediaflow.pipeline.fulltext_edit import (
+    apply_section_edit_contracts,
+    build_fulltext_edit_plan,
+    render_fulltext_edit_plan,
+    render_section_edit_contract,
 )
 from mediaflow.pipeline.image_semantics import build_image_metadata
 from mediaflow.pipeline.images import (
@@ -160,8 +169,16 @@ from mediaflow.pipeline.validators import (
     validate_understanding,
 )
 from mediaflow.pipeline.whole_article import build_whole_article_review
-from mediaflow.publishers.markdown_normalizer import normalize_markdown
+from mediaflow.publishers.markdown_normalizer import (
+    normalize_markdown,
+    strip_reference_sections,
+)
 from mediaflow.sources.material_view import ArticleMaterialView, build_material_view
+from mediaflow.style.expression_habits import render_stable_habits
+from mediaflow.style.template_reuse import (
+    build_style_guard_report,
+    render_style_guard_guidance,
+)
 from mediaflow.tasks.context import TaskCancelledError
 
 logger = logging.getLogger(__name__)
@@ -303,6 +320,22 @@ class StageDeps:
         if section_audit is not None:
             bucket["section_audit"] = section_audit
 
+    def record_request_params(self, stage_run_id: str, request: GenerateRequest) -> None:
+        """记录本次 AI 调用的实际生成参数（含生效模型），随 end_ai 落进 StageRun.output。
+
+        用于跨模型评测：同一阶段在不同模型下 temperature/max_tokens 是否一致、思考模式
+        是否被适配逻辑改写，都可在事后审计。零 schema 改动，复用 pending_audit 通道。
+        """
+        bucket = self._pending_audits.setdefault(stage_run_id, {})
+        bucket["request_params"] = {
+            "model": self.model,
+            "provider": self.provider_name,
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
+            "json_mode": request.json_mode,
+            "disable_thinking": request.disable_thinking,
+        }
+
     def consume_context_entries(self, ctx: GenerationContext, stage_key: str) -> list[dict[str, Any]]:
         report = list(getattr(ctx, "context_report", []) or [])
         start = int(self._report_cursors.get(stage_key, 0) or 0)
@@ -365,6 +398,8 @@ class StageDeps:
 
     async def call_provider(self, stage_run_id: str, request: GenerateRequest) -> GenerateResult:
         """带超时的 Provider 调用；超时类错误自动重试一次，仍失败再把 StageRun 标为终态并抛出。"""
+        # 记录本次调用的实际参数（跨模型评测用）；失败/成功都会经 end_ai 落进 StageRun.output。
+        self.record_request_params(stage_run_id, request)
         attempts = 2
         for attempt in range(1, attempts + 1):
             try:
@@ -790,6 +825,20 @@ def _effective_style_for_ctx(ctx: GenerationContext) -> dict[str, Any]:
 def _style_guidance_for_ctx(ctx: GenerationContext, *, max_chars: int = 700) -> str:
     """结构化作者风格的可执行表达基线（类型默认 + 作者显式覆盖）；无字段返回空串。"""
     return render_style_guidance(_effective_style_for_ctx(ctx), max_chars=max_chars)
+
+
+def _style_habits_for_ctx(ctx: GenerationContext) -> str:
+    """多篇终稿归纳的稳定表达习惯（抽象模式，不含原句）；无习惯返回空串。"""
+    return render_stable_habits(list(ctx.style_stable_habits or []))
+
+
+def _style_guard_for_ctx(ctx: GenerationContext, content: str) -> dict[str, Any]:
+    """模板化表达 / 篇内重复句式 / 近期文章复用 / 热词夸张 检查（只提示，不改写）。"""
+    return build_style_guard_report(
+        content,
+        recent_profiles=list(ctx.style_recent_profiles or []),
+        article_type=ctx.article_type or "",
+    )
 
 
 def _article_type_guidance_for_ctx(ctx: GenerationContext, *, max_chars: int = 1100) -> str:
@@ -3607,6 +3656,9 @@ def _finalize_outline_research(
         material_text=str(ctx.material.get("material_text") or ""),
         article_type=ctx.article_type,
     )
+    # 每章写入全文编辑契约：唯一职责、核心问题、新信息、可引用事实、禁止重复、
+    # 前后章节关系。写作与写作完成后的全文编辑共用同一份数据，避免只靠 Prompt 约束。
+    outline = apply_section_edit_contracts(outline)
     outline["research_plan"] = plan
     outline["merged_sections"] = merges
     for warning in plan.get("warnings") or []:
@@ -4085,6 +4137,11 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
         for item in (section_research_plan.get("sections") or [])
         if isinstance(item, dict)
     }
+    edit_contract_by_id = {
+        str(item.get("section_id")): item
+        for item in (outline.get("edit_contracts") or [])
+        if isinstance(item, dict)
+    }
     current_section: dict[str, Any] | None = None
 
     try:
@@ -4337,6 +4394,9 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     ),
                     "section_purpose": section.get("section_purpose") or section.get("purpose") or "",
                     "section_core_message": section.get("core_message") or "",
+                    "section_edit_contract": render_section_edit_contract(
+                        edit_contract_by_id.get(str(section_id)) or section
+                    ),
                     "section_necessary_facts": section.get("necessary_facts") or [],
                     "section_recommended_expression": section.get("recommended_expression") or "",
                     "section_role": section_role_label,
@@ -4840,6 +4900,9 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
     budget = ctx.budget("article_for_style_polish")
     all_facts = ((ctx.outputs.get("fact_extraction") or {}).get("facts") or [])
     writing_context = _writing_identity(ctx, include_brand=False) or None
+    style_habits_guidance = _style_habits_for_ctx(ctx)
+    style_guard = _style_guard_for_ctx(ctx, body)
+    style_guard_guidance = render_style_guard_guidance(style_guard)
     tokens_in = tokens_out = 0
     version = ""
     plan_report: dict[str, Any] = {
@@ -4856,6 +4919,13 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
     if restructure_allowed and parsed_before["sections"]:
         await deps.progress("style_polish", "先做一次整体结构规划")
         section_outline = render_section_outline(body)
+        fulltext_plan = build_fulltext_edit_plan(
+            body,
+            outline_sections=(ctx.output("outline").get("sections") or []),
+            facts=all_facts,
+            brief=_brief_from_ctx(ctx),
+            article_type=ctx.article_type,
+        )
         plan_article = (
             body
             if len(body) <= budget
@@ -4872,8 +4942,11 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ),
                 "style_polish_profile": profile,
                 "style_polish_guidance": style_polish_guidance,
+                "fulltext_edit_plan": render_fulltext_edit_plan(fulltext_plan),
                 "author_style_guidance": guidance,
                 "writing_context": writing_context,
+                "style_habits_guidance": style_habits_guidance,
+                "style_guard_guidance": style_guard_guidance,
             },
             style_rules=ctx.style_rules,
         )
@@ -4942,6 +5015,8 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "style_polish_profile": profile,
                 "style_polish_guidance": style_polish_guidance,
                 "structure_plan_summary": plan_summary,
+                "style_habits_guidance": style_habits_guidance,
+                "style_guard_guidance": style_guard_guidance,
             },
             style_rules=ctx.style_rules,
         )
@@ -5134,6 +5209,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
         "structure_plan": _style_structure_plan_output(plan_report),
         "fact_validation": fact_validation,
         "metrics": metrics,
+        "style_guard": style_guard,
         "style_polish_profile": {
             "article_type": canonical_type,
             "structure_policy": profile.get("structure_policy") or "preserve",
@@ -5421,11 +5497,28 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
     )
     for warning in report.get("warnings") or []:
         _add_warning_once(ctx, warning)
+    article_text = _assembled_content(ctx)
+    fulltext_plan = build_fulltext_edit_plan(
+        article_text,
+        outline_sections=(ctx.output("outline").get("sections") or []),
+        facts=(ctx.output("fact_extraction").get("facts") or []),
+        claims=review.get("claims") or [],
+        brief=_brief_from_ctx(ctx),
+        article_type=ctx.article_type,
+        repetition_report=review.get("repetition_report") or {},
+        editorial_report=report,
+        duplicate_metrics=duplicate_text_metrics(article_text),
+    )
+    report["fulltext_edit"] = fulltext_plan
+    for item in fulltext_plan.get("must_fix") or []:
+        if isinstance(item, dict) and item.get("message"):
+            _add_warning_once(ctx, f"全文编辑：{item['message']}")
     narrative_plan = _narrative_plan_for_ctx(
         ctx, sections=(ctx.output("outline").get("sections") or [])
     )
     return {
         "ok": report["ok"],
+        "fulltext_edit": fulltext_plan,
         "narrative_type": narrative_plan["narrative_type"],
         "narrative_label": narrative_plan["label"],
         "summary": report["summary"],
@@ -5462,6 +5555,13 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         item for item in (editorial.get("required_revisions") or [])
         if isinstance(item, dict) and item.get("must_fix")
     ]
+    fulltext_plan = editorial.get("fulltext_edit") or (
+        (editorial.get("report") or {}).get("fulltext_edit") or {}
+    )
+    fulltext_revisions = [
+        item for item in (fulltext_plan.get("must_fix") or fulltext_plan.get("issues") or [])
+        if isinstance(item, dict) and item.get("message")
+    ]
     whole_review = review.get("whole_article_report") or {}
     whole_edits = [
         item for item in (whole_review.get("must_edit") or [])
@@ -5469,7 +5569,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
     ]
     if ctx.mode == "faithful":
         return {"content": original, "skipped": True, "reason": "faithful"}
-    if not issues and not editorial_revisions and not whole_edits:
+    if not issues and not editorial_revisions and not whole_edits and not fulltext_revisions:
         return {"content": original, "skipped": True, "reason": "no_issues"}
 
     await deps.progress("quality_revise", "按质量检查问题清单修订正文")
@@ -5508,6 +5608,18 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "suggestion": edit.get("suggestion", ""),
             "preserve_technical_accuracy": True,
         })
+    for item in fulltext_revisions:
+        issues_payload.append({
+            "issue_id": f"fulltext-{len(issues_payload) + 1}",
+            "issue_type": "fulltext_edit",
+            "message": item.get("message", ""),
+            "excerpt": item.get("excerpt", ""),
+            "action": item.get("action", "rewrite"),
+            "suggestion": item.get("suggestion", ""),
+            "sections": item.get("sections") or [],
+            "forbid_synonym_rewrite": True,
+            "preserve_technical_accuracy": True,
+        })
     outline_sections = ctx.output("outline").get("sections") or []
     narrative_plan = _narrative_plan_for_ctx(ctx, sections=outline_sections)
     prompt, version = await deps.prompts.render(
@@ -5527,6 +5639,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ensure_ascii=False,
             ),
             "editorial_revisions": editorial_revisions,
+            "fulltext_edit_plan": render_fulltext_edit_plan(fulltext_plan),
             "narrative_plan": narrative_plan,
             "narrative_type": narrative_plan["narrative_type"],
             "narrative_label": narrative_plan["label"],
@@ -5656,6 +5769,7 @@ async def _call_deai_provider(
     deps: StageDeps, stage_run_id: str, request: GenerateRequest
 ) -> tuple[GenerateResult | None, str]:
     """去 AI 味单段调用：超时/失败降级为保留原文，不让整个生成任务失败。"""
+    deps.record_request_params(stage_run_id, request)
     try:
         if deps.call_timeout_seconds:
             result = await asyncio.wait_for(
@@ -5756,6 +5870,9 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     deai_key_claims = [
         dict(item) for item in (pre_review.get("claims") or []) if isinstance(item, dict)
     ]
+    deai_style_guard = _style_guard_for_ctx(ctx, body_for_deai)
+    deai_style_guard_guidance = render_style_guard_guidance(deai_style_guard)
+    deai_style_habits = _style_habits_for_ctx(ctx)
     for index, chunk in enumerate(chunks, start=1):
         prompt, version = await deps.prompts.render(
             "deai",
@@ -5764,6 +5881,8 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "chunk_index": index,
                 "chunk_total": total_chunks,
                 "author_style_guidance": _style_guidance_for_ctx(ctx),
+                "style_guard_guidance": deai_style_guard_guidance,
+                "style_habits_guidance": deai_style_habits,
             },
         )
         deai_item_key = f"chunk-{index}" if total_chunks > 1 else ""
@@ -5953,6 +6072,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             "failed_chunks": failed_chunks,
             "guarded_chunks": guarded_chunks,
             "claim_recheck": deai_claim,
+            "style_guard": deai_style_guard,
             "tokens": {"input": tokens_in, "output": tokens_out},
             "brand": brand_summary,
         }
@@ -5964,6 +6084,8 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         "failed_chunks": failed_chunks,
         "guarded_chunks": guarded_chunks,
         "claim_recheck": deai_claim,
+        "style_guard": deai_style_guard,
+        "style_guard_after": _style_guard_for_ctx(ctx, final_content),
         "tokens": {"input": tokens_in, "output": tokens_out},
         "brand": brand_summary,
     }
@@ -6084,12 +6206,16 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     fact_refs = build_fact_references(all_facts, sources)
     source_refs = _merge_references(_collect_source_references(ctx), fact_refs)
     if source_refs:
+        # 模型自行生成的参考来源可能包含猜测链接/重复章节：统一替换为证据链生成的规范来源
+        body_content, removed_ref_sections = strip_reference_sections(content)
+        if removed_ref_sections:
+            content = body_content
+            _add_warning_once(ctx, "最终校验：已用证据链参考来源替换模型生成的参考来源章节")
         # 引用来源：明确列出原始素材与证据链定位（文件/行号/commit），避免读者把生成内容当作无出处信息
         ref_lines = ["## 参考来源", ""]
         for ref in source_refs:
             ref_lines.append(format_reference_line(ref))
-        if "## 参考来源" not in content:
-            content = content.rstrip() + "\n\n" + "\n".join(ref_lines)
+        content = content.rstrip() + "\n\n" + "\n".join(ref_lines)
     # 文章末尾不要残留句读标点（包括参考来源之前的正文末句），标题行同步去尾标点
     content = normalize_article_punctuation(content)
     # Markdown 输出规范化 + 结构/图片校验：修复错误转义（\### / \[...\]\(...\) 等）、
@@ -6116,6 +6242,31 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     content = strip_trailing_punctuation(brand_report["content"])
     # 品牌模板也可能包含 Markdown；落库前最后一次规范化保证存储、API 与渲染一致
     content = _normalize_ai_markdown(content)
+    # 引用质量校验：URL/标题/文件路径/行号/证据对应关系（只提示，不篡改正文）
+    reference_quality = validate_reference_quality(
+        content, source_refs, facts=all_facts, sources=sources
+    )
+    for issue in (reference_quality.get("issues") or [])[:4]:
+        if issue.get("severity") == "error":
+            _add_warning_once(ctx, f"引用质量：{issue.get('message')}")
+    # 最终校验：从真正落稿的正文重新提取关键 Claim，并与原始证据比对。
+    # 前面的 claim_report 来自 deai/quality_review，正文此后又经过标点/品牌/参考来源/
+    # Markdown 规范化；这里用 derived 模式对最终正文确定性重提取，捕捉规范化过程中
+    # 被改写的风险结论（安全保证/成熟度/稀有性/机制细节等），不采用任何模型自评分。
+    final_claim_recheck = recheck_revision_claims(
+        original_content=str(deai.get("content") or ""),
+        revised_content=content,
+        before_claims=claim_report.get("claims") or [],
+        revised_claims_raw=None,
+        facts=all_facts,
+        sources=sources,
+        before_report=claim_report,
+        derived=True,
+    )
+    final_claim_report = final_claim_recheck.get("report") or {}
+    # 不覆盖 claim_report：原报告是质检阶段对候选 Claim 的权威判定，供前端/统计沿用；
+    # 最终重提取作为独立审计结果（final_claim_recheck / final_claim_review）并列展示，
+    # 两者口径不同都保留，避免同一 run 内 Claim 数量在展示层前后漂移。
     brand_validation = validate_brand_application(
         content,
         brand_config,
@@ -6163,6 +6314,11 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     report["style"] = style_checks
     for issue in (style_checks.get("issues") or [])[:6]:
         _add_warning_once(ctx, f"风格校验：{issue}")
+    # 模板化表达 / 篇内重复句式 / 近期文章复用 / 热词夸张（只提示，不改写正文）
+    final_style_guard = _style_guard_for_ctx(ctx, content)
+    report["style_guard"] = final_style_guard
+    for issue in (final_style_guard.get("issues") or [])[:4]:
+        _add_warning_once(ctx, f"表达复用提醒：{issue.get('message')}")
     report["fact_coverage"] = {
         "facts_total": coverage["facts_total"],
         "facts_referenced": coverage["facts_referenced"],
@@ -6171,6 +6327,38 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "uncertain_claims_count": len(coverage["uncertain_claims"]),
         "unverified_facts_count": len(coverage["unverified_facts"]),
     }
+    # 最终重提取摘要：从落稿正文重新提取的 Claim 与原证据比对结果（确定性，不采信模型分数）
+    report["final_claim_recheck"] = {
+        "rerun": final_claim_recheck.get("rerun", True),
+        "passed": final_claim_recheck.get("passed", True),
+        "blocked": final_claim_recheck.get("blocked", False),
+        "regressions": final_claim_recheck.get("regressions", [])[:10],
+        "introduced_risky_claims": final_claim_recheck.get("introduced_risky_claims", [])[:10],
+        "introduced_numbers": final_claim_recheck.get("introduced_numbers", [])[:12],
+        "claim_type_counts": dict(
+            Counter(
+                str(c.get("claim_type") or "UNKNOWN")
+                for c in (final_claim_report.get("claims") or [])
+            )
+        ),
+        "claims_total": final_claim_report.get("claims_total", 0),
+        "unverified_claims_count": len(final_claim_report.get("unverified_claims") or []),
+        "certainty_violations_count": len(final_claim_report.get("certainty_violations") or []),
+        "claims": [
+            {
+                "claim_id": c.get("claim_id"),
+                "claim_text": str(c.get("claim_text") or "")[:200],
+                "claim_type": c.get("claim_type"),
+                "verification_status": c.get("verification_status"),
+                "conclusion_domain": c.get("conclusion_domain"),
+                "hedging_required": bool(c.get("hedging_required")),
+                "evidence_gaps": list(c.get("evidence_gaps") or [])[:5],
+            }
+            for c in (final_claim_report.get("claims") or [])
+        ],
+    }
+    for regression in (final_claim_recheck.get("regressions") or [])[:4]:
+        _add_warning_once(ctx, f"最终校验（Claim 重提取）：{regression}")
     # 重要结论必须有证据：质量报告必须显式展示 Claim 覆盖率/未验证结论/冲突检测
     report["claim_coverage"] = {
         "claims_total": claim_report.get("claims_total", 0),
@@ -6242,6 +6430,27 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "metrics": editorial_quality["metrics"],
         "required_revisions": editorial_quality["must_fix_paragraphs"][:10],
         "article_type": editorial_quality.get("article_type") or {},
+    }
+    final_fulltext_plan = build_fulltext_edit_plan(
+        content,
+        outline_sections=(ctx.output("outline").get("sections") or []),
+        facts=all_facts,
+        claims=claim_report.get("claims") or [],
+        brief=brief,
+        article_type=ctx.article_type,
+        repetition_report=repetition_report,
+        editorial_report=editorial_quality,
+        duplicate_metrics=duplicate_text_metrics(content),
+    )
+    report["fulltext_edit"] = {
+        "ok": final_fulltext_plan["ok"],
+        "summary": final_fulltext_plan["summary"],
+        "article_type_note": final_fulltext_plan["article_type_note"],
+        "must_fix_count": len(final_fulltext_plan["must_fix"]),
+        "allowed_reuse": final_fulltext_plan["allowed_reuse"],
+        "actions": {
+            key: len(value) for key, value in final_fulltext_plan["actions"].items()
+        },
     }
     # 整体阅读与编辑 + 作者独立观点/证据边界：对最终成稿再复核一次
     outline_sections = ctx.output("outline").get("sections") or []
@@ -6328,6 +6537,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "understanding_summary": understanding.get("summary", ""),
         "source_references": source_refs,
         "fact_references": fact_refs,
+        "reference_quality": reference_quality,
         "fact_coverage": coverage,
         "claims": claim_report.get("claims", []),
         "claim_coverage": report["claim_coverage"],
@@ -6369,25 +6579,37 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
 
 
 def _merge_references(primary: list[dict], extra: list[dict]) -> list[dict]:
-    """合并原始来源与证据链参考来源：主来源在前（保持原有顺序），按 URL/文件/定位去重。"""
+    """合并原始来源与证据链参考来源：主来源在前，按规范化 URL + 文件路径去重并保持简洁。"""
     merged: list[dict] = []
-    seen: set[str] = set()
+    seen: dict[str, int] = {}
     for ref in [*(primary or []), *(extra or [])]:
         if not isinstance(ref, dict):
             continue
-        key = "|".join(
-            [
-                str(ref.get("url") or ""),
-                str(ref.get("file_path") or ""),
-                str(ref.get("location") or ""),
-                str(ref.get("title") or ""),
-            ]
-        )
+        url = resolve_reference_url(ref)
+        canonical = canonical_reference_url(url) or str(ref.get("url") or "")
+        file_path = str(ref.get("file_path") or "").strip().lstrip("/")
+        key = f"{canonical}|{file_path}"
         if key in seen:
+            existing = merged[seen[key]]
+            for field in (
+                "source_type",
+                "evidence_type",
+                "file_path",
+                "location",
+                "line_start",
+                "line_end",
+                "commit_sha",
+                "url",
+            ):
+                if not existing.get(field) and ref.get(field):
+                    existing[field] = ref.get(field)
             continue
-        seen.add(key)
-        merged.append(ref)
-    return merged[:16]
+        item = dict(ref)
+        if url:
+            item["url"] = url
+        seen[key] = len(merged)
+        merged.append(item)
+    return merged[:8]
 
 
 def _collect_source_references(ctx: GenerationContext) -> list[dict]:

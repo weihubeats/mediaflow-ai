@@ -837,6 +837,14 @@ class PipelineRunner:
             target_words_explicit=bool(config.get("target_words_explicit", True)),
             style_rules=str(config.get("style_rules") or ""),
             style_context=str(config.get("style_context") or ""),
+            style_stable_habits=[
+                dict(item) for item in (config.get("style_stable_habits") or [])
+                if isinstance(item, dict)
+            ],
+            style_recent_profiles=[
+                dict(item) for item in (config.get("style_recent_profiles") or [])
+                if isinstance(item, dict)
+            ],
             writing_context=WritingContext.from_dict(config.get("writing_context")),
             author_brand=dict(config.get("author_brand_snapshot") or {}),
             platform=str(config.get("platform") or "generic"),

@@ -17,6 +17,11 @@ from mediaflow.style.common import MIN_INJECT_CONFIDENCE, is_injectable, normali
 from mediaflow.style.corpus_service import CorpusHit, CorpusService
 from mediaflow.style.expression_habits import render_stable_habits
 from mediaflow.style.rule_service import RuleService
+from mediaflow.style.template_reuse import (
+    extract_article_voice_profile,
+    render_recent_patterns_guidance,
+    summarize_recent_patterns,
+)
 
 MAX_RULES = 12
 MAX_RULE_CHARS = 1200
@@ -47,6 +52,10 @@ class StyleContext:
     examples: dict[str, list[dict]] = field(default_factory=dict)
     corpus_samples: list[dict] = field(default_factory=list)
     stable_habits: list[dict] = field(default_factory=list)
+    # 近期文章重复模式（只描述开头/结尾类型与句式框架，不含历史原句）
+    recent_patterns: dict = field(default_factory=dict)
+    # 近期文章表达画像（仅骨架，用于生成/润色阶段做跨篇复用检测）
+    recent_profiles: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -62,6 +71,8 @@ class StyleContext:
             "examples": self.examples,
             "corpus_samples": self.corpus_samples,
             "stable_habits": self.stable_habits,
+            "recent_patterns": self.recent_patterns,
+            "recent_profiles": self.recent_profiles,
         }
 
     def render(self) -> str:
@@ -88,6 +99,9 @@ class StyleContext:
         habits_text = render_stable_habits(self.stable_habits)
         if habits_text:
             parts.append(habits_text)
+        recent_text = render_recent_patterns_guidance(self.recent_patterns)
+        if recent_text:
+            parts.append(recent_text)
         return "\n\n".join(parts)
 
 
@@ -108,6 +122,7 @@ class StyleContextBuilder:
         min_confidence: float = MIN_INJECT_CONFIDENCE,
         categories: tuple[str, ...] | None = None,
         include_corpus: bool = True,
+        exclude_article_id: str = "",
     ) -> StyleContext:
         # 1-2. 按类型与平台筛选（规则 platform 为空表示全平台）
         rules = await self._rules.list_rules(platform=platform, article_type=article_type)
@@ -244,6 +259,8 @@ class StyleContextBuilder:
                 sources.append(hit.title)
 
         stable_habits: list[dict] = []
+        recent_patterns: dict = {}
+        recent_profiles: list[dict] = []
         if include_corpus:
             try:
                 stable_habits = await self._corpus.stable_expression_habits(
@@ -251,6 +268,20 @@ class StyleContextBuilder:
                 )
             except Exception:  # noqa: BLE001 终稿习惯提取失败不阻断生成
                 stable_habits = []
+            try:
+                recent_contents = await self._corpus.recent_article_contents(
+                    limit=6,
+                    platform=platform,
+                    article_type=article_type,
+                    exclude_article_id=exclude_article_id or None,
+                )
+                recent_profiles = [
+                    extract_article_voice_profile(item) for item in recent_contents
+                ]
+                recent_patterns = summarize_recent_patterns(recent_profiles=recent_profiles)
+            except Exception:  # noqa: BLE001 近期复用检查失败不阻断生成
+                recent_patterns = {}
+                recent_profiles = []
 
         context = StyleContext(
             rules_text="\n".join(rules_lines),
@@ -264,6 +295,8 @@ class StyleContextBuilder:
             examples=examples,
             corpus_samples=corpus_samples,
             stable_habits=stable_habits,
+            recent_patterns=recent_patterns,
+            recent_profiles=recent_profiles,
         )
         context.total_chars = rules_chars + corpus_chars
         return context

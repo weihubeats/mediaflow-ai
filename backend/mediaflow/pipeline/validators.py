@@ -250,6 +250,12 @@ def validate_editorial_brief(data: dict, *, article_type: str = "") -> dict:
     return _validate(data, article_type=article_type)
 
 
+def _as_text(value: object, default: str = "") -> str:
+    if value is None:
+        return default
+    return str(value).strip() or default
+
+
 def _as_text_list(value: object, limit: int = 6) -> list[str]:
     if isinstance(value, str):
         parts = re.split(r"[\n；;]+", value)
@@ -335,6 +341,23 @@ def validate_outline(
             "depends_on": section["depends_on"],
             "avoid_repeating": section["avoid_repeating"],
             "author_analysis": section["author_analysis"],
+            # 全文编辑契约字段：模型可显式输出，缺失时由 _finalize_outline_research 派生补齐。
+            "core_question": _as_text(raw.get("core_question") or section["research_question"]),
+            "new_information_required": _as_text(
+                raw.get("new_information_required") or section["information_gain_target"]
+            ),
+            "reusable_facts": _as_text_list(raw.get("reusable_facts") or raw.get("necessary_facts"), 12),
+            "forbidden_repeats": _as_text_list(
+                raw.get("forbidden_repeats") or section["avoid_repeating"], 12
+            ),
+            "neighbor_relation": (
+                raw.get("neighbor_relation")
+                if isinstance(raw.get("neighbor_relation"), dict)
+                else {}
+            ),
+            "unique_responsibility": _as_text(
+                raw.get("unique_responsibility") or section["section_purpose"]
+            ),
             "key_points": [str(k) for k in (raw.get("key_points") or []) if str(k).strip()],
             "fact_ids": section["fact_ids"],
             "source_references": [
@@ -583,17 +606,22 @@ def strip_heading_trailing_punctuation(text: str) -> str:
     return "\n".join(output)
 
 
+_REFERENCE_HEADING_LINE_RE = re.compile(
+    r"(?m)^#{2,4}[ \t]*(?:参考来源|参考资料|参考链接)[ \t]*$"
+)
+
+
 def normalize_article_punctuation(content: str) -> str:
     """收尾规范化：标题行去尾标点；正文末尾（含参考来源之前）去尾标点。"""
     text = strip_heading_trailing_punctuation((content or "").rstrip())
     if not text:
         return text
-    marker = f"\n{REFERENCE_HEADING}"
-    index = text.rfind(marker)
-    if index != -1:
+    matches = list(_REFERENCE_HEADING_LINE_RE.finditer(text))
+    if matches:
+        index = matches[-1].start()
         body = strip_trailing_punctuation(text[:index].rstrip())
         tail = strip_trailing_punctuation(text[index:].rstrip())
-        return f"{body}\n{tail}" if body else tail
+        return f"{body}\n\n{tail}" if body else tail
     return strip_trailing_punctuation(text)
 
 

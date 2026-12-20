@@ -211,6 +211,8 @@ class PipelineService:
         style_context_sources: list[str] = []
         style_corpus_samples: list[dict] = []
         style_stable_habits: list[dict] = []
+        style_recent_patterns: dict = {}
+        style_recent_profiles: list[dict] = []
         if enable_style:
             try:
                 from mediaflow.style.context_builder import StyleContextBuilder
@@ -220,6 +222,7 @@ class PipelineService:
                     platform=platform,
                     article_type=resolved_article_type or narrative_type,
                     keywords=instruction,
+                    exclude_article_id=article_id or "",
                 )
                 style_context = context.render()
                 style_rule_ids = list(context.rule_ids)
@@ -227,6 +230,8 @@ class PipelineService:
                 style_context_sources = list(context.sources)
                 style_corpus_samples = list(context.corpus_samples)
                 style_stable_habits = list(context.stable_habits)
+                style_recent_patterns = dict(context.recent_patterns or {})
+                style_recent_profiles = list(context.recent_profiles or [])
             except Exception as exc:  # noqa: BLE001 风格画像构建失败不阻断生成
                 logger.warning("风格画像构建失败（继续无风格上下文生成）：%s", exc)
 
@@ -310,6 +315,8 @@ class PipelineService:
             "style_context_sources": style_context_sources,
             "style_corpus_samples": style_corpus_samples,
             "style_stable_habits": style_stable_habits,
+            "style_recent_patterns": style_recent_patterns,
+            "style_recent_profiles": style_recent_profiles,
             "author_brand_snapshot": author_brand_snapshot,
             "writing_context": writing_context_snapshot,
             "budgets": budgets or {},

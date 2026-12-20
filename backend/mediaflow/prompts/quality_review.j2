@@ -60,6 +60,8 @@
 - 只需识别最多 6 条关键事实或核心判断，优先检查事实错误、夸大宣传、无依据数字/性能数据、使用方式错误；没有关键事实 Claim 时返回空数组 []。
 - 不要把作者推荐判断、适用人群、使用建议列为 DIRECT_FACT 或 MEASURED_RESULT；这些标为 OPINION，可以不填 evidence_ids。
 - README/项目自述标为 SOURCE_CLAIM；没有源码路径、函数调用链、Benchmark 原始实现或大量 Evidence ID 不是项目推荐的问题，不得因此提出 issue 或降低 score。
+- 六类可读性映射：VERIFIED_FACT=可靠证据的直接事实；SOURCE_CLAIM=项目/作者自述；MEASURED_RESULT=有测试口径的实测；INFERENCE=推断；OPINION=作者判断；UNKNOWN=无法确认。允许推断与观点，但必须让读者分清「官方说了什么/验证了什么/作者推测什么/作者怎么看」，禁止把后几类伪装成已验证事实。
+- 无证据时禁止把机制名写成具体实现（如「暖缓存=第二次打开」）、把沙箱写成安全保证、把 README 功能写成成熟产品能力、从复现入口推导同类项目少见；性能数据保留测试环境/方法/样本/比较口径。
 - DIRECT_FACT / MEASURED_RESULT 如确实无证据、UNVERIFIED / CONFLICTED 项被写成确定结论、出现事实错误或冲突，仍须按共同红线写进 issues。
 - evidence_ids 仅在事实清单中有对应 fact_id 时填写，否则为空数组；不要为了凑证据强行编造 id。
 请输出严格 JSON：
@@ -92,6 +94,8 @@ Claim 要求：
 - 把「README 写着支持 X」「作者声称提升 X%」标为 SOURCE_CLAIM，不要标成 DIRECT_FACT
 - 把「使用 Rust 因此快 40%」「协议允许所以产品支持」这类归因/能力推断标为 INFERENCE，并写 uncertainty_note
 - 性能归因、资源消耗、数值推导：没有 Benchmark 原始出处或未写明计算过程与原始数据来源时一律标为 INFERENCE；不能仅凭 crate 拆分/模块注释推导并行初始化或性能提升，不能仅凭 Preview/实验性 API 推导具体内存节省比例；技术常识只能作背景解释，不得当作本项目实测结果
+- 六类可读性映射（系统内部仍用上面 7 类）：VERIFIED_FACT=有可靠证据的 DIRECT_FACT；SOURCE_CLAIM=项目/作者自述；MEASURED_RESULT=有测量口径的实测；INFERENCE=推断；OPINION=作者观点；UNKNOWN=无法确认。允许写推断与观点，但必须让四种信息可区分，禁止把后四类伪装成 VERIFIED_FACT
+- 以下情形即使模型标为事实/实测，系统也会确定性降级为 INFERENCE：把 WebAssembly 沙箱/隔离写成「安全保证/让用户放心」；把 README/技术方案写成「成熟产品/生产可用/经过实际验证」；从复现入口推导「同类开源项目不多见」；无证据时把机制名解释成具体实现（如「暖缓存=第二次打开」）
 - evidence_ids 填关联的事实清单 fact_id（没有就空数组）；source_ids/source_paths 只在有真实来源时填写，不得编造 id 或文件路径
 - excerpt 必须是文章中逐字存在的原文片段（系统会定位校验）
 - 系统会对 Claim 做确定性复核，可能降级 claim_type 并标出证据缺口

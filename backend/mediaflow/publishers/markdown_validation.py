@@ -16,10 +16,10 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from mediaflow.publishers.markdown_normalizer import (
-    REFERENCE_HEADINGS,
     NormalizationResult,
     heading_info,
     is_fence_close,
+    is_reference_heading,
     normalize_markdown,
     parse_fence_open,
 )
@@ -589,9 +589,7 @@ def validate_markdown_structure(
     ref_rows = [
         (line_no, line)
         for line_no, line, kind in context_rows
-        if kind == "normal"
-        and (heading_info(line) or (0, ""))[0] == 2
-        and (heading_info(line) or (0, ""))[1].strip() in REFERENCE_HEADINGS
+        if kind == "normal" and is_reference_heading(line)
     ]
     if len(ref_rows) > 1:
         issues.append(

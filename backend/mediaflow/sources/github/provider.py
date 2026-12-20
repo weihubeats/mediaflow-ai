@@ -266,6 +266,14 @@ class GitHubProvider(SourceProvider):
 
         content = _compose_content(repo, readme_text)
         code_blocks = _extract_code_blocks(readme_text)
+        # README 行号映射：落库正文由「仓库标题/描述/topics + README」拼接而成，
+        # 记录 README 在组合正文中的行偏移与总行数，参考来源才能给出真实 README 行号。
+        readme_line_count = readme_text.count("\n") + 1 if readme_text else 0
+        readme_line_offset = 0
+        if readme_text:
+            readme_index = content.rfind(readme_text)
+            if readme_index > 0:
+                readme_line_offset = content[:readme_index].count("\n")
 
         return SourceDocument(
             source_type=self.source_type,
@@ -282,6 +290,10 @@ class GitHubProvider(SourceProvider):
                 "target_kind": TARGET_REPO,
                 "branch": branch,
                 "commit_sha": commit_sha,
+                "repo_url": f"https://github.com/{repo.get('full_name') or target.slug}",
+                "readme_path": "README.md",
+                "readme_line_offset": readme_line_offset,
+                "readme_line_count": readme_line_count,
                 "repo": {k: repo.get(k) for k in (
                     "full_name", "description", "stargazers_count", "forks_count",
                     "language", "default_branch", "license", "topics", "homepage",

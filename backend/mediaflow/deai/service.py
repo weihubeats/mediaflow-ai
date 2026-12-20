@@ -71,6 +71,17 @@ class DeAIService:
 
         rules_config = await DeAIRulesService(self._factory).load()
 
+        # 近期文章正文：用于检测开头/过渡句/结尾是否跨篇复用（短事务读，不持有连接）
+        recent_contents: list[str] = []
+        try:
+            from mediaflow.style.corpus_service import CorpusService
+
+            recent_contents = await CorpusService(self._factory).recent_article_contents(
+                limit=6, exclude_article_id=article_id
+            )
+        except Exception as exc:  # noqa: BLE001 近期复用检查失败不阻断检测
+            logger.warning("读取近期文章失败（跳过跨篇复用检查）：%s", exc)
+
         # AI 扫描（独立短事务读规则；调用期间无事务；失败由规则扫描兜底）
         provider, provider_name, model = await self._provider()
         ai_issues: list[DeAIIssue] = []
@@ -92,6 +103,7 @@ class DeAIService:
             rules_config.catalog,
             disabled_keys=rules_config.disabled_keys,
             custom_rules=list(rules_config.custom_rules),
+            recent_contents=recent_contents,
         )
         all_issues = rule_issues + ai_issues
 

@@ -32,6 +32,9 @@ _HEDGE_MARKERS = (
 _CERTAINTY_UPGRADE_MARKERS = (
     "一定", "必然", "确实", "已经", "能够", "可以", "证明", "说明", "支持", "适合",
     "实现", "完全", "保证", "显著", "稳定", "已实现", "已支持", "实测",
+    # 事实分层：把推断/观点升级为安全保证、成熟产品、跨项目稀有性结论
+    "安全保证", "让用户放心", "安全可靠", "成熟产品", "成熟可靠", "生产可用",
+    "产品能力", "并不多见", "同类项目少见", "第二次打开", "实现原理是",
 )
 _NUMBER_TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?(?:%|万|亿|GB|MB|KB|ms|s|倍|元)?")
 
@@ -74,6 +77,21 @@ def detect_provenance_or_certainty_upgrade(original: str, revised: str) -> dict[
         failures.append(
             "润色新增源码/实测验证声明：" + "、".join(new_verification_markers[:4])
             + "（README/项目自述不能改写成源码已验证或实测确认）"
+        )
+    # 事实分层：安全保证 / 成熟度 / 稀有性 / 机制细节属于强确定性升级，不依赖句子匹配。
+    # 只要原文没有、改写新增，就把 INFERENCE/OPINION 升级为确定事实的嫌疑拦截。
+    _LAYER_UPGRADE_MARKERS = (
+        "安全保证", "让用户放心", "安全可靠", "成熟可靠", "成熟产品", "生产可用",
+        "产品能力", "并不多见", "同类项目少见", "实现原理是", "第二次打开",
+    )
+    new_layer_markers = [
+        marker for marker in _LAYER_UPGRADE_MARKERS
+        if marker in revised_joined and marker not in (original or "")
+    ]
+    if new_layer_markers:
+        failures.append(
+            "润色把推断/观点升级为确定结论：" + "、".join(new_layer_markers[:5])
+            + "（安全保证/成熟度/稀有性/具体机制细节需保留措辞，不能写成确定事实）"
         )
     for sentence in original_sentences:
         matched = _best_sentence_match(sentence, revised_sentences)

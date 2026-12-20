@@ -128,6 +128,18 @@ DEFAULT_RULES: tuple[DeAIRule, ...] = (
         suggestion="刻意制造长短差与开头变化",
         checker="uniform_paragraph_openings",
     ),
+    DeAIRule(
+        key="template_expression_reuse", category=CAT_SENTENCE, severity=SEV_SUGGEST,
+        message="模板化句式框架重复（同一篇反复使用或近期多篇复用）",
+        suggestion="单次使用没问题；重复出现时改成更直接的说法，保留作者原有判断",
+        checker="template_expression_reuse",
+    ),
+    DeAIRule(
+        key="repeated_sentence_patterns", category=CAT_SENTENCE, severity=SEV_SUGGEST,
+        message="同一篇文章内部重复使用相同句首/句尾/句式骨架",
+        suggestion="保留一句最合适的，其余换句式；不要用关键词黑名单机械替换",
+        checker="repeated_sentence_patterns",
+    ),
     # ---- STRUCTURE 文章结构 ----
     DeAIRule(
         key="dense_headings", category=CAT_STRUCTURE, severity=SEV_HINT,
@@ -147,6 +159,12 @@ DEFAULT_RULES: tuple[DeAIRule, ...] = (
         suggestion="改成口语化的自然说法",
         checker="formulaic_headings",
     ),
+    DeAIRule(
+        key="cross_article_voice_reuse", category=CAT_STRUCTURE, severity=SEV_HINT,
+        message="近期文章开头/过渡句/结尾过度复用同一套表达",
+        suggestion="换一种切入或收束方式；历史文章只作参考，禁止照抄原句",
+        checker="cross_article_voice_reuse",
+    ),
     # ---- TONE 语气 ----
     DeAIRule(
         key="excessive_exclamation", category=CAT_TONE, severity=SEV_SUGGEST,
@@ -159,6 +177,12 @@ DEFAULT_RULES: tuple[DeAIRule, ...] = (
         message="万能总结（未来可期/让我们拭目以待/时间会证明一切）",
         suggestion="用具体的收尾动作或判断替代",
         pattern=_alt_words(["未来可期", "让我们拭目以待", "时间会证明一切", "让我们共同期待"]),
+    ),
+    DeAIRule(
+        key="slang_exaggeration", category=CAT_TONE, severity=SEV_SUGGEST,
+        message="无意义网络热词或夸张表达",
+        suggestion="换成具体事实或克制判断，保留技术表达能力，不要为口语化加网络词",
+        checker="slang_exaggeration",
     ),
     # ---- CONTENT 内容信息密度 ----
     DeAIRule(

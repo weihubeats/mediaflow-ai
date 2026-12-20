@@ -23,6 +23,10 @@ _HEDGE_RE = re.compile(
 )
 _FIRST_PERSON_RE = re.compile(r"我(?:们)?|笔者")
 _CODE_OR_PATH_RE = re.compile(r"```|`[^`]+`|[A-Za-z0-9_]+/[A-Za-z0-9_./-]+")
+_METAPHOR_RE = re.compile(r"就像|好比|如同|相当于|打个比方|可以把它想象成|像一(?:个|台|条|座)")
+_CONTRAST_RE = re.compile(r"不过|但是|然而|问题在于|代价是|反过来|相比之下|反而")
+_SEQUENTIAL_RE = re.compile(r"首先|其次|再次|最后|此外|与此同时|综上所述|总而言之")
+_STABLE_MIN_RATIO = 0.4
 
 
 def _paragraphs(content: str) -> list[str]:
@@ -99,21 +103,31 @@ def _habit(
     total_drafts: int,
 ) -> dict[str, Any]:
     ratio = evidence_count / max(1, total_drafts)
-    confidence = round(min(0.95, 0.5 + 0.1 * max(0, evidence_count - 1) + 0.1 * ratio), 2)
+    # 稳定性：至少两篇终稿支持且覆盖 40% 以上终稿才算稳定习惯；
+    # 多篇重复出现会提高置信度，单篇/低频表达不会固化成规则。
+    confidence = round(
+        min(0.95, 0.45 + 0.25 * ratio + 0.05 * max(0, evidence_count - 1)), 2
+    )
     return {
         "category": category,
         "trait": trait,
         "evidence_count": evidence_count,
         "total_drafts": total_drafts,
+        "support_ratio": round(ratio, 2),
         "confidence": confidence,
+        "stable": evidence_count >= 2 and ratio >= _STABLE_MIN_RATIO,
     }
+
+
+def _is_stable(evidence_count: int, total_drafts: int) -> bool:
+    return evidence_count >= 2 and evidence_count / max(1, total_drafts) >= _STABLE_MIN_RATIO
 
 
 def extract_stable_expression_habits(
     drafts: list[dict[str, Any]],
     *,
     min_drafts: int = 2,
-    max_habits: int = 8,
+    max_habits: int = 12,
 ) -> list[dict[str, Any]]:
     """从多篇历史终稿归纳稳定表达习惯。
 
@@ -139,6 +153,10 @@ def extract_stable_expression_habits(
     statement_heading_drafts = 0
     short_sentence_drafts = 0
     long_sentence_drafts = 0
+    rhetoric_drafts = 0
+    metaphor_drafts = 0
+    contrast_drafts = 0
+    sequential_drafts = 0
 
     for draft in records:
         content = str(draft.get("content") or "")
@@ -167,6 +185,17 @@ def extract_stable_expression_habits(
             hedge_drafts += 1
         if any(_CODE_OR_PATH_RE.search(s) or re.search(r"\d", s) for s in sentences):
             evidence_drafts += 1
+        body_sentences = [
+            s for s in sentences if not _HEADING_RE.match(s.strip())
+        ]
+        if any(("？" in s or "?" in s) for s in body_sentences):
+            rhetoric_drafts += 1
+        if any(_METAPHOR_RE.search(s) for s in sentences):
+            metaphor_drafts += 1
+        if any(_CONTRAST_RE.search(s) for s in sentences):
+            contrast_drafts += 1
+        if any(_SEQUENTIAL_RE.search(s) for s in sentences):
+            sequential_drafts += 1
         headings = _headings(content)
         if headings:
             question_count = sum(1 for h in headings if "？" in h or "?" in h)
@@ -176,6 +205,15 @@ def extract_stable_expression_habits(
                 statement_heading_drafts += 1
 
     habits: list[dict[str, Any]] = []
+
+    def add(category: str, trait: str, evidence_count: int) -> None:
+        """只记录跨多篇终稿稳定出现的习惯；低频/单篇表达不固化成规则。"""
+        if not _is_stable(evidence_count, total):
+            return
+        habits.append(
+            _habit(category, trait, evidence_count=evidence_count, total_drafts=total)
+        )
+
     opening_trait_map = {
         "question": "开头常用一个问题或疑问切入",
         "data": "开头常从一个具体数字或可核对事实切入",
@@ -184,10 +222,8 @@ def extract_stable_expression_habits(
         "statement": "开头以直接陈述背景或主题为主",
     }
     opening_key, opening_count = _dominant_detail(opening_counts)
-    if opening_key and opening_count >= 2:
-        habits.append(
-            _habit("opening", opening_trait_map[opening_key], evidence_count=opening_count, total_drafts=total)
-        )
+    if opening_key:
+        add("opening", opening_trait_map[opening_key], opening_count)
 
     ending_trait_map = {
         "question": "结尾常用开放问题或待验证问题收束",
@@ -197,126 +233,49 @@ def extract_stable_expression_habits(
         "statement": "结尾多落在具体事实或直接结论上",
     }
     ending_key, ending_count = _dominant_detail(ending_counts)
-    if ending_key and ending_count >= 2:
-        habits.append(
-            _habit("ending", ending_trait_map[ending_key], evidence_count=ending_count, total_drafts=total)
-        )
+    if ending_key:
+        add("ending", ending_trait_map[ending_key], ending_count)
 
     if short_sentence_drafts >= 2 and short_sentence_drafts >= long_sentence_drafts:
-        habits.append(
-            _habit(
-                "rhythm",
-                "句子偏短，习惯用短句和直接陈述推进",
-                evidence_count=short_sentence_drafts,
-                total_drafts=total,
-            )
-        )
+        add("rhythm", "句子偏短，习惯用短句和直接陈述推进", short_sentence_drafts)
     elif long_sentence_drafts >= 2:
-        habits.append(
-            _habit(
-                "rhythm",
-                "句子较长，习惯展开条件和推理过程",
-                evidence_count=long_sentence_drafts,
-                total_drafts=total,
-            )
-        )
+        add("rhythm", "句子较长，习惯展开条件和推理过程", long_sentence_drafts)
     elif sentence_avg and max(sentence_avg) - min(sentence_avg) >= 12:
-        habits.append(
-            _habit(
-                "rhythm",
-                "句长随内容变化，长短句交替而不是固定节奏",
-                evidence_count=total,
-                total_drafts=total,
-            )
-        )
+        add("rhythm", "句长随内容变化，长短句交替而不是固定节奏", total)
 
     if paragraph_avg:
         short_para = sum(1 for value in paragraph_avg if value <= 80)
         long_para = sum(1 for value in paragraph_avg if value >= 170)
         if short_para >= 2 and short_para >= long_para:
-            habits.append(
-                _habit(
-                    "paragraph",
-                    "段落偏短，常用分段推进信息",
-                    evidence_count=short_para,
-                    total_drafts=total,
-                )
-            )
+            add("paragraph", "段落偏短，常用分段推进信息", short_para)
         elif long_para >= 2:
-            habits.append(
-                _habit(
-                    "paragraph",
-                    "段落偏长，习惯在一段内完成较多论证",
-                    evidence_count=long_para,
-                    total_drafts=total,
-                )
-            )
+            add("paragraph", "段落偏长，习惯在一段内完成较多论证", long_para)
 
     if first_person_drafts >= max(2, total // 2):
-        habits.append(
-            _habit(
-                "person",
-                "会适度使用第一人称表达判断，但不虚构个人经历",
-                evidence_count=first_person_drafts,
-                total_drafts=total,
-            )
-        )
+        add("person", "会适度使用第一人称表达判断，但不虚构个人经历", first_person_drafts)
     elif first_person_drafts == 0 and total >= 2:
-        habits.append(
-            _habit(
-                "person",
-                "多数时候避免第一人称，以客观陈述为主",
-                evidence_count=total,
-                total_drafts=total,
-            )
-        )
+        add("person", "多数时候避免第一人称，以客观陈述为主", total)
 
-    if judgment_drafts >= max(2, total // 2):
-        habits.append(
-            _habit(
-                "judgment",
-                "习惯在事实之后给出明确判断，并说明适用边界",
-                evidence_count=judgment_drafts,
-                total_drafts=total,
-            )
-        )
-    if hedge_drafts >= max(2, total // 2):
-        habits.append(
-            _habit(
-                "uncertainty",
-                "对不确定结论保留限定或说明待验证条件",
-                evidence_count=hedge_drafts,
-                total_drafts=total,
-            )
-        )
-    if evidence_drafts >= max(2, total // 2):
-        habits.append(
-            _habit(
-                "evidence",
-                "倾向用具体数字、代码或可核对事实支撑判断",
-                evidence_count=evidence_drafts,
-                total_drafts=total,
-            )
-        )
+    add("judgment", "习惯在事实之后给出明确判断，并说明适用边界", judgment_drafts)
+    add("uncertainty", "对不确定结论保留限定或说明待验证条件", hedge_drafts)
+    add("evidence", "倾向用具体数字、代码或可核对事实支撑判断", evidence_drafts)
 
-    if question_heading_drafts >= 2 and question_heading_drafts >= statement_heading_drafts:
-        habits.append(
-            _habit(
-                "headings",
-                "小标题常用问题句呈现待回答的问题",
-                evidence_count=question_heading_drafts,
-                total_drafts=total,
-            )
-        )
+    # 叙述习惯：反问/设问、比喻、转折与过渡方式（只输出抽象模式）
+    if rhetoric_drafts >= max(2, total // 2):
+        add("rhetoric", "会用反问或设问推进论述，但不会连续追问", rhetoric_drafts)
+    elif rhetoric_drafts == 0 and total >= 2:
+        add("rhetoric", "很少用反问句，以陈述和事实推进为主", total)
+    if metaphor_drafts >= max(2, total // 2):
+        add("metaphor", "偶尔用生活化比喻解释抽象概念，但不改变事实含义", metaphor_drafts)
+    if contrast_drafts >= max(2, total // 2) and contrast_drafts >= sequential_drafts:
+        add("transition", "转折偏直接（不过/问题在于/代价是），少用首先其次式机械过渡", contrast_drafts)
+    elif sequential_drafts >= max(2, total // 2):
+        add("transition", "习惯用顺序连接词推进，注意不要每篇都套用同一组过渡", sequential_drafts)
+
+    if question_heading_drafts >= statement_heading_drafts:
+        add("headings", "小标题常用问题句呈现待回答的问题", question_heading_drafts)
     elif statement_heading_drafts >= 2:
-        habits.append(
-            _habit(
-                "headings",
-                "小标题偏克制的陈述短语",
-                evidence_count=statement_heading_drafts,
-                total_drafts=total,
-            )
-        )
+        add("headings", "小标题偏克制的陈述短语", statement_heading_drafts)
 
     # 按证据数/置信度稳定排序，最多 max_habits
     habits.sort(key=lambda item: (item["evidence_count"], item["confidence"]), reverse=True)
@@ -337,7 +296,7 @@ def render_stable_habits(habits: list[dict[str, Any]]) -> str:
         )
     lines.append(
         "这些习惯只描述作者常见的表达方式，不代表每篇文章都必须使用同一种语气或结构；"
-        "当前文章类型与叙事方式优先，允许作者在不同类型中调整表达。"
+        "当前文章类型与叙事方式优先，允许作者在不同类型中调整表达强度。"
     )
     return "\n".join(lines)
 

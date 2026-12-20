@@ -211,12 +211,75 @@ class CorpusService:
         article_type: str | None = None,
         max_drafts: int = 20,
     ) -> list[dict]:
-        """从多篇同平台/同类型历史终稿归纳稳定表达习惯（不返回原句）。"""
+        """从多篇同平台历史终稿归纳稳定表达习惯（不返回原句）。
+
+        优先取同类型终稿；同类型不足两篇时用同平台其他类型终稿补足，
+        保证作者辨识度不因文章类型切换而丢失；类型差异只影响表达强度。
+        只读取用户确认的 FinalDraft（最终编辑后的文章），不学习模型生成稿。
+        """
         from mediaflow.style.expression_habits import extract_stable_expression_habits
         from mediaflow.style.models import FinalDraft
 
-        conditions = []
         target_platform = normalize_platform(platform) if platform else ""
+        platform_allowed = (
+            ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
+        )
+
+        async def _fetch(article_type_filter: str | None, limit: int) -> list[FinalDraft]:
+            conditions = []
+            if target_platform:
+                conditions.append(FinalDraft.platform.in_(platform_allowed))
+            if article_type_filter:
+                conditions.append(
+                    FinalDraft.article_type.in_(("", *article_type_query_values(article_type_filter)))
+                )
+            stmt = (
+                select(FinalDraft)
+                .where(*conditions)
+                .order_by(FinalDraft.confirmed_at.desc())
+                .limit(limit)
+            )
+            async with self._factory() as session:
+                return list((await session.execute(stmt)).scalars().all())
+
+        rows = await _fetch(article_type, max_drafts) if article_type else []
+        if len([row for row in rows if str(row.content or "").strip()]) < 2 and article_type:
+            # 同类型终稿不足两篇：补入同平台其他类型的终稿（保持作者辨识度）
+            seen_ids = {row.id for row in rows}
+            others = await _fetch(None, max_drafts)
+            rows.extend(row for row in others if row.id not in seen_ids)
+        if not article_type:
+            rows = await _fetch(None, max_drafts)
+        drafts = [
+            {
+                "title": row.title,
+                "content": row.content,
+                "platform": row.platform,
+                "article_type": normalize_article_type(row.article_type),
+            }
+            for row in rows
+            if str(row.content or "").strip()
+        ]
+        return extract_stable_expression_habits(drafts[:max_drafts])
+
+    async def recent_article_contents(
+        self,
+        *,
+        limit: int = 6,
+        platform: str | None = None,
+        article_type: str | None = None,
+        exclude_article_id: str | None = None,
+    ) -> list[str]:
+        """近期文章正文（用于检测开头/过渡句/结尾是否跨篇复用）。
+
+        优先取已确认终稿；不足两篇时用近期文章正文补足。只返回正文，不落库。
+        """
+        from mediaflow.models.article import Article
+        from mediaflow.style.models import FinalDraft
+
+        contents: list[str] = []
+        target_platform = normalize_platform(platform) if platform else ""
+        conditions = []
         if target_platform:
             allowed = ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
             conditions.append(FinalDraft.platform.in_(allowed))
@@ -228,21 +291,31 @@ class CorpusService:
             select(FinalDraft)
             .where(*conditions)
             .order_by(FinalDraft.confirmed_at.desc())
-            .limit(max_drafts)
+            .limit(limit)
         )
         async with self._factory() as session:
             rows = (await session.execute(stmt)).scalars().all()
-        drafts = [
-            {
-                "title": row.title,
-                "content": row.content,
-                "platform": row.platform,
-                "article_type": normalize_article_type(row.article_type),
-            }
-            for row in rows
-            if str(row.content or "").strip()
-        ]
-        return extract_stable_expression_habits(drafts)
+            for row in rows:
+                if exclude_article_id and row.article_id == exclude_article_id:
+                    continue
+                if str(row.content or "").strip():
+                    contents.append(str(row.content))
+        if len(contents) < 2:
+            article_stmt = select(Article).order_by(Article.updated_at.desc()).limit(limit * 2)
+            async with self._factory() as session:
+                articles = (await session.execute(article_stmt)).scalars().all()
+            seen = set(contents)
+            for article in articles:
+                if exclude_article_id and article.id == exclude_article_id:
+                    continue
+                text = str(article.content or "").strip()
+                if not text or text in seen:
+                    continue
+                seen.add(text)
+                contents.append(text)
+                if len(contents) >= limit:
+                    break
+        return contents[:limit]
 
     async def representative_examples(
         self,

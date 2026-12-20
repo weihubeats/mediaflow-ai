@@ -56,6 +56,9 @@ EVIDENCE_REQUIRED_TYPES = ("DIRECT_FACT", "MEASURED_RESULT")
 
 _CLAIM_TYPE_ALIASES = {
     "fact": "DIRECT_FACT", "direct": "DIRECT_FACT", "direct_fact": "DIRECT_FACT",
+    # 用户-facing 六类命名：VERIFIED_FACT 与 DIRECT_FACT 同义，避免第二套事实系统
+    "verified_fact": "DIRECT_FACT", "verified": "DIRECT_FACT",
+    "已验证事实": "DIRECT_FACT", "可靠事实": "DIRECT_FACT",
     "直接事实": "DIRECT_FACT", "确证事实": "DIRECT_FACT",
     "measured": "MEASURED_RESULT", "measured_result": "MEASURED_RESULT",
     "benchmark": "MEASURED_RESULT", "实测结果": "MEASURED_RESULT", "实测": "MEASURED_RESULT",
@@ -161,6 +164,31 @@ PROJECT_MEASURED_MARKERS = (
     "基准测试", "在我们的", "本工具",
 )
 
+# ---- 事实分层风险领域（用户六类规则的确定性守卫） ----
+# 安全/隔离保证：技术方案（如 WebAssembly 沙箱）不能直接推导「安全保证/让用户放心」
+# 这类产品级安全结论，除非有明确的安全审计/测试证据。
+SECURITY_GUARANTEE_MARKERS = (
+    "安全保证", "安全可靠", "安全无忧", "绝对安全", "完全安全", "值得放心",
+    "让用户放心", "用户放心", "放心使用", "安全隔离保证", "保证安全", "确保安全",
+    "安全性有保障", "安全不出问题", "不会有安全问题", "隔离保证", "沙箱保证",
+)
+# 成熟度升级：把 README/技术方案描述写成「成熟产品能力 / 生产可用 / 经过验证」
+MATURITY_MARKERS = (
+    "成熟产品", "产品级", "生产可用", "生产级", "已经过验证", "经过实际验证",
+    "实际验证过的", "成熟稳定", "稳定可用", "达到生产标准", "已是成熟", "成熟可靠",
+    "可用的产品能力", "产品能力", "稳定版本", "正式版", "正式可用", "GA 版本",
+)
+# 稀有性/对比推断：从「提供复现入口」推导「性能声明在开源项目不多见」等跨项目比较
+RARITY_MARKERS = (
+    "并不多见", "不多见", "少见", "罕见", "在开源项目中", "同类项目中", "同类产品",
+    "市面上少见", "很少见到", "屈指可数", "为数不多", "领先于", "少有的",
+)
+# 机制细节补全：无证据的技术解释里补充具体实现（如把「暖缓存」说成「第二次打开」）
+MECHANISM_DETAIL_MARKERS = (
+    "第二次打开", "第二次启动", "二次打开", "二次启动", "再次打开", "再次启动",
+    "内部实现是", "实现原理是", "底层使用了", "具体做法是", "实际上就是",
+)
+
 
 def _conclusion_domains(text: str) -> set[str]:
     """判断结论所属的技术领域（性能/资源/架构/因果/推导），用于分级证据检查。"""
@@ -186,6 +214,15 @@ def _conclusion_domains(text: str) -> set[str]:
         and (perf_hit or res_hit)
     ):
         domains.add("derivation")
+    # 事实分层风险领域：安全保证 / 成熟度 / 稀有性 / 机制细节补全
+    if any(m in t for m in SECURITY_GUARANTEE_MARKERS):
+        domains.add("security")
+    if any(m in t for m in MATURITY_MARKERS):
+        domains.add("maturity")
+    if any(m in t for m in RARITY_MARKERS):
+        domains.add("rarity")
+    if any(m in t for m in MECHANISM_DETAIL_MARKERS):
+        domains.add("mechanism_detail")
     return domains
 
 
@@ -682,6 +719,47 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
             "通用技术常识与本项目实测结论混写，缺少本项目测量数据，降级为技术推断",
         )
 
+    # (f) 安全保证：技术方案（沙箱/隔离/协议）不能直接推导产品级安全结论。
+    # 只有明确的安全审计/测试证据（benchmark 出处或 implementation 级源码）才允许保留。
+    if "security" in domains:
+        has_security_evidence = benchmark_present or any(
+            fact_evidence_strength(f) == "implementation" for f in matched
+        )
+        if not has_security_evidence:
+            status, confidence = _downgrade_to_inference(
+                result, gaps, status, confidence,
+                "安全/隔离保证缺少安全审计或测试证据，不能由技术方案直接推导产品安全结论",
+                "技术方案本身（如沙箱/隔离）不等于产品安全保证，降级为推断，需保留措辞",
+            )
+            note = note or "方案层设计不能作为产品安全保证，需明确标注为推断并说明边界"
+
+    # (g) 成熟度：README/技术方案描述不能升级成「成熟产品/生产可用/经过实际验证」
+    if "maturity" in domains and result["claim_type"] in ("DIRECT_FACT", "MEASURED_RESULT", "SOURCE_CLAIM"):
+        status, confidence = _downgrade_to_inference(
+            result, gaps, status, confidence,
+            "成熟度结论缺少独立验证证据，不能把 README/技术方案描述写成成熟产品能力",
+            "项目自述或方案描述不等于已验证的产品成熟度，降级为推断",
+        )
+        note = note or "项目文档/技术方案不能直接证明成熟度或生产可用性"
+
+    # (h) 稀有性/跨项目对比：从复现入口等方案细节推导「同类项目不多见」缺少横向证据
+    if "rarity" in domains:
+        status, confidence = _downgrade_to_inference(
+            result, gaps, status, confidence,
+            "跨项目稀有性/领先性比较缺少同类项目横向证据，不能从复现入口等方案细节推导",
+            "单一项目的方案细节不能支撑「同类项目少见/领先」结论，降级为推断",
+        )
+        note = note or "当前素材没有同类项目对比数据，稀有性判断只能作为作者推断"
+
+    # (i) 机制细节补全：无证据技术解释禁止补充具体实现（如暖缓存=第二次打开）
+    if "mechanism_detail" in domains and not matched:
+        status, confidence = _downgrade_to_inference(
+            result, gaps, status, confidence,
+            "无证据的技术解释禁止补充具体实现细节（如把机制名解释成具体行为）",
+            "具体机制细节没有证据来源，只能保留现象描述并使用保留措辞，不能当作已证实实现",
+        )
+        note = note or "当前素材不足以确认这一具体机制实现，请勿补充实现细节"
+
     result["verification_status"] = status
     result["confidence"] = round(float(confidence), 2)
     result["uncertainty_note"] = note
@@ -1136,7 +1214,10 @@ def recheck_revision_claims(
 
     # 新增结论里，涉及性能归因/因果/架构/资源/推导的属于高风险：这类结论必须可定位到
     # 证据；若已明确改写为带不确定性措辞的推断，则属于「降级为推断」的合规处理。
-    risky_domains = {"performance", "architecture", "resource", "causality", "derivation"}
+    risky_domains = {
+        "performance", "architecture", "resource", "causality", "derivation",
+        "security", "maturity", "rarity", "mechanism_detail",
+    }
     introduced_risky_claims = [
         item for item in introduced_claims
         if set(str(item.get("conclusion_domain") or "").split("|")) & risky_domains
@@ -1207,7 +1288,11 @@ def detect_risky_deai_introductions(
         re.sub(r"\s+", "", s) for s in _SENTENCE_SPLIT_RE.split(original_clean) if s.strip()
     ]
     original_sentence_set = set(original_sentences)
-    risky_domains = {"performance", "architecture", "resource", "causality", "derivation"}
+    risky_domains = {
+        "performance", "architecture", "resource", "causality", "derivation",
+        # 事实分层：安全/成熟度/稀有性/机制细节同样属于高风险改写领域
+        "security", "maturity", "rarity", "mechanism_detail",
+    }
     original_risky = [
         (sentence, _conclusion_domains(sentence))
         for sentence in original_sentences

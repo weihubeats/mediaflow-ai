@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from statistics import mean
 from typing import Any
 
@@ -31,6 +32,18 @@ _TRANSITION_RE = re.compile(
     r"上一节|前文|接下来|另一方面|不过|但是|然而|反过来|进一步|承接|回到|问题在于|"
     r"相比之下|具体来说|这意味着|如果说|先看|再看"
 )
+_TRANSITION_PHRASE_RE = re.compile(
+    r"^(?:首先|其次|再次|最后|此外|同时|另外|接下来|然后|与此同时|值得注意的是|"
+    r"需要指出的是|不可否认|众所周知|总的来说|综上所述|总而言之|换句话说|也就是说|"
+    r"不难发现|由此可见|从[^，。；\n]{1,10}来看|随着[^，。；\n]{1,24}(?:的发展|兴起|普及)|"
+    r"在当今|本章将|本节将|下面我们|接下来我们|上一节|前文|另一方面|不过|但是|然而|"
+    r"反过来|进一步|承接|回到|问题在于|相比之下|具体来说|这意味着|如果说|先看|再看)"
+)
+_SEQUENTIAL_TRANSITION_MARKERS = {"首先", "其次", "再次", "最后", "此外", "同时", "另外", "接下来", "然后"}
+
+
+def _transition_group(phrase: str) -> str:
+    return "顺序套话" if phrase in _SEQUENTIAL_TRANSITION_MARKERS else phrase
 _NARRATIVE_SIGNALS: dict[str, tuple[tuple[str, ...], str]] = {
     "project_intro": (
         ("解决", "适合", "场景", "能力", "使用", "采用", "定位", "问题", "成本", "限制"),
@@ -164,17 +177,21 @@ def build_whole_article_review(
         for section, style in zip(parsed_sections, opening_styles, strict=False)
         if style == "formulaic"
     ]
-    missing_transition_titles: list[str] = []
+    # 不要求每节都有过渡词；只拦截反复使用同一过渡句造成的拼接感。
+    transition_phrases: list[str] = []
     for index, section in enumerate(parsed_sections):
         if index == 0:
             continue
         first = _first_sentence(section.get("text") or "")
-        if not _TRANSITION_RE.search(first[:160]):
-            missing_transition_titles.append(str(section.get("title") or f"第{index + 1}节"))
-    # 跨章节衔接不要求每节都有连接词，但多数章节都没有衔接时提示整体阅读
-    transition_gap = bool(
-        len(parsed_sections) >= 3 and len(missing_transition_titles) > len(parsed_sections) / 2
-    )
+        match = _TRANSITION_PHRASE_RE.match(first[:160])
+        if match:
+            transition_phrases.append(_transition_group(match.group(0)))
+    transition_counts = Counter(transition_phrases)
+    repeated_transition_phrases = {
+        phrase: count
+        for phrase, count in transition_counts.items()
+        if count >= 2 or count >= max(2, len(parsed_sections) // 2)
+    }
     signals, expected = _NARRATIVE_SIGNALS.get(narrative_type, ((), ""))
     signal_hits = sum(1 for marker in signals if marker.lower() in text.lower())
     signal_sufficient = signal_hits >= 2
@@ -224,16 +241,22 @@ def build_whole_article_review(
             "action": "rewrite_flow",
             "suggestion": "从每节要解决的问题或具体事实自然进入，不必每节套用相同开头",
         })
-    if transition_gap:
+    if repeated_transition_phrases:
+        phrases = "、".join(
+            f"{phrase}（{count} 次）"
+            for phrase, count in sorted(
+                repeated_transition_phrases.items(), key=lambda item: -item[1]
+            )[:4]
+        )
         edits.append({
             "issue_id": "whole-transition-1",
-            "issue_type": "weak_cross_section_flow",
+            "issue_type": "repeated_cross_section_transition",
             "dimension": "whole_article_flow",
-            "severity": "minor",
-            "message": "多数章节之间缺少承接或问题推进，整体读起来像独立段落拼接",
-            "excerpt": "、".join(missing_transition_titles[:4]),
+            "severity": "major" if max(repeated_transition_phrases.values()) >= 3 else "minor",
+            "message": "多个章节重复使用固定过渡句，整体读起来像独立段落拼接：" + phrases,
+            "excerpt": phrases,
             "action": "rewrite_flow",
-            "suggestion": "增加章节之间的逻辑承接（问题递进、反例、对比或回到主线），不要只靠总结句过渡",
+            "suggestion": "删除固定过渡句，直接用每章的核心问题、新事实或判断推进；不要新增总结句",
         })
     if not signal_sufficient:
         edits.append({
@@ -291,8 +314,9 @@ def build_whole_article_review(
         "paragraph_count": len(paragraphs),
         "avg_section_chars": round(mean(section_chars), 1) if section_chars else 0.0,
         "formulaic_openings": len(formulaic_openings),
-        "missing_transition_sections": len(missing_transition_titles),
-        "transition_gap": transition_gap,
+        "repeated_transition_phrases": repeated_transition_phrases,
+        "missing_transition_sections": 0,
+        "transition_gap": bool(repeated_transition_phrases),
         "opinion_block_count": voice["metrics"]["opinion_block_count"],
         "opinion_passage_count": voice["metrics"]["opinion_passage_count"],
         "independent_view_present": bool(voice.get("independent_view_present")),

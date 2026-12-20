@@ -171,6 +171,76 @@ def _check_transition_with_substance(text: str) -> list[tuple[int, str, str]]:
     return hits
 
 
+# ---- 模板复用 / 重复句式 / 热词夸张（依赖 style.template_reuse 的统一报告） ----
+
+_REPORT_CHECKERS = {
+    "template_expression_reuse",
+    "repeated_sentence_patterns",
+    "cross_article_voice_reuse",
+    "slang_exaggeration",
+}
+
+
+def _style_guard_report(
+    text: str,
+    *,
+    recent_profiles: list[dict] | None = None,
+    recent_contents: list[str] | None = None,
+) -> dict:
+    from mediaflow.style.template_reuse import build_style_guard_report
+
+    return build_style_guard_report(
+        text, recent_profiles=recent_profiles, recent_contents=recent_contents
+    )
+
+
+def _report_issues_to_hits(
+    issues: list[dict],
+) -> list[tuple[int, str, str]]:
+    hits: list[tuple[int, str, str]] = []
+    for issue in issues or []:
+        lines = issue.get("lines") or []
+        excerpts = issue.get("excerpts") or []
+        line = int(lines[0]) if lines and isinstance(lines[0], int) else 1
+        excerpt = str(excerpts[0]) if excerpts else str(issue.get("frame") or "")
+        message = str(issue.get("message") or "")
+        hits.append((line, excerpt[:60], message[:120]))
+    return hits
+
+
+def _context_report(text: str, context: dict) -> dict:
+    report = context.get("report")
+    if report:
+        return report
+    return _style_guard_report(
+        text,
+        recent_profiles=context.get("recent_profiles"),
+        recent_contents=context.get("recent_contents"),
+    )
+
+
+def _check_template_expression_reuse(text: str, **context) -> list[tuple[int, str, str]]:
+    report = _context_report(text, context)
+    return _report_issues_to_hits((report.get("template_expressions") or {}).get("issues") or [])
+
+
+def _check_repeated_sentence_patterns(text: str, **context) -> list[tuple[int, str, str]]:
+    report = _context_report(text, context)
+    return _report_issues_to_hits(
+        (report.get("repeated_sentence_patterns") or {}).get("issues") or []
+    )
+
+
+def _check_cross_article_voice_reuse(text: str, **context) -> list[tuple[int, str, str]]:
+    report = _context_report(text, context)
+    return _report_issues_to_hits((report.get("cross_article_reuse") or {}).get("issues") or [])
+
+
+def _check_slang_exaggeration(text: str, **context) -> list[tuple[int, str, str]]:
+    report = _context_report(text, context)
+    return _report_issues_to_hits((report.get("slang_exaggeration") or {}).get("issues") or [])
+
+
 CHECKERS = {
     "parallel_triple": _check_parallel_triple,
     "uniform_paragraph_openings": _check_uniform_paragraph_openings,
@@ -182,6 +252,10 @@ CHECKERS = {
     "pointless_emoji": _check_pointless_emoji,
     "hollow_ending": _check_hollow_ending,
     "transition_with_substance": _check_transition_with_substance,
+    "template_expression_reuse": _check_template_expression_reuse,
+    "repeated_sentence_patterns": _check_repeated_sentence_patterns,
+    "cross_article_voice_reuse": _check_cross_article_voice_reuse,
+    "slang_exaggeration": _check_slang_exaggeration,
 }
 
 
@@ -191,8 +265,14 @@ def rule_scan(
     *,
     disabled_keys: set[str] | None = None,
     custom_rules: list[dict] | None = None,
+    recent_profiles: list[dict] | None = None,
+    recent_contents: list[str] | None = None,
 ) -> list[DeAIIssue]:
-    """规则扫描：目录规则 + 用户自定义规则（在线配置）。"""
+    """规则扫描：目录规则 + 用户自定义规则（在线配置）。
+
+    `recent_profiles` / `recent_contents` 为可选的近期文章表达骨架/正文，
+    用于检测跨篇开头、过渡句、结尾与句式框架复用；不传时只做篇内检查。
+    """
     disabled = disabled_keys or set()
     issues: list[DeAIIssue] = []
 
@@ -212,6 +292,7 @@ def rule_scan(
         except (TypeError, ValueError, re.error):
             continue
 
+    guard_report: dict | None = None
     for rule in all_rules:
         if rule.key in disabled:
             continue
@@ -234,7 +315,17 @@ def rule_scan(
                     )
                 )
         elif rule.checker and rule.checker in CHECKERS:
-            for location, excerpt, detail in CHECKERS[rule.checker](text)[: rule.max_hits_per_scan]:
+            if rule.checker in _REPORT_CHECKERS:
+                if guard_report is None:
+                    guard_report = _style_guard_report(
+                        text,
+                        recent_profiles=recent_profiles,
+                        recent_contents=recent_contents,
+                    )
+                raw_hits = CHECKERS[rule.checker](text, report=guard_report)
+            else:
+                raw_hits = CHECKERS[rule.checker](text)
+            for location, excerpt, detail in raw_hits[: rule.max_hits_per_scan]:
                 issues.append(
                     DeAIIssue(
                         rule_key=rule.key,

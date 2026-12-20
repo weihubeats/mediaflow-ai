@@ -15,6 +15,12 @@
 【作者身份与表达习惯】
 {{ writing_context }}
 {% endif %}
+{% if style_habits_guidance %}
+{{ style_habits_guidance }}
+{% endif %}
+{% if style_guard_guidance %}
+{{ style_guard_guidance }}
+{% endif %}
 {% if style_rules %}
 个人风格规则：
 {{ style_rules }}
@@ -26,12 +32,17 @@
 【文章内容／章节摘要】
 {{ article }}
 
+{% if fulltext_edit_plan %}
+{{ fulltext_edit_plan }}
+{% endif %}
+
 【规划规则】
 1. 允许对章节执行 keep（保留）、rename（改标题）、merge（合并到另一章节）、delete（删除无读者价值章节）以及调整 order；只有确实有收益时才改动，不要为了显得“改过”而重组。
 2. 不得创造新章节、新事实、新数字、新观点；merge 的目标必须是保留章节，delete 不能删除含唯一事实/数字/版本号/许可证/项目链接/代码/命令/图片/作者观点块的章节。
 3. 合并重复章节时优先保留信息更完整的一节；删除只针对重复、空泛、无信息增量或对目标读者没有价值的章节。遇到不确定是否可删时保持 keep。
 4. 不得删除或改写性能数字、版本号、许可证、项目链接；不得把 README/项目自述写成源码已验证或实测确认；不得把推断写成确定事实。
-5. opening_instruction 只描述如何增强开头吸引力与读者问题，ending_instruction 只描述如何强化推荐判断与适用人群；不要写新的事实。
+5. opening_instruction 只描述如何增强开头吸引力与读者问题，ending_instruction 只描述如何强化推荐判断与适用人群；不要写新的事实；
+6. 若提供全文编辑规划，优先按 merge/delete/rewrite 修复重复：同一事实/结论只保留承担完整分析的一处，无信息量过渡与机械总结直接删除，结尾复述改成新的判断；禁止通过增加总结段落消除重复。
 
 只输出一个合法 JSON 对象（不要 Markdown 代码围栏、不要解释）：
 {

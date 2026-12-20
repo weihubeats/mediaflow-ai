@@ -34,6 +34,8 @@ class GenerationContext:
     target_words_explicit: bool = False
     style_rules: str = ""
     style_context: str = ""   # 风格画像（第九节：规则+语料片段，来自 StyleContextBuilder）
+    style_stable_habits: list[dict[str, Any]] = field(default_factory=list)  # 多篇终稿稳定表达习惯
+    style_recent_profiles: list[dict[str, Any]] = field(default_factory=list)  # 近期文章表达骨架（跨篇复用检测）
     writing_context: WritingContext | None = None  # 作者身份与表达习惯（运行快照，改动配置不影响历史）
     author_brand: dict[str, Any] = field(default_factory=dict)  # 作者品牌有效配置快照（确定性注入用）
     platform: str = "generic"

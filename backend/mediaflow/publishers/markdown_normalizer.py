@@ -48,11 +48,15 @@ _ESCAPED_LIST_RE = re.compile(
 _ESCAPED_IMAGE_RE = re.compile(
     r"(?P<bang>\\?!)"
     r"(?P<ob>\\?)\[(?P<alt>[^\[\]\n]*?)(?P<cb>\\?)\]"
-    r"(?P<op>\\?)\((?P<url>[^()\\\s]+)(?:\s+(?P<title>\"[^\"\n]*\"|'[^'\n]*'))?(?P<cp>\\?)\)"
+    r"(?P<op>\\?)\((?P<url>(?:[^()\\\s]|\([^()\s]*\))+)(?:\s+(?P<title>\"[^\"\n]*\"|'[^'\n]*'))?(?P<cp>\\?)\)"
 )
 _ESCAPED_LINK_RE = re.compile(
     r"(?P<ob>\\?)\[(?P<label>[^\[\]\n]+?)(?P<cb>\\?)\]"
-    r"(?P<op>\\?)\((?P<url>[^()\\\s]+)(?:\s+(?P<title>\"[^\"\n]*\"|'[^'\n]*'))?(?P<cp>\\?)\)"
+    r"(?P<op>\\?)\((?P<url>(?:[^()\\\s]|\([^()\s]*\))+)(?:\s+(?P<title>\"[^\"\n]*\"|'[^'\n]*'))?(?P<cp>\\?)\)"
+)
+# 行首被反斜杠转义的引用标记：\> 引用
+_ESCAPED_BLOCKQUOTE_RE = re.compile(
+    r"^(?P<indent>[ \t]*)\\+(?P<mark>>)(?P<space>[ \t]+)(?P<text>\S.*)$"
 )
 _GENERIC_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
 _GENERIC_LINK_RE = re.compile(r"(?<!!)\[[^\]\n]*\]\([^)\n]*\)")
@@ -147,9 +151,84 @@ def heading_info(line: str) -> tuple[int, str] | None:
     return None
 
 
-def _is_reference_heading(line: str) -> bool:
+def is_reference_heading(line: str) -> bool:
     info = heading_info(line)
-    return bool(info and info[0] == 2 and info[1].strip() in REFERENCE_HEADINGS)
+    if not info or info[0] not in (2, 3, 4):
+        return False
+    title = info[1].strip().rstrip("：:").strip()
+    return title in REFERENCE_HEADINGS
+
+
+_is_reference_heading = is_reference_heading
+
+
+def _repair_escaped_blockquote(line: str) -> tuple[str, str | None]:
+    """修复行首被整体转义的引用标记（\\> 引用）。"""
+    match = _ESCAPED_BLOCKQUOTE_RE.match(line)
+    if not match:
+        return line, None
+    repaired = f"{match.group('indent')}>{match.group('space')}{match.group('text')}"
+    if repaired == line:
+        return line, None
+    return repaired, repaired
+
+
+def strip_reference_sections(markdown: str) -> tuple[str, int]:
+    """移除正文中的参考来源章节（H2-H4，代码块/公式内不识别），返回 (正文, 移除数量)。"""
+    text = (markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    protected: list[bool] = []
+    fence: tuple[str, int] | None = None
+    math_block = False
+    for line in lines:
+        if fence is not None:
+            protected.append(True)
+            if is_fence_close(line, fence[0], fence[1]):
+                fence = None
+            continue
+        if math_block:
+            protected.append(True)
+            if "$$" in line:
+                math_block = False
+            continue
+        opened = parse_fence_open(line)
+        if opened is not None:
+            fence = (opened[0], opened[1])
+            protected.append(True)
+            continue
+        stripped = line.strip()
+        if stripped.startswith("$$") and stripped.count("$$") % 2 == 1:
+            math_block = True
+            protected.append(True)
+            continue
+        protected.append(False)
+    keep = [True] * len(lines)
+    removed = 0
+    index = 0
+    while index < len(lines):
+        if not protected[index] and is_reference_heading(lines[index]):
+            removed += 1
+            level = (heading_info(lines[index]) or (2, ""))[0]
+            end = len(lines)
+            for cursor in range(index + 1, len(lines)):
+                if protected[cursor]:
+                    continue
+                info = heading_info(lines[cursor])
+                if info is not None and info[0] <= level:
+                    end = cursor
+                    break
+            start = index
+            while start > 0 and not lines[start - 1].strip() and not protected[start - 1]:
+                start -= 1
+            for cursor in range(start, end):
+                keep[cursor] = False
+            index = end
+            continue
+        index += 1
+    if not removed:
+        return text, 0
+    kept = "\n".join(line for line, flag in zip(lines, keep, strict=False) if flag)
+    return kept.strip(), removed
 
 
 def _line_diff(before: str, after: str) -> list[dict[str, Any]]:
@@ -688,6 +767,17 @@ class MarkdownNormalizer:
                         before=line,
                         after=repaired,
                         message="修复被错误转义的列表标记",
+                    )
+                )
+            repaired, quote_after = _repair_escaped_blockquote(repaired)
+            if quote_after is not None:
+                changes.append(
+                    NormalizationChange(
+                        kind="quote_escape",
+                        line=line_no,
+                        before=line,
+                        after=repaired,
+                        message="修复被错误转义的引用标记",
                     )
                 )
             repaired, inline_changes = _repair_inline_escapes(repaired, line_no)
