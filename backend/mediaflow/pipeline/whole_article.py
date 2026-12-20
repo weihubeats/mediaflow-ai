@@ -13,6 +13,12 @@ import re
 from statistics import mean
 from typing import Any
 
+from mediaflow.pipeline.article_types import (
+    article_type_content_checks,
+    article_type_label,
+    normalize_article_type,
+    review_checklist_for,
+)
 from mediaflow.pipeline.author_voice import analyze_author_voice
 
 _HEADING_RE = re.compile(r"^(#{2,4})\s+(.+?)\s*$")
@@ -125,8 +131,13 @@ def build_whole_article_review(
     brief: dict[str, Any] | None = None,
     claims: list[dict[str, Any]] | None = None,
     author_voice: dict[str, Any] | None = None,
+    article_type: str = "",
+    review_checklist: list[str] | None = None,
 ) -> dict[str, Any]:
-    """整体阅读全文并输出编辑建议；只检查跨章节/整体层问题，不替代单章事实审查。"""
+    """整体阅读全文并输出编辑建议；只检查跨章节/整体层问题，不替代单章事实审查。
+
+    传入 `article_type` 时追加类型特征的确定性检查（只提示不阻断）。
+    """
     text = content or ""
     parsed_sections = _sections(text)
     if sections:
@@ -241,6 +252,28 @@ def build_whole_article_review(
         avg = mean(section_chars)
         if max(section_chars) > avg * 2.6 or min(section_chars) < avg * 0.25:
             balance_warning = "各章节篇幅差异较大，建议整体阅读后确认是否存在头重脚轻或凑数段落"
+    canonical_type = normalize_article_type(article_type) if article_type else ""
+    type_checks = (
+        article_type_content_checks(text, canonical_type)
+        if canonical_type
+        else {"article_type": "", "label": "", "ok": True, "warnings": [], "metrics": {}}
+    )
+    checklist = (
+        [str(item) for item in review_checklist if str(item).strip()]
+        if review_checklist
+        else review_checklist_for(canonical_type)
+    )
+    for warning in type_checks.get("warnings") or []:
+        edits.append({
+            "issue_id": f"whole-type-{len(edits) + 1}",
+            "issue_type": "article_type_fit_gap",
+            "dimension": "article_type",
+            "severity": "info",
+            "message": f"文章类型（{type_checks.get('label') or article_type_label(canonical_type)}）：{warning}",
+            "excerpt": _first_sentence(text)[:120],
+            "action": "adjust_article_type_fit",
+            "suggestion": "按文章类型的特征补齐对应内容（可参考类型审查清单）",
+        })
 
     metrics = {
         "section_count": len(parsed_sections),
@@ -275,6 +308,12 @@ def build_whole_article_review(
         "metrics": metrics,
         "narrative_fit": narrative_fit,
         "author_voice": voice,
+        "article_type": {
+            "key": canonical_type,
+            "label": article_type_label(canonical_type) if canonical_type else "",
+            "content_checks": type_checks,
+            "review_checklist": checklist,
+        },
         "whole_article_guidance": [
             "先通读全文再修改，不要只按章节清单逐条打补丁",
             "检查章节之间的推进关系与叙述节奏，删除重复开头/过渡，不破坏已有技术细节与证据",

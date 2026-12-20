@@ -7,6 +7,7 @@ from fastapi import APIRouter
 from mediaflow.api.v1 import (
     ai,
     article_meta,
+    article_types,
     articles,
     assets,
     branding,
@@ -30,6 +31,7 @@ api_router.include_router(health.router)
 api_router.include_router(articles.router)
 api_router.include_router(article_meta.categories_router)
 api_router.include_router(article_meta.tags_router)
+api_router.include_router(article_types.router)
 api_router.include_router(assets.router)
 api_router.include_router(tasks.router)
 api_router.include_router(ai.router)

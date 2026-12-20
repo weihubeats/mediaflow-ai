@@ -126,6 +126,22 @@ class PipelineService:
         # 单篇图片准入偏好（角色/启用/插入章节）只保留合法字段，非法值忽略而非污染快照
         effective_image_preferences = normalize_image_preferences(image_preferences)
 
+        # 文章类型统一归一化为 canonical key（旧别名自动映射；未知值保留原值）
+        from mediaflow.pipeline.article_types import (
+            article_type_profile_snapshot,
+            build_article_type_plan,
+            is_known_article_type,
+            normalize_article_type,
+            type_fit_warnings,
+        )
+
+        resolved_article_type = normalize_article_type(article_type) if article_type else ""
+        article_type_known = bool(resolved_article_type) and is_known_article_type(
+            resolved_article_type
+        )
+        # 显式指定已知类型 → explicit（阶段零模型调用）；未指定/未知 → auto（由阶段判定）
+        article_type_source = "explicit" if article_type_known else "auto"
+
         # 校验素材可用（短事务）
         source_row_id: str | None = normalized_source_ids[0] if normalized_source_ids else None
         source_type_hint = ""
@@ -137,7 +153,7 @@ class PipelineService:
                 raise ValidationError("关联文章正文为空，不能作为素材")
             source_row_id = None
             if not article_type:
-                source_type_hint = str(article.article_type or "")
+                source_type_hint = normalize_article_type(article.article_type)
         elif normalized_source_ids:
             async with self._factory() as session:
                 from mediaflow.models.source import SOURCE_FETCHED
@@ -159,7 +175,7 @@ class PipelineService:
         from mediaflow.pipeline.narrative import resolve_narrative_type
 
         narrative_type = resolve_narrative_type(
-            article_type=article_type or source_type_hint,
+            article_type=resolved_article_type or source_type_hint,
             mode=mode,
             instruction=instruction,
             material_text=manual_text or "",
@@ -189,7 +205,7 @@ class PipelineService:
                 builder = StyleContextBuilder(self._factory)
                 context = await builder.build(
                     platform=platform,
-                    article_type=article_type or narrative_type,
+                    article_type=resolved_article_type or narrative_type,
                     keywords=instruction,
                 )
                 style_context = context.render()
@@ -205,14 +221,16 @@ class PipelineService:
         # 之后修改作者品牌配置不会反向改变这篇历史文章的生成记录。
         author_brand_snapshot: dict = {}
         writing_context_snapshot: dict = {}
+        effective_style: dict = {}
         try:
             from mediaflow.branding.service import load_effective_brand
+            from mediaflow.branding.style_inheritance import load_effective_style
             from mediaflow.branding.writing_context import build_writing_context
 
             effective_brand = await load_effective_brand(
                 SettingsService(self._factory),
                 platform=platform,
-                article_type=article_type or narrative_type,
+                article_type=resolved_article_type or narrative_type,
                 article_id=article_id,
             )
             author_brand_snapshot = effective_brand
@@ -220,11 +238,39 @@ class PipelineService:
                 effective_brand,
                 mode=mode,
                 platform=platform,
-                article_type=article_type,
+                article_type=resolved_article_type,
                 narrative_type=narrative_type,
             ).to_dict()
+            effective_style = await load_effective_style(
+                SettingsService(self._factory),
+                article_type=resolved_article_type,
+                platform=platform,
+                article_id=article_id,
+                mode=mode,
+            )
         except Exception as exc:  # noqa: BLE001 作者配置失败不阻断生成（沿用无作者上下文）
             logger.warning("作者写作上下文构建失败（继续无作者上下文生成）：%s", exc)
+
+        # 文章类型计划：显式指定时直接固化；auto 由 article_type_selection 阶段确定后回写
+        article_type_plan: dict = {}
+        article_type_profile: dict = {}
+        if article_type_known:
+            fit = type_fit_warnings(
+                resolved_article_type,
+                material_text=manual_text or "",
+                has_github="github" in source_type_hint.lower(),
+                source_type=source_type_hint,
+                instruction=instruction,
+            )
+            article_type_plan = build_article_type_plan(
+                resolved_article_type,
+                source="explicit",
+                mode=mode,
+                confidence=1.0,
+                rationale="用户显式指定文章类型",
+                type_fit={"ok": not fit, "warnings": fit},
+            )
+            article_type_profile = article_type_profile_snapshot(resolved_article_type)
 
         # 生成配置快照（第八节：记录本次生成的完整配置）
         ai_settings = await self._ai_config()
@@ -233,7 +279,11 @@ class PipelineService:
             "instruction": instruction,
             "target_words": target_words,
             "platform": platform,
-            "article_type": article_type,
+            "article_type": resolved_article_type,
+            "article_type_source": article_type_source,
+            "article_type_profile": article_type_profile,
+            "article_type_plan": article_type_plan,
+            "effective_style": effective_style,
             "narrative_type": narrative_type,
             "use_style": enable_style,
             "auto_deai": bool(auto_deai),
@@ -704,9 +754,17 @@ class PipelineService:
         """重跑/从中间阶段继续时刷新作者品牌快照（手动配置优先于旧快照）。"""
         try:
             from mediaflow.branding.service import load_effective_brand
+            from mediaflow.branding.style_inheritance import load_effective_style
             from mediaflow.branding.writing_context import build_writing_context
+            from mediaflow.pipeline.article_types import (
+                article_type_profile_snapshot,
+                is_known_article_type,
+                normalize_article_type,
+            )
             from mediaflow.pipeline.narrative import resolve_narrative_type
 
+            # 兼容历史配置快照：旧 article_type（别名/中文）读取时自动归一化为 canonical
+            article_type = normalize_article_type(article_type)
             narrative_type = str(snapshot.get("narrative_type") or "") or resolve_narrative_type(
                 article_type=article_type or "",
                 mode=mode,
@@ -719,6 +777,20 @@ class PipelineService:
             )
             updated = dict(snapshot or {})
             updated["narrative_type"] = narrative_type
+            if article_type or "article_type" in updated:
+                updated["article_type"] = article_type
+            if article_type and is_known_article_type(article_type):
+                updated["article_type_profile"] = article_type_profile_snapshot(article_type)
+                if not updated.get("article_type_plan"):
+                    from mediaflow.pipeline.article_types import build_article_type_plan
+
+                    updated["article_type_plan"] = build_article_type_plan(
+                        article_type,
+                        source="explicit",
+                        mode=mode,
+                        confidence=1.0,
+                        rationale="用户显式指定文章类型",
+                    )
             updated["author_brand_snapshot"] = effective
             updated["writing_context"] = build_writing_context(
                 effective,
@@ -727,6 +799,13 @@ class PipelineService:
                 article_type=article_type or "",
                 narrative_type=narrative_type,
             ).to_dict()
+            updated["effective_style"] = await load_effective_style(
+                SettingsService(self._factory),
+                article_type=article_type,
+                platform=platform or "generic",
+                article_id=article_id,
+                mode=mode,
+            )
             return updated
         except Exception as exc:  # noqa: BLE001 刷新失败沿用旧快照
             logger.warning("刷新作者品牌快照失败（沿用旧快照）：%s", exc)
@@ -913,13 +992,14 @@ class PipelineService:
         instruction: str | None = None,
         target_words: int | None = None,
         interrupt: bool = False,
+        article_type: str | None = None,
     ) -> dict:
         """重新生产：以原 run 的素材与配置为模板创建一个全新 run。
 
         与 resume/regenerate_section 的差别：这里从 source_analysis 起全链路重跑，
         产出写回同一篇文章（新版本可对比/回退），并读取**当前** AI 配置——因此
         用户先在设置里换模型再点重新生产即可换模型重产。原 run 只读不改，历史完整保留。
-        instruction/target_words 可覆盖，未传则沿用原 run。
+        instruction/target_words/article_type 可覆盖，未传则沿用原 run。
         interrupt=True 时若原 run 仍在运行，先中断其任务再重产；无存活任务的僵尸 run
         自动收尾后直接重产。
         """
@@ -1007,7 +1087,11 @@ class PipelineService:
             budgets=snapshot.get("budgets") if isinstance(snapshot.get("budgets"), dict) else None,
             image_budget=safe_image_budget,
             platform=str(snapshot.get("platform") or "generic"),
-            article_type=str(snapshot.get("article_type") or ""),
+            article_type=(
+                str(article_type).strip()
+                if article_type is not None and str(article_type).strip()
+                else str(snapshot.get("article_type") or "")
+            ),
             body_style_context=snapshot.get("use_style"),
             use_style=snapshot.get("use_style"),
             auto_deai=bool(extra.get("auto_deai", snapshot.get("auto_deai", True))),
@@ -1058,7 +1142,11 @@ class PipelineService:
         run = await self._load(run_id)
         if run.status == RUN_RUNNING:
             raise InvalidStateError("运行进行中不能编辑大纲")
-        validated = validate_outline(outline, run.target_words)
+        validated = validate_outline(
+            outline,
+            run.target_words,
+            article_type=str((run.config_snapshot or {}).get("article_type") or ""),
+        )
         async with self._factory() as session:
             row = await session.get(GenerationRun, run_id)
             if row is None:
@@ -1168,6 +1256,17 @@ class PipelineService:
             summary = (article.content or article.title or "")[:1000]
 
         user_req = (instruction or run.instruction or "").strip() or "无特殊要求"
+        from mediaflow.branding.style_profile import render_style_guidance
+        from mediaflow.pipeline.article_types import (
+            normalize_article_type,
+            render_article_type_guidance,
+            review_checklist_for,
+        )
+
+        title_article_type = normalize_article_type(str(snap.get("article_type") or ""))
+        title_style_guidance = render_style_guidance(
+            snap.get("effective_style") if isinstance(snap.get("effective_style"), dict) else {}
+        )
         prompt, version = await self._prompts.render(
             "titles",
             {
@@ -1176,6 +1275,14 @@ class PipelineService:
                 "angle": str(angle.get("angle") or "深度解读"),
                 "key_data": understanding.get("key_data") or [],
                 "user_requirements": user_req,
+                "article_type": title_article_type,
+                "article_type_guidance": render_article_type_guidance(title_article_type)
+                if title_article_type
+                else "",
+                "author_style_guidance": title_style_guidance,
+                "review_checklist": "\n".join(
+                    f"- {item}" for item in review_checklist_for(title_article_type)
+                ),
             },
             style_rules=style_rules,
         )

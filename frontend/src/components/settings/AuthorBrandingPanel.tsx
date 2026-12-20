@@ -17,6 +17,7 @@ import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
 import {
   AUTHOR_BRAND_ARTICLE_TYPES,
   AUTHOR_BRAND_PLATFORMS,
+  AUTHOR_BRAND_STYLE_FIELDS,
   AUTHOR_BRAND_THEMES,
   AUTHOR_BRAND_VARIABLES,
   ENDING_PRESETS,
@@ -55,20 +56,30 @@ const THEME_LABELS: Record<string, string> = {
   minimal: "极简",
 };
 const TYPE_LABELS: Record<string, string> = {
+  project_recommendation: "技术项目推荐",
+  tutorial: "技术教程",
+  deep_analysis: "技术深度分析",
+  hot_take: "行业热点解读",
+  opinion_commentary: "个人观点评论",
+  product_experience: "产品体验分享",
+  technical_explainer: "技术原理解释",
+  product_comparison: "产品/竞品对比",
   project_intro: "技术项目介绍",
   github_deep_dive: "GitHub 开源项目深度分析",
-  technical_explainer: "技术原理解释",
-  product_comparison: "产品和竞品对比",
   industry_trend: "行业趋势分析",
   personal_opinion: "个人观点文章",
   technical: "技术解析",
-  tutorial: "教程",
   opinion: "观点",
   story: "故事",
   news: "资讯",
 };
 
-const OVERRIDE_FIELDS: { key: string; label: string; type: "text" | "bool" }[] = [
+const OVERRIDE_FIELDS: {
+  key: string;
+  label: string;
+  type: "text" | "bool" | "select";
+  options?: Array<{ value: string; label: string }>;
+}[] = [
   { key: "opening_enabled", label: "启用开头", type: "bool" },
   { key: "opening_template", label: "开头模板", type: "text" },
   { key: "ending_enabled", label: "启用结尾", type: "bool" },
@@ -171,6 +182,33 @@ export function AuthorBrandingPanel({
   const meta = value._meta;
   const platforms = meta?.platforms?.length ? meta.platforms : AUTHOR_BRAND_PLATFORMS;
   const articleTypes = meta?.article_types?.length ? meta.article_types : AUTHOR_BRAND_ARTICLE_TYPES;
+  const styleFields = useMemo(() => {
+    const metaFields = meta?.style_fields;
+    if (metaFields?.length) {
+      return metaFields.map((item) => {
+        const local = AUTHOR_BRAND_STYLE_FIELDS.find((f) => f.key === item.key);
+        const optionLabels = new Map((local?.options ?? []).map((o) => [o.value, o.label]));
+        return {
+          key: item.key,
+          label: item.label,
+          options: item.options.map((v) => ({ value: v, label: optionLabels.get(v) ?? v })),
+        };
+      });
+    }
+    return AUTHOR_BRAND_STYLE_FIELDS;
+  }, [meta]);
+  const overrideFields = useMemo(
+    () => [
+      ...OVERRIDE_FIELDS,
+      ...styleFields.map((field) => ({
+        key: field.key,
+        label: field.label,
+        type: "select" as const,
+        options: field.options,
+      })),
+    ],
+    [styleFields],
+  );
   const themesQuery = useQuery({
     queryKey: ["themes"],
     queryFn: api.getThemes,
@@ -440,6 +478,46 @@ export function AuthorBrandingPanel({
         </div>
       </SectionBlock>
 
+      {/* 3b. 结构化表达风格 */}
+      <SectionBlock
+        icon={<Sparkles size={15} />}
+        title="结构化表达风格（9 项）"
+        hint="文章类型默认基线 + 这里显式设置的字段共同决定最终表达风格；留空表示沿用文章类型默认基线。"
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          {styleFields.map((field) => (
+            <label key={field.key} className="block">
+              <span className="mb-1 block text-[12px] font-medium">{field.label}</span>
+              <Select
+                aria-label={field.label}
+                value={String(
+                  (value as unknown as Record<string, unknown>)[field.key] ?? "",
+                )}
+                onChange={(e) => set(field.key as never, e.target.value as never)}
+              >
+                <option value="">未设置（沿用类型默认基线）</option>
+                {(() => {
+                  const current = String(
+                    (value as unknown as Record<string, unknown>)[field.key] ?? "",
+                  );
+                  if (current && !field.options.some((opt) => opt.value === current)) {
+                    return (
+                      <option value={current}>{current}（历史自定义值）</option>
+                    );
+                  }
+                  return null;
+                })()}
+                {field.options.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          ))}
+        </div>
+      </SectionBlock>
+
       {/* 2. 开头模板 */}
       <SectionBlock
         icon={<Sparkles size={15} />}
@@ -661,7 +739,7 @@ export function AuthorBrandingPanel({
         </label>
         {overrideKey ? (
           <div className="space-y-2.5 rounded-md border border-border bg-muted-bg/30 p-3">
-            {OVERRIDE_FIELDS.map((field) => (
+            {overrideFields.map((field) => (
               <div key={field.key}>
                 {field.type === "bool" ? (
                   <label className="flex items-center gap-1.5 text-[12px]">
@@ -675,7 +753,20 @@ export function AuthorBrandingPanel({
                 ) : (
                   <label className="block">
                     <span className="mb-1 block text-[12px] font-medium">{field.label}</span>
-                    {field.key === "default_theme" ? (
+                    {field.type === "select" ? (
+                      <Select
+                        aria-label={`覆盖-${field.label}`}
+                        value={String(currentOverride[field.key] ?? "")}
+                        onChange={(e) => setOverride(field.key, e.target.value)}
+                      >
+                        <option value="">不覆盖（继承上层）</option>
+                        {(field.options ?? []).map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </Select>
+                    ) : field.key === "default_theme" ? (
                       <Select
                         aria-label={`覆盖-${field.label}`}
                         value={String(currentOverride[field.key] ?? "")}

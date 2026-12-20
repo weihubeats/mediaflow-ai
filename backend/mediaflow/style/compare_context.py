@@ -16,6 +16,11 @@ from sqlalchemy import select
 
 from mediaflow.branding.service import load_effective_brand
 from mediaflow.branding.writing_context import build_writing_context
+from mediaflow.pipeline.article_types import (
+    article_type_choices,
+    article_type_query_values,
+    normalize_article_type,
+)
 from mediaflow.style.common import normalize_platform, platform_filter_values
 from mediaflow.style.context_builder import StyleContextBuilder
 
@@ -46,13 +51,10 @@ PLATFORM_LABELS: dict[str, str] = {
     "wordpress": "WordPress",
 }
 
+# 由文章类型注册表派生（不再维护独立类型标签表）；保留空 key 表示未指定
 ARTICLE_TYPE_LABELS: dict[str, str] = {
-    "technical": "技术解析",
-    "tutorial": "教程",
-    "opinion": "观点评论",
-    "story": "故事/经验",
-    "news": "资讯",
     "": "未指定（通用）",
+    **{key: label for key, label in article_type_choices()},
 }
 
 # faithful 模式只允许注入语言表达类规则（不改结构/标题/内容/视觉/平台策略）
@@ -160,7 +162,9 @@ async def collect_visual_habits(
         else:
             conditions.append(FinalDraft.platform.in_(allowed_platforms))
         if article_type:
-            conditions.append(FinalDraft.article_type.in_(("", article_type)))
+            conditions.append(
+                FinalDraft.article_type.in_(("", *article_type_query_values(article_type)))
+            )
         if conditions:
             stmt = stmt.where(*conditions)
         rows = (await session.execute(stmt)).scalars().all()
@@ -218,6 +222,7 @@ async def build_compare_contexts(
 ) -> dict[str, Any]:
     """构建 A/B/C 三种模式的注入上下文与快照（不调用模型）。"""
     normalized_platform = normalize_platform(platform)
+    article_type = normalize_article_type(article_type)
     faithful = mode == "faithful"
 
     effective_brand = await load_effective_brand(

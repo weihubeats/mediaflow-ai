@@ -37,6 +37,11 @@ class GenerationContext:
     author_brand: dict[str, Any] = field(default_factory=dict)  # 作者品牌有效配置快照（确定性注入用）
     platform: str = "generic"
     article_type: str = ""
+    article_type_source: str = ""  # explicit / auto / default
+    article_type_profile: dict[str, Any] = field(default_factory=dict)
+    article_type_plan: dict[str, Any] = field(default_factory=dict)
+    effective_style: dict[str, Any] = field(default_factory=dict)  # 风格继承解析结果（resolve_effective_style）
+    targeted_evidence: dict[str, Any] = field(default_factory=dict)  # targeted_research 输出（section_id -> evidence_bundle）
     narrative_type: str = ""
     provider_name: str = ""
     provider_id: str = ""
@@ -68,6 +73,8 @@ class GenerationContext:
         "previous_context": 1500,
         "article_for_review": 30000,
         "article_for_deai": 30000,
+        "article_for_style_polish": 24000,
+        "targeted_evidence_per_section": 2400,
     })
 
     def __post_init__(self) -> None:

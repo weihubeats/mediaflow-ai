@@ -355,6 +355,7 @@ async def test_delete_theme_resets_default_and_scopes_to_builtin_fallback(client
     assert body["assignments"]["default_theme"] == "default"
     assert "wechat" not in body["assignments"]["platform_overrides"]
     assert "technical" not in body["assignments"]["article_type_overrides"]
+    assert "deep_analysis" not in body["assignments"]["article_type_overrides"]
     assert "art-1" not in body["assignments"]["article_overrides"]
 
     # 删除后默认回退到内置 default，渲染不报错

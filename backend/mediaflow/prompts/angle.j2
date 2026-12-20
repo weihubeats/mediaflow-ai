@@ -13,9 +13,16 @@
 【文章叙述类型与选题方式（决定本文从什么角度切入、关注什么技术细节、形成什么判断，不是套模板）】
 {{ narrative_guidance }}
 {% endif %}
+{% if article_type_guidance %}
+【文章类型定位（选题角度、核心问题与钩子必须符合该类型的读者目标与边界）】
+{{ article_type_guidance }}
+{% endif %}
 {% if writing_context %}
 【作者身份与风格决策（选题角度、关注细节、观点形成必须体现作者风格，不能只影响措辞）】
 {{ writing_context }}
+{% endif %}
+{% if author_style_guidance %}
+{{ author_style_guidance }}
 {% endif %}
 {% if style_context %}
 【作者历史表达习惯（只模仿模式，禁止照抄原句）】

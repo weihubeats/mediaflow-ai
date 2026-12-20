@@ -360,7 +360,8 @@ export type AuthorBrandField =
   | "signature_template"
   | "default_theme"
   | "auto_apply_opening"
-  | "auto_apply_ending";
+  | "auto_apply_ending"
+  | AuthorBrandStyleField;
 
 export interface AuthorBrandOverride {
   [field: string]: string | boolean;
@@ -373,6 +374,7 @@ export interface AuthorBrandMeta {
   themes: string[];
   opening_presets: { key: string; label: string; template: string }[];
   ending_presets: { key: string; label: string; template: string }[];
+  style_fields?: { key: string; label: string; options: string[] }[];
 }
 
 export interface AuthorBrandSettings {
@@ -415,6 +417,15 @@ export interface AuthorBrandSettings {
   platform_overrides: Record<string, AuthorBrandOverride>;
   article_type_overrides: Record<string, AuthorBrandOverride>;
   article_overrides: Record<string, AuthorBrandOverride>;
+  // 结构化表达风格（9 项，空字符串表示未设置；heading_style 已在上方声明）
+  colloquial_level?: string;
+  paragraph_length_preference?: string;
+  emoji_level?: string;
+  metaphor_tendency?: string;
+  rhetorical_question_tendency?: string;
+  opinion_strength?: string;
+  technical_simplification?: string;
+  title_style_preference?: string;
   _meta?: AuthorBrandMeta;
 }
 
@@ -1198,19 +1209,82 @@ export type RunStatus = "PENDING" | "RUNNING" | "SUCCESS" | "FAILED" | "CANCELLE
 
 export type PlatformKey = "wechat" | "blog" | "zhihu" | "juejin" | "x" | "generic";
 export type ArticleTypeKey =
-  | "project_intro"
-  | "github_deep_dive"
+  | "project_recommendation"
+  | "tutorial"
+  | "deep_analysis"
+  | "hot_take"
+  | "opinion_commentary"
+  | "product_experience"
   | "technical_explainer"
   | "product_comparison"
+  // 兼容历史文章/测试数据
+  | "project_intro"
+  | "github_deep_dive"
   | "industry_trend"
   | "personal_opinion"
-  // 兼容历史文章/测试数据
   | "tech_analysis"
-  | "tutorial"
   | "deep_review"
   | "news_brief"
   | "opinion"
   | "";
+
+/** 结构化表达风格字段（与后端 STYLE_FIELDS 对齐，值为受约束枚举）。 */
+export type AuthorBrandStyleField =
+  | "colloquial_level"
+  | "paragraph_length_preference"
+  | "emoji_level"
+  | "heading_style"
+  | "metaphor_tendency"
+  | "rhetorical_question_tendency"
+  | "opinion_strength"
+  | "technical_simplification"
+  | "title_style_preference";
+
+export interface ArticleTypeCatalogItem {
+  key: string;
+  label: string;
+  short_label: string;
+  description: string;
+  target_reader: string;
+  writing_purpose: string;
+  technical_depth: string;
+  writing_template: string;
+  section_roles: string[];
+  legacy_keys: string[];
+  is_primary: boolean;
+}
+
+export interface ArticleTypeCatalog {
+  types: ArticleTypeCatalogItem[];
+  default_type: string;
+}
+
+export interface ArticleTypePlan {
+  article_type: string;
+  label: string;
+  short_label: string;
+  source: string;
+  confidence: number;
+  rationale: string;
+  alternatives: Array<{ article_type?: string; reason?: string }>;
+  profile_snapshot: Record<string, unknown>;
+  type_fit: { ok?: boolean; warnings?: string[] };
+  guidance?: string;
+  registry_version?: string;
+  mode?: string;
+}
+
+export interface EffectiveStyleSnapshot {
+  article_type?: string;
+  type_default_style?: Record<string, string>;
+  author_explicit_style?: Record<string, string>;
+  article_override_style?: Record<string, string>;
+  effective_style?: Record<string, string>;
+  mode?: string;
+  faithful?: boolean;
+  type_baseline_applied?: boolean;
+  sources?: Record<string, string>;
+}
 
 export interface StageRunInfo {
   stage_key: string;

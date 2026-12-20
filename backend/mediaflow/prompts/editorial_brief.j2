@@ -14,13 +14,24 @@
 【文章叙述类型与叙述目标（决定核心问题、作者洞察与内容取舍，不套固定模板）】
 {{ narrative_guidance }}
 {% endif %}
+{% if article_type_guidance %}
+【文章类型定位（核心问题、目标读者、内容取舍与观点形成必须符合该类型）】
+{{ article_type_guidance }}
+{% endif %}
 {% if writing_context %}
 【作者身份与表达习惯（用于视角、选题角度、技术关注点与观点形成，不改变事实）】
 {{ writing_context }}
 {% endif %}
+{% if author_style_guidance %}
+{{ author_style_guidance }}
+{% endif %}
 {% if style_context %}
 【作者历史表达习惯（只模仿模式，禁止照抄原句）】
 {{ style_context }}
+{% endif %}
+{% if review_checklist %}
+【本文章类型的质量审查清单（EditorialBrief 必须能支撑这些检查项）】
+{{ review_checklist }}
 {% endif %}
 {% if style_rules %}
 个人风格规则（必须遵守）：

@@ -26,6 +26,7 @@ from mediaflow.branding.config import (
     resolve_author_brand,
 )
 from mediaflow.core.errors import NotFoundError, ValidationError
+from mediaflow.pipeline.article_types import normalize_article_type
 from mediaflow.publishers.themes import (
     DEFAULT_THEME,
     THEME_KEYS,
@@ -530,10 +531,13 @@ class ThemeService:
             }[scope_name]
             if scope_name == "platform" and target_name not in PLATFORMS:
                 raise ValidationError(f"未知平台: {target_name}（可选 {'/'.join(PLATFORMS)}）")
-            if scope_name == "article_type" and target_name not in ARTICLE_TYPES:
-                raise ValidationError(
-                    f"未知文章类型: {target_name}（可选 {'/'.join(ARTICLE_TYPES)}）"
-                )
+            if scope_name == "article_type":
+                # 旧别名自动归一化为 canonical；未知类型明确拒绝，不静默映射
+                target_name = normalize_article_type(target_name)
+                if target_name not in ARTICLE_TYPES:
+                    raise ValidationError(
+                        f"未知文章类型: {target_name}（可选 {'/'.join(ARTICLE_TYPES)}）"
+                    )
 
             def _apply(current: dict[str, Any]) -> dict[str, Any]:
                 bucket = dict(current.get(bucket_name) or {})

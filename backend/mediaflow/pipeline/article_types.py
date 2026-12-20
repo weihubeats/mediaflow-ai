@@ -1,0 +1,1651 @@
+"""文章类型注册表（唯一事实来源）。
+
+Phase 1：集中定义文章类型元数据、别名归一化、类型默认风格基线，供
+style / branding / narrative / articles / pipeline 等模块统一查询，
+不再各自维护独立的类型常量或别名表。
+
+设计约定：
+- 6 个主类型：技术项目推荐、技术教程、技术深度分析、行业热点解读、
+  个人观点评论、产品体验分享；
+- 2 个扩展类型：技术原理解释、产品/竞品对比；
+- 旧 key（project_intro / github_deep_dive / technical / opinion / ...）
+  统一通过别名映射到 canonical key；
+- 未知类型不静默映射到不相关类型：归一化返回清理后的原字符串（最长 32 字符），
+  并由 resolve_article_type 标记 known=False / unknown=True，风格基线为空；
+- 本模块只提供数据与确定性解析，不依赖数据库、不修改任何 Prompt 行为。
+
+注意：`narrative_type` 字段是现有叙述规划层（pipeline/narrative.py）使用的
+历史执行维度 key，保留它是为了让 Phase 1 不改变既有生成 Prompt 与 Mock 行为。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# 结构化作者风格字段（Phase 1 扩展；值为空字符串表示用户未显式设置）
+# ---------------------------------------------------------------------------
+
+STYLE_FIELDS: tuple[str, ...] = (
+    "colloquial_level",
+    "paragraph_length_preference",
+    "emoji_level",
+    "heading_style",
+    "metaphor_tendency",
+    "rhetorical_question_tendency",
+    "opinion_strength",
+    "technical_simplification",
+    "title_style_preference",
+)
+
+STYLE_FIELD_LABELS: dict[str, str] = {
+    "colloquial_level": "口语化程度",
+    "paragraph_length_preference": "段落长度偏好",
+    "emoji_level": "Emoji 使用程度",
+    "heading_style": "标题层级/小标题风格",
+    "metaphor_tendency": "比喻使用倾向",
+    "rhetorical_question_tendency": "反问使用倾向",
+    "opinion_strength": "观点表达强度",
+    "technical_simplification": "技术解释通俗程度",
+    "title_style_preference": "标题风格偏好",
+}
+
+# 受约束的枚举取值；空字符串统一表示「未显式设置」
+STYLE_FIELD_ENUMS: dict[str, tuple[str, ...]] = {
+    "colloquial_level": ("low", "medium", "high"),
+    "paragraph_length_preference": ("short", "medium", "long"),
+    "emoji_level": ("none", "low", "medium", "high"),
+    "heading_style": ("statement", "question", "numbered", "mixed", "minimal"),
+    "metaphor_tendency": ("low", "medium", "high"),
+    "rhetorical_question_tendency": ("low", "medium", "high"),
+    "opinion_strength": ("light", "moderate", "strong"),
+    "technical_simplification": ("technical", "balanced", "accessible"),
+    "title_style_preference": (
+        "concrete",
+        "analytical",
+        "benefit",
+        "hook",
+        "judgment",
+        "scene",
+        "concept",
+        "comparison",
+    ),
+}
+
+# 常见中文/旧配置写法 → canonical 枚举值
+STYLE_FIELD_ALIASES: dict[str, dict[str, str]] = {
+    "colloquial_level": {
+        "书面": "low", "克制": "low", "低": "low", "较少": "low", "less": "low",
+        "适中": "medium", "中": "medium", "适度": "medium", "平衡": "medium",
+        "口语": "high", "口语化": "high", "高": "high", "较多": "high",
+    },
+    "paragraph_length_preference": {
+        "短": "short", "短段": "short", "简短": "short", "短段落": "short",
+        "中": "medium", "适中": "medium", "中等": "medium", "中段": "medium",
+        "长": "long", "长段": "long", "长段落": "long", "详细": "long",
+    },
+    "emoji_level": {
+        "不用": "none", "无": "none", "不使用": "none", "禁用": "none", "zero": "none",
+        "少": "low", "少量": "low", "偶尔": "low", "低": "low",
+        "中": "medium", "适中": "medium", "适度": "medium",
+        "多": "high", "较多": "high", "高": "high", "大量": "high",
+    },
+    "heading_style": {
+        "陈述句": "statement", "判断句": "statement", "结论式": "statement",
+        "问题句": "question", "疑问句": "question", "提问式": "question",
+        "编号": "numbered", "数字": "numbered", "序号": "numbered", "编号式": "numbered",
+        "混合": "mixed", "混用": "mixed",
+        "少用": "minimal", "简洁": "minimal", "无小标题": "minimal", "极简": "minimal",
+    },
+    "metaphor_tendency": {
+        "少": "low", "低": "low", "不用": "low", "克制": "low",
+        "中": "medium", "适中": "medium", "适度": "medium",
+        "多": "high", "高": "high", "较多": "high", "喜欢": "high",
+    },
+    "rhetorical_question_tendency": {
+        "少": "low", "低": "low", "不用": "low", "克制": "low",
+        "中": "medium", "适中": "medium", "适度": "medium",
+        "多": "high", "高": "high", "较多": "high", "频繁": "high",
+    },
+    "opinion_strength": {
+        "轻": "light", "克制": "light", "弱": "light", "低": "light", "少": "light",
+        "中": "moderate", "适中": "moderate", "平衡": "moderate", "中等": "moderate",
+        "强": "strong", "鲜明": "strong", "高": "strong", "强烈": "strong", "直接": "strong",
+    },
+    "technical_simplification": {
+        "专业": "technical", "技术": "technical", "深入": "technical", "硬核": "technical",
+        "平衡": "balanced", "适中": "balanced", "中": "balanced",
+        "通俗": "accessible", "易懂": "accessible", "入门": "accessible", "科普": "accessible",
+    },
+    "title_style_preference": {
+        "具体": "concrete", "具象": "concrete", "务实": "concrete",
+        "分析": "analytical", "分析型": "analytical", "深度": "analytical", "理性": "analytical",
+        "收益": "benefit", "价值": "benefit", "利益": "benefit", "实用": "benefit",
+        "吸睛": "hook", "悬念": "hook", "钩子": "hook", "抓眼球": "hook",
+        "判断": "judgment", "观点": "judgment", "结论": "judgment", "立场": "judgment",
+        "场景": "scene", "故事": "scene", "体验": "scene",
+        "概念": "concept", "原理": "concept", "解释": "concept",
+        "对比": "comparison", "比较": "comparison", "选型": "comparison",
+    },
+}
+
+
+def normalize_style_value(field: str, raw: Any) -> str:
+    """把结构化风格字段值归一化为受约束枚举值。
+
+    - 空值 → ""（未设置）；
+    - 合法枚举/常见中文别名 → canonical 枚举值；
+    - `heading_style` 额外兼容旧自由文本字段（旧配置值原样保留，最长 64 字符），
+      避免破坏已有作者品牌配置与既有测试；其它字段的非法值按未设置处理。
+    """
+    if field not in STYLE_FIELDS:
+        return ""
+    value = "" if raw is None else str(raw).strip()
+    if not value:
+        return ""
+    lowered = value.lower()
+    key = lowered.replace("-", "_").replace(" ", "_")
+    enum = STYLE_FIELD_ENUMS[field]
+    if key in enum:
+        return key
+    if lowered in enum:
+        return lowered
+    alias = STYLE_FIELD_ALIASES.get(field) or {}
+    if lowered in alias:
+        return alias[lowered]
+    if key in alias:
+        return alias[key]
+    if value in alias:
+        return alias[value]
+    if field == "heading_style":
+        # 兼容历史自由文本（如「问题句小标题」），不丢弃用户原有表达
+        return value[:64]
+    return ""
+
+
+def extract_explicit_style(config: dict | None) -> dict[str, str]:
+    """只提取用户显式设置（非空）的结构化风格字段，不包含任何系统默认值。"""
+    if not isinstance(config, dict):
+        return {}
+    explicit: dict[str, str] = {}
+    for field in STYLE_FIELDS:
+        if field not in config:
+            continue
+        value = normalize_style_value(field, config.get(field))
+        if value:
+            explicit[field] = value
+    return explicit
+
+
+# ---------------------------------------------------------------------------
+# 文章类型常量与元数据
+# ---------------------------------------------------------------------------
+
+PROJECT_RECOMMENDATION = "project_recommendation"
+TUTORIAL = "tutorial"
+DEEP_ANALYSIS = "deep_analysis"
+HOT_TAKE = "hot_take"
+OPINION_COMMENTARY = "opinion_commentary"
+PRODUCT_EXPERIENCE = "product_experience"
+TECHNICAL_EXPLAINER = "technical_explainer"
+PRODUCT_COMPARISON = "product_comparison"
+
+MAIN_ARTICLE_TYPES: tuple[str, ...] = (
+    PROJECT_RECOMMENDATION,
+    TUTORIAL,
+    DEEP_ANALYSIS,
+    HOT_TAKE,
+    OPINION_COMMENTARY,
+    PRODUCT_EXPERIENCE,
+)
+EXTENSION_ARTICLE_TYPES: tuple[str, ...] = (
+    TECHNICAL_EXPLAINER,
+    PRODUCT_COMPARISON,
+)
+ARTICLE_TYPE_KEYS: tuple[str, ...] = MAIN_ARTICLE_TYPES + EXTENSION_ARTICLE_TYPES
+
+# 历史执行维度：现有 pipeline/narrative.py 的六种叙述规划 key。
+# Phase 1 仅做映射，不改变既有生成 Prompt 与 MockProvider 行为。
+NARRATIVE_PROJECT_INTRO = "project_intro"
+NARRATIVE_GITHUB_DEEP_DIVE = "github_deep_dive"
+NARRATIVE_TECHNICAL_EXPLAINER = "technical_explainer"
+NARRATIVE_PRODUCT_COMPARISON = "product_comparison"
+NARRATIVE_INDUSTRY_TREND = "industry_trend"
+NARRATIVE_PERSONAL_OPINION = "personal_opinion"
+
+NARRATIVE_EXECUTION_KEYS: tuple[str, ...] = (
+    NARRATIVE_PROJECT_INTRO,
+    NARRATIVE_GITHUB_DEEP_DIVE,
+    NARRATIVE_TECHNICAL_EXPLAINER,
+    NARRATIVE_PRODUCT_COMPARISON,
+    NARRATIVE_INDUSTRY_TREND,
+    NARRATIVE_PERSONAL_OPINION,
+)
+
+# 每个类型的元数据至少包含以下 15 个字段；另附 narrative_type / 标签等内部字段。
+_ARTICLE_TYPES: dict[str, dict[str, Any]] = {
+    PROJECT_RECOMMENDATION: {
+        "canonical_key": PROJECT_RECOMMENDATION,
+        "display_name": "技术项目推荐",
+        "target_audience": "想快速判断一个开源项目/技术工具是否值得了解、采用或推荐的开发者与技术人员。",
+        "writing_goal": "用可核对的事实和真实取舍，帮助读者快速判断项目定位、核心能力、适用人群与采用前需要验证的条件。",
+        "narrative_structure": [
+            "从读者问题、使用场景或一句克制定位切入",
+            "交代项目核心能力与可核对事实",
+            "说明关键设计取舍、使用成本与局限",
+            "给出适合与不适合的人群，以及采用前要验证的条件",
+        ],
+        "opening_strategy": "从具体问题、使用场景或可核对差异点切入，不先铺陈宏大行业背景。",
+        "body_organization": (
+            "按「问题/定位 → 能力与证据 → 取舍与成本 → 适用边界」组织；"
+            "章节围绕读者决策推进，而非逐条翻译 README。"
+        ),
+        "technical_depth": "中等：解释读者决策需要理解的机制与接入前提，保留关键数字口径，避免堆砌内部实现细节。",
+        "language_characteristics": "简洁、面向决策、克制；判断集中在取舍与边界处，不把推荐写成软文。",
+        "ending_strategy": "给出谁适合/谁不适合的明确边界与采用前检查项，可保留一个待验证问题，不强行升华。",
+        "section_roles": ["opening", "problem", "capability_evidence", "tradeoff", "fit_boundary", "checklist"],
+        "research_focus": [
+            "项目定位与目标用户", "核心能力与输入输出", "关键数字及其口径",
+            "部署/接入前提", "维护成本与限制", "竞品/替代方案差异",
+        ],
+        "review_checklist": [
+            "是否清楚回答项目解决什么问题、不解决什么问题",
+            "核心能力是否有可核对证据，而非只复述 README",
+            "是否给出明确适用人群与不适用场景",
+            "是否区分事实、项目自述与作者判断",
+            "是否避免按功能清单逐项翻译",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "medium",
+            "paragraph_length_preference": "short",
+            "emoji_level": "low",
+            "heading_style": "question",
+            "metaphor_tendency": "low",
+            "rhetorical_question_tendency": "medium",
+            "opinion_strength": "moderate",
+            "technical_simplification": "balanced",
+            "title_style_preference": "concrete",
+        },
+        "writing_template": "article_type/project_recommendation",
+        "narrative_type": NARRATIVE_PROJECT_INTRO,
+        "narrative_label": "技术项目介绍",
+        "narrative_short_label": "项目介绍",
+        "is_extension": False,
+    },
+    TUTORIAL: {
+        "canonical_key": TUTORIAL,
+        "display_name": "技术教程",
+        "target_audience": "希望按步骤完成某项技术实践、需要可复现路径与排错提示的开发者。",
+        "writing_goal": "让读者理解目标、按可执行步骤完成实践，并知道关键前提、验证方式与常见失败点。",
+        "narrative_structure": [
+            "说明目标、适用场景与完成后的结果",
+            "列出前置条件、环境与版本",
+            "按步骤推进，每步给出操作、原因与验证方式",
+            "给出常见问题、边界条件与下一步延伸",
+        ],
+        "opening_strategy": "从读者要完成的任务或完成后的具体结果切入，快速交代前提与版本。",
+        "body_organization": "按操作顺序分步组织；每步包含「做什么 → 为什么 → 如何验证」，关键配置/代码与排错提示就近放置。",
+        "technical_depth": "实用且可复现：给出必要命令/配置/代码，解释关键参数，不假设读者已掌握所有背景。",
+        "language_characteristics": "清晰、直接、指令式但不生硬；步骤之间衔接明确，避免空泛背景与多余抒情。",
+        "ending_strategy": "回顾完成结果与验证方式，列出常见坑/边界，给出可继续深入的方向或检查清单。",
+        "section_roles": ["opening", "prerequisites", "steps", "verification", "troubleshooting", "next_steps"],
+        "research_focus": ["前置条件与版本", "操作步骤与命令", "配置/代码示例", "验证方式", "常见错误与排错", "边界条件与限制"],
+        "review_checklist": [
+            "目标与完成标准是否明确",
+            "前置条件、版本和环境是否交代",
+            "步骤是否可执行且顺序合理",
+            "是否给出验证方式与常见失败点",
+            "代码/命令是否与素材一致，不编造参数",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "medium",
+            "paragraph_length_preference": "medium",
+            "emoji_level": "low",
+            "heading_style": "numbered",
+            "metaphor_tendency": "low",
+            "rhetorical_question_tendency": "low",
+            "opinion_strength": "light",
+            "technical_simplification": "accessible",
+            "title_style_preference": "benefit",
+        },
+        "writing_template": "article_type/tutorial",
+        "narrative_type": NARRATIVE_TECHNICAL_EXPLAINER,
+        "narrative_label": "技术原理解释",
+        "narrative_short_label": "原理拆解",
+        "is_extension": False,
+    },
+    DEEP_ANALYSIS: {
+        "canonical_key": DEEP_ANALYSIS,
+        "display_name": "技术深度分析",
+        "target_audience": "希望看懂关键设计、源码实现、证据链与架构取舍的进阶开发者与技术决策者。",
+        "writing_goal": (
+            "沿模块/调用链/关键实现拆解机制，绑定源码与测试证据，"
+            "区分事实、推断与项目自述，并给出适用边界与独立判断。"
+        ),
+        "narrative_structure": [
+            "从项目要解决的问题或关键设计选择切入",
+            "沿模块/调用链/关键实现拆解机制，绑定源码路径与证据",
+            "对照性能/测试数据与设计代价，区分事实、推断与项目自述",
+            "收束到适用边界、风险与作者独立判断",
+        ],
+        "opening_strategy": "从关键设计选择、实现约束、可核对的性能/测试数据或容易被 README 掩盖的问题切入。",
+        "body_organization": (
+            "按「问题与设计选择 → 关键实现证据 → 性能/测试可信度 → 边界与判断」推进；"
+            "结论尽量绑定文件路径、函数/类、调用链或测试数据。"
+        ),
+        "technical_depth": "高：深入源码实现、模块边界、配置与失败模式，明确数据口径与测量条件，不把 README 声称直接当事实。",
+        "language_characteristics": "精确、克制、证据密度高；术语使用准确，允许作者判断但必须与源码事实分开标注。",
+        "ending_strategy": "收束源码证据支持的判断、适用边界与仍待验证的假设，不写空泛展望。",
+        "section_roles": [
+            "opening", "problem_design_choice", "implementation_evidence",
+            "performance_test", "tradeoff_risk", "boundary_judgment",
+        ],
+        "research_focus": [
+            "源码路径与关键符号", "模块边界与调用链", "实现细节与配置",
+            "基准/测试原始数据与测量条件", "设计取舍与失败模式", "README 声称与源码证据差异",
+        ],
+        "review_checklist": [
+            "是否给出真实源码路径/符号/调用链证据",
+            "性能与测试数据是否标明口径与条件",
+            "是否区分源码事实、README 声称与作者推断",
+            "是否说明设计代价、风险与不适用场景",
+            "是否避免只复述 README 或未看源码就推断性能",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "low",
+            "paragraph_length_preference": "long",
+            "emoji_level": "none",
+            "heading_style": "statement",
+            "metaphor_tendency": "low",
+            "rhetorical_question_tendency": "low",
+            "opinion_strength": "moderate",
+            "technical_simplification": "technical",
+            "title_style_preference": "analytical",
+        },
+        "writing_template": "article_type/deep_analysis",
+        "narrative_type": NARRATIVE_GITHUB_DEEP_DIVE,
+        "narrative_label": "GitHub 开源项目深度分析",
+        "narrative_short_label": "开源项目深挖",
+        "is_extension": False,
+    },
+    HOT_TAKE: {
+        "canonical_key": HOT_TAKE,
+        "display_name": "行业热点解读",
+        "target_audience": "关注行业变化、希望快速分辨趋势信号与噪音的技术从业者与内容读者。",
+        "writing_goal": "把事件/数据信号、驱动因素、不确定性与可观察指标分开，帮助读者判断趋势是否成立以及接下来看什么。",
+        "narrative_structure": [
+            "从可验证的变化/数据/事件信号切入",
+            "解释驱动因素、参与者与技术条件",
+            "给出不同情景、反例与不确定性",
+            "列出接下来值得观察的指标与判断节点",
+        ],
+        "opening_strategy": "从具体变化、数据信号、反例或关键时间线切入，避免宏大叙事开场。",
+        "body_organization": "按「信号 → 驱动机制 → 情景与反例 → 观察指标」组织；事实、因果解释与情景推断分层呈现。",
+        "technical_depth": "中低到中等：解释趋势背后的技术条件与约束，但不堆砌无关实现细节。",
+        "language_characteristics": "有节奏、面向判断；允许鲜明观点与反问，但预测必须标注为判断/推断并说明不确定性。",
+        "ending_strategy": "列出未来可验证的观察指标、不同情景的判断条件或当前证据最薄弱环节，不把预测写成事实。",
+        "section_roles": ["opening", "signal", "drivers", "scenarios_counterpoints", "indicators", "judgment"],
+        "research_focus": [
+            "时间线与关键事件", "可验证数据与口径", "驱动因素与约束",
+            "参与者与案例", "反例与不确定性", "可观察指标",
+        ],
+        "review_checklist": [
+            "趋势判断是否有证据与时间维度",
+            "是否区分事实信号、因果解释与情景推断",
+            "是否给出反例或不确定性",
+            "是否避免用单个案例推导全行业",
+            "是否列出可观察的后续指标",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "medium",
+            "paragraph_length_preference": "medium",
+            "emoji_level": "low",
+            "heading_style": "statement",
+            "metaphor_tendency": "medium",
+            "rhetorical_question_tendency": "medium",
+            "opinion_strength": "strong",
+            "technical_simplification": "accessible",
+            "title_style_preference": "hook",
+        },
+        "writing_template": "article_type/hot_take",
+        "narrative_type": NARRATIVE_INDUSTRY_TREND,
+        "narrative_label": "行业趋势分析",
+        "narrative_short_label": "趋势观察",
+        "is_extension": False,
+    },
+    OPINION_COMMENTARY: {
+        "canonical_key": OPINION_COMMENTARY,
+        "display_name": "个人观点评论",
+        "target_audience": "希望听到作者独立判断、推理依据、反方回应与判断边界的读者。",
+        "writing_goal": "清楚表达作者的独立判断、依据、反方观点以及什么条件下会改变看法，并区分事实、推断与观点。",
+        "narrative_structure": [
+            "直接亮出核心判断或一个具体观察",
+            "交代判断依据、个人推理过程与证据边界",
+            "正面回应反方或竞争性解释",
+            "说明判断的适用边界与什么新证据会改变看法",
+        ],
+        "opening_strategy": "直接给出有边界的判断句，或从具体观察、反常识现象、被忽略的代价切入。",
+        "body_organization": "按「明确判断 → 推理与依据 → 反方/边界 → 改变条件」组织；观点必须写出推理链，事实与判断分开标注。",
+        "technical_depth": "中等：只保留支撑判断所需的技术事实与机制，不把评论写成项目介绍。",
+        "language_characteristics": "允许第一人称与明确判断，语气可以更直接；但不得虚构个人经历，观点不得包装成无证据事实。",
+        "ending_strategy": "说明什么条件下会改变判断，给出读者可自行验证的检查项，收束到具体判断而非空洞号召。",
+        "section_roles": ["opening", "thesis", "reasoning_evidence", "counterargument", "boundary", "change_conditions"],
+        "research_focus": ["作者关注的关键变量", "支持判断的事实", "推理链与隐含假设", "反方论据", "判断边界与可验证条件"],
+        "review_checklist": [
+            "核心判断是否清晰且有边界",
+            "是否写出依据与推理链而非只下结论",
+            "是否回应反方或竞争性解释",
+            "事实、推断与观点是否分开标注",
+            "是否避免虚构个人经历或把观点当事实",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "medium",
+            "paragraph_length_preference": "medium",
+            "emoji_level": "low",
+            "heading_style": "statement",
+            "metaphor_tendency": "medium",
+            "rhetorical_question_tendency": "high",
+            "opinion_strength": "strong",
+            "technical_simplification": "balanced",
+            "title_style_preference": "judgment",
+        },
+        "writing_template": "article_type/opinion_commentary",
+        "narrative_type": NARRATIVE_PERSONAL_OPINION,
+        "narrative_label": "个人观点文章",
+        "narrative_short_label": "个人观点",
+        "is_extension": False,
+    },
+    PRODUCT_EXPERIENCE: {
+        "canonical_key": PRODUCT_EXPERIENCE,
+        "display_name": "产品体验分享",
+        "target_audience": "想了解某个产品/工具真实使用场景、体验细节、优缺点与适用人群的读者。",
+        "writing_goal": "围绕具体使用场景分享可核对的体验与取舍，说明产品适合谁、不适合谁以及使用前要注意什么。",
+        "narrative_structure": [
+            "从具体使用场景或一个直观体验切入",
+            "按使用流程/关键场景展开体验与细节",
+            "说明优点背后的条件、缺点与使用代价",
+            "给出适合人群、替代选择与使用建议",
+        ],
+        "opening_strategy": "从具体使用场景、一个直观体验或一个常见期待与现实落差切入。",
+        "body_organization": "按「场景 → 体验细节 → 优缺点与条件 → 适用建议」组织；体验必须基于素材可核对事实，不虚构亲历细节。",
+        "technical_depth": "中低：解释影响体验的关键机制/配置即可，避免写成源码分析。",
+        "language_characteristics": "偏口语、具体、有场景感；可以适度使用比喻与反问，但不夸张、不写成广告。",
+        "ending_strategy": "给出适合/不适合人群、替代方案与使用前检查项，避免空泛推荐。",
+        "section_roles": ["opening", "scene", "experience_details", "pros_cons", "fit_advice", "alternatives"],
+        "research_focus": [
+            "使用场景与目标用户", "关键体验细节与事实", "配置/版本/前提",
+            "优点背后的条件", "缺点与使用代价", "替代方案与适用建议",
+        ],
+        "review_checklist": [
+            "体验是否基于素材事实而非虚构经历",
+            "是否说明具体场景与前提条件",
+            "是否同时写出优点条件与缺点代价",
+            "是否给出适合人群与使用建议",
+            "是否避免写成软文或广告",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "high",
+            "paragraph_length_preference": "short",
+            "emoji_level": "medium",
+            "heading_style": "question",
+            "metaphor_tendency": "medium",
+            "rhetorical_question_tendency": "medium",
+            "opinion_strength": "moderate",
+            "technical_simplification": "accessible",
+            "title_style_preference": "scene",
+        },
+        "writing_template": "article_type/product_experience",
+        "narrative_type": NARRATIVE_PROJECT_INTRO,
+        "narrative_label": "技术项目介绍",
+        "narrative_short_label": "项目介绍",
+        "is_extension": False,
+    },
+    TECHNICAL_EXPLAINER: {
+        "canonical_key": TECHNICAL_EXPLAINER,
+        "display_name": "技术原理解释",
+        "target_audience": "希望理解某个技术概念/机制为什么存在、如何运作以及何时失效的读者。",
+        "writing_goal": "让读者理解技术概念/机制的核心原理、运行步骤、具体例子与边界条件，并能用自己的话复述。",
+        "narrative_structure": [
+            "从问题、常见误解或最小场景引出概念",
+            "解释核心机制与关键步骤",
+            "用具体例子走通输入、状态变化与输出",
+            "指出边界条件、常见误区与相邻概念区别",
+        ],
+        "opening_strategy": "从常见误解、反直觉问题、最小可运行例子或机制要解决的核心矛盾切入。",
+        "body_organization": "按「概念定义 → 机制步骤 → 具体例子 → 边界与误区」递进；必要时使用流程/伪代码/代码片段辅助理解。",
+        "technical_depth": "中高：讲清机制与状态变化，但不堆叠术语；不把项目实现当成通用原理。",
+        "language_characteristics": "清晰、解释性强、术语与例子平衡；观点服务于解释，不强行表达立场。",
+        "ending_strategy": "总结判断原则/检查清单，给出边界条件与失效场景，或留下可继续验证的问题。",
+        "section_roles": ["opening", "definition", "mechanism", "example", "boundaries_pitfalls", "summary"],
+        "research_focus": ["概念边界与术语", "机制步骤与状态变化", "最小示例/代码片段", "失效条件与反例", "相邻概念区别"],
+        "review_checklist": [
+            "概念定义与边界是否清楚",
+            "机制步骤是否准确且可复述",
+            "是否给出具体例子或最小代码片段",
+            "是否说明失效条件与常见误区",
+            "是否避免把项目实现当成通用原理",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "low",
+            "paragraph_length_preference": "medium",
+            "emoji_level": "none",
+            "heading_style": "question",
+            "metaphor_tendency": "medium",
+            "rhetorical_question_tendency": "high",
+            "opinion_strength": "light",
+            "technical_simplification": "technical",
+            "title_style_preference": "concept",
+        },
+        "writing_template": "article_type/technical_explainer",
+        "narrative_type": NARRATIVE_TECHNICAL_EXPLAINER,
+        "narrative_label": "技术原理解释",
+        "narrative_short_label": "原理拆解",
+        "is_extension": True,
+    },
+    PRODUCT_COMPARISON: {
+        "canonical_key": PRODUCT_COMPARISON,
+        "display_name": "产品/竞品对比",
+        "target_audience": "正在做选型决策、需要按明确维度比较多个产品或方案的读者。",
+        "writing_goal": "按明确比较维度呈现多个对象的差异、代价与适用条件，帮助读者知道在什么场景下如何选择。",
+        "narrative_structure": [
+            "明确比较对象、版本/场景与比较维度",
+            "按维度给出双方可核对事实与限制",
+            "并列分析差异背后的取舍与成本",
+            "给出选择条件、反例与不适用场景",
+        ],
+        "opening_strategy": "从真实选型决策、比较维度与前提或双方差异最大的维度切入。",
+        "body_organization": "围绕统一比较维度组织事实，先并列后判断；比较对象、版本与测量口径必须清楚。",
+        "technical_depth": "中等：给出影响选型的机制/配置差异，避免无维度罗列功能或营销形容词。",
+        "language_characteristics": "客观、对照清晰、克制；允许明确选型判断，但必须说明依据与适用场景，不把偏好写成产品事实。",
+        "ending_strategy": "按场景给出选择建议与前置条件，列出会改变选择的变量或双方共同局限。",
+        "section_roles": [
+            "opening", "comparison_premise", "dimension_facts",
+            "tradeoffs_cost", "selection_conditions", "counterexamples",
+        ],
+        "research_focus": ["比较维度与权重", "版本/配置/测量口径", "能力差异与限制", "迁移/使用成本", "适用与反例场景"],
+        "review_checklist": [
+            "比较对象、版本与维度是否明确",
+            "各维度事实是否可核对且口径一致",
+            "是否分析差异背后的取舍与成本",
+            "是否给出选择条件与反例场景",
+            "是否避免只捧一方或稻草人对比",
+        ],
+        "default_style_baseline": {
+            "colloquial_level": "low",
+            "paragraph_length_preference": "medium",
+            "emoji_level": "none",
+            "heading_style": "statement",
+            "metaphor_tendency": "low",
+            "rhetorical_question_tendency": "low",
+            "opinion_strength": "moderate",
+            "technical_simplification": "balanced",
+            "title_style_preference": "comparison",
+        },
+        "writing_template": "article_type/product_comparison",
+        "narrative_type": NARRATIVE_PRODUCT_COMPARISON,
+        "narrative_label": "产品和竞品对比",
+        "narrative_short_label": "产品对比",
+        "is_extension": True,
+    },
+}
+
+
+ARTICLE_TYPE_REGISTRY_VERSION = "2026-12-20"
+
+ALL_RESEARCH_DIMENSIONS: tuple[str, ...] = (
+    "positioning_features",
+    "stack_architecture",
+    "core_modules",
+    "key_design",
+    "performance_tests",
+    "extension_mechanism",
+    "maturity_limitations",
+)
+
+# 写作模板 key（按类型选择；creative 模式下生效）
+_TEMPLATE_BY_TYPE: dict[str, str] = {
+    PROJECT_RECOMMENDATION: "article_recommend",
+    PRODUCT_EXPERIENCE: "article_recommend",
+    TUTORIAL: "article_tutorial",
+    DEEP_ANALYSIS: "technical",
+}
+DEFAULT_WRITING_TEMPLATE = "article"
+
+# Phase 2：类型 profile 扩展字段（目标读者/写作目的/开头结尾策略/语言特征/避免项/
+# 章节角色映射/定向研究维度/大纲建议/brief 扩展/写作模板）。与 Phase 1 已有字段合并，
+# 保持 15 项元数据字段全部存在。
+_PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
+    PROJECT_RECOMMENDATION: {
+        "short_label": "项目推荐",
+        "description": "3 分钟讲清项目解决什么烦恼、2-3 个亮点、值不值得试的公众号推荐文。",
+        "opening_strategies": [
+            "从读者熟悉的日常场景/工作痛点切入（「你有没有遇到过…」）",
+            "从一个反常识现象或具体工作画面切入",
+            "直接抛出项目解决的那个具体麻烦",
+        ],
+        "closing_strategies": [
+            "明确判断：如果你正在…值得试；如果你…先等等",
+            "给一个可执行的下一步（看 demo / 跑最小示例 / 核对某个限制）",
+        ],
+        "language_features": [
+            "口语化、第二人称「你」、短句为主",
+            "适度反问与生活化比喻",
+            "少量 Emoji 点缀小标题/要点",
+            "少用书面连接词",
+        ],
+        "avoid": [
+            "论文式摘要与行业背景铺陈",
+            "按 README 功能清单逐项翻译",
+            "堆砌源码路径/架构术语",
+            "每节结尾强行总结",
+            "夸大「颠覆/革命性/吊打」",
+            "虚构作者亲历",
+        ],
+        "technical_depth_guidance": (
+            "通俗（plain）：术语首次出现用一句人话或类比解释；不贴源码路径/调用链；"
+            "需要证据时给数字或结果而不是实现细节；最多 1-2 处轻量命令/代码。"
+        ),
+        "section_role_labels": {
+            "opening": "场景/痛点钩子",
+            "problem": "要解决的烦恼",
+            "capability_evidence": "核心亮点与证据",
+            "tradeoff": "上手门槛与限制",
+            "fit_boundary": "适合谁试",
+            "checklist": "明确判断与下一步",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "problem": "background",
+            "capability_evidence": "implementation",
+            "tradeoff": "evaluation",
+            "fit_boundary": "evaluation",
+            "checklist": "conclusion",
+        },
+        "research_dimensions": ["positioning_features", "maturity_limitations"],
+        "outline_guidance": (
+            "3-5 个短章节：钩子 → 项目亮相 → 2-3 个亮点 → 门槛与限制 → 明确推荐判断；"
+            "每章 300-700 字，小标题口语化，不写论文式摘要。"
+        ),
+        "brief_extensions": ["reader_hook", "highlight_points", "verdict"],
+    },
+    TUTORIAL: {
+        "short_label": "技术教程",
+        "description": "让读者照着步骤做成，并知道哪里会踩坑的实操教程。",
+        "opening_strategies": [
+            "从读者要完成的任务或完成后的具体结果切入",
+            "先交代版本、环境与最终会得到什么",
+        ],
+        "closing_strategies": [
+            "回顾完成结果与验证方式",
+            "列出常见坑与下一步延伸",
+        ],
+        "language_features": [
+            "清晰、直接、指令式但不生硬",
+            "步骤之间衔接明确",
+            "避免空泛背景与多余抒情",
+        ],
+        "avoid": [
+            "大段原理铺陈",
+            "跳步或省略验证",
+            "编造命令/参数",
+            "只贴代码不解释关键配置",
+        ],
+        "technical_depth_guidance": (
+            "实操级（practical）：给出必要命令/配置/代码，解释关键参数，"
+            "不假设读者已掌握所有背景；原理点到为止。"
+        ),
+        "section_role_labels": {
+            "opening": "目标与结果",
+            "prerequisites": "前置条件与版本",
+            "steps": "操作步骤",
+            "verification": "验证方式",
+            "troubleshooting": "常见坑与排错",
+            "next_steps": "下一步延伸",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "prerequisites": "background",
+            "steps": "implementation",
+            "verification": "implementation",
+            "troubleshooting": "evaluation",
+            "next_steps": "conclusion",
+        },
+        "research_dimensions": [
+            "positioning_features",
+            "stack_architecture",
+            "core_modules",
+            "maturity_limitations",
+        ],
+        "outline_guidance": (
+            "4-6 章：目标与前置条件 → 分步操作（每步可验证）→ 常见坑 → 下一步；每章 300-800 字。"
+        ),
+        "brief_extensions": ["reader_outcome", "prerequisites", "key_steps", "pitfalls"],
+    },
+    DEEP_ANALYSIS: {
+        "short_label": "深度分析",
+        "description": "沿源码/调用链/测试证据拆解关键设计与代价的技术深度分析。",
+        "opening_strategies": [
+            "从关键设计选择、实现约束或可核对的性能/测试数据切入",
+            "从容易被 README 掩盖的实现问题切入",
+        ],
+        "closing_strategies": [
+            "收束源码证据支持的判断、适用边界与待验证假设",
+        ],
+        "language_features": [
+            "精确、克制、证据密度高",
+            "术语使用准确",
+            "作者判断与源码事实分开标注",
+        ],
+        "avoid": [
+            "只复述 README",
+            "未看源码就推断性能",
+            "把项目自述当实测结论",
+            "空泛展望",
+        ],
+        "technical_depth_guidance": (
+            "深入（source）：给出源码路径/函数/调用链/测试数据；明确数据口径与测量条件；"
+            "区分事实、推断与项目自述。"
+        ),
+        "section_role_labels": {
+            "opening": "问题与设计选择",
+            "problem_design_choice": "设计约束与选择",
+            "implementation_evidence": "关键实现与源码证据",
+            "performance_test": "性能与测试证据",
+            "tradeoff_risk": "设计代价与风险",
+            "boundary_judgment": "适用边界与判断",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "problem_design_choice": "background",
+            "implementation_evidence": "implementation",
+            "performance_test": "implementation",
+            "tradeoff_risk": "evaluation",
+            "boundary_judgment": "conclusion",
+        },
+        "research_dimensions": list(ALL_RESEARCH_DIMENSIONS),
+        "outline_guidance": (
+            "4-6 章：问题与设计选择 → 关键实现证据 → 性能/测试可信度 → 边界与判断；每章 600-1200 字。"
+        ),
+        "brief_extensions": [],
+    },
+    HOT_TAKE: {
+        "short_label": "热点解读",
+        "description": "看懂发生了什么、为什么现在发生、跟我什么关系、接下来看什么的行业热点解读。",
+        "opening_strategies": [
+            "从可验证的变化/数据/事件信号切入",
+            "从时间线或反常识信号切入",
+        ],
+        "closing_strategies": [
+            "列出未来可验证的观察指标与判断条件",
+            "指出当前证据最薄弱环节",
+        ],
+        "language_features": [
+            "有节奏、面向判断",
+            "允许鲜明观点与反问",
+            "预测必须标注为判断/推断",
+        ],
+        "avoid": [
+            "宏大叙事开场",
+            "用单个案例推导全行业",
+            "把预测写成已发生事实",
+            "堆砌无关实现细节",
+        ],
+        "technical_depth_guidance": "适中：解释趋势背后的技术条件与约束，够理解即可，不堆源码。",
+        "section_role_labels": {
+            "opening": "变化/信号切入",
+            "signal": "可验证信号",
+            "drivers": "驱动因素",
+            "scenarios_counterpoints": "情景与反例",
+            "indicators": "观察指标",
+            "judgment": "判断与不确定性",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "signal": "background",
+            "drivers": "principle",
+            "scenarios_counterpoints": "comparison",
+            "indicators": "evaluation",
+            "judgment": "conclusion",
+        },
+        "research_dimensions": ["positioning_features", "maturity_limitations"],
+        "outline_guidance": (
+            "3-5 章：信号 → 驱动 → 情景与反例 → 观察指标/判断；每章 400-800 字。"
+        ),
+        "brief_extensions": ["signals", "drivers", "watchlist"],
+    },
+    OPINION_COMMENTARY: {
+        "short_label": "观点评论",
+        "description": "亮明有边界的判断、给出推理并回应反方的个人观点评论。",
+        "opening_strategies": [
+            "直接给出有边界的判断句",
+            "从具体观察、反常识现象或被忽略的代价切入",
+        ],
+        "closing_strategies": [
+            "说明什么条件下会改变判断",
+            "给出读者可自行验证的检查项",
+        ],
+        "language_features": [
+            "允许第一人称与明确判断",
+            "语气可以更直接",
+            "观点必须写出推理链",
+            "不得虚构个人经历",
+        ],
+        "avoid": [
+            "资料综述",
+            "情绪代替论证",
+            "把观点包装成无证据事实",
+            "虚构亲历",
+        ],
+        "technical_depth_guidance": "视选题适中：只保留支撑判断所需的技术事实与机制。",
+        "section_role_labels": {
+            "opening": "核心判断",
+            "thesis": "判断亮明",
+            "reasoning_evidence": "依据与推理",
+            "counterargument": "反方回应",
+            "boundary": "适用边界",
+            "change_conditions": "改变判断的条件",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "thesis": "background",
+            "reasoning_evidence": "principle",
+            "counterargument": "comparison",
+            "boundary": "evaluation",
+            "change_conditions": "conclusion",
+        },
+        "research_dimensions": ["positioning_features", "maturity_limitations"],
+        "outline_guidance": (
+            "3-5 章：判断 → 依据与推理 → 反方/边界 → 改变条件；每章 400-800 字。"
+        ),
+        "brief_extensions": ["thesis", "counterargument", "change_conditions"],
+    },
+    PRODUCT_EXPERIENCE: {
+        "short_label": "体验分享",
+        "description": "用具体任务场景讲清用它做了什么、爽在哪、坑在哪、适合谁的产品体验分享。",
+        "opening_strategies": [
+            "从具体使用场景或一个直观体验切入",
+            "从常见期待与现实落差切入",
+        ],
+        "closing_strategies": [
+            "给出适合/不适合人群与使用前检查项",
+        ],
+        "language_features": [
+            "偏口语、具体、有场景感",
+            "可适度使用比喻与反问",
+            "不夸张、不写成广告",
+        ],
+        "avoid": [
+            "虚构亲历细节",
+            "写成软文或广告",
+            "只夸不写代价",
+            "源码级分析",
+        ],
+        "technical_depth_guidance": "通俗偏实用：解释影响体验的关键机制/配置即可，避免源码分析。",
+        "section_role_labels": {
+            "opening": "使用场景切入",
+            "scene": "场景与任务",
+            "experience_details": "体验细节",
+            "pros_cons": "优点条件与缺点代价",
+            "fit_advice": "适合人群与建议",
+            "alternatives": "替代选择",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "scene": "background",
+            "experience_details": "implementation",
+            "pros_cons": "evaluation",
+            "fit_advice": "evaluation",
+            "alternatives": "comparison",
+        },
+        "research_dimensions": [
+            "positioning_features",
+            "core_modules",
+            "maturity_limitations",
+        ],
+        "outline_guidance": (
+            "3-5 章：场景 → 体验细节 → 优缺点与条件 → 适用建议；每章 300-700 字。"
+        ),
+        "brief_extensions": ["scenario", "highlights", "drawbacks", "verdict"],
+    },
+    TECHNICAL_EXPLAINER: {
+        "short_label": "原理解释",
+        "description": "讲清概念/机制为什么存在、如何运作、何时失效的技术原理解释。",
+        "opening_strategies": [
+            "从常见误解、反直觉问题或最小例子切入",
+        ],
+        "closing_strategies": [
+            "总结判断原则/检查清单，给出边界条件与失效场景",
+        ],
+        "language_features": [
+            "清晰、解释性强",
+            "术语与例子平衡",
+            "观点服务于解释",
+        ],
+        "avoid": [
+            "把项目实现当通用原理",
+            "只堆术语不解释",
+            "写成产品宣传",
+        ],
+        "technical_depth_guidance": "中高：讲清机制与状态变化，不堆叠术语。",
+        "section_role_labels": {
+            "opening": "概念/误解引入",
+            "definition": "概念定义与边界",
+            "mechanism": "机制步骤",
+            "example": "具体例子",
+            "boundaries_pitfalls": "失效条件与误区",
+            "summary": "判断原则与总结",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "definition": "background",
+            "mechanism": "principle",
+            "example": "implementation",
+            "boundaries_pitfalls": "evaluation",
+            "summary": "conclusion",
+        },
+        "research_dimensions": ["positioning_features", "core_modules"],
+        "outline_guidance": (
+            "3-4 章：概念/误解 → 机制步骤 → 例子与边界；每章 500-900 字。"
+        ),
+        "brief_extensions": ["concept", "mechanism", "example", "pitfalls"],
+    },
+    PRODUCT_COMPARISON: {
+        "short_label": "产品对比",
+        "description": "按明确维度比较差异、代价与选择条件的产品/竞品对比。",
+        "opening_strategies": [
+            "从真实选型决策、比较维度或差异最大的维度切入",
+        ],
+        "closing_strategies": [
+            "按场景给出选择建议与前置条件，列出会改变选择的变量",
+        ],
+        "language_features": [
+            "客观、对照清晰、克制",
+            "允许明确选型判断但必须说明依据与场景",
+        ],
+        "avoid": [
+            "无维度功能罗列",
+            "营销形容词",
+            "只捧一方或稻草人对比",
+        ],
+        "technical_depth_guidance": "中等：给出影响选型的机制/配置差异，避免无维度罗列。",
+        "section_role_labels": {
+            "opening": "选型场景与维度",
+            "comparison_premise": "比较前提",
+            "dimension_facts": "维度事实",
+            "tradeoffs_cost": "取舍与成本",
+            "selection_conditions": "选择条件",
+            "counterexamples": "反例场景",
+        },
+        "role_to_legacy": {
+            "opening": "background",
+            "comparison_premise": "background",
+            "dimension_facts": "implementation",
+            "tradeoffs_cost": "evaluation",
+            "selection_conditions": "evaluation",
+            "counterexamples": "comparison",
+        },
+        "research_dimensions": [
+            "positioning_features",
+            "stack_architecture",
+            "performance_tests",
+            "maturity_limitations",
+        ],
+        "outline_guidance": (
+            "4-5 章：比较前提 → 维度事实 → 取舍成本 → 选择条件；每章 500-900 字。"
+        ),
+        "brief_extensions": ["comparison_objects", "dimensions", "selection_conditions"],
+    },
+}
+
+# 合并 Phase 2 扩展字段 + 统一写作模板 key（保持 Phase 1 的 15 个元数据字段全部存在）
+for _key, _meta in _ARTICLE_TYPES.items():
+    _extra = _PROFILE_EXTRAS.get(_key, {})
+    for _field, _value in _extra.items():
+        _meta[_field] = list(_value) if isinstance(_value, list) else (
+            dict(_value) if isinstance(_value, dict) else _value
+        )
+    _meta["target_reader"] = _meta["target_audience"]
+    _meta["writing_purpose"] = _meta["writing_goal"]
+    _meta["body_organization"] = _meta["body_organization"]
+    _meta.setdefault("opening_strategies", [_meta["opening_strategy"]])
+    _meta.setdefault("closing_strategies", [_meta["ending_strategy"]])
+    _meta.setdefault("language_features", [_meta["language_characteristics"]])
+    _meta.setdefault("technical_depth_guidance", _meta["technical_depth"])
+    _meta.setdefault("section_role_labels", {})
+    _meta.setdefault("role_to_legacy", {})
+    _meta.setdefault("research_dimensions", list(ALL_RESEARCH_DIMENSIONS))
+    _meta.setdefault("outline_guidance", _meta["body_organization"])
+    _meta.setdefault("brief_extensions", [])
+    _meta.setdefault("short_label", _meta["display_name"])
+    _meta.setdefault("description", _meta["writing_goal"])
+    _meta["writing_template"] = _TEMPLATE_BY_TYPE.get(_key, DEFAULT_WRITING_TEMPLATE)
+    _meta["fixed_section_template"] = False
+    _meta["is_primary"] = not bool(_meta.get("is_extension"))
+    _meta["version"] = ARTICLE_TYPE_REGISTRY_VERSION
+
+
+# ---------------------------------------------------------------------------
+# 别名映射（旧 key / 中文名称 / 常见写法 → canonical key）
+# ---------------------------------------------------------------------------
+
+_RAW_ALIASES: dict[str, tuple[str, ...]] = {
+    PROJECT_RECOMMENDATION: (
+        "project_recommendation", "project-recommendation",
+        "project_intro", "project-intro", "project-introduction", "project",
+        "intro", "overview", "product_intro",
+        "项目介绍", "技术项目介绍", "技术项目推荐", "项目推荐", "产品介绍",
+    ),
+    TUTORIAL: (
+        "tutorial", "how_to", "howto", "guide", "tutorial_article",
+        "教程", "技术教程", "操作指南", "实战教程", "入门教程",
+    ),
+    DEEP_ANALYSIS: (
+        "deep_analysis", "deep-analysis",
+        "github_deep_dive", "github-deep-dive", "github_analysis",
+        "deep_dive", "deep_dive_analysis", "deep-dive",
+        "tech_analysis", "technical", "tech", "technical_analysis",
+        "deep_review", "architecture_analysis",
+        "技术文章", "技术", "技术深度分析", "技术解析", "源码分析",
+        "github 开源项目深度分析", "github开源项目深度分析", "开源项目深度分析",
+    ),
+    HOT_TAKE: (
+        "hot_take", "hot-take", "industry_trend", "industry-trend",
+        "trend", "trend_analysis", "industry", "news_brief", "news",
+        "行业热点解读", "行业热点", "热点解读", "行业趋势分析",
+        "行业趋势", "趋势分析", "行业观察",
+    ),
+    OPINION_COMMENTARY: (
+        "opinion_commentary", "opinion-commentary",
+        "personal_opinion", "personal-opinion", "opinion", "personal",
+        "commentary", "story", "opinion_piece",
+        "观点文章", "观点评论", "观点", "个人观点文章", "个人观点",
+        "个人观点评论", "评论",
+    ),
+    PRODUCT_EXPERIENCE: (
+        "product_experience", "product-experience", "experience",
+        "product_review", "product_review_experience", "hands_on",
+        "产品体验分享", "产品体验", "体验分享", "产品评测", "试用体验", "使用体验",
+    ),
+    TECHNICAL_EXPLAINER: (
+        "technical_explainer", "technical-explainer", "explainer",
+        "how_it_works", "technical_principle",
+        "技术原理解释", "技术原理", "原理解释", "原理拆解",
+    ),
+    PRODUCT_COMPARISON: (
+        "product_comparison", "product-comparison", "comparison", "compare",
+        "versus", "vs",
+        "产品和竞品对比", "产品对比", "竞品对比", "选型对比", "对比评测",
+    ),
+}
+
+
+def _normalize_lookup_key(value: str) -> str:
+    raw = (value or "").strip().lower()
+    key = raw.replace("-", "_").replace(" ", "_")
+    while "__" in key:
+        key = key.replace("__", "_")
+    return key
+
+
+ARTICLE_TYPE_ALIASES: dict[str, str] = {}
+for _canonical, _aliases in _RAW_ALIASES.items():
+    for _alias in _aliases:
+        ARTICLE_TYPE_ALIASES[_normalize_lookup_key(_alias)] = _canonical
+        # 中文别名同时保留原文（去除首尾空白）映射
+        ARTICLE_TYPE_ALIASES.setdefault(_alias.strip().lower(), _canonical)
+
+
+# 反向索引：canonical → 所有别名（含 canonical 自身），用于兼容旧库查询
+_ALIASES_BY_CANONICAL: dict[str, tuple[str, ...]] = {}
+for _canonical in ARTICLE_TYPE_KEYS:
+    _seen: list[str] = []
+    for _alias, _target in ARTICLE_TYPE_ALIASES.items():
+        if _target == _canonical and _alias not in _seen:
+            _seen.append(_alias)
+    _ALIASES_BY_CANONICAL[_canonical] = tuple(_seen)
+
+
+def normalize_article_type(raw: str | None) -> str:
+    """统一文章类型归一化。
+
+    - 空 / generic / all / 通用 / 全部 → ""（未指定/通用）；
+    - 已知 canonical key 或旧别名 / 中文名称 → canonical key；
+    - 未知类型不静默映射到不相关类型：返回清理后的原字符串（最长 32 字符）。
+    """
+    value = "" if raw is None else str(raw).strip()
+    if not value:
+        return ""
+    lowered = value.lower()
+    if lowered in ("", "generic", "all", "通用", "全部", "未指定", "unspecified"):
+        return ""
+    key = _normalize_lookup_key(value)
+    if key in ARTICLE_TYPE_ALIASES:
+        return ARTICLE_TYPE_ALIASES[key]
+    if lowered in ARTICLE_TYPE_ALIASES:
+        return ARTICLE_TYPE_ALIASES[lowered]
+    return value[:32]
+
+
+@dataclass(frozen=True)
+class ArticleTypeResolution:
+    """文章类型解析结果：显式区分已知 canonical、未指定与未知兜底。"""
+
+    key: str
+    canonical_key: str
+    known: bool
+    unknown: bool
+    is_extension: bool
+    display_name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "canonical_key": self.canonical_key,
+            "known": self.known,
+            "unknown": self.unknown,
+            "is_extension": self.is_extension,
+            "display_name": self.display_name,
+        }
+
+
+def resolve_article_type(raw: str | None) -> ArticleTypeResolution:
+    """解析文章类型：已知返回 canonical 元数据标记；未知保留原值并明确标记。"""
+    value = "" if raw is None else str(raw).strip()
+    normalized = normalize_article_type(value)
+    if not normalized:
+        return ArticleTypeResolution(
+            key="", canonical_key="", known=False, unknown=False,
+            is_extension=False, display_name="",
+        )
+    meta = _ARTICLE_TYPES.get(normalized)
+    if meta is None:
+        return ArticleTypeResolution(
+            key=normalized, canonical_key="", known=False, unknown=True,
+            is_extension=False, display_name=normalized,
+        )
+    return ArticleTypeResolution(
+        key=normalized,
+        canonical_key=normalized,
+        known=True,
+        unknown=False,
+        is_extension=bool(meta.get("is_extension")),
+        display_name=str(meta.get("display_name") or normalized),
+    )
+
+
+def is_known_article_type(raw: str | None) -> bool:
+    return resolve_article_type(raw).known
+
+
+def get_article_type(raw: str | None) -> dict[str, Any] | None:
+    """返回文章类型元数据副本（未知/未指定返回 None）。"""
+    resolution = resolve_article_type(raw)
+    if not resolution.known:
+        return None
+    meta = _ARTICLE_TYPES[resolution.canonical_key]
+    result: dict[str, Any] = {}
+    for key, value in meta.items():
+        if isinstance(value, list):
+            result[key] = list(value)
+        elif isinstance(value, dict):
+            result[key] = dict(value)
+        else:
+            result[key] = value
+    return result
+
+
+def list_article_types(*, include_extensions: bool = True) -> list[dict[str, Any]]:
+    """列出注册表类型元数据（主类型在前，扩展类型在后）。"""
+    keys = ARTICLE_TYPE_KEYS if include_extensions else MAIN_ARTICLE_TYPES
+    return [get_article_type(key) for key in keys if key in _ARTICLE_TYPES]
+
+
+def article_type_choices(*, include_extensions: bool = True) -> list[tuple[str, str]]:
+    """(canonical_key, display_name) 列表，供配置下拉与文档使用。"""
+    keys = ARTICLE_TYPE_KEYS if include_extensions else MAIN_ARTICLE_TYPES
+    return [(key, str(_ARTICLE_TYPES[key]["display_name"])) for key in keys]
+
+
+def article_type_label(raw: str | None) -> str:
+    resolution = resolve_article_type(raw)
+    if resolution.known:
+        return resolution.display_name
+    return resolution.key
+
+
+def default_style_baseline(raw: str | None) -> dict[str, str]:
+    """类型默认风格基线（仅已知类型；未知/未指定返回空，不强制套用无关基线）。"""
+    resolution = resolve_article_type(raw)
+    if not resolution.known:
+        return {}
+    return dict(_ARTICLE_TYPES[resolution.canonical_key].get("default_style_baseline") or {})
+
+
+def article_type_query_values(raw: str | None) -> tuple[str, ...]:
+    """查询历史数据（StyleRule / FinalDraft 等）时应匹配的存储值集合。
+
+    - 已知类型：canonical key + 所有旧别名（覆盖旧库中保存的旧 key 与中文值）；
+    - 未知类型：保留原清理值本身（兼容历史自定义值，不误匹配其他类型）；
+    - 空/未指定：返回空元组（调用方自行决定是否包含 ""）。
+    """
+    value = "" if raw is None else str(raw).strip()
+    if not value:
+        return ()
+    normalized = normalize_article_type(value)
+    if not normalized:
+        return ()
+    if normalized in _ARTICLE_TYPES:
+        aliases = list(_ALIASES_BY_CANONICAL.get(normalized) or ())
+        for extra in (normalized, value):
+            if extra and extra not in aliases:
+                aliases.append(extra)
+        return tuple(aliases)
+    return (normalized,)
+
+
+def narrative_type_for_article_type(raw: str | None) -> str:
+    """把文章类型（canonical 或旧 key/中文别名）映射到现有叙述执行维度 key。
+
+    未知类型返回空字符串，由 narrative.resolve_narrative_type 继续按
+    mode/instruction/素材来源推断，保持既有生成行为不变。
+    """
+    resolution = resolve_article_type(raw)
+    if not resolution.known:
+        return ""
+    return str(_ARTICLE_TYPES[resolution.canonical_key].get("narrative_type") or "")
+
+
+def narrative_aliases_map() -> dict[str, str]:
+    """旧 narrative 别名表：alias → narrative 执行维度 key（由注册表派生）。"""
+    mapping: dict[str, str] = {}
+    for alias, canonical in ARTICLE_TYPE_ALIASES.items():
+        narrative = narrative_type_for_article_type(canonical)
+        if narrative:
+            mapping[alias] = narrative
+    for canonical in ARTICLE_TYPE_KEYS:
+        narrative = narrative_type_for_article_type(canonical)
+        if narrative:
+            mapping[canonical] = narrative
+            mapping[canonical.replace("_", "-")] = narrative
+    return mapping
+
+
+# ---------------------------------------------------------------------------
+# Phase 2：类型 profile 指引、快照、角色词表、模板选择与确定性兜底
+# ---------------------------------------------------------------------------
+
+_LEGACY_SECTION_ROLES: tuple[str, ...] = (
+    "background", "principle", "implementation", "comparison", "evaluation", "conclusion",
+)
+
+
+def writing_template_for_type(raw: str | None) -> str:
+    """按文章类型返回写作模板 key；未知/未指定返回默认 article。"""
+    meta = get_article_type(raw)
+    if not meta:
+        return DEFAULT_WRITING_TEMPLATE
+    return str(meta.get("writing_template") or DEFAULT_WRITING_TEMPLATE)
+
+
+def article_type_profile_snapshot(raw: str | None) -> dict[str, Any]:
+    """精简 profile 快照（随 run 落库，保证历史可追溯）。"""
+    meta = get_article_type(raw)
+    if not meta:
+        return {}
+    return {
+        "key": meta["canonical_key"],
+        "label": meta["display_name"],
+        "short_label": meta.get("short_label") or meta["display_name"],
+        "version": meta.get("version") or ARTICLE_TYPE_REGISTRY_VERSION,
+        "writing_template": meta.get("writing_template") or DEFAULT_WRITING_TEMPLATE,
+        "technical_depth": meta.get("technical_depth", ""),
+        "section_roles": list(meta.get("section_roles") or []),
+        "fixed_section_template": False,
+    }
+
+
+def allowed_section_roles(raw: str | None) -> tuple[str, ...]:
+    """大纲允许的章节角色：类型词表 ∪ 旧六角色（不要求齐全）。"""
+    meta = get_article_type(raw)
+    roles: list[str] = []
+    if meta:
+        for role in meta.get("section_roles") or []:
+            if role and role not in roles:
+                roles.append(str(role))
+    for role in _LEGACY_SECTION_ROLES:
+        if role not in roles:
+            roles.append(role)
+    return tuple(roles)
+
+
+def section_roles_catalog(raw: str | None) -> dict[str, str]:
+    """角色 key → 中文说明（类型词表 + 旧六角色标签）。"""
+    meta = get_article_type(raw)
+    catalog: dict[str, str] = {
+        "background": "背景",
+        "principle": "原理",
+        "implementation": "实现",
+        "comparison": "对比",
+        "evaluation": "评价",
+        "conclusion": "结论",
+    }
+    if meta:
+        labels = meta.get("section_role_labels") or {}
+        for role in meta.get("section_roles") or []:
+            catalog[str(role)] = str(labels.get(role) or role)
+    return catalog
+
+
+def role_legacy_map(raw: str | None) -> dict[str, str]:
+    """类型角色 → 旧六角色（供确定性分析器归桶）。"""
+    meta = get_article_type(raw)
+    if not meta:
+        return {}
+    mapping = {str(k): str(v) for k, v in (meta.get("role_to_legacy") or {}).items()}
+    for role in _LEGACY_SECTION_ROLES:
+        mapping.setdefault(role, role)
+    return mapping
+
+
+def review_checklist_for(raw: str | None) -> list[str]:
+    """类型专属审查清单；未知类型返回空列表。"""
+    meta = get_article_type(raw)
+    if not meta:
+        return []
+    return [str(item) for item in (meta.get("review_checklist") or []) if str(item).strip()]
+
+
+def research_dimensions_for_type(raw: str | None) -> tuple[str, ...]:
+    """类型需要的源码研究维度子集；未知/未指定返回全部 7 维（保持旧行为）。"""
+    meta = get_article_type(raw)
+    if not meta:
+        return ALL_RESEARCH_DIMENSIONS
+    dims = [str(item) for item in (meta.get("research_dimensions") or []) if str(item)]
+    return tuple(dims)
+
+
+def brief_extensions_for_type(raw: str | None) -> tuple[str, ...]:
+    meta = get_article_type(raw)
+    if not meta:
+        return ()
+    return tuple(str(item) for item in (meta.get("brief_extensions") or []) if str(item))
+
+
+def infer_article_type(
+    mode: str = "creative",
+    *,
+    has_github: bool = False,
+    source_type: str = "",
+    instruction: str = "",
+    material_text: str = "",
+) -> str:
+    """确定性默认类型（LLM 不可用/输出非法时的兜底）。"""
+    normalized_mode = (mode or "creative").strip().lower()
+    if normalized_mode == "technical":
+        return DEEP_ANALYSIS
+    if normalized_mode == "summary":
+        return TECHNICAL_EXPLAINER
+    if normalized_mode == "faithful":
+        return PROJECT_RECOMMENDATION
+    # creative：默认公众号项目推荐；明确 GitHub 源码来源时走深度分析
+    if has_github or "github" in str(source_type or "").lower():
+        return DEEP_ANALYSIS
+    return PROJECT_RECOMMENDATION
+
+
+def type_fit_warnings(
+    raw: str | None,
+    *,
+    material_text: str = "",
+    has_github: bool = False,
+    source_type: str = "",
+    instruction: str = "",
+) -> list[str]:
+    """类型与素材匹配度的确定性提示（只告警，不阻断）。"""
+    resolution = resolve_article_type(raw)
+    if not resolution.known:
+        return []
+    key = resolution.canonical_key
+    text = f"{material_text or ''}\n{instruction or ''}"
+    lowered = text.lower()
+    warnings: list[str] = []
+    if key == TUTORIAL:
+        has_command = bool(
+            "```" in text
+            or re.search(r"(?:^|\n)\s*(?:\$|pip|npm|pnpm|yarn|brew|apt|docker|git|curl|python|node|go|cargo)\s", lowered)
+            or any(marker in text for marker in ("安装", "步骤", "命令", "配置", "运行", "教程"))
+        )
+        if not has_command:
+            warnings.append("文章类型为技术教程，但素材中未发现命令/配置/步骤线索，需补充可执行步骤证据")
+    elif key == DEEP_ANALYSIS:
+        has_source = bool(
+            has_github
+            or "github" in str(source_type or "").lower()
+            or "src/" in text
+            or ".py" in text
+            or any(marker in text for marker in ("源码", "函数", "调用链", "实现", "架构"))
+        )
+        if not has_source:
+            warnings.append("文章类型为技术深度分析，但素材中未发现源码/实现线索，深度分析可能缺少源码级证据")
+    elif key == HOT_TAKE:
+        has_signal = any(
+            marker in text
+            for marker in ("发布", "宣布", "融资", "增长", "下降", "数据", "趋势", "事件", "2025", "2026")
+        )
+        if not has_signal:
+            warnings.append("文章类型为行业热点解读，但素材中未发现事件/数据/时间线信号")
+    return warnings
+
+
+def render_article_type_guidance(raw: str | None, *, max_chars: int = 900) -> str:
+    """把文章类型 profile 渲染为 Prompt 指引（≤ 900 字）。"""
+    meta = get_article_type(raw)
+    if not meta:
+        return ""
+    label = meta["display_name"]
+    lines = [
+        f"【文章类型】{label}（{meta['canonical_key']}）",
+        f"【类型简介】{meta.get('description') or meta.get('writing_goal') or ''}",
+        f"【目标读者】{meta.get('target_reader') or meta.get('target_audience') or ''}",
+        f"【写作目的】{meta.get('writing_purpose') or meta.get('writing_goal') or ''}",
+        "【推荐叙事流向（可按素材增删/调序，不是固定章节模板）】",
+    ]
+    lines.extend(f"- {item}" for item in (meta.get("narrative_structure") or []))
+    lines.append("【开头策略】" + "；".join(str(x) for x in (meta.get("opening_strategies") or [])))
+    lines.append(f"【正文组织】{meta.get('body_organization') or ''}")
+    lines.append(
+        "【技术深度】" + str(meta.get("technical_depth_guidance") or meta.get("technical_depth") or "")
+    )
+    lines.append("【语言特征】" + "；".join(str(x) for x in (meta.get("language_features") or [])))
+    lines.append("【结尾策略】" + "；".join(str(x) for x in (meta.get("closing_strategies") or [])))
+    lines.append("【本类型避免】" + "；".join(str(x) for x in (meta.get("avoid") or [])))
+    catalog = section_roles_catalog(meta["canonical_key"])
+    type_roles = meta.get("section_roles") or []
+    role_text = "；".join(f"{role}={catalog.get(role, role)}" for role in type_roles)
+    lines.append(f"【章节角色词表（可选，不要求齐全）】{role_text}")
+    lines.append(f"【章节组织建议】{meta.get('outline_guidance') or ''}")
+    lines.append("【结构自由度】fixed_section_template=false：结构服务内容，不强制使用固定章节模板。")
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def article_type_content_checks(content: str, raw: str | None) -> dict[str, Any]:
+    """正文是否符合文章类型特征的确定性检查（只提示，不阻断）。"""
+    meta = get_article_type(raw)
+    if not meta:
+        return {
+            "article_type": normalize_article_type(raw),
+            "label": "",
+            "ok": True,
+            "warnings": [],
+            "metrics": {},
+        }
+    key = meta["canonical_key"]
+    text = content or ""
+    warnings: list[str] = []
+    headings = re.findall(r"^#{1,6}\s+(.+?)\s*$", text, flags=re.MULTILINE)
+    code_blocks = text.count("```") // 2
+    source_paths = re.findall(
+        r"[\w./-]+\.(?:py|js|ts|tsx|go|rs|java|kt|c|cc|cpp|h|rb|php|cs|swift|md|json|ya?ml|toml|sh)\b",
+        text,
+    )
+    metrics = {
+        "chars": len(re.sub(r"\s+", "", text)),
+        "heading_count": len(headings),
+        "question_heading_count": sum(1 for h in headings if "？" in h or "?" in h),
+        "code_block_count": code_blocks,
+        "source_path_mentions": len(source_paths),
+    }
+    if key == TUTORIAL and code_blocks == 0:
+        warnings.append("技术教程正文未包含代码块/命令示例，读者难以照做")
+    if key == DEEP_ANALYSIS and not source_paths:
+        warnings.append("技术深度分析正文未引用源码文件路径，缺少源码级证据")
+    if key == PRODUCT_COMPARISON and not any(
+        marker in text for marker in ("对比", "相比", "维度", "vs", "VS", "比较")
+    ):
+        warnings.append("产品对比正文缺少明确的对比对象或比较维度表述")
+    if key == HOT_TAKE and not re.search(
+        r"(?:发布|宣布|更新|融资|增长|下降|%|亿|万|\d{4}\s*年)", text
+    ):
+        warnings.append("行业热点解读正文缺少可核对的事件/数据/时间信号")
+    if key == OPINION_COMMENTARY and not any(
+        marker in text for marker in ("我认为", "我的判断", "判断", "观点", "反方", "我倾向")
+    ):
+        warnings.append("个人观点评论正文缺少明确判断或反方回应")
+    if key == TECHNICAL_EXPLAINER and not any(
+        marker in text for marker in ("例如", "比如", "举个例子", "例子", "假设")
+    ):
+        warnings.append("技术原理解释正文缺少例子说明")
+    if key == PRODUCT_EXPERIENCE and not any(
+        marker in text for marker in ("场景", "体验", "使用", "上手")
+    ):
+        warnings.append("产品体验分享正文缺少具体使用场景描述")
+    return {
+        "article_type": key,
+        "label": meta["display_name"],
+        "ok": not warnings,
+        "warnings": warnings,
+        "metrics": metrics,
+    }
+
+
+def build_article_type_plan(
+    article_type: str | None,
+    *,
+    source: str = "explicit",
+    mode: str = "creative",
+    confidence: float = 1.0,
+    rationale: str = "",
+    alternatives: list[Any] | None = None,
+    type_fit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造 article_type_plan（阶段输出 / 上下文 / 快照共用结构）。"""
+    resolution = resolve_article_type(article_type)
+    canonical = resolution.canonical_key if resolution.known else ""
+    if not canonical:
+        canonical = infer_article_type(mode)
+        source = source if source in ("auto", "default") else "default"
+    meta = get_article_type(canonical) or {}
+    snapshot = article_type_profile_snapshot(canonical)
+    return {
+        "article_type": canonical,
+        "label": meta.get("display_name", canonical),
+        "short_label": meta.get("short_label", meta.get("display_name", canonical)),
+        "source": source,
+        "confidence": round(float(confidence), 2) if confidence is not None else 1.0,
+        "rationale": str(rationale or ""),
+        "alternatives": list(alternatives or []),
+        "profile_snapshot": snapshot,
+        "type_fit": type_fit or {"ok": True, "warnings": []},
+        "guidance": render_article_type_guidance(canonical),
+        "registry_version": ARTICLE_TYPE_REGISTRY_VERSION,
+        "mode": mode,
+    }
+
+
+def article_type_catalog() -> dict[str, Any]:
+    """GET /api/v1/article-types 目录数据。"""
+    types: list[dict[str, Any]] = []
+    for meta in list_article_types():
+        key = meta["canonical_key"]
+        legacy_keys = [
+            alias
+            for alias, target in ARTICLE_TYPE_ALIASES.items()
+            if target == key and alias != key
+        ]
+        types.append({
+            "key": key,
+            "label": meta["display_name"],
+            "short_label": meta.get("short_label") or meta["display_name"],
+            "description": meta.get("description") or meta.get("writing_goal", ""),
+            "target_reader": meta.get("target_reader") or meta.get("target_audience", ""),
+            "writing_purpose": meta.get("writing_purpose") or meta.get("writing_goal", ""),
+            "technical_depth": meta.get("technical_depth", ""),
+            "writing_template": meta.get("writing_template") or DEFAULT_WRITING_TEMPLATE,
+            "section_roles": list(meta.get("section_roles") or []),
+            "legacy_keys": legacy_keys[:12],
+            "is_primary": bool(meta.get("is_primary", not meta.get("is_extension"))),
+        })
+    return {"types": types, "default_type": PROJECT_RECOMMENDATION}
+
+
+__all__ = [
+    "STYLE_FIELDS",
+    "STYLE_FIELD_LABELS",
+    "STYLE_FIELD_ENUMS",
+    "STYLE_FIELD_ALIASES",
+    "normalize_style_value",
+    "extract_explicit_style",
+    "ARTICLE_TYPE_REGISTRY_VERSION",
+    "ALL_RESEARCH_DIMENSIONS",
+    "DEFAULT_WRITING_TEMPLATE",
+    "PROJECT_RECOMMENDATION",
+    "TUTORIAL",
+    "DEEP_ANALYSIS",
+    "HOT_TAKE",
+    "OPINION_COMMENTARY",
+    "PRODUCT_EXPERIENCE",
+    "TECHNICAL_EXPLAINER",
+    "PRODUCT_COMPARISON",
+    "MAIN_ARTICLE_TYPES",
+    "EXTENSION_ARTICLE_TYPES",
+    "ARTICLE_TYPE_KEYS",
+    "NARRATIVE_PROJECT_INTRO",
+    "NARRATIVE_GITHUB_DEEP_DIVE",
+    "NARRATIVE_TECHNICAL_EXPLAINER",
+    "NARRATIVE_PRODUCT_COMPARISON",
+    "NARRATIVE_INDUSTRY_TREND",
+    "NARRATIVE_PERSONAL_OPINION",
+    "NARRATIVE_EXECUTION_KEYS",
+    "ARTICLE_TYPE_ALIASES",
+    "ArticleTypeResolution",
+    "normalize_article_type",
+    "resolve_article_type",
+    "is_known_article_type",
+    "get_article_type",
+    "list_article_types",
+    "article_type_choices",
+    "article_type_label",
+    "default_style_baseline",
+    "article_type_query_values",
+    "narrative_type_for_article_type",
+    "narrative_aliases_map",
+    "writing_template_for_type",
+    "article_type_profile_snapshot",
+    "allowed_section_roles",
+    "section_roles_catalog",
+    "role_legacy_map",
+    "review_checklist_for",
+    "research_dimensions_for_type",
+    "brief_extensions_for_type",
+    "infer_article_type",
+    "type_fit_warnings",
+    "render_article_type_guidance",
+    "article_type_content_checks",
+    "build_article_type_plan",
+    "article_type_catalog",
+]

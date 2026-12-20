@@ -178,7 +178,7 @@ async def test_lifecycle_statuses_and_category_tag_management(client: httpx.Asyn
     assert article["category_name"] == "技术深度"
     assert article["tags"] == ["SQLite"]
     assert article["tag_ids"] == [tag_a["id"]]
-    assert article["article_type"] == "deep_review"
+    assert article["article_type"] == "deep_analysis"
     assert article["publish_platform"] == "wechat"
     assert article["creation_source"] == "source"
     assert article["status_label"] == "素材收集"

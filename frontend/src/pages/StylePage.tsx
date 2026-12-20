@@ -78,6 +78,14 @@ const PLATFORM_LABELS: Record<string, string> = {
 
 const ARTICLE_TYPE_LABELS: Record<string, string> = {
   "": "全部类型",
+  project_recommendation: "技术项目推荐",
+  tutorial: "技术教程",
+  deep_analysis: "技术深度分析",
+  hot_take: "行业热点解读",
+  opinion_commentary: "个人观点评论",
+  product_experience: "产品体验分享",
+  technical_explainer: "技术原理解释",
+  product_comparison: "产品/竞品对比",
   technical: "技术文章",
   project_intro: "项目介绍",
   opinion: "观点文章",

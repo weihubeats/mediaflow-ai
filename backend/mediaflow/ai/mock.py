@@ -96,6 +96,7 @@ class MockProvider(AIProvider):
     def _compose(self, stage: str, prompt: str) -> str:
         handler = {
             "understand": self._understand,
+            "article_type_select": self._article_type_select,
             "source_research": self._source_research,
             "fact_extraction": self._facts,
             "angle_selection": self._angle,
@@ -103,6 +104,7 @@ class MockProvider(AIProvider):
             "outline": self._outline,
             "outline_review": self._outline_review,
             "writing": self._writing,
+            "style_polish": self._style_polish,
             "title_generation": self._titles,
             "quality_review": self._quality,
             "deai": self._deai,
@@ -121,6 +123,43 @@ class MockProvider(AIProvider):
         if handler is None:
             return "OK"
         return handler(prompt)
+
+    @staticmethod
+    def _article_type(prompt: str) -> str:
+        """从文章类型指引块提取类型 key（【文章类型】中文名（key））。"""
+        match = re.search(r"【文章类型】[^\n（]*（([a-z_]+)）", prompt)
+        return match.group(1) if match else ""
+
+    def _article_type_select(self, prompt: str) -> str:
+        """离线 Mock：按素材特征给出确定性类型判断（不调用模型）。"""
+        pieces: list[str] = []
+        for label in ("用户指令/标题：", "素材摘要：", "素材摘录：", "关键点：", "用户要求："):
+            match = re.search(rf"{label}([^\n]*)", prompt)
+            if match:
+                pieces.append(match.group(1))
+        text = "\n".join(pieces)
+        if any(marker in text for marker in ("教程", "步骤", "安装", "pip install", "npm install")):
+            article_type, reason = "tutorial", "素材包含可执行的步骤/命令，适合写成技术教程"
+        elif "github" in text.lower() or "src/" in text or "源码" in text:
+            article_type, reason = "deep_analysis", "素材包含源码/实现线索，适合写成技术深度分析"
+        else:
+            article_type, reason = "project_recommendation", "素材以项目介绍为主，适合写成技术项目推荐"
+        return json.dumps({
+            "article_type": article_type,
+            "confidence": 0.78,
+            "rationale": f"Mock 判断：{reason}",
+            "alternatives": [
+                {"article_type": "project_recommendation", "reason": "素材信息不足以支撑更专门的类型"}
+            ] if article_type != "project_recommendation" else [],
+            "type_fit": {"warnings": []},
+        }, ensure_ascii=False)
+
+    def _style_polish(self, prompt: str) -> str:
+        """离线 Mock：回显文章内容（去 Prompt 头部与尾部规则），不做虚构改写。"""
+        tail = prompt.split("文章内容：", 1)[-1].strip()
+        if tail.endswith("直接输出润色后的 Markdown。"):
+            tail = tail[: -len("直接输出润色后的 Markdown。")].strip()
+        return tail if tail else "### 兜底\n\n风格润色输出异常"
 
     def _understand(self, prompt: str) -> str:
         material = _extract_material(prompt)
@@ -237,6 +276,19 @@ class MockProvider(AIProvider):
             ),
         }
         angle, question, hook, excluded = profiles[narrative]
+        article_type = self._article_type(prompt)
+        type_focus = {
+            "project_recommendation": "（项目推荐：突出适用边界与采用代价）",
+            "product_experience": "（产品体验：突出真实场景与使用代价，不虚构亲历）",
+            "tutorial": "（技术教程：突出可执行步骤与验证方式）",
+            "deep_analysis": "（深度分析：突出源码证据与设计代价）",
+            "hot_take": "（热点解读：突出可验证信号与不确定性）",
+            "opinion_commentary": "（观点评论：突出判断、推理与反方）",
+            "technical_explainer": "（原理解释：突出机制步骤与失效条件）",
+            "product_comparison": "（产品对比：突出统一维度与选择条件）",
+        }
+        if article_type in type_focus:
+            angle = f"{angle}{type_focus[article_type]}"
         return json.dumps({
             "angle": angle,
             "primary_question": question,
@@ -291,6 +343,19 @@ class MockProvider(AIProvider):
             ),
         }
         question, thesis, insight, angle = profiles[narrative]
+        article_type = self._article_type(prompt)
+        type_angle = {
+            "project_recommendation": "项目推荐：围绕适用场景、采用代价与边界给出判断",
+            "product_experience": "产品体验：围绕具体场景、体验细节与代价给出判断",
+            "tutorial": "技术教程：围绕可执行步骤、验证方式与常见坑组织内容",
+            "deep_analysis": "深度分析：沿源码证据与设计取舍展开",
+            "hot_take": "热点解读：从可验证信号与不确定性切入",
+            "opinion_commentary": "观点评论：亮出判断、推理依据与反方边界",
+            "technical_explainer": "原理解释：用最小例子拆解机制与失效条件",
+            "product_comparison": "产品对比：按统一维度并列差异与选择条件",
+        }
+        if article_type in type_angle:
+            angle = type_angle[article_type]
         return json.dumps({
             "core_question": question,
             "target_reader": "正在评估或学习该主题的技术开发者与内容创作者",
@@ -373,9 +438,47 @@ class MockProvider(AIProvider):
             "technical_explainer": "原理解释", "product_comparison": "产品对比",
             "industry_trend": "趋势分析", "personal_opinion": "个人观点",
         }
-        items = templates[narrative]
+        article_type = self._article_type(prompt)
+        type_titles = {
+            "project_recommendation": ["项目解决什么问题", "核心能力与关键数据", "接入前提与使用代价", "谁适合用，谁应该再等等"],
+            "product_experience": ["使用场景与前提", "实际体验与关键细节", "体验中的代价与限制", "谁适合、谁不适合"],
+            "deep_analysis": ["问题与设计约束", "核心模块与源码实现", "性能与测试证据", "架构代价与适用边界"],
+            "tutorial": ["准备条件与最小步骤", "按步骤跑通主流程", "验证结果与排错"],
+            "hot_take": ["先看可验证的信号", "驱动因素与约束", "情景、反例与观察指标"],
+            "opinion_commentary": ["我的核心判断", "判断依据与推理", "反方、边界与改变条件"],
+            "technical_explainer": ["先厘清概念与常见误解", "机制如何运转", "例子、失效条件与误区"],
+            "product_comparison": ["比较前提与选择维度", "核心能力差异", "成本、迁移与维护代价", "不同场景的选择条件"],
+        }
+        type_labels = {
+            "project_recommendation": "项目推荐", "product_experience": "产品体验",
+            "deep_analysis": "深度分析", "tutorial": "技术教程", "hot_take": "热点解读",
+            "opinion_commentary": "观点评论", "technical_explainer": "原理解释",
+            "product_comparison": "产品对比",
+        }
+        type_label = type_labels.get(article_type, narrative_labels[narrative])
+        items = list(templates[narrative])
+        override_titles = type_titles.get(article_type)
+        if override_titles and len(override_titles) == len(items):
+            items = [
+                (item[0], override_titles[index], *item[2:])
+                for index, item in enumerate(items)
+            ]
         weights = [0.25] * len(items)
         weights[-1] += 1.0 - sum(weights)
+        type_role_sets = {
+            "project_recommendation": ["opening", "capability_evidence", "tradeoff", "fit_boundary"],
+            "product_experience": ["opening", "experience_details", "pros_cons", "fit_advice"],
+            "tutorial": ["opening", "prerequisites", "steps", "verification"],
+            "deep_analysis": ["opening", "implementation_evidence", "performance_test", "boundary_judgment"],
+            "hot_take": ["signal", "drivers", "scenarios_counterpoints"],
+            "opinion_commentary": ["thesis", "reasoning_evidence", "counterargument"],
+            "technical_explainer": ["definition", "mechanism", "boundaries_pitfalls"],
+            "product_comparison": ["comparison_premise", "dimension_facts", "tradeoffs_cost", "selection_conditions"],
+        }
+        type_roles = type_role_sets.get(article_type) or []
+        if len(type_roles) < len(items):
+            type_roles = [*type_roles, *([type_roles[-1]] if type_roles else []) * (len(items) - len(type_roles))]
+        type_roles = type_roles[: len(items)] if type_roles else []
         per_section = max(1, len(fact_ids) // len(items)) if fact_ids else 0
 
         def _slice(index: int) -> list[str]:
@@ -396,15 +499,15 @@ class MockProvider(AIProvider):
                 "purpose": purpose,
                 "key_points": points,
                 "section_purpose": purpose,
-                "section_role": role,
+                "section_role": type_roles[index] if type_roles else role,
                 "research_question": question,
                 "main_question": question,
-                "key_claims": [f"{narrative_labels[narrative]}：{analysis}"],
+                "key_claims": [f"{type_label}：{analysis}"],
                 "required_evidence": ["素材正文与事实清单"],
                 "must_study": ["素材正文与事实清单"],
                 "allowed_evidence": ["素材正文与事实清单"],
-                "new_information": f"第 {index + 1} 节补充：{analysis}",
-                "information_gain_target": f"第 {index + 1} 节完成：{analysis}",
+                "new_information": f"第 {index + 1} 节补充（{type_label}）：{analysis}",
+                "information_gain_target": f"第 {index + 1} 节完成（{type_label}）：{analysis}",
                 "previous_section_dependency": previous,
                 "depends_on": depends,
                 "avoid_repeating": ["不重复前文已给出的结论"] if index > 0 else ["后续章节不要重复项目背景介绍"],
@@ -485,6 +588,20 @@ class MockProvider(AIProvider):
                     "从现有素材看，我更倾向先小范围验证，再决定是否扩大使用；"
                     "如果后续出现维护成本或失败模式的反证，我会改变这个判断。\n:::"
                 )
+        article_type = self._article_type(prompt)
+        type_tails = {
+            "project_recommendation": "这一节给出采用条件与适用边界，避免只罗列功能。",
+            "product_experience": "这一节从具体使用场景说明体验与代价，不虚构未提供的亲历细节。",
+            "tutorial": "这一节给出可执行的步骤与验证方式，命令与参数以事实清单为准。",
+            "deep_analysis": "这一节回到源码实现与设计取舍，区分实现事实与推断。",
+            "hot_take": "这一节先核对事件信号，再讨论驱动因素与不确定性。",
+            "opinion_commentary": "这一节给出有边界的判断，并回应可能的反方观点。",
+            "technical_explainer": "这一节用最小例子说明机制步骤与失效边界。",
+            "product_comparison": "这一节按统一维度并列差异，给出选择条件。",
+        }
+        tail = type_tails.get(article_type)
+        if tail and tail not in body:
+            body += f"\n\n{tail}"
         return body
 
     def _titles(self, prompt: str) -> str:

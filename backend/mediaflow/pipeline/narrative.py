@@ -13,102 +13,46 @@ from __future__ import annotations
 
 from typing import Any
 
-NARRATIVE_PROJECT_INTRO = "project_intro"
-NARRATIVE_GITHUB_DEEP_DIVE = "github_deep_dive"
-NARRATIVE_TECHNICAL_EXPLAINER = "technical_explainer"
-NARRATIVE_PRODUCT_COMPARISON = "product_comparison"
-NARRATIVE_INDUSTRY_TREND = "industry_trend"
-NARRATIVE_PERSONAL_OPINION = "personal_opinion"
-
-NARRATIVE_TYPES: tuple[str, ...] = (
-    NARRATIVE_PROJECT_INTRO,
+from mediaflow.pipeline.article_types import (
+    NARRATIVE_EXECUTION_KEYS,
     NARRATIVE_GITHUB_DEEP_DIVE,
-    NARRATIVE_TECHNICAL_EXPLAINER,
-    NARRATIVE_PRODUCT_COMPARISON,
     NARRATIVE_INDUSTRY_TREND,
     NARRATIVE_PERSONAL_OPINION,
+    NARRATIVE_PRODUCT_COMPARISON,
+    NARRATIVE_PROJECT_INTRO,
+    NARRATIVE_TECHNICAL_EXPLAINER,
+    list_article_types,
+    narrative_aliases_map,
+    narrative_type_for_article_type,
 )
 
-NARRATIVE_LABELS: dict[str, str] = {
-    NARRATIVE_PROJECT_INTRO: "技术项目介绍",
-    NARRATIVE_GITHUB_DEEP_DIVE: "GitHub 开源项目深度分析",
-    NARRATIVE_TECHNICAL_EXPLAINER: "技术原理解释",
-    NARRATIVE_PRODUCT_COMPARISON: "产品和竞品对比",
-    NARRATIVE_INDUSTRY_TREND: "行业趋势分析",
-    NARRATIVE_PERSONAL_OPINION: "个人观点文章",
-}
+# 叙述执行维度 key（与文章类型注册表解耦；用于既有生成 Prompt 与 Mock 兼容）
+NARRATIVE_TYPES: tuple[str, ...] = NARRATIVE_EXECUTION_KEYS
 
-NARRATIVE_SHORT_LABELS: dict[str, str] = {
-    NARRATIVE_PROJECT_INTRO: "项目介绍",
-    NARRATIVE_GITHUB_DEEP_DIVE: "开源项目深挖",
-    NARRATIVE_TECHNICAL_EXPLAINER: "原理拆解",
-    NARRATIVE_PRODUCT_COMPARISON: "产品对比",
-    NARRATIVE_INDUSTRY_TREND: "趋势观察",
-    NARRATIVE_PERSONAL_OPINION: "个人观点",
-}
 
-# article_type（含前端历史取值）与常见中英文名称 → 六种叙述类型
-NARRATIVE_ALIASES: dict[str, str] = {
-    "project_intro": NARRATIVE_PROJECT_INTRO,
-    "project-introduction": NARRATIVE_PROJECT_INTRO,
-    "project": NARRATIVE_PROJECT_INTRO,
-    "intro": NARRATIVE_PROJECT_INTRO,
-    "overview": NARRATIVE_PROJECT_INTRO,
-    "项目介绍": NARRATIVE_PROJECT_INTRO,
-    "技术项目介绍": NARRATIVE_PROJECT_INTRO,
-    "产品介绍": NARRATIVE_PROJECT_INTRO,
-    "github_deep_dive": NARRATIVE_GITHUB_DEEP_DIVE,
-    "github-deep-dive": NARRATIVE_GITHUB_DEEP_DIVE,
-    "github_analysis": NARRATIVE_GITHUB_DEEP_DIVE,
-    "deep_dive": NARRATIVE_GITHUB_DEEP_DIVE,
-    "deep_dive_analysis": NARRATIVE_GITHUB_DEEP_DIVE,
-    "tech_analysis": NARRATIVE_GITHUB_DEEP_DIVE,
-    "technical": NARRATIVE_GITHUB_DEEP_DIVE,
-    "technical_analysis": NARRATIVE_GITHUB_DEEP_DIVE,
-    "deep_review": NARRATIVE_GITHUB_DEEP_DIVE,
-    "github 开源项目深度分析": NARRATIVE_GITHUB_DEEP_DIVE,
-    "github开源项目深度分析": NARRATIVE_GITHUB_DEEP_DIVE,
-    "技术深度分析": NARRATIVE_GITHUB_DEEP_DIVE,
-    "开源项目深度分析": NARRATIVE_GITHUB_DEEP_DIVE,
-    "technical_explainer": NARRATIVE_TECHNICAL_EXPLAINER,
-    "technical-explainer": NARRATIVE_TECHNICAL_EXPLAINER,
-    "explainer": NARRATIVE_TECHNICAL_EXPLAINER,
-    "tutorial": NARRATIVE_TECHNICAL_EXPLAINER,
-    "how_it_works": NARRATIVE_TECHNICAL_EXPLAINER,
-    "技术原理解释": NARRATIVE_TECHNICAL_EXPLAINER,
-    "技术原理": NARRATIVE_TECHNICAL_EXPLAINER,
-    "原理解释": NARRATIVE_TECHNICAL_EXPLAINER,
-    "product_comparison": NARRATIVE_PRODUCT_COMPARISON,
-    "product-comparison": NARRATIVE_PRODUCT_COMPARISON,
-    "comparison": NARRATIVE_PRODUCT_COMPARISON,
-    "compare": NARRATIVE_PRODUCT_COMPARISON,
-    "versus": NARRATIVE_PRODUCT_COMPARISON,
-    "vs": NARRATIVE_PRODUCT_COMPARISON,
-    "产品和竞品对比": NARRATIVE_PRODUCT_COMPARISON,
-    "产品对比": NARRATIVE_PRODUCT_COMPARISON,
-    "竞品对比": NARRATIVE_PRODUCT_COMPARISON,
-    "选型对比": NARRATIVE_PRODUCT_COMPARISON,
-    "industry_trend": NARRATIVE_INDUSTRY_TREND,
-    "industry-trend": NARRATIVE_INDUSTRY_TREND,
-    "trend": NARRATIVE_INDUSTRY_TREND,
-    "trend_analysis": NARRATIVE_INDUSTRY_TREND,
-    "industry": NARRATIVE_INDUSTRY_TREND,
-    "news_brief": NARRATIVE_INDUSTRY_TREND,
-    "news": NARRATIVE_INDUSTRY_TREND,
-    "行业趋势分析": NARRATIVE_INDUSTRY_TREND,
-    "行业趋势": NARRATIVE_INDUSTRY_TREND,
-    "趋势分析": NARRATIVE_INDUSTRY_TREND,
-    "personal_opinion": NARRATIVE_PERSONAL_OPINION,
-    "personal-opinion": NARRATIVE_PERSONAL_OPINION,
-    "opinion": NARRATIVE_PERSONAL_OPINION,
-    "personal": NARRATIVE_PERSONAL_OPINION,
-    "commentary": NARRATIVE_PERSONAL_OPINION,
-    "story": NARRATIVE_PERSONAL_OPINION,
-    "个人观点文章": NARRATIVE_PERSONAL_OPINION,
-    "个人观点": NARRATIVE_PERSONAL_OPINION,
-    "观点文章": NARRATIVE_PERSONAL_OPINION,
-    "观点评论": NARRATIVE_PERSONAL_OPINION,
-}
+def _build_narrative_labels() -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for meta in list_article_types():
+        key = str(meta.get("narrative_type") or "")
+        if key and key not in labels:
+            labels[key] = str(meta.get("narrative_label") or key)
+    return labels
+
+
+def _build_narrative_short_labels() -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for meta in list_article_types():
+        key = str(meta.get("narrative_type") or "")
+        if key and key not in labels:
+            labels[key] = str(meta.get("narrative_short_label") or key)
+    return labels
+
+
+NARRATIVE_LABELS: dict[str, str] = _build_narrative_labels()
+NARRATIVE_SHORT_LABELS: dict[str, str] = _build_narrative_short_labels()
+
+# 由文章类型注册表派生（不再维护独立别名表）；alias → narrative 执行维度 key
+NARRATIVE_ALIASES: dict[str, str] = narrative_aliases_map()
 
 # 每种叙述类型的差异化策略。structure_flow 是可选叙述流向，不是强制章节模板。
 _PROFILES: dict[str, dict[str, Any]] = {
@@ -354,18 +298,11 @@ _DEFAULT_ROLE_HINT = "按本章研究问题选择最有效的叙述方式，不�
 
 
 def normalize_narrative_type(value: str | None) -> str:
-    """把 article_type / 中文名称 / 别名归一化为六种叙述类型之一；未知返回空。"""
-    raw_key = str(value or "").strip().lower()
-    if raw_key in NARRATIVE_ALIASES:
-        return NARRATIVE_ALIASES[raw_key]
-    key = raw_key.replace(" ", "_")
-    if key in NARRATIVE_ALIASES:
-        return NARRATIVE_ALIASES[key]
-    # 允许 "product-comparison" 等连字符形式
-    key_dash = key.replace("_", "-")
-    if key_dash in NARRATIVE_ALIASES:
-        return NARRATIVE_ALIASES[key_dash]
-    return ""
+    """把 article_type / 中文名称 / 别名归一化为六种叙述类型之一；未知返回空。
+
+    统一委托文章类型注册表（pipeline/article_types.py），不在本模块维护独立别名表。
+    """
+    return narrative_type_for_article_type(value)
 
 
 def resolve_narrative_type(

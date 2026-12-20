@@ -27,13 +27,14 @@ const PLATFORM_OPTIONS = [
 ];
 
 const ARTICLE_TYPE_OPTIONS = [
-  { value: "project_intro", label: "技术项目介绍" },
-  { value: "github_deep_dive", label: "GitHub 开源项目深度分析" },
+  { value: "project_recommendation", label: "技术项目推荐" },
+  { value: "tutorial", label: "技术教程" },
+  { value: "deep_analysis", label: "技术深度分析" },
+  { value: "hot_take", label: "行业热点解读" },
+  { value: "opinion_commentary", label: "个人观点评论" },
+  { value: "product_experience", label: "产品体验分享" },
   { value: "technical_explainer", label: "技术原理解释" },
-  { value: "product_comparison", label: "产品和竞品对比" },
-  { value: "industry_trend", label: "行业趋势分析" },
-  { value: "personal_opinion", label: "个人观点文章" },
-  { value: "tech_analysis", label: "技术解析（历史）" },
+  { value: "product_comparison", label: "产品/竞品对比" },
   { value: "", label: "通用文章" },
 ];
 
@@ -55,7 +56,7 @@ export function FinalDraftPanel({
   const queryClient = useQueryClient();
   const pushToast = useUiStore((s) => s.pushToast);
   const [platform, setPlatform] = useState("wechat");
-  const [articleType, setArticleType] = useState("project_intro");
+  const [articleType, setArticleType] = useState("project_recommendation");
   const [note, setNote] = useState("");
   const [confirmResult, setConfirmResult] = useState<{
     versionNo: number;

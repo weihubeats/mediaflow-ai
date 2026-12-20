@@ -229,12 +229,14 @@ async def test_full_pipeline_success(client, scripted_provider):
     run = await _wait_run_status(client, run_id)
 
     assert run["status"] == "SUCCESS", run.get("error_message")
-    # 17 阶段全部完成（含源码研究、编辑质量审查、文章策划、质量修订与最终技术审查）
-    assert len(run["completed_stages"]) == 17
+    # 20 阶段全部完成（含文章类型选择、定向研究、编辑质量审查、风格润色、质量修订与最终技术审查）
+    assert len(run["completed_stages"]) == 20
     # AI 阶段有 StageRun 记录（含模板版本——第八节）；纯本地阶段无 AI 调用不记账
     local_stages = {
         "source_analysis",
+        "article_type_selection",
         "source_research",
+        "targeted_research",
         "article_assembly",
         "editorial_quality_review",
         "technical_review",
@@ -276,9 +278,10 @@ async def test_stage_failure_preserves_progress_and_resume(client, scripted_prov
     assert run["status"] == "FAILED"
     assert "阶段 writing 失败" in run["error_message"]
     # 已成功阶段保留（第二节：不要每次失败都重新抓取/重来）
-    assert set(run["completed_stages"]) == {"source_analysis", "understand", "source_research",
+    assert set(run["completed_stages"]) == {"source_analysis", "understand",
+                                            "article_type_selection", "source_research",
                                             "fact_extraction", "angle_selection", "editorial_brief",
-                                            "outline", "outline_review"}
+                                            "outline", "outline_review", "targeted_research"}
     understand_calls_before = scripted_provider.prompts.get("understand", []).__len__()
 
     # 恢复：从失败阶段继续

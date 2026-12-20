@@ -47,12 +47,14 @@ const MODE_OPTIONS: Array<{ value: GenerationMode; label: string; desc: string }
 ];
 
 const ARTICLE_TYPE_OPTIONS: Array<{ value: ArticleTypeKey; label: string }> = [
-  { value: "project_intro", label: "技术项目介绍" },
-  { value: "github_deep_dive", label: "GitHub 开源项目深度分析" },
+  { value: "project_recommendation", label: "技术项目推荐" },
+  { value: "tutorial", label: "技术教程" },
+  { value: "deep_analysis", label: "技术深度分析" },
+  { value: "hot_take", label: "行业热点解读" },
+  { value: "opinion_commentary", label: "个人观点评论" },
+  { value: "product_experience", label: "产品体验分享" },
   { value: "technical_explainer", label: "技术原理解释" },
-  { value: "product_comparison", label: "产品和竞品对比" },
-  { value: "industry_trend", label: "行业趋势分析" },
-  { value: "personal_opinion", label: "个人观点文章" },
+  { value: "product_comparison", label: "产品/竞品对比" },
   { value: "", label: "自动判断类型" },
 ];
 
@@ -125,7 +127,7 @@ export function StudioPage() {
 
   // 创作配置项（Prompt 05 第二节全部 8 项）
   const [mode, setMode] = useState<GenerationMode>("creative");
-  const [articleType, setArticleType] = useState<ArticleTypeKey>("project_intro");
+  const [articleType, setArticleType] = useState<ArticleTypeKey>("project_recommendation");
   const [platform, setPlatform] = useState<PlatformKey>("wechat");
   const [instruction, setInstruction] = useState("");
   const [targetWords, setTargetWords] = useState(3000);
@@ -193,7 +195,7 @@ export function StudioPage() {
         <div>
           <h1 className="text-xl font-bold text-foreground">创作中心</h1>
           <p className="mt-0.5 text-xs text-muted">
-            多来源事实采集 → 12 阶段可恢复生成管线 → 分屏精修与去 AI 味 → 终稿沉淀个人风格
+            多来源事实采集 → 20 阶段可恢复生成管线 → 分屏精修与去 AI 味 → 终稿沉淀个人风格
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -483,7 +485,7 @@ export function StudioPage() {
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-3 text-muted">
-                      <span>已完成 {item.completed_stages.length}/12 阶段</span>
+                      <span>已完成 {item.completed_stages.length}/20 阶段</span>
                       <span>{formatTime(item.created_at)}</span>
                       <span className="inline-flex items-center gap-0.5 font-medium text-primary">
                         进入工作台 <ArrowRight size={12} />

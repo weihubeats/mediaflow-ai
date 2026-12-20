@@ -17,9 +17,15 @@
 【文章叙述类型与动态结构（章节组织按类型变化，不固定套用开头-正文-总结）】
 {{ narrative_guidance }}
 {% endif %}
+{% if article_type_guidance %}
+{{ article_type_guidance }}
+{% endif %}
 {% if writing_context %}
 【作者身份与文章习惯（用于章节组织、视角与观点形成；不改变事实与章节职责）】
 {{ writing_context }}
+{% endif %}
+{% if author_style_guidance %}
+{{ author_style_guidance }}
 {% endif %}
 {% if style_context %}
 【作者历史表达习惯（只模仿模式，禁止照抄原句或结构）】
@@ -49,14 +55,18 @@
 
 要求：
 - 全文只回答 EditorialBrief.core_question，并围绕 central_thesis 推进；excluded_topics 中的素材不得单独成章或展开
-- 章节结构与叙述顺序必须服务当前文章叙述类型（项目介绍/开源深挖/原理解释/产品对比/趋势分析/个人观点），不同文章类型应产生不同的章节组织、技术关注点与观点形成方式；不要所有文章固定使用同一种章节模板
+- 章节结构与叙述顺序必须服务当前文章叙述类型与文章类型（见上方类型定位），不同文章类型应产生不同的章节组织、技术关注点与观点形成方式；不要所有文章固定使用同一种章节模板
+{% if outline_guidance %}
+【本文章类型的大纲组织建议】
+{{ outline_guidance }}
+{% endif %}
 - 不强制每章套用「开头 → 论证 → opinion 总结」结构；section_role 与字段用于明确本章职责，不要求每章都写背景、分析或作者观点总结
 - 章节数量由独立研究问题和证据决定：下面的字数区间只是篇幅参考，不是必须凑够的章节数——目标 ≤1000 字通常 2-4 章，1000-3000 字通常 3-5 章，>3000 字通常 4-6 章；禁止固定套用「开头-正文-总结」三段式，不要单列「引言」「结论」「总结」「展望」章
 - **禁止为凑章节数拆内容**：如果两个章节的研究问题相同或高度相似，必须合并成一章；如果素材只能支撑 2 个真实研究问题，就写 2 章并缩小章节范围，不得把一个观点拆成多个近似章节反复扩写
 - 不要按 README 目录/功能清单排章节（例如核心功能/安装说明/社区/赞助），也不要把每个功能各写一章；章节要围绕问题、架构取舍、证据分析、边界与判断展开
 - **每章是一个独立研究任务，不是标题+写作主题**。每个章节必须填写完整职责字段：
   - research_question（同时写入 main_question）：本章要回答的唯一研究问题，必须是可判断的问题；各章研究问题不得重复或换一种说法重复
-  - section_role：本章在全文中的信息角色，只能取 background（背景）、principle（原理）、implementation（实现）、comparison（对比）、evaluation（评价）、conclusion（结论）之一，并在 section_purpose 中说明为什么由本章承担这个角色
+  - section_role：本章在全文中的信息角色，只能取 {{ section_role_options | default("background（背景）、principle（原理）、implementation（实现）、comparison（对比）、evaluation（评价）、conclusion（结论）") }} 之一，并在 section_purpose 中说明为什么由本章承担这个角色
   - section_purpose：这一章在全文论证中承担什么职责
   - key_claims：本章要给出的结论（每条必须能在 fact_ids 对应事实或素材中找到依据）
   - required_evidence：本章必须使用的事实与证据（事实条目、事实 ID 或素材出处；不得写素材中不存在的证据）

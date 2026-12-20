@@ -33,9 +33,16 @@
 {% if section_source_evidence %}
 本章相关源码证据（实际源码摘录；只能引用下面已注入的摘录，未注入的路径/行号不得当作已阅读）：{{ section_source_evidence }}
 {% endif %}
+{% if targeted_evidence %}
+【本章定向检索证据（来自素材与事实库的确定性匹配结果，优先使用；没有匹配则说明素材不足）】
+{{ targeted_evidence }}
+{% endif %}
 事实清单（数字、参数、版本只能来自这里；每条含 fact_id、核验状态 verification_status 与证据位置）：{{ facts }}
 素材节选：{{ material }}
 
+{% if article_type_guidance %}
+{{ article_type_guidance }}
+{% endif %}
 {% if narrative_guidance %}
 【文章叙述类型与动态叙述方式（必须与作者风格共同决定怎么写，不是统一模板）】
 {{ narrative_guidance }}
@@ -50,6 +57,9 @@
 作者风格必须影响选题角度、关注的技术细节、观点形成方式、事实与观点组织方式以及开头结尾，不能只替换措辞；若写作上下文与通用模板冲突，按作者风格决策调整，但不得违背源码事实与本章职责。
 {% endif %}
 
+{% if author_style_guidance %}
+{{ author_style_guidance }}
+{% endif %}
 {% if style_context %}
 【个人写作风格画像（来自你的历史终稿，优先遵循）】
 {{ style_context }}

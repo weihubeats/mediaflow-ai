@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import jinja2
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.models.pipeline import PromptTemplate, PromptTemplateVersion
@@ -82,7 +83,7 @@ class PromptManager:
         return file_content, 0, _content_hash(file_content)
 
     async def _ensure_seeded(self, key: str) -> None:
-        """首次访问时把文件内容写入 DB 作为 v1 基线（幂等）。"""
+        """首次访问时把文件内容写入 DB 作为 v1 基线（幂等，容忍并发首访）。"""
         async with self._factory() as session:
             row = await session.get(PromptTemplate, key)
             if row is not None:
@@ -90,7 +91,15 @@ class PromptManager:
         file_content = self._file_content(key)
         if file_content is None:
             return
-        await self.save(key, file_content, bump_version=False)
+        try:
+            await self.save(key, file_content, bump_version=False)
+        except IntegrityError:
+            # 多个 run 并发首次渲染同一模板时，另一事务已写入基线；
+            # 只要 DB 中已存在该模板即视为成功。
+            async with self._factory() as session:
+                row = await session.get(PromptTemplate, key)
+                if row is None:
+                    raise
 
     async def save(self, key: str, content: str, *, bump_version: bool = True) -> dict:
         if not content.strip():
@@ -155,17 +164,24 @@ class PromptManager:
         variables: dict[str, Any],
         *,
         style_rules: str = "",
+        style_context: str = "",
     ) -> tuple[str, str]:
         """渲染模板，返回 (prompt 文本, 版本标识 "key@hash[:dbv]")。
 
-        variables 里自动注入 style_rules（个人风格规则，第七节）。
+        variables 里自动注入 style_rules（个人风格规则，第七节）与
+        style_context（结构化作者风格上下文，Phase 1/2）。
         """
         await self._ensure_seeded(key)
         content, db_version, content_hash = await self.resolve_content(key)
-        variables = {**variables, "style_rules": normalize_style_rules(style_rules)}
+        merged = dict(variables)
+        resolved_rules = normalize_style_rules(style_rules)
+        if not resolved_rules:
+            resolved_rules = normalize_style_rules(str(merged.get("style_rules") or ""))
+        merged["style_rules"] = resolved_rules
+        merged["style_context"] = style_context or str(merged.get("style_context") or "")
         try:
             env = self._env.overlay(undefined=jinja2.ChainableUndefined)
-            rendered = env.from_string(content).render(**variables)
+            rendered = env.from_string(content).render(**merged)
         except jinja2.TemplateSyntaxError as exc:
             from mediaflow.core.errors import ValidationError
 
@@ -173,7 +189,14 @@ class PromptManager:
         version_label = f"{key}@{content_hash[:12]}" + (f":dbv{db_version}" if db_version else "")
         return rendered.strip(), version_label
 
-    async def writing_template_key(self, mode: str) -> str:
+    async def writing_template_key(self, mode: str, article_type: str | None = None) -> str:
+        """写作模板选择：faithful/technical/summary 按模式固定；creative 按文章类型路由。"""
+        from mediaflow.pipeline.article_types import writing_template_for_type
+
+        if mode == "creative" and article_type:
+            template = writing_template_for_type(article_type)
+            if template:
+                return template
         return WRITING_TEMPLATE_BY_MODE.get(mode, "article")
 
     # ---- 风格规则 ----

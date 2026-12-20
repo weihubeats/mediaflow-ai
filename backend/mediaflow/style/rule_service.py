@@ -14,8 +14,10 @@ from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.db.base import utcnow
 from mediaflow.models.pipeline import PromptTemplate  # noqa: F401  (确保模型注册)
 from mediaflow.style.common import (
+    article_type_query_values,
     is_injectable,
     merge_confidence,
+    normalize_article_type,
     normalize_category,
     platform_filter_values,
     rule_fingerprint,
@@ -110,7 +112,9 @@ class RuleService:
                 # 全平台规则（空/历史 generic）始终生效；具体平台只取本平台规则，避免跨平台污染
                 stmt = stmt.where(StyleRule.platform.in_(platform_filter_values(platform)))
             if article_type:
-                stmt = stmt.where(StyleRule.article_type.in_(("", article_type)))
+                # 兼容旧库：按 canonical + 所有历史别名匹配，避免归一化后旧规则无法命中
+                type_values = ("", *article_type_query_values(article_type))
+                stmt = stmt.where(StyleRule.article_type.in_(type_values))
             if enabled is not None:
                 stmt = stmt.where(StyleRule.enabled == enabled)
             rows = (await session.execute(stmt)).scalars().all()
@@ -150,7 +154,8 @@ class RuleService:
         if source not in SOURCES:
             raise ValidationError(f"未知规则来源: {source}")
         platform = rule_platform(platform)
-        article_type = (article_type or "").strip()[:32]
+        # 新写入统一使用 canonical key（未知类型保留原值，不映射到不相关类型）
+        article_type = normalize_article_type(article_type)
         confidence = max(0.0, min(1.0, float(confidence)))
         examples = _normalize_examples(evidence)
 
@@ -491,7 +496,7 @@ class RuleService:
             "enabled": rule.enabled,
             "injectable": is_injectable(enabled=rule.enabled, confidence=rule.confidence),
             "platform": rule.platform or "generic",
-            "article_type": rule.article_type,
+            "article_type": normalize_article_type(rule.article_type),
             "conflict_with": rule.conflict_with,
             "created_at": rule.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if rule.created_at else None,
             "updated_at": rule.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ") if rule.updated_at else None,

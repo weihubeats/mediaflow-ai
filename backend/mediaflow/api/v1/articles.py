@@ -25,6 +25,7 @@ from mediaflow.api.schemas import (
 )
 from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.models.article import ARTICLE_STATUS_LABELS, ARTICLE_STATUSES
+from mediaflow.pipeline.article_types import normalize_article_type
 from mediaflow.services.article_service import load_tags
 
 router = APIRouter(prefix="/articles", tags=["articles"])
@@ -89,7 +90,7 @@ def article_to_item(article, meta: dict | None = None) -> ArticleListItem:  # no
         last_version_at=iso_z(article.last_version_at),
         category_id=article.category_id,
         category_name=category_name,
-        article_type=article.article_type or "",
+        article_type=normalize_article_type(article.article_type),
         publish_platform=article.publish_platform or "",
         creation_source=article.creation_source or "manual",
         last_published_at=iso_z(article.last_published_at),

@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from mediaflow.style.common import normalize_platform
+from mediaflow.style.common import (
+    article_type_query_values,
+    normalize_article_type,
+    normalize_platform,
+)
 
 
 @dataclass(frozen=True)
@@ -83,7 +87,7 @@ class CorpusService:
                 "title": _cjk_normalize(title),
                 "content": _cjk_normalize(content),
                 "platform": normalize_platform(platform),
-                "atype": article_type or "",
+                "atype": normalize_article_type(article_type),
             },
         )
 
@@ -120,8 +124,11 @@ class CorpusService:
                 conditions.append("platform IN ('', 'generic', :platform)")
                 params["platform"] = normalized
         if article_type:
-            conditions.append("article_type IN ('', :atype)")
-            params["atype"] = article_type
+            type_values = ("", *article_type_query_values(article_type))
+            placeholders = ", ".join(f":atype_{index}" for index in range(len(type_values)))
+            conditions.append(f"article_type IN ({placeholders})")
+            for index, value in enumerate(type_values):
+                params[f"atype_{index}"] = value
         sql = (
             "SELECT draft_id, rank FROM final_drafts_fts "
             f"WHERE {' AND '.join(conditions)} ORDER BY rank LIMIT :limit"
@@ -163,7 +170,7 @@ class CorpusService:
                 article_id=draft.article_id,
                 title=draft.title,
                 platform=draft.platform,
-                article_type=draft.article_type,
+                article_type=normalize_article_type(draft.article_type),
                 snippet=snippet.strip(),
                 score=abs(float(row[1])),
             ))
@@ -185,12 +192,12 @@ class CorpusService:
                 allowed = ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
                 if row.platform not in allowed:
                     continue
-            if article_type and row.article_type not in ("", article_type):
+            if article_type and row.article_type not in ("", *article_type_query_values(article_type)):
                 continue
             opening = re.split(r"\n\s*\n", row.content.strip())[0][:300]
             hits.append(CorpusHit(
                 draft_id=row.id, article_id=row.article_id, title=row.title,
-                platform=row.platform, article_type=row.article_type,
+                platform=row.platform, article_type=normalize_article_type(row.article_type),
                 snippet=opening, score=0.0,
             ))
             if len(hits) >= limit:
@@ -214,7 +221,9 @@ class CorpusService:
             allowed = ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
             conditions.append(FinalDraft.platform.in_(allowed))
         if article_type:
-            conditions.append(FinalDraft.article_type.in_(("", article_type)))
+            conditions.append(
+                FinalDraft.article_type.in_(("", *article_type_query_values(article_type)))
+            )
         stmt = (
             select(FinalDraft)
             .where(*conditions)
@@ -228,7 +237,7 @@ class CorpusService:
                 "title": row.title,
                 "content": row.content,
                 "platform": row.platform,
-                "article_type": row.article_type,
+                "article_type": normalize_article_type(row.article_type),
             }
             for row in rows
             if str(row.content or "").strip()
@@ -256,7 +265,9 @@ class CorpusService:
             allowed = ("", "generic") if target_platform == "generic" else ("", "generic", target_platform)
             conditions.append(FinalDraft.platform.in_(allowed))
         if article_type:
-            conditions.append(FinalDraft.article_type.in_(("", article_type)))
+            conditions.append(
+                FinalDraft.article_type.in_(("", *article_type_query_values(article_type)))
+            )
         stmt = (
             select(FinalDraft)
             .where(*conditions)
@@ -275,7 +286,7 @@ class CorpusService:
                 article_id=row.article_id,
                 title=row.title,
                 platform=row.platform,
-                article_type=row.article_type,
+                article_type=normalize_article_type(row.article_type),
                 snippet=re.sub(r"\s+", " ", snippet).strip()[:300],
                 score=0.0,
                 section=section,

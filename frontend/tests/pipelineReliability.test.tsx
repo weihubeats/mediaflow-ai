@@ -284,7 +284,7 @@ describe("RunPipelineSidebar 可观测性", () => {
       ],
     });
     const { container } = renderSidebar(run);
-    expect(screen.getByText("已完成 2/17 阶段")).toBeInTheDocument();
+    expect(screen.getByText("已完成 2/20 阶段")).toBeInTheDocument();
     expect(screen.getByText("正在执行：提取关键事实")).toBeInTheDocument();
     expect(screen.getByText("1200/300 tk")).toBeInTheDocument();
     expect(screen.getAllByText(/耗时 1m 5s/).length).toBeGreaterThan(0);

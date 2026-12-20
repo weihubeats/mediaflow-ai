@@ -98,7 +98,8 @@ async def resume_run(run_id: str, request: Request, body: dict | None = None) ->
 async def regenerate_run(run_id: str, request: Request, body: dict | None = None) -> dict:
     """重新生产：以原 run 素材配置为模板全链路重跑，产出写回同一篇文章。
 
-    body.instruction / body.target_words 可覆盖；模型取当前 AI 设置（换模型后重产即生效）。
+    body.instruction / body.target_words / body.article_type 可覆盖；
+    模型取当前 AI 设置（换模型后重产即生效）。
     """
     container = get_container(request)
     body = body or {}
@@ -107,6 +108,7 @@ async def regenerate_run(run_id: str, request: Request, body: dict | None = None
         instruction=body.get("instruction"),
         target_words=body.get("target_words"),
         interrupt=bool(body.get("interrupt")),
+        article_type=body.get("article_type"),
     )
     return {
         "run": result["run"],

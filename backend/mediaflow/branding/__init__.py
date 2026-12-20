@@ -20,6 +20,11 @@ from mediaflow.branding.config import (
     THEMES,
     resolve_author_brand,
 )
+from mediaflow.branding.service import (
+    AuthorBrandingService,
+    load_effective_brand,
+)
+from mediaflow.branding.style_inheritance import load_effective_style, resolve_effective_style
 from mediaflow.branding.template import TemplateVariableError, render_template, validate_template
 from mediaflow.branding.writing_context import (
     WritingContext,
@@ -30,6 +35,7 @@ __all__ = [
     "ALLOWED_VARIABLES",
     "ARTICLE_TYPES",
     "AUTHOR_BRAND_DEFAULTS",
+    "AuthorBrandingService",
     "ENDING_PRESETS",
     "OPENING_PRESETS",
     "PLATFORMS",
@@ -38,7 +44,10 @@ __all__ = [
     "TemplateVariableError",
     "WritingContext",
     "build_writing_context",
+    "load_effective_brand",
+    "load_effective_style",
     "render_template",
     "resolve_author_brand",
+    "resolve_effective_style",
     "validate_template",
 ]

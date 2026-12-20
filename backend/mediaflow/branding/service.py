@@ -33,6 +33,11 @@ from mediaflow.branding.template import (
     validate_template,
 )
 from mediaflow.core.errors import ValidationError
+from mediaflow.pipeline.article_types import (
+    STYLE_FIELD_ENUMS,
+    STYLE_FIELD_LABELS,
+    STYLE_FIELDS,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from mediaflow.services.settings_service import SettingsService
@@ -633,6 +638,14 @@ class AuthorBrandingService:
                 "variables": list(ALLOWED_VARIABLES),
                 "platforms": list(PLATFORMS),
                 "article_types": list(ARTICLE_TYPES),
+                "style_fields": [
+                    {
+                        "key": key,
+                        "label": STYLE_FIELD_LABELS.get(key, key),
+                        "options": list(STYLE_FIELD_ENUMS.get(key, ())),
+                    }
+                    for key in STYLE_FIELDS
+                ],
                 "themes": list(theme_keys or THEMES),
                 "opening_presets": list(OPENING_PRESETS),
                 "ending_presets": list(ENDING_PRESETS),

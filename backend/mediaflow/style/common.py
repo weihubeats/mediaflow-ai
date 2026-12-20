@@ -5,6 +5,16 @@ from __future__ import annotations
 import hashlib
 import re
 
+# 文章类型定义统一来自 pipeline/article_types.py（唯一事实来源）；
+# 这里只保留旧常量名与查询工具（article_type_query_values）的兼容导出，
+# 不再维护独立的别名表或归一化逻辑。
+from mediaflow.pipeline.article_types import (
+    MAIN_ARTICLE_TYPES,
+    normalize_article_type,
+)
+from mediaflow.pipeline.article_types import (
+    article_type_query_values as article_type_query_values,
+)
 from mediaflow.style.models import CATEGORIES
 
 # 低置信度规则不自动注入（Prompt 04 第三节）
@@ -30,37 +40,10 @@ def rule_fingerprint(rule: str, *, platform: str = "", article_type: str = "") -
     return hashlib.sha256(scoped.encode()).hexdigest()[:16]
 
 
-# 文章类型（范文分类 / 规则作用域）：技术文章 / 项目介绍 / 观点文章
-ARTICLE_TYPE_TECHNICAL = "technical"
-ARTICLE_TYPE_PROJECT_INTRO = "project_intro"
-ARTICLE_TYPE_OPINION = "opinion"
-ARTICLE_TYPES = ("", ARTICLE_TYPE_TECHNICAL, ARTICLE_TYPE_PROJECT_INTRO, ARTICLE_TYPE_OPINION)
-
-_ARTICLE_TYPE_ALIASES = {
-    "technical": ARTICLE_TYPE_TECHNICAL,
-    "tech": ARTICLE_TYPE_TECHNICAL,
-    "技术文章": ARTICLE_TYPE_TECHNICAL,
-    "技术": ARTICLE_TYPE_TECHNICAL,
-    "project_intro": ARTICLE_TYPE_PROJECT_INTRO,
-    "project": ARTICLE_TYPE_PROJECT_INTRO,
-    "项目介绍": ARTICLE_TYPE_PROJECT_INTRO,
-    "项目": ARTICLE_TYPE_PROJECT_INTRO,
-    "opinion": ARTICLE_TYPE_OPINION,
-    "观点文章": ARTICLE_TYPE_OPINION,
-    "观点": ARTICLE_TYPE_OPINION,
-    "commentary": ARTICLE_TYPE_OPINION,
-}
-
-
-def normalize_article_type(raw: str) -> str:
-    """文章类型归一化：未知值保留原文（最长 32 字符），空值返回空串（全类型）。"""
-    value = (raw or "").strip()
-    if not value:
-        return ""
-    lowered = value.lower()
-    if lowered in ("", "generic", "all", "通用", "全部"):
-        return ""
-    return _ARTICLE_TYPE_ALIASES.get(lowered, _ARTICLE_TYPE_ALIASES.get(value, value[:32]))
+ARTICLE_TYPE_TECHNICAL = normalize_article_type("technical")
+ARTICLE_TYPE_PROJECT_INTRO = normalize_article_type("project_intro")
+ARTICLE_TYPE_OPINION = normalize_article_type("opinion")
+ARTICLE_TYPES = ("", *MAIN_ARTICLE_TYPES)
 
 
 def reference_confidence(occurrences: int) -> float:

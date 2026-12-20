@@ -172,7 +172,7 @@ export function DashboardPage() {
                           </span>
                         </div>
                         <div className="mt-0.5 text-[10.5px] text-muted">
-                          {run.completed_stages.length}/12 阶段 · {formatTime(run.created_at)}
+                          {run.completed_stages.length}/20 阶段 · {formatTime(run.created_at)}
                         </div>
                       </div>
                       <ArrowRight size={13} className="shrink-0 text-muted" />

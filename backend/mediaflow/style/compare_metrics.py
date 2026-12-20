@@ -41,6 +41,18 @@ _HOLLOW_PHRASES = (
 _JUDGMENT_MARKERS = ("我认为", "我的判断", "在我看来", "更准确地说", "关键是", "本质上", "实际上", "我更倾向")
 _UNCERTAINTY_MARKERS = ("可能", "或许", "大概率", "不确定", "尚不清楚", "待验证", "未必", "据称", "尚未证实")
 _FIRST_PERSON = ("我们", "我", "笔者")
+_SECOND_PERSON = ("你们", "你")
+_EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_PATH_MENTION_RE = re.compile(
+    r"(?<![\w/])(?:[\w.-]+/)+[\w.-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|rb|php|sh|yaml|yml|json|toml|md)"
+)
+_COLLOQUIAL_MARKERS = (
+    "其实", "说白了", "简单说", "老实说", "说实话", "你可能会", "很多人",
+    "一下子就", "也就是说", "不过", "咱们", "对吧", "是不是", "换句话说",
+)
+_HOOK_MARKERS = (
+    "？", "?", "如果", "为什么", "别再", "终于", "没想到", "注意", "警惕", "真相",
+)
 
 FEATURE_SCALES: tuple[tuple[str, float], ...] = (
     ("avg_sentence_len", 50.0),
@@ -219,6 +231,33 @@ def analyze_variant(
     title_text = (title or "").strip()
     rule_hits = match_rules(body, rules or []) if rules else []
     hit_count = len([item for item in rule_hits if item.get("hit")])
+    # 风格指标（供文章类型/作者风格对照使用，确定性统计）
+    emoji_count = len(_EMOJI_RE.findall(body))
+    colloquial_count = sum(body.count(marker) for marker in _COLLOQUIAL_MARKERS)
+    second_person_count = sum(body.count(word) for word in _SECOND_PERSON)
+    source_path_mentions = len(_PATH_MENTION_RE.findall(body))
+    question_heading_ratio = (
+        round(len(question_headings) / len(headings), 2) if headings else 0.0
+    )
+    subhead_density = round(len(headings) / len(paragraphs), 2) if paragraphs else 0.0
+    opening_head = opening[:80]
+    hook_opening = bool(opening) and (
+        any(marker in opening_head for marker in _HOOK_MARKERS)
+        or bool(re.match(r"^[\s#*>\-\d]", opening))
+    )
+    style_metrics = {
+        "emoji_count": emoji_count,
+        "emoji_per_k": round(emoji_count * per_k, 2),
+        "colloquial_marker_per_k": round(colloquial_count * per_k, 2),
+        "question_heading_ratio": question_heading_ratio,
+        "avg_paragraph_len": round(avg_paragraph, 1),
+        "subhead_density": subhead_density,
+        "source_path_mentions": source_path_mentions,
+        "source_path_mentions_per_k": round(source_path_mentions * per_k, 2),
+        "second_person_count": second_person_count,
+        "second_person_per_k": round(second_person_count * per_k, 2),
+        "hook_opening": hook_opening,
+    }
 
     return {
         "chars": base["chars"],
@@ -298,10 +337,14 @@ def analyze_variant(
             "list_items_per_k": list_per_k,
             "code_blocks_per_k": code_per_k,
             "info_density": base["info_density"],
-            "question_heading_ratio": round(
-                len(question_headings) / len(headings), 2
-            ) if headings else 0.0,
+            "question_heading_ratio": question_heading_ratio,
+            "emoji_per_k": style_metrics["emoji_per_k"],
+            "colloquial_per_k": style_metrics["colloquial_marker_per_k"],
+            "second_person_per_k": style_metrics["second_person_per_k"],
+            "source_path_mentions_per_k": style_metrics["source_path_mentions_per_k"],
+            "subhead_density": subhead_density,
         },
+        "style_metrics": style_metrics,
         "mechanical_phrases": base["mechanical_phrases"],
         "first_person_count": base["first_person"],
         "judgment_count": base["judgment"],

@@ -281,6 +281,18 @@ class PipelineRunner:
                         await self._recorder.clear_extra(run_id, ["regen_section"])
                 if stage_key == "fact_extraction":
                     await self._sync_fact_evidences(run_id, output.get("facts") or [])
+                if stage_key == "article_type_selection":
+                    # 类型结论回写快照：恢复/重生成/落库都以最终确定的类型为准
+                    await self._recorder.update_config_snapshot(
+                        run_id,
+                        {
+                            "article_type": ctx.article_type,
+                            "article_type_source": ctx.article_type_source,
+                            "article_type_profile": ctx.article_type_profile,
+                            "article_type_plan": ctx.article_type_plan,
+                            "effective_style": ctx.effective_style,
+                        },
+                    )
                 prompt_versions = await self._collect_versions(run_id)
                 usage = await self._recorder.aggregate_usage(run_id)
                 await self._recorder.finish_run(
@@ -816,6 +828,10 @@ class PipelineRunner:
             author_brand=dict(config.get("author_brand_snapshot") or {}),
             platform=str(config.get("platform") or "generic"),
             article_type=str(config.get("article_type") or ""),
+            article_type_source=str(config.get("article_type_source") or ""),
+            article_type_profile=dict(config.get("article_type_profile") or {}),
+            article_type_plan=dict(config.get("article_type_plan") or {}),
+            effective_style=dict(config.get("effective_style") or {}),
             narrative_type=str(config.get("narrative_type") or ""),
             provider_name=str(config.get("provider_name") or ""),
             provider_id=str(config.get("provider_id") or ""),
@@ -1198,12 +1214,16 @@ class PipelineRunner:
             try:
                 from mediaflow.branding.service import load_effective_brand
                 from mediaflow.branding.writing_context import build_writing_context
+                from mediaflow.pipeline.article_types import normalize_article_type
 
                 snapshot = dict(run.config_snapshot or {})
+                snapshot_article_type = normalize_article_type(
+                    str(snapshot.get("article_type") or "")
+                )
                 effective = await load_effective_brand(
                     self._settings,
                     platform=snapshot.get("platform"),
-                    article_type=snapshot.get("article_type"),
+                    article_type=snapshot_article_type or None,
                     article_id=run.article_id,
                 )
                 snapshot["author_brand_snapshot"] = effective
@@ -1211,8 +1231,16 @@ class PipelineRunner:
                     effective,
                     mode=run.mode,
                     platform=str(snapshot.get("platform") or "generic"),
-                    article_type=str(snapshot.get("article_type") or ""),
+                    article_type=snapshot_article_type,
                 ).to_dict()
+                from mediaflow.branding.style_inheritance import resolve_effective_style
+
+                snapshot["effective_style"] = resolve_effective_style(
+                    effective,
+                    article_type=snapshot_article_type,
+                    platform=str(snapshot.get("platform") or "generic"),
+                    mode=run.mode,
+                )
                 run.config_snapshot = snapshot
             except Exception as exc:  # noqa: BLE001 快照刷新失败沿用旧快照，不阻断恢复
                 logger.warning("恢复时刷新作者品牌快照失败（run=%s）：%s", run_id, exc)

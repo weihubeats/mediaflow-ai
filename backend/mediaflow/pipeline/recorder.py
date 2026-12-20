@@ -94,6 +94,20 @@ class StageRecorder:
                 run.updated_at = utcnow()
                 await session.commit()
 
+    async def update_config_snapshot(self, run_id: str, patch: dict) -> None:
+        """合并更新 config_snapshot（如 article_type_selection 确定的类型与风格快照）。"""
+        if not patch:
+            return
+        async with self._factory() as session:
+            run = await session.get(GenerationRun, run_id)
+            if run is None:
+                return
+            snapshot = dict(run.config_snapshot or {})
+            snapshot.update(patch)
+            run.config_snapshot = snapshot
+            run.updated_at = utcnow()
+            await session.commit()
+
     async def save_writing_partial(self, run_id: str, sections: list[dict]) -> None:
         """章节写作逐章落库已完成章节（进程被硬杀后可恢复，不重复调用已完成章节）。"""
         if not sections:

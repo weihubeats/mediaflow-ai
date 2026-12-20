@@ -313,6 +313,7 @@ class ABTestService:
         topic = (topic or "").strip()
         if not topic:
             raise ValidationError("试写主题不能为空")
+        article_type = normalize_article_type(article_type)
         from mediaflow.pipeline.prompts import PromptManager
 
         provider, provider_name, model = await self._provider()
@@ -454,7 +455,7 @@ class ABTestService:
         resolved_type = (
             normalize_article_type(article_type)
             if article_type
-            else (ref_data["article_type"] or "")
+            else normalize_article_type(ref_data["article_type"] or "")
         )
 
         from mediaflow.pipeline.prompts import PromptManager
@@ -678,6 +679,7 @@ class ABTestService:
             from mediaflow.branding.writing_context import build_writing_context
             from mediaflow.services.settings_service import SettingsService
 
+            article_type = normalize_article_type(article_type)
             effective_brand = await load_effective_brand(
                 SettingsService(self._factory), platform=platform, article_type=article_type
             )
@@ -773,7 +775,7 @@ class ABTestService:
             "test_id": row.id,
             "topic": row.topic,
             "platform": row.platform,
-            "article_type": row.article_type,
+            "article_type": normalize_article_type(row.article_type or ""),
             "plain": row.plain_text,
             "styled": row.styled_text,
             "comparison": row.comparison,

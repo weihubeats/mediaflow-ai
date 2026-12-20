@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from mediaflow.style.common import MIN_INJECT_CONFIDENCE, is_injectable
+from mediaflow.style.common import MIN_INJECT_CONFIDENCE, is_injectable, normalize_article_type
 from mediaflow.style.corpus_service import CorpusHit, CorpusService
 from mediaflow.style.expression_habits import render_stable_habits
 from mediaflow.style.rule_service import RuleService
@@ -147,7 +147,7 @@ class StyleContextBuilder:
                 "weight": round(rule.weight, 2),
                 "evidence_count": rule.evidence_count,
                 "platform": rule.platform or "generic",
-                "article_type": rule.article_type,
+                "article_type": normalize_article_type(rule.article_type),
                 "source": rule.source,
                 "enabled": rule.enabled,
                 "injectable": True,

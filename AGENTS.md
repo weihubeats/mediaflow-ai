@@ -206,6 +206,16 @@ cd frontend && npm run test && npx tsc -b && npm run build
   以及同一素材用 `project_intro`/`github_deep_dive`/`personal_opinion` 生成三篇在结构、内容和表达上真实
   不同的文章；`MockProvider` 同步按叙述类型生成不同大纲与正文，保持离线全链路可跑。
 
+## 文章类型与结构化写作风格系统（article_types / style_inheritance）
+
+- **类型注册表唯一来源**：`pipeline/article_types.py` 定义 6 主类型（`project_recommendation / tutorial / deep_analysis / hot_take / opinion_commentary / product_experience`）+ 2 扩展类型（`technical_explainer / product_comparison`），每个类型含展示名/目标读者/写作目的/技术深度/章节角色词表/大纲组织建议/质量检查清单/写作模板路由（`writing_template_for_type`：推荐与体验→`article_recommend`，教程→`article_tutorial`，深度分析→`technical`，其余→`article`）。`GET /api/v1/article-types` 返回目录（key/label/description/section_roles/writing_template/is_primary 等）。
+- **新增三阶段（共 20 阶段）**：`article_type_selection`（`understand` 之后；显式已知类型零模型调用 `source=explicit`，auto 走一次轻量模型判断 `article_type_select.j2`，非法输出回退 `infer_article_type` 并标记 `fallback`）、`targeted_research`（`outline_review` 之后，按章节定向检索证据包注入写作）、`style_polish`（`article_assembly` 之后；faithful / `auto_style_polish=false` / 无有效风格时跳过；剥离品牌块→分块润色→保真守卫→Emoji 确定性归一→装回品牌）。`style_polish` 生效后下游审查/修订统一读取 `_assembled_content(ctx)`。
+- **类型驱动 Prompt/审查**：类型指引（`render_article_type_guidance`，含 `【文章类型】中文名（key）` 供 Mock 路由）、作者表达基线（`render_style_guidance`）、质量清单（`review_checklist_for`）、章节角色词表注入 outline/writing/quality/deai/titles/paragraph_assist 等模板；`validate_outline`/`merge_similar_outline_sections`/`build_section_research_plan`/`analyze_outline_quality`/`validate_editorial_brief`/`brief_quality_checks`/`build_editorial_quality_review`/`build_whole_article_review` 全部透传 `article_type`，章节可带 `section_role_type`（类型角色）。`final_validation.checks.article_type` 与 `checks.style` 输出类型内容检查与结构化风格指标（段落/Emoji/问句小标题/口语/源码路径/钩子开头/收尾判断），只提示不阻断。
+- **结构化风格 9 字段**：`colloquial_level / paragraph_length_preference / emoji_level / heading_style / metaphor_tendency / rhetorical_question_tendency / opinion_strength / technical_simplification / title_style_preference`（`STYLE_FIELDS`）。继承优先级：单篇显式 > 作者全局/平台/类型显式 > 类型默认基线（`branding/style_inheritance.py: resolve_effective_style`）；faithful 不强制类型基线。`create_run` 将 `article_type_source / article_type_profile / article_type_plan / effective_style` 固化进 `config_snapshot`，auto 类型在 `article_type_selection` 完成后回写，`_refresh_brand_snapshot` 刷新品牌快照时同步刷新。`config_snapshot.article_type` 为空的旧 run 读取时回退自动判断，不破坏历史数据。
+- **Prompt 渲染并发安全**：`PromptManager._ensure_seeded` 容忍多 run 并发首次渲染同一模板时的 `prompt_templates.key` 唯一约束冲突（另一事务已写入基线即成功）；`render()` 保留 variables 中已有的 `style_rules`/`style_context`，不被默认空串覆盖。
+- **前端同步**：`types.ts` 增 `ArticleTypeCatalog`/`ArticleTypePlan`/`EffectiveStyleSnapshot` 等类型（`AuthorBrandSettings.heading_style` 沿用旧自由文本字段，避免重复声明）；`api.articleTypeCatalog()`；`AuthorBrandingPanel` 增 9 项结构化风格下拉与覆盖层级 select（首项「未设置（沿用类型默认基线）」/「不覆盖（继承上层）」，历史自定义值原样保留）；`StudioPage` 默认 `project_recommendation`、阶段文案 20；`RunDetailPage` 重产弹窗新增文章类型下拉（默认沿用当前类型，可选「自动判断类型」）；`RunPipelineSidebar` 20 阶段标签。
+- **测试**：`tests/test_article_type_style_pipeline.py`（9 项：20 阶段顺序、目录 API、模板路由与别名归一、显式类型零模型调用与模板/角色/最终校验、auto 模型选择、非法输出回退、同素材双类型差异、style_polish 执行/faithful 跳过、regenerate_run 类型覆盖/沿用）；`tests/test_article_types.py`、`tests/test_style_compare.py`、`tests/test_editorial_quality.py` 同步。MockProvider 的 `_outline` 按类型输出 `section_role`（类型角色），`_article_type_select` 依据指令/摘要/素材摘录判断（教程/安装步骤→tutorial、源码→deep_analysis、其余→project_recommendation）。
+
 ## 图片语义分类与智能配图（Prompt 05）
 
 - **分类单一来源**：`sources/github/images.py` 的 `ImageRole` + `classify_image_role` 规则优先判定
@@ -262,7 +272,8 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - **整篇重新生产**（`PipelineService.regenerate_run` / `POST /pipeline/runs/{id}/regenerate`）：
   与"恢复/单章重生成"（原地改 run、只跑部分阶段）不同，重新生产是**新建 run** 从
   source_analysis 全链路重跑：读原 run 的 config_snapshot/extra 提取素材（source_ids /
-  manual_text / article_id）与开关，允许覆盖 `instruction`/`target_words`；复用原
+  manual_text / article_id）与开关，允许覆盖 `instruction`/`target_words`/`article_type`
+  （不传 `article_type` 沿用上次类型；传空串则重新自动判断）；复用原
   `article_id` → `persist_ai_result` 更新同一篇文章并存新版本（可对比/回退），原 run
   只读不改并在 `extra.regenerations` 记录派生 run。**模型取当前 AI 设置**（用户先在
   设置里换模型再重产即生效），不沿用旧快照；父 run 运行中（RUNNING）禁止重产。
@@ -435,7 +446,7 @@ cd frontend && npm run test && npx tsc -b && npm run build
   `SqlAlchemySettingRepository.put_value` 用 SQLite 原子 upsert（`ON CONFLICT(key)`）；
   并发保存/并发写测试见 `tests/test_stability.py`。
 - **端到端场景**（`tests/test_e2e_scenarios.py`）：A GitHub 仓库创作（抓取/分析/图片/
-  12 阶段/引用来源/导出）、B 博客创作（抓取/图片/生成/引用）、C 个人风格进化
+  20 阶段/引用来源/导出）、B 博客创作（抓取/图片/生成/引用）、C 个人风格进化
   （生成→人工修改→确认终稿→提案→审核→再生成注入风格）、D 服务重启恢复（停服后重启
   任务续跑、attempts=2、无重复执行/无重复版本、备份完整）。写测试时注意：
   `detect_source_type` 仅识别白名单博客域名（如 `blog.csdn.net`），任意域名返回 `web`；
@@ -642,7 +653,7 @@ cd frontend && npm run test && npx tsc -b && npm run build
 
 ## 文章策划 EditorialBrief 与独立观点生成（editorial.py）
 
-- **阶段顺序**：`angle_selection → editorial_brief → outline → outline_review → writing`。`editorial_brief` 在 `STAGE_SEQUENCE` / `STAGE_LABELS` / `STAGE_FUNCTIONS` 注册，前端 `RunPipelineSidebar` 的 `STAGE_LABELS`/`STAGE_ORDER` 同步（共 17 阶段，含 `source_research`、`editorial_quality_review`）；新增/调整阶段时测试中的阶段计数与集合断言（`test_pipeline.py`、`test_pipeline_reliability.py`、`test_e2e_scenarios.py`、`test_regenerate_run.py`、`frontend/tests/pipelineReliability.test.tsx`）必须同步。
+- **阶段顺序**：`angle_selection → editorial_brief → outline → outline_review → writing`。`editorial_brief` 在 `STAGE_SEQUENCE` / `STAGE_LABELS` / `STAGE_FUNCTIONS` 注册，前端 `RunPipelineSidebar` 的 `STAGE_LABELS`/`STAGE_ORDER` 同步（共 20 阶段，含 `article_type_selection`、`source_research`、`targeted_research`、`style_polish`、`editorial_quality_review`）；新增/调整阶段时测试中的阶段计数与集合断言（`test_pipeline.py`、`test_pipeline_reliability.py`、`test_e2e_scenarios.py`、`test_regenerate_run.py`、`test_article_type_style_pipeline.py`、`frontend/tests/pipelineReliability.test.tsx`）必须同步。
 - **EditorialBrief 10 字段**：`core_question / target_reader / reader_pain / central_thesis / key_evidence / competing_view / author_insight / article_angle / excluded_topics / article_value`；`validate_editorial_brief` 缺必填字段直接报错，`brief_quality_checks` 确定性标记 README 复述式核心判断、无推理的 author_insight、多个问号、空 excluded_topics/competing_view、无依据 key_evidence，告警写入 `ctx.warnings`（`文章策划：...`）与 stage output 的 `quality`。
 - **章节职责字段与章节研究规划**：每章必须带 `section_purpose / research_question(main_question) / section_role / key_claims / required_evidence / must_study / allowed_evidence / new_information / information_gain_target / previous_section_dependency / depends_on / avoid_repeating / author_analysis`（`validate_outline` 保留并兼容旧 `purpose`，旧大纲回退推导角色/依赖/证据字段）。`section_role` 限定 `background/principle/implementation/comparison/evaluation/conclusion`；`depends_on` 只能指向更早章节，产出 `dependencies` 图。`merge_similar_outline_sections` 在 `stage_outline`/`outline_review` 生成前合并核心研究问题高度相似（≥0.75）的章节，禁止为凑章节数拆分，`validate_outline` 默认 `min_sections=1`。`build_section_research_plan` 为每章产出独立问题、允许事实/证据、充分性状态（素材不足时缩小建议篇幅并注入「当前素材不足以确认」约束）、信息增量目标（与前后文换说法相似即判无增量）与前文核心观点/禁止重复清单；写作 Prompt 注入这些字段与前文已写核心观点。`analyze_outline_quality` 确定性检查研究问题重复、无信息增量、标题句式重复、README 目录翻译（≥半数标题命中素材 `##/###`）、偏离 EditorialBrief（共享二元组 <4）与依赖错误；issues 合并进 `outline_review` 并阻断 `ok`（人工编辑大纲的缺失字段不触发自动重写），`outline_review` 输出 `section_research_plan`，`writing` 输出 `section_research_plan` 并逐章落库研究问题/角色/增量目标/证据状态。
 - **写作与质检注入**：`stage_writing` 的 `common_vars` 必须传 `editorial_brief` 与上述 8 个职责字段 + `written_titles`；`article.j2`（creative 默认模板）与 `technical.j2` 都必须包含 EditorialBrief/本章职责占位与四层观点要求，改模板后必须同步 DB 覆盖层。`outline.j2`/`outline_review.j2`/`quality_review.j2`/`quality_evaluate.j2` 同样需要同步。

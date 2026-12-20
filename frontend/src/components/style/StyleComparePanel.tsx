@@ -124,7 +124,7 @@ export function StyleComparePanel() {
   const [selectedArticleId, setSelectedArticleId] = useState("");
   const [selectedSourceId, setSelectedSourceId] = useState("");
   const [platform, setPlatform] = useState("wechat");
-  const [articleType, setArticleType] = useState("technical");
+  const [articleType, setArticleType] = useState("deep_analysis");
   const [mode, setMode] = useState("creative");
   const [instruction, setInstruction] = useState("");
   const [targetWords, setTargetWords] = useState("1000");

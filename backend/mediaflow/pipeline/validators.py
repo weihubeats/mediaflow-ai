@@ -243,11 +243,11 @@ def validate_claims(data: Any) -> list[dict]:
     return claims[:30]
 
 
-def validate_editorial_brief(data: dict) -> dict:
+def validate_editorial_brief(data: dict, *, article_type: str = "") -> dict:
     """EditorialBrief 校验与归一化（与 validate_outline 同层）。"""
     from mediaflow.pipeline.editorial import validate_editorial_brief as _validate
 
-    return _validate(data)
+    return _validate(data, article_type=article_type)
 
 
 def _as_text_list(value: object, limit: int = 6) -> list[str]:
@@ -265,7 +265,9 @@ def _as_text_list(value: object, limit: int = 6) -> list[str]:
     return result[:limit]
 
 
-def validate_outline(data: dict, target_words: int, *, min_sections: int = 1) -> dict:
+def validate_outline(
+    data: dict, target_words: int, *, min_sections: int = 1, article_type: str = ""
+) -> dict:
     """大纲校验与归一化：唯一 section_id、章节研究任务字段、依赖、估算字数与目标对齐。"""
     if not isinstance(data, dict):
         raise ValueError("大纲输出不是 JSON 对象")
@@ -301,7 +303,9 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 1) ->
     normalized: list[dict] = []
     total = 0
     for index, raw in enumerate(prepared):
-        section = _normalize_outline_section(raw, index, len(prepared), ids)
+        section = _normalize_outline_section(
+            raw, index, len(prepared), ids, article_type=article_type
+        )
         estimated = int(raw.get("estimated_length") or 0)
         if estimated <= 0:
             estimated = max(200, target_words // max(1, len(prepared)))
@@ -316,6 +320,8 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 1) ->
             "research_question": section["research_question"],
             "section_role": section["section_role"],
             "section_role_label": section["section_role_label"],
+            "section_role_type": section.get("section_role_type", ""),
+            "section_role_type_label": section.get("section_role_type_label", ""),
             "key_claims": section["key_claims"],
             "required_evidence": section["required_evidence"],
             "must_study": section["must_study"],
@@ -371,7 +377,12 @@ def validate_outline(data: dict, target_words: int, *, min_sections: int = 1) ->
                 f"大纲估算总字数 {total} 低于目标 {target_words}；"
                 "不强制扩写凑字数，请保持章节信息增量与观点密度"
             )
-    return {"sections": normalized, "estimated_total": total, "drift_warning": drift}
+    return {
+        "sections": normalized,
+        "estimated_total": total,
+        "drift_warning": drift,
+        "article_type": article_type or "",
+    }
 
 
 _EXPERIENCE_PATTERNS: tuple[re.Pattern[str], ...] = (

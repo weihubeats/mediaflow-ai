@@ -18,6 +18,7 @@ import re
 from collections import Counter
 from typing import Any
 
+from mediaflow.pipeline.article_types import article_type_content_checks
 from mediaflow.pipeline.claims import build_claim_report
 from mediaflow.pipeline.editorial import (
     build_section_increment_report,
@@ -208,6 +209,7 @@ def run_deterministic_checks(
     material_text: str = "",
     manual_title: str = "",
     style_rules: str = "",
+    article_type: str = "",
     max_issues: int = 80,
 ) -> dict[str, Any]:
     """执行全部确定性检查，返回质量报告骨架（dimensions/issues/metrics）。"""
@@ -935,7 +937,24 @@ def run_deterministic_checks(
         claims=claim_report["claims"],
         target_words=target_words,
         title=title,
+        article_type=article_type,
     )
+    type_checks = (
+        article_type_content_checks(content, article_type) if article_type else None
+    )
+    if type_checks:
+        for warning in type_checks.get("warnings") or []:
+            add_issue(
+                "article_type_fit_gap",
+                dimension="style_consistency",
+                severity="minor",
+                message=(
+                    f"文章类型（{type_checks.get('label') or article_type}）：{warning}"
+                ),
+                why="正文缺少该文章类型的典型特征，可能与读者预期不符",
+                suggestion="按文章类型的特征补齐对应内容（可参考类型审查清单）",
+                fixable=False,
+            )
     for item in increment_report["repeated_conclusions"][:5]:
         add_issue(
             "increment_repeated_conclusion",
@@ -1055,6 +1074,7 @@ def run_deterministic_checks(
         "editorial_template_score": editorial_quality["ai_template_expressions"]["score"],
         "editorial_completeness_ok": editorial_quality["completeness"]["ok"],
         "editorial_must_fix_count": len(editorial_quality["must_fix_paragraphs"]),
+        "article_type_fit_warnings": len((type_checks or {}).get("warnings") or []),
         "sources_count": len(source_list),
         "tech_term_hits": tech_term_hits,
         "style_rules_provided": bool((style_rules or "").strip()),

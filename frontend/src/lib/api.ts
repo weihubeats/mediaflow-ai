@@ -580,6 +580,8 @@ export const api = {
     );
   },
   getRun: (id: string) => get<import("./types").GenerationRunItem>(`/api/v1/pipeline/runs/${id}`),
+  articleTypeCatalog: () =>
+    get<import("./types").ArticleTypeCatalog>("/api/v1/article-types"),
   getArticleCost: (articleId: string) =>
     get<import("./types").ArticleCostSummary>(`/api/v1/pipeline/articles/${articleId}/cost`),
   cancelRun: (id: string) =>
@@ -591,7 +593,12 @@ export const api = {
     ),
   regenerateRun: (
     id: string,
-    body: { instruction?: string; target_words?: number; interrupt?: boolean } = {},
+    body: {
+      instruction?: string;
+      target_words?: number;
+      interrupt?: boolean;
+      article_type?: string;
+    } = {},
   ) =>
     post<{
       run: import("./types").GenerationRunItem;

@@ -762,7 +762,7 @@ describe("StyleComparePanel（Prompt 05 A/B/C 对比）", () => {
     expect(estimateCall?.body).toMatchObject({
       material_title: "SQLite 性能调优",
       platform: "wechat",
-      article_type: "technical",
+      article_type: "deep_analysis",
       mode: "creative",
       target_words: 1000,
       reference_text: "# SQLite 性能调优：先给结论\n\n大家好，我是阿伟。",

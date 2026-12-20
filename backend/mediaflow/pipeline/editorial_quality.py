@@ -28,6 +28,12 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urlparse
 
+from mediaflow.pipeline.article_types import (
+    article_type_content_checks,
+    article_type_label,
+    normalize_article_type,
+    review_checklist_for,
+)
 from mediaflow.pipeline.claims import CAUSAL_MARKERS, CERTAINTY_MARKERS, HEDGE_MARKERS
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -1884,8 +1890,13 @@ def build_editorial_quality_review(
     references: list[dict] | None = None,
     target_words: int = 0,
     title: str = "",
+    article_type: str = "",
+    review_checklist: list[str] | None = None,
 ) -> dict:
-    """Independent Editorial Quality Review（不调用模型，不与事实审查混同）。"""
+    """Independent Editorial Quality Review（不调用模型，不与事实审查混同）。
+
+    传入 `article_type` 时追加类型特征的确定性检查与类型审查清单（只提示不阻断）。
+    """
     parsed = _parse_article(content or "")
     article_sections = parsed["sections"]
     _attach_outline(article_sections, sections)
@@ -1936,6 +1947,21 @@ def build_editorial_quality_review(
         f"论证质量 {argumentation['score']}/100，AI 模板化问题 {len(template_issues)} 处，"
         f"完整性错误 {len(completeness_issues)} 处，必须修改段落 {len(must_fix)} 处"
     )
+    canonical_type = normalize_article_type(article_type) if article_type else ""
+    type_checks = (
+        article_type_content_checks(content or "", canonical_type)
+        if canonical_type
+        else {"article_type": "", "label": "", "ok": True, "warnings": [], "metrics": {}}
+    )
+    checklist = (
+        [str(item) for item in review_checklist if str(item).strip()]
+        if review_checklist
+        else review_checklist_for(canonical_type)
+    )
+    type_warnings = [
+        f"文章类型（{type_checks.get('label') or article_type_label(canonical_type)}）：{item}"
+        for item in (type_checks.get("warnings") or [])
+    ] if canonical_type else []
     return {
         "ok": ok,
         "report_type": "editorial_quality_review",
@@ -1978,6 +2004,13 @@ def build_editorial_quality_review(
         },
         "warnings": [
             f"编辑质量：{item['message']}" for item in must_fix[:12]
-        ],
+        ]
+        + type_warnings,
         "brief_focus": _as_text((brief or {}).get("core_question")) if isinstance(brief, dict) else "",
+        "article_type": {
+            "key": canonical_type,
+            "label": article_type_label(canonical_type) if canonical_type else "",
+            "content_checks": type_checks,
+            "review_checklist": checklist,
+        },
     }

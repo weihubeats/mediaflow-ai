@@ -972,7 +972,7 @@ async def test_feedback_saved_and_learning_proposals_require_approval(client, mo
     assert all(item["confidence"] == 0.45 for item in proposals)
     assert all(item["source"] == "compare_feedback" for item in proposals)
     assert all(item["platform"] == "blog" for item in proposals)
-    assert all(item["article_type"] == "technical" for item in proposals)
+    assert all(item["article_type"] == "deep_analysis" for item in proposals)
     by_category = {item["category"]: item for item in proposals}
     assert "在当今技术快速发展的时代" in by_category["LANGUAGE"]["rule"]
     structure_rules = [item["rule"] for item in proposals if item["category"] == "STRUCTURE"]
@@ -1128,7 +1128,7 @@ async def test_platform_and_article_type_isolation(client, monkeypatch):
     assert "本地优先不是情怀" not in blog_prompt
     assert "博客技术终稿" in blog_prompt
     assert blog_snapshot["corpus_sources"] == ["博客技术终稿"]
-    assert blog_snapshot["visual_habits"]["scope"] == {"platform": "blog", "article_type": "technical"}
+    assert blog_snapshot["visual_habits"]["scope"] == {"platform": "blog", "article_type": "deep_analysis"}
     assert blog_snapshot["visual_habits"]["draft_count"] == 1
 
     wechat = await client.post(
@@ -1150,7 +1150,7 @@ async def test_platform_and_article_type_isolation(client, monkeypatch):
     assert "先说结论：开启 WAL 模式后" not in wechat_prompt
     assert "公众号观点终稿" in wechat_prompt
     assert wechat_snapshot["corpus_sources"] == ["公众号观点终稿"]
-    assert wechat_snapshot["visual_habits"]["scope"] == {"platform": "wechat", "article_type": "opinion"}
+    assert wechat_snapshot["visual_habits"]["scope"] == {"platform": "wechat", "article_type": "opinion_commentary"}
     assert wechat_snapshot["visual_habits"]["draft_count"] == 1
 
     # 通用平台不注入平台/类型专属规则，但通用规则仍生效

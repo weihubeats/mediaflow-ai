@@ -27,6 +27,7 @@ from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.db.base import new_uuid, utcnow
 from mediaflow.style.common import (
     MIN_INJECT_CONFIDENCE,
+    article_type_query_values,
     normalize_article_type,
     normalize_platform,
     reference_confidence,
@@ -405,7 +406,7 @@ class StyleReferenceImporter:
                 "author": row.author,
                 "url": row.url,
                 "platform": row.platform,
-                "article_type": row.article_type,
+                "article_type": normalize_article_type(row.article_type),
                 "source_kind": row.source_kind,
                 "content_hash": row.content_hash,
                 "usage": row.usage,
@@ -422,12 +423,13 @@ class StyleReferenceImporter:
     async def _find_duplicate(
         self, *, content_hash: str, url: str, platform: str, article_type: str
     ) -> ImportedArticle | None:
+        type_values = article_type_query_values(article_type) or (article_type,)
         async with self._factory() as session:
             row = (await session.execute(
                 select(ImportedArticle).where(
                     ImportedArticle.content_hash == content_hash,
                     ImportedArticle.platform == platform,
-                    ImportedArticle.article_type == article_type,
+                    ImportedArticle.article_type.in_(type_values),
                 )
             )).scalars().first()
             if row is not None:
@@ -437,7 +439,7 @@ class StyleReferenceImporter:
                     select(ImportedArticle).where(
                         ImportedArticle.url == url,
                         ImportedArticle.platform == platform,
-                        ImportedArticle.article_type == article_type,
+                        ImportedArticle.article_type.in_(type_values),
                     )
                 )).scalars().first()
             return row
@@ -561,6 +563,7 @@ class StyleReferenceImporter:
         proposal_ids: list[str] = []
         rules: list[str] = []
         platform_norm = normalize_platform(platform)
+        type_values = article_type_query_values(article_type) or (article_type,)
         for fingerprint, bucket in groups.items():
             rule_text = bucket["rule"]
             occurrences = len(bucket["article_ids"])
@@ -585,7 +588,7 @@ class StyleReferenceImporter:
                         StyleProposal.fingerprint == fingerprint,
                         StyleProposal.source == SOURCE_IMPORTED,
                         StyleProposal.platform == platform_norm,
-                        StyleProposal.article_type == article_type,
+                        StyleProposal.article_type.in_(type_values),
                     )
                     .order_by(StyleProposal.created_at.asc())
                 )).scalars().all()
@@ -645,7 +648,8 @@ class StyleReferenceImporter:
             if platform:
                 stmt = stmt.where(StyleProposal.platform == normalize_platform(platform))
             if article_type:
-                stmt = stmt.where(StyleProposal.article_type == article_type)
+                type_values = article_type_query_values(article_type) or (article_type,)
+                stmt = stmt.where(StyleProposal.article_type.in_(type_values))
             rows = (await session.execute(stmt)).scalars().all()
         return len([row for row in rows if row.confidence < MIN_INJECT_CONFIDENCE])
 
@@ -663,7 +667,8 @@ class StyleReferenceImporter:
             if platform:
                 stmt = stmt.where(ImportedArticle.platform == normalize_platform(platform))
             if article_type:
-                stmt = stmt.where(ImportedArticle.article_type == normalize_article_type(article_type))
+                type_values = article_type_query_values(article_type) or (article_type,)
+                stmt = stmt.where(ImportedArticle.article_type.in_(type_values))
             rows = (await session.execute(stmt)).scalars().all()
         result: list[dict] = []
         for row in rows:
@@ -675,7 +680,7 @@ class StyleReferenceImporter:
                 "title": row.title,
                 "author": row.author or analysis.get("author", ""),
                 "platform": row.platform,
-                "article_type": row.article_type,
+                "article_type": normalize_article_type(row.article_type),
                 "usage": row.usage,
                 "source_kind": row.source_kind,
                 "content_hash": row.content_hash,
@@ -733,7 +738,8 @@ class StyleReferenceImporter:
             if platform_norm:
                 stmt = stmt.where(ImportedArticle.platform == platform_norm)
             if type_norm:
-                stmt = stmt.where(ImportedArticle.article_type == type_norm)
+                type_values = article_type_query_values(type_norm) or (type_norm,)
+                stmt = stmt.where(ImportedArticle.article_type.in_(type_values))
             if article_ids:
                 stmt = stmt.where(ImportedArticle.id.in_(article_ids))
             rows = (await session.execute(stmt)).scalars().all()
@@ -741,7 +747,8 @@ class StyleReferenceImporter:
             if platform_norm:
                 proposal_stmt = proposal_stmt.where(StyleProposal.platform == platform_norm)
             if type_norm:
-                proposal_stmt = proposal_stmt.where(StyleProposal.article_type == type_norm)
+                type_values = article_type_query_values(type_norm) or (type_norm,)
+                proposal_stmt = proposal_stmt.where(StyleProposal.article_type.in_(type_values))
             proposals = (await session.execute(proposal_stmt)).scalars().all()
 
         articles: list[dict] = []
@@ -775,7 +782,8 @@ class StyleReferenceImporter:
             if platform:
                 stmt = stmt.where(StyleProposal.platform == normalize_platform(platform))
             if article_type:
-                stmt = stmt.where(StyleProposal.article_type == normalize_article_type(article_type))
+                type_values = article_type_query_values(article_type) or (article_type,)
+                stmt = stmt.where(StyleProposal.article_type.in_(type_values))
             stmt = stmt.order_by(StyleProposal.created_at.desc())
             rows = (await session.execute(stmt)).scalars().all()
         result: list[dict] = []
@@ -800,7 +808,7 @@ class StyleReferenceImporter:
                 "suggested_action": row.suggested_action,
                 "source": row.source,
                 "platform": row.platform or "generic",
-                "article_type": row.article_type,
+                "article_type": normalize_article_type(row.article_type),
                 "article_id": row.article_id,
                 "created_at": row.created_at.strftime("%Y-%m-%dT%H:%M:%SZ")
                 if row.created_at else None,
@@ -918,11 +926,12 @@ class StyleReferenceImporter:
 
     async def _load_scope_rows(self, *, platform: str, article_type: str) -> list[dict]:
         async with self._factory() as session:
+            type_values = article_type_query_values(article_type) or (article_type,)
             rows = (await session.execute(
                 select(ImportedArticle)
                 .where(
                     ImportedArticle.platform == normalize_platform(platform),
-                    ImportedArticle.article_type == article_type,
+                    ImportedArticle.article_type.in_(type_values),
                 )
                 .order_by(ImportedArticle.created_at.asc())
             )).scalars().all()
@@ -937,7 +946,7 @@ class StyleReferenceImporter:
             "author": row.author,
             "content": row.content,
             "platform": row.platform,
-            "article_type": row.article_type,
+            "article_type": normalize_article_type(row.article_type),
             "source_kind": row.source_kind,
             "content_hash": row.content_hash,
             "usage": row.usage,

@@ -19,7 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
 from mediaflow.models.article import VERSION_SOURCE_AI, ArticleVersion
-from mediaflow.style.common import MIN_INJECT_CONFIDENCE, normalize_platform, rule_fingerprint
+from mediaflow.style.common import (
+    MIN_INJECT_CONFIDENCE,
+    normalize_article_type,
+    normalize_platform,
+    rule_fingerprint,
+)
 from mediaflow.style.corpus_service import CorpusService
 from mediaflow.style.models import (
     PROPOSAL_APPROVED,
@@ -138,7 +143,7 @@ class FeedbackService:
             "selected_title": selected_title,
             "run_id": latest_run.id if latest_run else None,
             "platform": str(snap.get("platform") or "generic"),
-            "article_type": str(snap.get("article_type") or ""),
+            "article_type": normalize_article_type(str(snap.get("article_type") or "")),
             "diff_stats": diff_analysis.get("stats") or {},
             "similarity_ratio": diff_analysis.get("similarity_ratio"),
             "chapter_reorg": chapter_reorg_detected(ai_content, current_content) if ai_content else False,
@@ -170,6 +175,8 @@ class FeedbackService:
         article = await article_service.get(article_id)
         if not (article.content or "").strip():
             raise ValidationError("文章内容为空，不能确认终稿")
+        # 新写入统一使用 canonical key（旧别名自动归一化；未知值保留原值）
+        article_type = normalize_article_type(article_type)
 
         # 定位 AI 初稿与去 AI 味版本（第三个取最新；没有则留空）
         async with self._factory() as session:
@@ -475,7 +482,7 @@ class FeedbackService:
             "deai_version_no": row.deai_version_no,
             "title": row.title,
             "platform": row.platform,
-            "article_type": row.article_type,
+            "article_type": normalize_article_type(row.article_type),
             "note": row.note,
             "diff_stats": (row.diff_analysis or {}).get("stats"),
             "similarity_ratio": (row.diff_analysis or {}).get("similarity_ratio"),
@@ -505,7 +512,7 @@ class FeedbackService:
             "suggested_action": row.suggested_action,
             "source": row.source,
             "platform": row.platform or "generic",
-            "article_type": row.article_type,
+            "article_type": normalize_article_type(row.article_type),
             "evolution_id": row.evolution_id,
             "article_id": row.article_id,
             "created_at": row.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.created_at else None,

@@ -80,12 +80,21 @@ Service 与 API 层不动；不提前引入任何 V1.0 用不到的基础设施�
 ## 多阶段生成管线（pipeline/）
 
 `pipeline/runner.py` 负责编排/进度/取消/恢复，`pipeline/stages.py` 每阶段只做
-「渲染 Prompt → 调 Provider → 校验」；阶段顺序 12 个：
-`source_analysis → understand → fact_extraction → angle_selection → outline →
-outline_review → writing → article_assembly → title_generation → quality_review →
-deai → final_validation`。阶段结果经 `StageRecorder` 短事务落库（AI 调用期间不持有事务）；
+「渲染 Prompt → 调 Provider → 校验」；阶段顺序 20 个：
+`source_analysis → understand → article_type_selection → source_research →
+fact_extraction → angle_selection → editorial_brief → outline → outline_review →
+targeted_research → writing → article_assembly → style_polish → title_generation →
+quality_review → editorial_quality_review → quality_revise → deai → technical_review →
+final_validation`。阶段结果经 `StageRecorder` 短事务落库（AI 调用期间不持有事务）；
 `StageRun` 记录 prompt 快照/模板版本/Token。`extra.start_stage` 用于强制重跑（单章重生成），
 未指定则自然恢复跳过已有输出的阶段。`final_validation` 汇总来源引用并追加「## 参考来源」。
+
+文章类型与结构化写作风格由 `pipeline/article_types.py` 统一注册（8 个类型、章节角色词表、
+类型默认风格基线、写作模板路由），`GET /api/v1/article-types` 暴露目录；`article_type_selection`
+在显式已知类型时零模型调用，auto 时一次轻量模型判断并回退确定性推断；`targeted_research`
+按章节定向检索证据；`style_polish` 按作者表达基线润色正文（faithful 跳过）。有效风格由
+`branding/style_inheritance.py` 按「单篇 > 作者全局/平台/类型 > 类型默认基线」解析并固化在
+`config_snapshot.effective_style`，下游审查/修订读取润色后的正文。
 
 ## 发布中心（publishers/，Prompt 07）
 

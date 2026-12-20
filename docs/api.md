@@ -74,10 +74,12 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| GET | `/article-types` | 文章类型目录（8 类型 key/label/description/section_roles/writing_template/is_primary、default_type） |
 | POST | `/pipeline/runs` | 创建生成运行 `{mode, source_id?, manual_text?, target_words?, platform?, article_type?, instruction?, extra?}` |
 | GET | `/pipeline/runs` | 运行列表 |
-| GET | `/pipeline/stages` | 阶段定义（key/label 顺序） |
+| GET | `/pipeline/stages` | 阶段定义（key/label 顺序，共 20 阶段） |
 | GET | `/pipeline/runs/{run_id}` | 运行详情（status/current_stage/completed_stages/stage_runs/stage_outputs/config_snapshot/article_id） |
+| POST | `/pipeline/runs/{run_id}/regenerate` | 整篇重新生产（新建 run 全链路重跑；可覆盖 `instruction` / `target_words` / `article_type`，不传 `article_type` 沿用上次，空串重新自动判断） |
 | POST | `/pipeline/runs/{run_id}/cancel` | 取消 |
 | POST | `/pipeline/runs/{run_id}/resume` | 断点恢复/从 `extra.start_stage` 重跑 |
 | PUT | `/pipeline/runs/{run_id}/outline` | 编辑大纲（裁剪后续阶段输出） |

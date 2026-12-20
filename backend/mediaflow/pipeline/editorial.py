@@ -16,6 +16,14 @@ import math
 import re
 from typing import Any
 
+from mediaflow.pipeline.article_types import (
+    allowed_section_roles,
+    article_type_label,
+    brief_extensions_for_type,
+    role_legacy_map,
+    section_roles_catalog,
+)
+
 BRIEF_FIELDS = (
     "core_question",
     "target_reader",
@@ -166,7 +174,7 @@ def _as_str_list(value: Any, limit: int = 8) -> list[str]:
     return result[:limit]
 
 
-def validate_editorial_brief(data: Any) -> dict:
+def validate_editorial_brief(data: Any, *, article_type: str = "") -> dict:
     """校验并归一化 EditorialBrief（10 个字段），缺核心字段直接报错。"""
     if not isinstance(data, dict):
         raise ValueError("文章策划报告不是 JSON 对象")
@@ -193,6 +201,19 @@ def validate_editorial_brief(data: Any) -> dict:
     brief["key_evidence"] = evidence[:8]
     brief["excluded_topics"] = _as_str_list(data.get("excluded_topics"), limit=10)
     brief["primary_question"] = brief["core_question"]
+    # 文章类型专属策划字段（type_extensions）：保留模型输出，缺失不阻断
+    extensions: dict[str, str] = {}
+    raw_extensions = data.get("type_extensions") if isinstance(data.get("type_extensions"), dict) else {}
+    for key in brief_extensions_for_type(article_type):
+        raw_value = raw_extensions.get(key, data.get(key))
+        if isinstance(raw_value, (list, tuple)):
+            value = "；".join(str(item).strip() for item in raw_value if str(item).strip())
+        else:
+            value = _as_text(raw_value)
+        if value:
+            extensions[key] = value[:300]
+    brief["type_extensions"] = extensions
+    brief["article_type"] = article_type or ""
     missing = [field for field in REQUIRED_BRIEF_FIELDS if not brief.get(field)]
     if missing:
         raise ValueError(f"文章策划报告缺少必填字段: {', '.join(missing)}")
@@ -200,11 +221,24 @@ def validate_editorial_brief(data: Any) -> dict:
 
 
 def brief_quality_checks(
-    brief: dict, facts: list[dict] | None = None, material_text: str = ""
+    brief: dict,
+    facts: list[dict] | None = None,
+    material_text: str = "",
+    *,
+    article_type: str = "",
 ) -> dict:
     """EditorialBrief 质量检查：是否 README 复述、观点是否有推理、证据是否可追溯。"""
     facts = facts or []
     warnings: list[str] = []
+    extensions = brief.get("type_extensions") if isinstance(brief.get("type_extensions"), dict) else {}
+    extension_keys = brief_extensions_for_type(article_type)
+    extension_missing = [
+        key for key in extension_keys if not str(extensions.get(key) or "").strip()
+    ]
+    if extension_missing:
+        warnings.append(
+            "文章类型建议补充的策划字段未填写：" + "、".join(extension_missing)
+        )
     thesis = str(brief.get("central_thesis") or "")
     insight = str(brief.get("author_insight") or "")
     core_question = str(brief.get("core_question") or "")
@@ -291,6 +325,9 @@ def brief_quality_checks(
         "evidence_matched": len(matched_evidence),
         "unmatched_evidence": unmatched_evidence,
         "excluded_topics_count": len(excluded),
+        "article_type": article_type or "",
+        "type_extensions": extensions,
+        "extension_missing": extension_missing,
         "warnings": warnings,
     }
 
@@ -356,16 +393,22 @@ def _text_similarity(left: str, right: str) -> float:
     )
 
 
-def _section_role(section: dict, index: int, total: int) -> tuple[str, bool]:
+def _section_role(section: dict, index: int, total: int, article_type: str = "") -> tuple[str, bool]:
     raw = str(
         section.get("section_role")
         or section.get("role")
         or section.get("information_role")
         or ""
     ).strip()
-    role = _SECTION_ROLE_ALIASES.get(raw) or _SECTION_ROLE_ALIASES.get(raw.lower())
-    if role:
-        return role, False
+    if raw:
+        legacy_map = role_legacy_map(article_type) if article_type else {}
+        if raw in legacy_map:
+            return legacy_map[raw], False
+        if raw.lower() in legacy_map:
+            return legacy_map[raw.lower()], False
+        role = _SECTION_ROLE_ALIASES.get(raw) or _SECTION_ROLE_ALIASES.get(raw.lower())
+        if role:
+            return role, False
     text = " ".join(
         str(section.get(key) or "")
         for key in ("title", "section_purpose", "purpose", "main_question", "new_information")
@@ -478,13 +521,30 @@ def _normalize_outline_section(
     index: int = 0,
     total: int = 1,
     section_ids: list[str] | None = None,
+    *,
+    article_type: str = "",
 ) -> dict:
     section = section if isinstance(section, dict) else {}
     purpose = str(section.get("section_purpose") or section.get("purpose") or "").strip()
     main_question = str(section.get("research_question") or section.get("main_question") or "").strip()
     if not main_question:
         main_question = str(section.get("main_question") or "").strip()
-    role, role_inferred = _section_role(section, index, max(1, total))
+    role, role_inferred = _section_role(section, index, max(1, total), article_type)
+    raw_role = str(
+        section.get("section_role")
+        or section.get("role")
+        or section.get("information_role")
+        or ""
+    ).strip()
+    catalog = section_roles_catalog(article_type) if article_type else {}
+    type_role = ""
+    if raw_role and raw_role not in SECTION_ROLES:
+        if raw_role in catalog:
+            type_role = raw_role
+        elif raw_role.lower() in catalog and raw_role.lower() not in SECTION_ROLES:
+            type_role = raw_role.lower()
+    elif raw_role in catalog and raw_role not in SECTION_ROLES:
+        type_role = raw_role
     required_evidence = _as_str_list(section.get("required_evidence"), limit=6)
     must_study = _as_str_list(
         section.get("must_study") or section.get("required_material") or [], limit=6
@@ -516,6 +576,8 @@ def _normalize_outline_section(
         "research_question": main_question,
         "section_role": role,
         "section_role_label": SECTION_ROLE_LABELS.get(role, role),
+        "section_role_type": type_role,
+        "section_role_type_label": catalog.get(type_role, "") if type_role else "",
         "section_role_inferred": role_inferred,
         "key_claims": _as_str_list(section.get("key_claims"), limit=6),
         "required_evidence": required_evidence,
@@ -573,12 +635,15 @@ def merge_similar_outline_sections(
     sections: list[dict],
     *,
     threshold: float = 0.75,
+    article_type: str = "",
 ) -> dict:
     """生成前合并核心研究问题高度相似的章节，避免同一观点在多章反复扩写。"""
     raw_sections = [s for s in (sections or []) if isinstance(s, dict)]
     ids = _outline_section_ids(raw_sections)
     items = [
-        _normalize_outline_section(sec, index, len(raw_sections), ids)
+        _normalize_outline_section(
+            sec, index, len(raw_sections), ids, article_type=article_type
+        )
         for index, sec in enumerate(raw_sections)
     ]
     merges: list[dict] = []
@@ -661,6 +726,7 @@ def build_section_research_plan(
     brief: dict | None = None,
     facts: list[dict] | None = None,
     material_text: str = "",
+    article_type: str = "",
 ) -> dict:
     """章节研究规划：独立研究问题、信息依赖、证据范围、信息增量目标与防重复清单。"""
     raw_sections = [s for s in (sections or []) if isinstance(s, dict)]
@@ -670,7 +736,9 @@ def build_section_research_plan(
         str(f.get("fact_id") or ""): f for f in facts if str(f.get("fact_id") or "")
     }
     items = [
-        _normalize_outline_section(sec, index, len(raw_sections), ids)
+        _normalize_outline_section(
+            sec, index, len(raw_sections), ids, article_type=article_type
+        )
         for index, sec in enumerate(raw_sections)
     ]
 
@@ -905,8 +973,11 @@ def build_section_research_plan(
             prior_supported = True
 
     role_counts: dict[str, int] = {}
+    type_role_counts: dict[str, int] = {}
     for item in plan_sections:
         role_counts[item["section_role"]] = role_counts.get(item["section_role"], 0) + 1
+        type_key = item.get("section_role_type") or item["section_role"]
+        type_role_counts[type_key] = type_role_counts.get(type_key, 0) + 1
     if len(plan_sections) >= 3 and len(role_counts) == 1:
         warnings.append("所有章节承担相同的 section_role，需明确区分背景/原理/实现/对比/评价/结论")
 
@@ -915,6 +986,8 @@ def build_section_research_plan(
         "issues": issues,
         "warnings": warnings,
         "sections": plan_sections,
+        "article_type": article_type or "",
+        "article_type_label": article_type_label(article_type) if article_type else "",
         "dependencies": {
             "nodes": [
                 {
@@ -922,6 +995,8 @@ def build_section_research_plan(
                     "title": item["title"],
                     "section_role": item["section_role"],
                     "section_role_label": item["section_role_label"],
+                    "section_role_type": item.get("section_role_type", ""),
+                    "section_role_type_label": item.get("section_role_type_label", ""),
                 }
                 for item in plan_sections
             ],
@@ -932,6 +1007,7 @@ def build_section_research_plan(
         "information_gain_issues": information_gain_issues,
         "evidence_gaps": evidence_gaps,
         "role_counts": role_counts,
+        "type_role_counts": type_role_counts,
     }
 
 
@@ -940,16 +1016,24 @@ def analyze_outline_quality(
     brief: dict | None = None,
     facts: list[dict] | None = None,
     material_text: str = "",
+    *,
+    article_type: str = "",
 ) -> dict:
     """大纲质量分析：职责重复、研究问题独立性、信息增量、标题句式、README 翻译、是否偏离核心问题。"""
     raw_sections = [sec for sec in (sections or []) if isinstance(sec, dict)]
     ids = _outline_section_ids(raw_sections)
     items = [
-        _normalize_outline_section(sec, index, len(raw_sections), ids)
+        _normalize_outline_section(
+            sec, index, len(raw_sections), ids, article_type=article_type
+        )
         for index, sec in enumerate(raw_sections)
     ]
     research_plan = build_section_research_plan(
-        raw_sections, brief=brief, facts=facts, material_text=material_text
+        raw_sections,
+        brief=brief,
+        facts=facts,
+        material_text=material_text,
+        article_type=article_type,
     )
     issues: list[str] = []
     warnings: list[str] = []
@@ -1130,6 +1214,9 @@ def analyze_outline_quality(
         "information_gain_issues": research_plan.get("information_gain_issues") or [],
         "evidence_gaps": research_plan.get("evidence_gaps") or [],
         "role_counts": research_plan.get("role_counts") or {},
+        "type_role_counts": research_plan.get("type_role_counts") or {},
+        "article_type": article_type or "",
+        "allowed_section_roles": list(allowed_section_roles(article_type)),
     }
 
 

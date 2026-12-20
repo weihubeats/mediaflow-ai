@@ -273,7 +273,7 @@ async def test_writing_prompts_apply_brand_and_avoid_mid_article_intro(client, s
     assert snapshot["writing_context"]["author_profile"]["author_name"] == "阿伟"
     assert snapshot["writing_context"]["mode"] == "creative"
     assert snapshot["platform"] == "wechat"
-    assert snapshot["article_type"] == "technical"
+    assert snapshot["article_type"] == "deep_analysis"
 
     # 修改配置后旧运行记录不变
     await _save_brand(client, {**BRAND_ON, "author_name": "新名字", "tone": "更直接"})

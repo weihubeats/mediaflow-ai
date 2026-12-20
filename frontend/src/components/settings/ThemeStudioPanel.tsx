@@ -60,17 +60,14 @@ const PLATFORM_OPTIONS = [
   { value: "generic", label: "通用" },
 ];
 const ARTICLE_TYPES = [
-  { value: "project_intro", label: "技术项目介绍" },
-  { value: "github_deep_dive", label: "GitHub 开源项目深度分析" },
+  { value: "project_recommendation", label: "技术项目推荐" },
+  { value: "tutorial", label: "技术教程" },
+  { value: "deep_analysis", label: "技术深度分析" },
+  { value: "hot_take", label: "行业热点解读" },
+  { value: "opinion_commentary", label: "个人观点评论" },
+  { value: "product_experience", label: "产品体验分享" },
   { value: "technical_explainer", label: "技术原理解释" },
-  { value: "product_comparison", label: "产品和竞品对比" },
-  { value: "industry_trend", label: "行业趋势分析" },
-  { value: "personal_opinion", label: "个人观点文章" },
-  { value: "technical", label: "技术解析" },
-  { value: "tutorial", label: "教程" },
-  { value: "opinion", label: "观点" },
-  { value: "story", label: "故事" },
-  { value: "news", label: "资讯" },
+  { value: "product_comparison", label: "产品/竞品对比" },
 ];
 const WEIGHT_OPTIONS = [400, 500, 600, 700, 800, 900];
 

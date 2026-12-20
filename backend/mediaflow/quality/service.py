@@ -72,6 +72,7 @@ class _EvalContext:
     material_text: str = ""
     manual_title: str = ""
     target_words: int = 0
+    article_type: str = ""
 
 
 def _truncate_content(content: str) -> str:
@@ -191,6 +192,12 @@ class QualityService:
         sources, material_text, manual_title = await PipelineService(
             self._factory, task_service=None
         )._run_sources(run)
+        snapshot = run.config_snapshot or {}
+        article_type = str(
+            snapshot.get("article_type")
+            or (outputs.get("article_type_selection") or {}).get("article_type")
+            or ""
+        )
         return _EvalContext(
             run_id=run.id,
             facts=facts,
@@ -198,6 +205,7 @@ class QualityService:
             material_text=material_text,
             manual_title=manual_title,
             target_words=int(run.target_words or 0),
+            article_type=article_type,
         )
 
     # ---- 评估（确定性 + AI 审阅） ----
@@ -257,6 +265,7 @@ class QualityService:
             material_text=ctx.material_text,
             manual_title=ctx.manual_title,
             style_rules=style_rules,
+            article_type=ctx.article_type,
         )
         if not use_ai:
             return report, "", ""
@@ -490,6 +499,7 @@ class QualityService:
                 material_text=ctx.material_text,
                 manual_title=ctx.manual_title,
                 style_rules=style_rules,
+                article_type=ctx.article_type,
             )
             new_id = await self._insert_row(
                 article_id=parent.article_id,

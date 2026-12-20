@@ -49,6 +49,7 @@ from mediaflow.models.article import (
     ArticleVersion,
 )
 from mediaflow.models.pipeline import RUN_PENDING, RUN_RUNNING, GenerationRun
+from mediaflow.pipeline.article_types import normalize_article_type
 from mediaflow.repositories.articles import (
     ArticleRepository,
     ArticleVersionRepository,
@@ -321,7 +322,7 @@ class ArticleService:
                 tags="[]",
                 status=status,
                 category_id=category_id or None,
-                article_type=(article_type or "").strip()[:32],
+                article_type=normalize_article_type(article_type),
                 publish_platform=(publish_platform or "").strip()[:32],
                 creation_source=source,
             )
@@ -493,7 +494,7 @@ class ArticleService:
                     await self._ensure_category(session, category_id)
                     article.category_id = category_id
             if article_type is not None:
-                article.article_type = article_type.strip()[:32]
+                article.article_type = normalize_article_type(article_type)
             if publish_platform is not None:
                 article.publish_platform = publish_platform.strip()[:32]
             if creation_source is not None:
@@ -1448,7 +1449,7 @@ class ArticleService:
                     article.title = clean_title
                 article.content = body
                 if article_type and not article.article_type:
-                    article.article_type = article_type.strip()[:32]
+                    article.article_type = normalize_article_type(article_type)
                 if publish_platform and not article.publish_platform:
                     article.publish_platform = publish_platform.strip()[:32]
                 article.updated_at = _monotonic_now(article.updated_at)
@@ -1464,7 +1465,7 @@ class ArticleService:
                     content=body,
                     tags="[]",
                     status=ARTICLE_STATUS_DRAFT,
-                    article_type=(article_type or "").strip()[:32],
+                    article_type=normalize_article_type(article_type),
                     publish_platform=(publish_platform or "").strip()[:32],
                     creation_source=source_value,
                 )

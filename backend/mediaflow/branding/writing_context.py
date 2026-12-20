@@ -17,6 +17,11 @@ from datetime import date
 from typing import Any
 
 from mediaflow.branding.template import TemplateVariableError, render_template, validate_template
+from mediaflow.pipeline.article_types import (
+    STYLE_FIELDS,
+    extract_explicit_style,
+    normalize_article_type,
+)
 
 WRITING_CONTEXT_VERSION = 1
 
@@ -130,6 +135,8 @@ class WritingContext:
     article_type: str = ""
     narrative_type: str = ""
     allow_colloquial: bool = False
+    # Phase 1：结构化风格快照（只记录用户显式设置值；本阶段不改变 Prompt 渲染行为）
+    structured_style: dict[str, str] = field(default_factory=dict)
 
     # ---- 序列化（生成记录快照；修改配置不会反向改变历史记录） ----
 
@@ -147,6 +154,11 @@ class WritingContext:
             "article_type": self.article_type,
             "narrative_type": self.narrative_type,
             "allow_colloquial": bool(self.allow_colloquial),
+            "structured_style": {
+                key: self.structured_style[key]
+                for key in STYLE_FIELDS
+                if self.structured_style.get(key)
+            },
         }
 
     @classmethod
@@ -170,9 +182,14 @@ class WritingContext:
             author_brand=dict(raw.get("author_brand") or {}),
             mode=str(raw.get("mode") or "creative"),
             platform=str(raw.get("platform") or "generic"),
-            article_type=str(raw.get("article_type") or ""),
+            article_type=normalize_article_type(str(raw.get("article_type") or "")),
             narrative_type=str(raw.get("narrative_type") or ""),
             allow_colloquial=bool(raw.get("allow_colloquial")),
+            structured_style={
+                str(k): str(v)
+                for k, v in (raw.get("structured_style") or {}).items()
+                if str(k) in STYLE_FIELDS and str(v).strip()
+            },
         )
 
     # ---- 渲染 ----
@@ -412,7 +429,8 @@ def build_writing_context(
         author_brand=brand,
         mode=mode,
         platform=platform or "generic",
-        article_type=article_type or "",
+        article_type=normalize_article_type(article_type),
         narrative_type=narrative_type or "",
         allow_colloquial=bool(config.get("allow_colloquial")),
+        structured_style=extract_explicit_style(config),
     )

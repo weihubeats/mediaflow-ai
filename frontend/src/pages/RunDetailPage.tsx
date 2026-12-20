@@ -44,6 +44,18 @@ const RUN_STATUS_LABELS: Record<string, string> = {
   CANCELLED: "已取消",
 };
 
+const REGEN_ARTICLE_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "project_recommendation", label: "技术项目推荐" },
+  { value: "tutorial", label: "技术教程" },
+  { value: "deep_analysis", label: "技术深度分析" },
+  { value: "hot_take", label: "行业热点解读" },
+  { value: "opinion_commentary", label: "个人观点评论" },
+  { value: "product_experience", label: "产品体验分享" },
+  { value: "technical_explainer", label: "技术原理解释" },
+  { value: "product_comparison", label: "产品/竞品对比" },
+  { value: "", label: "自动判断类型" },
+];
+
 /** 独立创作任务详情页（三栏自适应工作台，支持侧栏收起、任务切换状态恢复、页面刷新不丢状态）。 */
 export function RunDetailPage() {
   const { runId = "" } = useParams();
@@ -55,6 +67,7 @@ export function RunDetailPage() {
   const [regenerateOpen, setRegenerateOpen] = useState(false);
   const [regenInstruction, setRegenInstruction] = useState("");
   const [regenWords, setRegenWords] = useState(3000);
+  const [regenArticleType, setRegenArticleType] = useState("");
 
   const leftOpen = useUiStore((s) => s.runLeftOpen);
   const centerOpen = useUiStore((s) => s.runCenterOpen);
@@ -114,6 +127,7 @@ export function RunDetailPage() {
         instruction: regenInstruction.trim() || undefined,
         target_words: regenWords,
         interrupt: vars.interrupt,
+        article_type: regenArticleType || undefined,
       }),
     onSuccess: (data) => {
       setRegenerateOpen(false);
@@ -331,6 +345,7 @@ export function RunDetailPage() {
             onClick={() => {
               setRegenInstruction(run.instruction ?? "");
               setRegenWords(run.target_words ?? 3000);
+              setRegenArticleType(String(run.config_snapshot?.article_type ?? ""));
               setRegenerateOpen(true);
             }}
             title={
@@ -510,6 +525,23 @@ export function RunDetailPage() {
               value={regenWords}
               onChange={(e) => setRegenWords(Number(e.target.value))}
             />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[12px] font-medium">文章类型</span>
+            <Select
+              aria-label="重新生成文章类型"
+              value={regenArticleType}
+              onChange={(e) => setRegenArticleType(e.target.value)}
+            >
+              {REGEN_ARTICLE_TYPE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+            <span className="mt-1 block text-[11px] text-muted">
+              默认沿用当前文章类型；选择「自动判断类型」会由管线根据素材重新判定。
+            </span>
           </label>
           <div className="flex justify-end gap-2 pt-1">
             <Button size="sm" variant="ghost" onClick={() => setRegenerateOpen(false)}>

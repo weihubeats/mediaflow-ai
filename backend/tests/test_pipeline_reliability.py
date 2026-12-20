@@ -479,8 +479,8 @@ async def test_resume_from_stage_invalidates_stage_and_downstream(client, script
     assert body["status"] == "PENDING"
     assert body["extra"]["start_stage"] == "outline"
     kept = set(body["stage_outputs"].keys()) - {"_warnings"}
-    assert kept == {"source_analysis", "understand", "source_research", "fact_extraction",
-                    "angle_selection", "editorial_brief"}
+    assert kept == {"source_analysis", "understand", "article_type_selection", "source_research",
+                    "fact_extraction", "angle_selection", "editorial_brief"}
     assert "outline" not in body["stage_outputs"]
 
     assert await runner.execute(run_id) == "SUCCESS"
@@ -1250,8 +1250,8 @@ async def test_context_selection_truncation_warnings_and_report(client, scripted
     assert "UNRELATED_FAR_MARKER" not in writing_prompts[0]
     assert any("事实清单因上下文预算被截断" in p for p in writing_prompts)
     # 只传递必要的前文摘要（previous_context 预算 60）；固定开销含 EditorialBrief、
-    # 章节职责字段与写作规则模板，不应随素材长度线性增长
-    assert len(writing_prompts[0]) < len(material) + 7000
+    # 章节职责字段、文章类型/风格指引与写作规则模板，不应随素材长度线性增长
+    assert len(writing_prompts[0]) < len(material) + 9000
 
     # 截断记录写入最终输出，并在 run 告警中明确提示
     final = run["stage_outputs"]["final_validation"]

@@ -20,8 +20,31 @@ from mediaflow.branding.service import (
     detach_brand_segments,
     validate_brand_application,
 )
+from mediaflow.branding.style_inheritance import resolve_effective_style
+from mediaflow.branding.style_profile import (
+    count_emoji,
+    normalize_emoji,
+    render_style_guidance,
+    style_compliance_checks,
+)
 from mediaflow.core.errors import ValidationError
 from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCESS
+from mediaflow.pipeline.article_types import (
+    allowed_section_roles,
+    article_type_catalog,
+    article_type_content_checks,
+    article_type_label,
+    article_type_profile_snapshot,
+    build_article_type_plan,
+    get_article_type,
+    infer_article_type,
+    render_article_type_guidance,
+    research_dimensions_for_type,
+    resolve_article_type,
+    review_checklist_for,
+    section_roles_catalog,
+    type_fit_warnings,
+)
 from mediaflow.pipeline.author_voice import analyze_author_voice
 from mediaflow.pipeline.claims import (
     build_claim_report,
@@ -123,14 +146,17 @@ ProgressHook = Callable[[str, str], Awaitable[None]]  # (stage_key, message)
 STAGE_SEQUENCE: list[str] = [
     "source_analysis",
     "understand",
+    "article_type_selection",
     "source_research",
     "fact_extraction",
     "angle_selection",
     "editorial_brief",
     "outline",
     "outline_review",
+    "targeted_research",
     "writing",
     "article_assembly",
+    "style_polish",
     "title_generation",
     "quality_review",
     "editorial_quality_review",
@@ -143,14 +169,17 @@ STAGE_SEQUENCE: list[str] = [
 STAGE_LABELS: dict[str, str] = {
     "source_analysis": "读取素材",
     "understand": "AI 理解素材",
+    "article_type_selection": "确定文章类型",
     "source_research": "源码研究",
     "fact_extraction": "提取关键事实",
     "angle_selection": "选择创作角度",
     "editorial_brief": "生成文章策划",
     "outline": "生成大纲",
     "outline_review": "大纲审查",
+    "targeted_research": "按章节定向检索",
     "writing": "分章节写作",
     "article_assembly": "组装文章",
+    "style_polish": "作者风格润色",
     "title_generation": "生成标题候选",
     "quality_review": "质量检查",
     "editorial_quality_review": "编辑质量审查",
@@ -164,6 +193,7 @@ STAGE_LABELS: dict[str, str] = {
 LOCAL_STAGE_KEYS: frozenset[str] = frozenset(
     {
         "source_analysis",
+        "targeted_research",
         "article_assembly",
         "editorial_quality_review",
         "technical_review",
@@ -704,6 +734,104 @@ def _writing_identity(
         section_total=section_total,
         include_brand=include_brand,
     )
+
+
+# ---------------------------------------------------------------------------
+# 文章类型与结构化风格辅助（Phase 2）
+# ---------------------------------------------------------------------------
+
+
+def _effective_style_for_ctx(ctx: GenerationContext) -> dict[str, Any]:
+    """读取运行快照里的风格继承结果；快照缺失时按类型基线 + 作者显式配置重算。"""
+    stored = ctx.effective_style if isinstance(ctx.effective_style, dict) else {}
+    if isinstance(stored.get("effective_style"), dict):
+        return stored
+    if stored:
+        return {"effective_style": dict(stored), "sources": {}}
+    config: dict[str, Any] = {}
+    if ctx.writing_context is not None and ctx.writing_context.structured_style:
+        config = dict(ctx.writing_context.structured_style)
+    elif isinstance(ctx.author_brand, dict) and ctx.author_brand:
+        config = dict(ctx.author_brand)
+    return resolve_effective_style(
+        config,
+        article_type=ctx.article_type,
+        platform=ctx.platform,
+        mode=ctx.mode,
+    )
+
+
+def _style_guidance_for_ctx(ctx: GenerationContext, *, max_chars: int = 700) -> str:
+    """结构化作者风格的可执行表达基线（类型默认 + 作者显式覆盖）；无字段返回空串。"""
+    return render_style_guidance(_effective_style_for_ctx(ctx), max_chars=max_chars)
+
+
+def _article_type_guidance_for_ctx(ctx: GenerationContext, *, max_chars: int = 900) -> str:
+    if not ctx.article_type:
+        return ""
+    return render_article_type_guidance(ctx.article_type, max_chars=max_chars)
+
+
+def _review_checklist_text_for_ctx(ctx: GenerationContext) -> str:
+    items = review_checklist_for(ctx.article_type) if ctx.article_type else []
+    return "\n".join(f"- {item}" for item in items)
+
+
+def _section_role_options_for_ctx(ctx: GenerationContext) -> str:
+    catalog = section_roles_catalog(ctx.article_type)
+    roles = allowed_section_roles(ctx.article_type)
+    return "、".join(f"{role}（{catalog.get(role, role)}）" for role in roles)
+
+
+def _outline_guidance_for_ctx(ctx: GenerationContext) -> str:
+    meta = get_article_type(ctx.article_type) if ctx.article_type else None
+    if not meta:
+        return ""
+    return str(meta.get("outline_guidance") or "")
+
+
+def _type_style_vars(ctx: GenerationContext) -> dict[str, Any]:
+    """文章类型与结构化风格相关的模板变量（各阶段共用，保证 Prompt 口径一致）。"""
+    return {
+        "article_type": ctx.article_type or "",
+        "article_type_label": article_type_label(ctx.article_type) if ctx.article_type else "",
+        "article_type_guidance": _article_type_guidance_for_ctx(ctx),
+        "author_style_guidance": _style_guidance_for_ctx(ctx),
+        "review_checklist": _review_checklist_text_for_ctx(ctx),
+        "section_role_options": _section_role_options_for_ctx(ctx),
+        "outline_guidance": _outline_guidance_for_ctx(ctx),
+    }
+
+
+def _targeted_evidence_for_section(ctx: GenerationContext, section_id: str) -> str:
+    """写作阶段注入本章定向检索证据包（事实 + 源码摘录 + 素材片段）。"""
+    data = ctx.targeted_evidence if isinstance(ctx.targeted_evidence, dict) else {}
+    by_section = data.get("by_section") if isinstance(data.get("by_section"), dict) else {}
+    bundle = by_section.get(str(section_id))
+    if not isinstance(bundle, dict):
+        return ""
+    parts: list[str] = []
+    facts = bundle.get("facts") or []
+    if facts:
+        parts.append("定向事实：" + json.dumps(facts[:10], ensure_ascii=False))
+    if bundle.get("source_evidence_prompt"):
+        parts.append(str(bundle["source_evidence_prompt"])[:2400])
+    if bundle.get("material_excerpt"):
+        parts.append("定向素材片段：\n" + str(bundle["material_excerpt"])[:1600])
+    if bundle.get("scope_instruction"):
+        parts.append("证据边界：" + str(bundle["scope_instruction"]))
+    return "\n".join(parts)[:4200]
+
+
+def _assembled_content(ctx: GenerationContext) -> str:
+    """当前最新正文：style_polish 生效时优先于 article_assembly（后续审查/修订都基于它）。"""
+    polished = ctx.outputs.get("style_polish")
+    if isinstance(polished, dict):
+        polished_content = str(polished.get("content") or "").strip()
+        if polished_content and not polished.get("skipped"):
+            return polished_content
+    assembled = ctx.outputs.get("article_assembly") or {}
+    return str(assembled.get("content") or "")
 
 
 # ---------------------------------------------------------------------------
@@ -2397,6 +2525,201 @@ async def stage_understand(ctx: GenerationContext, deps: StageDeps) -> dict:
     return output
 
 
+# ---------------------------------------------------------------------------
+# 2b. article_type_selection：确定文章类型（显式零调用；auto 轻量判断 + 确定性兜底）
+# ---------------------------------------------------------------------------
+
+def _article_type_alternatives(raw: Any) -> list[dict[str, str]]:
+    alternatives: list[dict[str, str]] = []
+    if not isinstance(raw, list):
+        return alternatives
+    for item in raw[:4]:
+        if isinstance(item, dict):
+            key = resolve_article_type(str(item.get("article_type") or item.get("type") or ""))
+            if key.known:
+                alternatives.append({
+                    "article_type": key.canonical_key,
+                    "label": key.display_name,
+                    "reason": str(item.get("reason") or "")[:120],
+                })
+        elif str(item).strip():
+            key = resolve_article_type(str(item))
+            if key.known:
+                alternatives.append({
+                    "article_type": key.canonical_key,
+                    "label": key.display_name,
+                    "reason": "",
+                })
+    return alternatives
+
+
+def _apply_article_type_plan(ctx: GenerationContext, plan: dict[str, Any]) -> None:
+    """把类型计划写回上下文，并重算结构化风格继承结果（类型基线随类型变化）。"""
+    ctx.article_type = str(plan.get("article_type") or "")
+    ctx.article_type_source = str(plan.get("source") or "")
+    ctx.article_type_profile = dict(plan.get("profile_snapshot") or {})
+    ctx.article_type_plan = dict(plan)
+    ctx.effective_style = resolve_effective_style(
+        dict(ctx.author_brand or {}),
+        article_type=ctx.article_type,
+        platform=ctx.platform,
+        mode=ctx.mode,
+    )
+
+
+async def stage_article_type_selection(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """确定本次文章类型。
+
+    - 显式指定（article_type_source=explicit）：零模型调用，直接使用用户类型；
+    - auto：一次轻量模型判断；输出非法/未知时回退到确定性推断（infer_article_type），
+      不让类型选择阻断整条管线。
+    """
+    await deps.progress("article_type_selection", "确定文章类型")
+    understanding = ctx.output("understand") if "understand" in ctx.outputs else {}
+    material_text = str(ctx.material.get("material_text") or "")
+    instruction = str(ctx.instruction or "")
+    source_type = str(ctx.material.get("source_type") or "")
+    has_github = bool(ctx.material.get("github_analysis"))
+    stored_resolution = resolve_article_type(ctx.article_type)
+    explicit = bool(ctx.article_type) and stored_resolution.known and ctx.article_type_source != "auto"
+
+    warnings: list[str] = []
+    alternatives: list[dict[str, str]] = []
+    rationale = ""
+    confidence = 1.0
+    source = "explicit"
+    canonical = ""
+    model_used = False
+    tokens = {"input": 0, "output": 0}
+    fallback_reason = ""
+
+    if explicit:
+        canonical = stored_resolution.canonical_key
+        rationale = "用户显式指定文章类型"
+    else:
+        catalog = article_type_catalog().get("types") or []
+        prompt, version = await deps.prompts.render(
+            "article_type_select",
+            {
+                "mode": ctx.mode,
+                "instruction": instruction,
+                "summary": understanding.get("summary", "") if isinstance(understanding, dict) else "",
+                "key_points": understanding.get("key_points", []) if isinstance(understanding, dict) else [],
+                "material_excerpt": " ".join(material_text.split())[:600],
+                "target_audience": (
+                    understanding.get("target_audience", "") if isinstance(understanding, dict) else ""
+                ),
+                "source_features": {
+                    "source_type": source_type,
+                    "has_github_analysis": has_github,
+                    "material_chars": len(material_text),
+                    "has_code_block": "```" in material_text,
+                },
+                "type_catalog": [
+                    {
+                        key: item.get(key)
+                        for key in (
+                            "key", "label", "description", "target_reader",
+                            "writing_purpose", "technical_depth",
+                        )
+                    }
+                    for item in catalog
+                ],
+                "user_requirements": instruction or "无特殊要求",
+            },
+        )
+        stage_run_id = await deps.begin_ai(
+            "article_type_selection", "article_type_select", version, prompt
+        )
+        result = await deps.call_provider(
+            stage_run_id,
+            GenerateRequest(prompt=prompt, max_tokens=800, temperature=0.2, json_mode=True),
+        )
+        inp = int(result.input_tokens or 0)
+        outp = int(result.output_tokens or 0)
+        tokens = {"input": inp, "output": outp}
+        data: dict[str, Any] = {}
+        try:
+            parsed = load_json_from_llm(result.text or "")
+            if isinstance(parsed, dict):
+                data = parsed
+            else:
+                fallback_reason = "模型输出不是 JSON 对象"
+        except ValueError as exc:
+            fallback_reason = f"模型输出无法解析为 JSON（{exc}）"
+        chosen = resolve_article_type(str(data.get("article_type") or "")) if data else None
+        if data and (chosen is None or not chosen.known):
+            fallback_reason = f"模型返回未知文章类型：{data.get('article_type')!r}"
+        if data and chosen is not None and chosen.known:
+            model_used = True
+            canonical = chosen.canonical_key
+            source = "auto"
+            try:
+                confidence = float(data.get("confidence", 0.8))
+            except (TypeError, ValueError):
+                confidence = 0.8
+            confidence = max(0.0, min(1.0, confidence))
+            rationale = str(data.get("rationale") or "")[:300]
+            alternatives = _article_type_alternatives(data.get("alternatives"))
+            model_fit = data.get("type_fit") if isinstance(data.get("type_fit"), dict) else {}
+            warnings.extend(
+                str(item).strip()
+                for item in (model_fit.get("warnings") or [])
+                if str(item).strip()
+            )
+        else:
+            fallback_type = infer_article_type(
+                ctx.mode,
+                has_github=has_github,
+                source_type=source_type,
+                instruction=instruction,
+                material_text=material_text,
+            )
+            canonical = resolve_article_type(fallback_type).canonical_key
+            source = "default"
+            confidence = 0.5
+            rationale = fallback_reason or "按创作模式与素材特征使用默认文章类型"
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_SUCCESS,
+            output={
+                "article_type": canonical,
+                "source": source,
+                "model_used": model_used,
+                **({"fallback": True, "fallback_reason": fallback_reason} if fallback_reason else {}),
+            },
+            input_tokens=inp,
+            output_tokens=outp,
+        )
+
+    fit_warnings = type_fit_warnings(
+        canonical,
+        material_text=material_text,
+        has_github=has_github,
+        source_type=source_type,
+        instruction=instruction,
+    )
+    all_fit_warnings = list(dict.fromkeys([*fit_warnings, *warnings]))
+    plan = build_article_type_plan(
+        canonical,
+        source=source,
+        mode=ctx.mode,
+        confidence=confidence,
+        rationale=rationale,
+        alternatives=alternatives,
+        type_fit={"ok": not all_fit_warnings, "warnings": all_fit_warnings},
+    )
+    for warning in all_fit_warnings:
+        _add_warning_once(ctx, f"文章类型：{warning}")
+    _apply_article_type_plan(ctx, plan)
+    return {
+        **plan,
+        "model_used": model_used,
+        "tokens": tokens,
+        **({"fallback": True, "fallback_reason": fallback_reason} if fallback_reason else {}),
+    }
+
+
 def _research_report_from_ctx(ctx: GenerationContext) -> dict:
     """读取源码研究报告（source_research 阶段输出优先，其次 ctx.material）。"""
     report = ctx.material.get("research_report")
@@ -2916,6 +3239,7 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
             "narrative_type": narrative_plan["narrative_type"],
             "narrative_label": narrative_plan["label"],
             "narrative_guidance": render_narrative_guidance(narrative_plan),
+            **_type_style_vars(ctx),
         },
         style_rules=ctx.style_rules,
     )
@@ -2998,6 +3322,7 @@ async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict
             "narrative_type": narrative_plan["narrative_type"],
             "narrative_label": narrative_plan["label"],
             "narrative_guidance": render_narrative_guidance(narrative_plan),
+            **_type_style_vars(ctx),
         },
         style_rules=ctx.style_rules,
     )
@@ -3011,11 +3336,12 @@ async def stage_editorial_brief(ctx: GenerationContext, deps: StageDeps) -> dict
         input_budget=stage_input_budget(ctx, "facts_for_outline", "material_for_outline"),
         audit_meta={"fact_count": len(brief_facts)},
     )
-    brief = validate_editorial_brief(data)
+    brief = validate_editorial_brief(data, article_type=ctx.article_type)
     quality = brief_quality_checks(
         brief,
         facts.get("facts", []),
         material_text=str(ctx.material.get("material_text", "")),
+        article_type=ctx.article_type,
     )
     for warning in quality["warnings"]:
         _add_warning_once(ctx, f"文章策划：{warning}")
@@ -3075,6 +3401,7 @@ async def _generate_outline(
             "narrative_type": narrative_plan["narrative_type"],
             "narrative_label": narrative_plan["label"],
             "narrative_guidance": render_narrative_guidance(narrative_plan),
+            **_type_style_vars(ctx),
         },
         style_rules=ctx.style_rules,
     )
@@ -3088,7 +3415,7 @@ async def _generate_outline(
         input_budget=stage_input_budget(ctx, "facts_for_outline", "material_for_outline"),
         audit_meta={"fact_count": len(outline_facts)},
     )
-    outline = validate_outline(data, ctx.target_words)
+    outline = validate_outline(data, ctx.target_words, article_type=ctx.article_type)
     outline["tokens"] = {"input": input_tokens, "output": output_tokens}
     return outline, input_tokens, output_tokens
 
@@ -3098,11 +3425,15 @@ def _finalize_outline_research(
 ) -> tuple[dict, dict]:
     """生成/修订大纲后、进入写作前：合并同题章节并生成章节研究规划。"""
     sections = outline.get("sections") if isinstance(outline, dict) else []
-    merged = merge_similar_outline_sections(sections or [])
+    merged = merge_similar_outline_sections(sections or [], article_type=ctx.article_type)
     merges = merged.get("merges") or []
     if merges:
         try:
-            rebuilt = validate_outline({"sections": merged["sections"]}, ctx.target_words)
+            rebuilt = validate_outline(
+                {"sections": merged["sections"]},
+                ctx.target_words,
+                article_type=ctx.article_type,
+            )
         except ValueError:
             rebuilt = {
                 "sections": merged["sections"],
@@ -3129,6 +3460,7 @@ def _finalize_outline_research(
         brief=_brief_from_ctx(ctx),
         facts=facts_list if isinstance(facts_list, list) else [],
         material_text=str(ctx.material.get("material_text") or ""),
+        article_type=ctx.article_type,
     )
     outline["research_plan"] = plan
     outline["merged_sections"] = merges
@@ -3163,7 +3495,11 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     facts_list = facts.get("facts", [])
     material_text = str(ctx.material.get("material_text", ""))
     outline_quality = analyze_outline_quality(
-        outline.get("sections", []), brief, facts_list, material_text
+        outline.get("sections", []),
+        brief,
+        facts_list,
+        material_text,
+        article_type=ctx.article_type,
     )
     review_facts, _ = _select_compact_facts(
         ctx, "outline_review", facts_list, ctx.budget("facts_for_outline"), "事实清单"
@@ -3191,6 +3527,7 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             },
             "target_words": ctx.target_words,
             "research_findings": _research_findings_for_prompt(ctx, max_chars=1500),
+            **_type_style_vars(ctx),
         },
     )
     data, input_tokens, output_tokens = await _generate_json(
@@ -3245,12 +3582,18 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     }
     if revised:
         try:
-            new_outline = validate_outline(revised, ctx.target_words)
+            new_outline = validate_outline(
+                revised, ctx.target_words, article_type=ctx.article_type
+            )
             new_outline, merged = _finalize_outline_research(ctx, new_outline)
             ctx.set_output("outline", new_outline)
             result["revised"] = True
             new_quality = analyze_outline_quality(
-                new_outline.get("sections", []), brief, facts_list, material_text
+                new_outline.get("sections", []),
+                brief,
+                facts_list,
+                material_text,
+                article_type=ctx.article_type,
             )
             result["outline_quality"] = new_quality
             result["section_research_plan"] = new_quality.get("section_research_plan")
@@ -3278,7 +3621,11 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             result["auto_revised"] = True
             result["merges"] = merged.get("merges") or []
             repaired_quality = analyze_outline_quality(
-                repaired.get("sections", []), brief, facts_list, material_text
+                repaired.get("sections", []),
+                brief,
+                facts_list,
+                material_text,
+                article_type=ctx.article_type,
             )
             result["outline_quality"] = repaired_quality
             result["section_research_plan"] = repaired_quality.get("section_research_plan")
@@ -3299,6 +3646,172 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 6b. targeted_research：写作前按章节定向检索证据（本地确定性，无模型调用）
+# ---------------------------------------------------------------------------
+
+async def stage_targeted_research(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """为每章构建确定性证据包：相关事实 + 源码摘录 + 素材片段 + 证据边界。
+
+    复用 `build_section_research_plan` / `retrieve_facts_for_query` /
+    `SectionEvidenceIndex.select_for_section`，不调用模型；结果写入
+    `ctx.targeted_evidence`，写作阶段按章节注入 `targeted_evidence`。
+    """
+    await deps.progress("targeted_research", "按章节定向检索证据")
+    outline = ctx.output("outline")
+    sections = outline.get("sections") or []
+    facts_output = ctx.outputs.get("fact_extraction") or {}
+    all_facts = _writing_facts(ctx, facts_output.get("facts") or [])
+    fact_index = _writing_facts(ctx, facts_output.get("fact_index") or [])
+    brief = _brief_from_ctx(ctx)
+    plan = outline.get("research_plan") if isinstance(outline.get("research_plan"), dict) else None
+    if not plan:
+        plan = build_section_research_plan(
+            sections,
+            brief=brief,
+            facts=all_facts,
+            material_text=str(ctx.material.get("material_text") or ""),
+            article_type=ctx.article_type,
+        )
+    plan_by_id = {
+        str(item.get("section_id")): item
+        for item in (plan.get("sections") or [])
+        if isinstance(item, dict)
+    }
+    evidence_index = build_section_evidence_index(ctx.material.get("github_analysis"))
+    material_text = _writing_material_text(ctx)
+    evidence_budget = ctx.budget("targeted_evidence_per_section")
+    material_budget = ctx.budget("material_for_writing")
+    total = len(sections)
+    bundles: dict[str, dict] = {}
+    rows: list[dict] = []
+    warnings: list[str] = []
+    for index, section in enumerate(sections, start=1):
+        section_id = str(section.get("section_id") or f"section-{index}")
+        plan_section = plan_by_id.get(section_id) or {}
+        section_facts, requested_ids = _select_section_facts(
+            all_facts, section, fact_index=fact_index or None
+        )
+        compact = compact_facts_for_prompt(section_facts, limit=12, excerpt_chars=200)
+        query = " ".join(
+            str(part or "")
+            for part in (
+                plan_section.get("research_question")
+                or section.get("research_question")
+                or section.get("main_question"),
+                section.get("title"),
+                *(section.get("key_claims") or []),
+                *(section.get("must_study") or []),
+                *(section.get("required_evidence") or []),
+            )
+        )
+        allowed_fact_ids = {
+            str(fid)
+            for fid in (plan_section.get("allowed_fact_ids") or [])
+            if str(fid)
+        }
+        if requested_ids or allowed_fact_ids:
+            # 章节已绑定事实（大纲 fact_ids / 研究计划允许清单）时，
+            # 定向检索不得引入未绑定事实，保持「写作阶段只注入本章绑定事实」不变量。
+            allowed_pool = {*requested_ids, *allowed_fact_ids}
+            retrieved = [
+                fact
+                for fact in all_facts
+                if str(fact.get("fact_id") or "") in allowed_pool
+            ]
+        else:
+            retrieved = retrieve_facts_for_query(
+                all_facts, query, index=fact_index or None, limit=8
+            )
+        seen_ids = {str(item.get("fact_id")) for item in compact if item.get("fact_id")}
+        for fact in retrieved:
+            fid = str(fact.get("fact_id") or "")
+            if fid and fid in seen_ids:
+                continue
+            compact.append({
+                "fact_id": fid,
+                "fact_text": str(fact.get("fact_text") or fact.get("fact") or "")[:200],
+                "verification_status": str(fact.get("verification_status") or ""),
+                "source_ref": str(
+                    fact.get("source_ref") or fact.get("source_location") or ""
+                )[:120],
+            })
+            if fid:
+                seen_ids.add(fid)
+            if len(compact) >= 16:
+                break
+        selection = (
+            evidence_index.select_for_section(
+                section,
+                section_index=index,
+                section_total=total,
+                budget=evidence_budget,
+            )
+            if evidence_index is not None
+            else None
+        )
+        excerpt = _select_material_for_section(
+            ctx,
+            "targeted_research",
+            section,
+            material_text,
+            material_budget,
+            index=index,
+            total=total,
+        )
+        bundle = {
+            "section_id": section_id,
+            "title": str(section.get("title") or ""),
+            "research_question": str(
+                plan_section.get("research_question")
+                or section.get("research_question")
+                or section.get("main_question")
+                or ""
+            ),
+            "facts": compact,
+            "fact_ids": [str(item.get("fact_id")) for item in compact if item.get("fact_id")],
+            "requested_fact_ids": requested_ids,
+            "source_evidence": (
+                [item.to_dict() for item in selection.injected] if selection is not None else []
+            ),
+            "source_evidence_prompt": (
+                selection.prompt_text if selection is not None else ""
+            ),
+            "source_evidence_ids": (
+                selection.injected_ids if selection is not None else []
+            ),
+            "source_evidence_paths": (
+                selection.injected_paths if selection is not None else []
+            ),
+            "material_excerpt": excerpt,
+            "evidence_status": str(plan_section.get("evidence_status") or "supported"),
+            "scope_instruction": str(plan_section.get("scope_instruction") or ""),
+            "must_study": list(plan_section.get("must_study") or section.get("must_study") or []),
+            "allowed_evidence": list(
+                plan_section.get("allowed_evidence") or section.get("allowed_evidence") or []
+            ),
+            "evidence_count": len(compact)
+            + (len(selection.injected) if selection is not None else 0),
+        }
+        bundles[section_id] = bundle
+        rows.append(bundle)
+        if not compact and not bundle["source_evidence"]:
+            warnings.append(
+                f"第 {index} 章「{section.get('title') or section_id}」定向检索未找到事实或源码证据"
+            )
+    for warning in warnings[:6]:
+        _add_warning_once(ctx, f"定向检索：{warning}")
+    output = {
+        "sections": rows,
+        "by_section": bundles,
+        "research_dimensions": list(research_dimensions_for_type(ctx.article_type)),
+        "warnings": warnings,
+        "local": True,
+    }
+    ctx.targeted_evidence = output
+    return output
+
+
+# ---------------------------------------------------------------------------
 # 7. writing：分章节生成正文（第五节：逐章 + 上下文衔接 + 防重复）
 # ---------------------------------------------------------------------------
 
@@ -3310,7 +3823,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
     sections = outline["sections"]
     total = len(sections)
 
-    template_key = await deps.prompts.writing_template_key(ctx.mode)
+    template_key = await deps.prompts.writing_template_key(ctx.mode, ctx.article_type)
     regen_section = str(ctx.extra.get("regen_section") or "")
     existing_complete = (ctx.outputs.get("writing") or {}).get("sections", [])
     existing_partial = (ctx.outputs.get("_writing_partial") or {}).get("sections", [])
@@ -3385,6 +3898,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
         brief=editorial_brief,
         facts=all_facts,
         material_text=str(ctx.material.get("material_text") or ""),
+        article_type=ctx.article_type,
     )
     research_plan_by_id = {
         str(item.get("section_id")): item
@@ -3685,6 +4199,8 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     "section_source_evidence": section_source_evidence_text,
                     "research_findings": research_findings_text,
                     "summary": understanding.get("summary", ""),
+                    "targeted_evidence": _targeted_evidence_for_section(ctx, str(section_id)),
+                    **_type_style_vars(ctx),
                 }
                 prompt, version = await deps.prompts.render(
                     template_key, common_vars, style_rules=ctx.style_rules
@@ -3948,6 +4464,227 @@ async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dic
 
 
 # ---------------------------------------------------------------------------
+# 8b. style_polish：作者风格落地润色（article_assembly 之后、标题/审查之前）
+# ---------------------------------------------------------------------------
+
+async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """按作者表达基线润色全文：只改表达节奏，不改事实/数字/代码/结构。
+
+    - faithful 模式跳过（忠实原文优先于个人风格）；
+    - 无有效风格字段（未知类型且作者未设置风格）跳过；
+    - 剥离品牌块 → 分块润色 → 保真守卫（数字/因果/技术细节）→ Emoji 确定性归一 → 装回品牌；
+    - 单块失败或守卫拦截时回退该块原文，不让整条管线失败。
+    """
+    await deps.progress("style_polish", "按作者风格润色表达")
+    assembled = ctx.output("article_assembly")
+    original = str(assembled.get("content") or "")
+    if ctx.mode == "faithful":
+        return {"content": original, "skipped": True, "reason": "faithful"}
+    if ctx.extra.get("auto_style_polish") is False:
+        return {"content": original, "skipped": True, "reason": "disabled_by_user"}
+    guidance = _style_guidance_for_ctx(ctx)
+    if not guidance:
+        return {"content": original, "skipped": True, "reason": "no_style"}
+
+    brand_config = _brand_config_for_ctx(ctx)
+    brand_title = _brand_article_title(ctx)
+    brand_category = _brand_article_category(ctx)
+    # 与 deai 相同：先剥离程序注入的固定开头/结尾/签名，润色后原样装回
+    detached = detach_brand_segments(
+        original,
+        brand_config,
+        article_title=brand_title,
+        article_category=brand_category,
+    )
+    for warning in detached["warnings"]:
+        _add_warning_once(ctx, f"作者品牌：{warning}")
+    body = detached["content"]
+    if not body.strip():
+        return {"content": original, "skipped": True, "reason": "brand_only"}
+
+    budget = ctx.budget("article_for_style_polish")
+    clipped = _ctx_truncate(ctx, "style_polish", body, budget, "文章")
+    chunks = _split_deai_chunks(clipped)
+    total_chunks = len(chunks)
+    await deps.progress(
+        "style_polish",
+        "按作者表达基线润色" if total_chunks == 1 else f"分 {total_chunks} 段按作者表达基线润色",
+    )
+    all_facts = ((ctx.outputs.get("fact_extraction") or {}).get("facts") or [])
+    writing_context = _writing_identity(ctx, include_brand=False) or None
+    outputs: list[str] = []
+    failed_chunks = 0
+    guarded_chunks = 0
+    guard_details: list[dict] = []
+    tokens_in = tokens_out = 0
+    version = ""
+    for index, chunk in enumerate(chunks, start=1):
+        prompt, version = await deps.prompts.render(
+            "style_polish",
+            {
+                "article": chunk,
+                "chunk_index": index,
+                "chunk_total": total_chunks,
+                "article_type": ctx.article_type or "",
+                "article_type_label": (
+                    article_type_label(ctx.article_type) if ctx.article_type else ""
+                ),
+                "author_style_guidance": guidance,
+                "writing_context": writing_context,
+            },
+            style_rules=ctx.style_rules,
+        )
+        item_key = f"chunk-{index}" if total_chunks > 1 else ""
+        entries = deps.consume_context_entries(ctx, "style_polish")
+        _warn_start, new_warnings = deps.consume_warning_slice(ctx, "style_polish")
+        audit = build_stage_audit(
+            ctx,
+            "style_polish",
+            model=deps.model,
+            input_budget=PROMPT_OVERHEAD_CHARS + DEAI_CHUNK_CHARS,
+            prompt=prompt,
+            context_entries=entries,
+            extra_warnings=new_warnings,
+            item_key=item_key,
+        )
+        stage_run_id = await deps.begin_ai(
+            "style_polish", "style_polish", version, prompt, item_key=item_key
+        )
+        deps.set_stage_audit(stage_run_id, context_audit=audit)
+        result, error = await _call_deai_provider(
+            deps,
+            stage_run_id,
+            GenerateRequest(
+                prompt=prompt,
+                max_tokens=4000,
+                temperature=0.4,
+                disable_thinking=True,
+            ),
+        )
+        if result is None:
+            failed_chunks += 1
+            outputs.append(chunk)
+            ctx.warnings.append(
+                f"风格润色第 {index}/{total_chunks} 段降级为保留原文（{error}）"
+            )
+            continue
+        inp = int(result.input_tokens or 0)
+        outp = int(result.output_tokens or 0)
+        tokens_in += inp
+        tokens_out += outp
+        revised = (result.text or "").strip()
+        if not revised or len(revised) < len(chunk) * 0.5:
+            failed_chunks += 1
+            outputs.append(chunk)
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_SUCCESS,
+                output={"kept_original": True, "empty_response": not bool(revised)},
+                input_tokens=inp,
+                output_tokens=outp,
+            )
+            ctx.warnings.append(
+                f"风格润色第 {index}/{total_chunks} 段输出异常（空内容或明显过短），保留原文"
+            )
+            continue
+        guard = detect_risky_deai_introductions(chunk, revised, all_facts)
+        if guard["blocked"]:
+            guarded_chunks += 1
+            outputs.append(chunk)
+            guard_details.append({"chunk_index": index, **guard})
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_SUCCESS,
+                output={"kept_original": True, "claim_guard": True, **guard},
+                input_tokens=inp,
+                output_tokens=outp,
+            )
+            ctx.warnings.append(
+                f"风格润色第 {index}/{total_chunks} 段引入未经核实的新数字/因果结论，已保留原文"
+            )
+            continue
+        preservation = check_deai_preservation(chunk, revised)
+        if preservation["blocked"]:
+            guarded_chunks += 1
+            outputs.append(chunk)
+            guard_details.append({"chunk_index": index, "preservation": preservation})
+            await deps.end_ai(
+                stage_run_id,
+                status=STAGE_SUCCESS,
+                output={"kept_original": True, "preservation_guard": True, **preservation},
+                input_tokens=inp,
+                output_tokens=outp,
+            )
+            ctx.warnings.append(
+                f"风格润色第 {index}/{total_chunks} 段删除了技术细节、数据或关键论证"
+                f"（{'；'.join(preservation['failures'][:2])}），已保留原文"
+            )
+            continue
+        outputs.append(revised)
+        await deps.end_ai(
+            stage_run_id,
+            status=STAGE_SUCCESS,
+            output={"chunk_index": index, "chars": len(revised)},
+            input_tokens=inp,
+            output_tokens=outp,
+        )
+
+    all_failed = failed_chunks == total_chunks
+    if all_failed:
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "degraded_all_chunks",
+            "template_version": version,
+            "chunks": total_chunks,
+            "failed_chunks": failed_chunks,
+            "guarded_chunks": guarded_chunks,
+            "guard_details": guard_details,
+            "tokens": {"input": tokens_in, "output": tokens_out},
+        }
+    base_content = "\n\n".join(outputs)
+    residual = check_deai_preservation(clipped, base_content)
+    if residual["blocked"]:
+        guard_details.append({"chunk_index": 0, "residual": True, **residual})
+        ctx.warnings.append(
+            "风格润色全文校验发现技术细节、数据或关键论证丢失，已保留润色前原文："
+            + "；".join(residual["failures"][:3])
+        )
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "preservation_guard",
+            "template_version": version,
+            "chunks": total_chunks,
+            "failed_chunks": failed_chunks,
+            "guarded_chunks": guarded_chunks,
+            "guard_details": guard_details,
+            "tokens": {"input": tokens_in, "output": tokens_out},
+        }
+    effective_values = _effective_style_for_ctx(ctx).get("effective_style") or {}
+    emoji_level = str(effective_values.get("emoji_level") or "")
+    before_emoji = count_emoji(base_content)
+    normalized_body = normalize_emoji(base_content, emoji_level) if emoji_level else base_content
+    emoji_adjusted = max(0, before_emoji - count_emoji(normalized_body))
+    brand_report = _apply_author_brand(ctx, normalized_body)
+    final_content = brand_report["content"]
+    return {
+        "content": final_content,
+        "skipped": False,
+        "template_version": version,
+        "chunks": total_chunks,
+        "failed_chunks": failed_chunks,
+        "guarded_chunks": guarded_chunks,
+        "guard_details": guard_details,
+        "emoji_level": emoji_level,
+        "emoji_adjusted": emoji_adjusted,
+        "style_fields": sorted(effective_values.keys()),
+        "brand": _brand_report_summary(brand_report),
+        "tokens": {"input": tokens_in, "output": tokens_out},
+    }
+
+
+# ---------------------------------------------------------------------------
 # 9. title_generation：标题候选（第六节：5-8 个 + 类型 + 解释 + 评分）
 # ---------------------------------------------------------------------------
 
@@ -3989,6 +4726,7 @@ async def stage_title_generation(ctx: GenerationContext, deps: StageDeps) -> dic
             "key_data": understanding.get("key_data", []),
             "user_requirements": ctx.instruction or "无特殊要求",
             "writing_context": _writing_identity(ctx, include_brand=False) or None,
+            **_type_style_vars(ctx),
         },
         style_rules=ctx.style_rules,
     )
@@ -4026,14 +4764,13 @@ async def stage_title_generation(ctx: GenerationContext, deps: StageDeps) -> dic
 
 async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     await deps.progress("quality_review", "质量检查中")
-    assembled = ctx.output("article_assembly")
     facts = ctx.output("fact_extraction")
     budget = ctx.budget("article_for_review")
     review_facts, _ = _select_compact_facts(
         ctx, "quality_review", facts.get("facts", []), ctx.budget("facts_for_review"), "事实清单"
     )
     outline_sections = ctx.output("outline").get("sections") or []
-    article_text = str(assembled["content"])
+    article_text = _assembled_content(ctx)
     narrative_plan = _narrative_plan_for_ctx(ctx, sections=outline_sections)
     # 生成完成后先做整体阅读：不是逐章打补丁，而是检查章节推进、叙述类型与作者观点边界
     whole_article_pre = build_whole_article_review(
@@ -4041,6 +4778,7 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         narrative_plan=narrative_plan,
         sections=outline_sections,
         brief=_brief_from_ctx(ctx),
+        article_type=ctx.article_type,
     )
     prompt, version = await deps.prompts.render(
         "quality_review",
@@ -4061,6 +4799,7 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
                 for key in ("summary", "must_edit", "edits", "warnings", "metrics", "narrative_fit")
             },
             "author_voice": whole_article_pre.get("author_voice") or {},
+            **_type_style_vars(ctx),
         },
     )
     try:
@@ -4125,6 +4864,7 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         brief=_brief_from_ctx(ctx),
         claims=claim_report.get("claims") or [],
         author_voice=author_voice,
+        article_type=ctx.article_type,
     )
     for item in whole_article_report.get("must_edit") or []:
         issues.append(f"[whole:{item['issue_type']}] {item['message']}")
@@ -4186,16 +4926,16 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
 async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
     """独立 Editorial Quality Review：章节重复/信息增量/论证/完整性/AI 模板化表达。"""
     await deps.progress("editorial_quality_review", "编辑质量审查中")
-    assembled = ctx.output("article_assembly")
     review = ctx.outputs.get("quality_review") or {}
     report = build_editorial_quality_review(
-        str(assembled.get("content") or ""),
+        _assembled_content(ctx),
         sections=(ctx.output("outline").get("sections") or []),
         brief=_brief_from_ctx(ctx),
         facts=(ctx.output("fact_extraction").get("facts") or []),
         claims=review.get("claims") or [],
         target_words=ctx.target_words,
         title=str(ctx.material.get("title") or ""),
+        article_type=ctx.article_type,
     )
     for warning in report.get("warnings") or []:
         _add_warning_once(ctx, warning)
@@ -4221,6 +4961,7 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
         "issue_counts": report["issue_counts"],
         "metrics": report["metrics"],
         "issues": report["issues"],
+        "article_type": report.get("article_type") or {},
         "report": report,
     }
 
@@ -4231,8 +4972,7 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
 
 async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
     """消费 quality_review 的问题清单做一轮修订；未通过事实保护则保留原文。"""
-    assembled = ctx.output("article_assembly")
-    original = str(assembled["content"])
+    original = _assembled_content(ctx)
     review = ctx.outputs.get("quality_review") or {}
     issues = [str(item).strip() for item in (review.get("issues") or []) if str(item).strip()]
     editorial = ctx.outputs.get("editorial_quality_review") or {}
@@ -4318,6 +5058,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "content": _ctx_truncate(
                 ctx, "quality_revise", original, ctx.budget("article_for_review"), "文章"
             ),
+            **_type_style_vars(ctx),
         },
         style_rules=ctx.style_rules,
     )
@@ -4475,8 +5216,11 @@ async def _call_deai_provider(
 
 async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     # 质量修订后的正文优先于组装原文（quality_revise 未改写时内容与组装原文一致）
-    base_output = ctx.outputs.get("quality_revise") or ctx.output("article_assembly")
-    original = str(base_output["content"])
+    revised_output = ctx.outputs.get("quality_revise") or {}
+    if str(revised_output.get("content") or "").strip():
+        original = str(revised_output["content"])
+    else:
+        original = _assembled_content(ctx)
     all_facts = ((ctx.outputs.get("fact_extraction") or {}).get("facts") or [])
     if ctx.mode == "faithful":
         await deps.progress("deai", "忠实模式跳过去 AI 味（保持忠实性）")
@@ -4536,6 +5280,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "article": chunk,
                 "chunk_index": index,
                 "chunk_total": total_chunks,
+                "author_style_guidance": _style_guidance_for_ctx(ctx),
             },
         )
         deai_item_key = f"chunk-{index}" if total_chunks > 1 else ""
@@ -4904,6 +5649,35 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     for issue in report.get("issues") or []:
         _add_warning_once(ctx, f"最终校验：{issue}")
     report["brand_ok"] = brand_validation["ok"]
+    # 文章类型校验：记录本次实际使用的类型、来源、profile 与素材匹配提示
+    type_plan = ctx.article_type_plan if isinstance(ctx.article_type_plan, dict) else {}
+    report["article_type"] = {
+        "ok": bool(ctx.article_type),
+        "article_type": ctx.article_type,
+        "label": article_type_label(ctx.article_type) if ctx.article_type else "",
+        "source": ctx.article_type_source or str(type_plan.get("source") or ""),
+        "confidence": type_plan.get("confidence"),
+        "rationale": str(type_plan.get("rationale") or ""),
+        "profile": ctx.article_type_profile or article_type_profile_snapshot(ctx.article_type),
+        "type_fit": type_plan.get("type_fit") or {"ok": True, "warnings": []},
+        "section_roles": list(
+            (get_article_type(ctx.article_type) or {}).get("section_roles") or []
+        ),
+        "content_checks": (
+            article_type_content_checks(content, ctx.article_type)
+            if ctx.article_type
+            else {}
+        ),
+    }
+    # 结构化风格校验：段落/Emoji/小标题/口语/源码路径/钩子开头等确定性指标
+    style_checks = style_compliance_checks(
+        content,
+        _effective_style_for_ctx(ctx),
+        article_type=ctx.article_type,
+    )
+    report["style"] = style_checks
+    for issue in (style_checks.get("issues") or [])[:6]:
+        _add_warning_once(ctx, f"风格校验：{issue}")
     report["fact_coverage"] = {
         "facts_total": coverage["facts_total"],
         "facts_referenced": coverage["facts_referenced"],
@@ -4968,6 +5742,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         claims=claim_report.get("claims") or [],
         target_words=ctx.target_words,
         title=final_title,
+        article_type=ctx.article_type,
     )
     report["editorial_quality"] = {
         "ok": editorial_quality["ok"],
@@ -4981,6 +5756,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "issue_counts": editorial_quality["issue_counts"],
         "metrics": editorial_quality["metrics"],
         "required_revisions": editorial_quality["must_fix_paragraphs"][:10],
+        "article_type": editorial_quality.get("article_type") or {},
     }
     # 整体阅读与编辑 + 作者独立观点/证据边界：对最终成稿再复核一次
     outline_sections = ctx.output("outline").get("sections") or []
@@ -4997,6 +5773,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         brief=brief,
         claims=claim_report.get("claims") or [],
         author_voice=author_voice,
+        article_type=ctx.article_type,
     )
     report["narrative"] = {
         "narrative_type": narrative_plan["narrative_type"],
@@ -5014,6 +5791,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "warnings": whole_article_report["warnings"],
         "metrics": whole_article_report["metrics"],
         "narrative_fit": whole_article_report["narrative_fit"],
+        "article_type": whole_article_report.get("article_type") or {},
         "whole_article_guidance": whole_article_report["whole_article_guidance"],
     }
     report["author_voice"] = {
@@ -5073,6 +5851,12 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "repetition_report": repetition_report,
         "increment_report": increment_report,
         "editorial_quality_report": editorial_quality,
+        "article_type_plan": ctx.article_type_plan or {
+            "article_type": ctx.article_type,
+            "source": ctx.article_type_source,
+            "profile_snapshot": ctx.article_type_profile,
+        },
+        "style": style_checks,
         "narrative_plan": narrative_plan,
         "narrative_type": narrative_plan["narrative_type"],
         "narrative_label": narrative_plan["label"],
@@ -5150,14 +5934,17 @@ def _collect_source_references(ctx: GenerationContext) -> list[dict]:
 STAGE_FUNCTIONS: dict[str, Callable[[GenerationContext, StageDeps], Awaitable[dict]]] = {
     "source_analysis": stage_source_analysis,
     "understand": stage_understand,
+    "article_type_selection": stage_article_type_selection,
     "source_research": stage_source_research,
     "fact_extraction": stage_fact_extraction,
     "angle_selection": stage_angle_selection,
     "editorial_brief": stage_editorial_brief,
     "outline": stage_outline,
     "outline_review": stage_outline_review,
+    "targeted_research": stage_targeted_research,
     "writing": stage_writing,
     "article_assembly": stage_article_assembly,
+    "style_polish": stage_style_polish,
     "title_generation": stage_title_generation,
     "quality_review": stage_quality_review,
     "editorial_quality_review": stage_editorial_quality_review,

@@ -21,19 +21,113 @@ export const AUTHOR_BRAND_VARIABLES = [
 
 export const AUTHOR_BRAND_PLATFORMS = ["wechat", "x", "wordpress", "local_markdown", "generic"];
 export const AUTHOR_BRAND_ARTICLE_TYPES = [
-  "project_intro",
-  "github_deep_dive",
+  "project_recommendation",
+  "tutorial",
+  "deep_analysis",
+  "hot_take",
+  "opinion_commentary",
+  "product_experience",
   "technical_explainer",
   "product_comparison",
-  "industry_trend",
-  "personal_opinion",
-  "technical",
-  "tutorial",
-  "opinion",
-  "story",
-  "news",
 ];
 export const AUTHOR_BRAND_THEMES = ["default", "clean", "serif", "magazine", "minimal"];
+
+/** 结构化表达风格字段（与后端 STYLE_FIELDS / STYLE_FIELD_ENUMS 对齐）。 */
+export const AUTHOR_BRAND_STYLE_FIELDS: Array<{
+  key: string;
+  label: string;
+  options: Array<{ value: string; label: string }>;
+}> = [
+  {
+    key: "colloquial_level",
+    label: "口语化程度",
+    options: [
+      { value: "low", label: "书面克制" },
+      { value: "medium", label: "适度口语" },
+      { value: "high", label: "明显口语化" },
+    ],
+  },
+  {
+    key: "paragraph_length_preference",
+    label: "段落长度偏好",
+    options: [
+      { value: "short", label: "短段（1-2 句）" },
+      { value: "medium", label: "中等段落" },
+      { value: "long", label: "长段（3-5 句）" },
+    ],
+  },
+  {
+    key: "emoji_level",
+    label: "Emoji 使用程度",
+    options: [
+      { value: "none", label: "不使用" },
+      { value: "low", label: "少量点缀" },
+      { value: "medium", label: "适中" },
+      { value: "high", label: "较多" },
+    ],
+  },
+  {
+    key: "heading_style",
+    label: "小标题风格",
+    options: [
+      { value: "statement", label: "陈述句" },
+      { value: "question", label: "问句" },
+      { value: "numbered", label: "编号" },
+      { value: "mixed", label: "混合" },
+      { value: "minimal", label: "少用小标题" },
+    ],
+  },
+  {
+    key: "metaphor_tendency",
+    label: "比喻使用倾向",
+    options: [
+      { value: "low", label: "少用" },
+      { value: "medium", label: "适度" },
+      { value: "high", label: "多用" },
+    ],
+  },
+  {
+    key: "rhetorical_question_tendency",
+    label: "反问使用倾向",
+    options: [
+      { value: "low", label: "少用" },
+      { value: "medium", label: "适度" },
+      { value: "high", label: "多用" },
+    ],
+  },
+  {
+    key: "opinion_strength",
+    label: "观点表达强度",
+    options: [
+      { value: "light", label: "轻（少下判断）" },
+      { value: "moderate", label: "适中" },
+      { value: "strong", label: "强（明确立场）" },
+    ],
+  },
+  {
+    key: "technical_simplification",
+    label: "技术解释通俗程度",
+    options: [
+      { value: "technical", label: "偏技术（保留术语）" },
+      { value: "balanced", label: "平衡" },
+      { value: "accessible", label: "通俗易懂" },
+    ],
+  },
+  {
+    key: "title_style_preference",
+    label: "标题风格偏好",
+    options: [
+      { value: "concrete", label: "具体" },
+      { value: "analytical", label: "分析型" },
+      { value: "benefit", label: "收益型" },
+      { value: "hook", label: "钩子型" },
+      { value: "judgment", label: "判断型" },
+      { value: "scene", label: "场景型" },
+      { value: "concept", label: "概念型" },
+      { value: "comparison", label: "对比型" },
+    ],
+  },
+];
 
 export const OPENING_PRESETS = [
   { key: "a", label: "开头 A", template: "大家好，我是 {{author_name}}。" },
@@ -89,8 +183,16 @@ export const AUTHOR_BRAND_DEFAULTS: AuthorBrandSettings = {
   heading_style: "",
   emphasis_style: "",
   visual_habits: "",
+  colloquial_level: "",
+  paragraph_length_preference: "",
+  emoji_level: "",
+  metaphor_tendency: "",
+  rhetorical_question_tendency: "",
+  opinion_strength: "",
+  technical_simplification: "",
+  title_style_preference: "",
   default_platform: "wechat",
-  default_article_type: "technical",
+  default_article_type: "project_recommendation",
   opening_enabled: false,
   opening_template: OPENING_PRESETS[0].template,
   ending_enabled: false,
@@ -110,6 +212,11 @@ export const AUTHOR_BRAND_DEFAULTS: AuthorBrandSettings = {
     themes: AUTHOR_BRAND_THEMES,
     opening_presets: OPENING_PRESETS,
     ending_presets: ENDING_PRESETS,
+    style_fields: AUTHOR_BRAND_STYLE_FIELDS.map((field) => ({
+      key: field.key,
+      label: field.label,
+      options: field.options.map((option) => option.value),
+    })),
   },
 };
 

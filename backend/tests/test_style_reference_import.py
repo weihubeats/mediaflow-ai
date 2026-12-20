@@ -153,7 +153,7 @@ async def _pending_imported(client, platform="wechat", article_type="technical")
         item for item in proposals
         if item["source"] == "imported_article"
         and item["platform"] == platform
-        and item["article_type"] == article_type
+        and normalize_article_type(item["article_type"]) == normalize_article_type(article_type)
     ]
 
 
@@ -177,9 +177,9 @@ def test_reference_confidence_and_scoped_fingerprint():
     assert rule_fingerprint(
         "正文以短句为主", platform="wechat", article_type="technical"
     ) == rule_fingerprint("正文以短句为主", platform="wechat", article_type="技术文章")
-    assert normalize_article_type("技术文章") == "technical"
-    assert normalize_article_type("项目介绍") == "project_intro"
-    assert normalize_article_type("观点文章") == "opinion"
+    assert normalize_article_type("技术文章") == "deep_analysis"
+    assert normalize_article_type("项目介绍") == "project_recommendation"
+    assert normalize_article_type("观点文章") == "opinion_commentary"
 
 
 def test_html_to_markdown_preserves_structure_images_author_and_blocks():
@@ -233,7 +233,7 @@ async def test_import_markdown_and_txt_files(client):
     md_article = by_title["文件范文标题"]
     assert md_article["source_kind"] == "markdown"
     assert md_article["author"] == "文件作者"
-    assert md_article["article_type"] == "project_intro"
+    assert md_article["article_type"] == "project_recommendation"
     assert md_article["analysis"]["structure"]["subheadings"][0]["text"] == "小标题为什么重要？"
 
     txt_article = by_title["TXT 范文标题"]
@@ -263,7 +263,7 @@ async def test_single_reference_import_profile_evidence_and_low_confidence(clien
     assert result["duplicates"] == []
     assert result["proposals_created"] >= 5
     assert result["articles"][0]["usage"] == "style_reference"
-    assert result["articles"][0]["article_type"] == "technical"
+    assert result["articles"][0]["article_type"] == "deep_analysis"
 
     article = result["articles"][0]
     analysis = article["analysis"]
@@ -393,7 +393,7 @@ async def test_multi_article_import_aggregates_rules_and_raises_confidence(clien
     assert profile["low_confidence_rules"] >= 1
     high_rules = [item for item in profile["rules"] if not item["low_confidence"]]
     assert high_rules and all(item["occurrences"] >= 2 for item in high_rules)
-    assert profile["by_article_type"]["technical"] == 2
+    assert profile["by_article_type"]["deep_analysis"] == 2
 
 
 async def test_different_style_article_does_not_merge_unrelated_rules(client):
@@ -566,7 +566,7 @@ async def test_article_type_and_platform_scope_isolation(client):
     target = next(item for item in tech_pending if "短句" in item["rule"])
     approve = (await client.post(f"/api/v1/style/proposals/{target['id']}/approve")).json()
     rule = approve["rule"]
-    assert rule["article_type"] == "technical"
+    assert rule["article_type"] == "deep_analysis"
     assert rule["platform"] == "wechat"
     assert rule["injectable"] is True
 
@@ -615,8 +615,8 @@ async def test_article_type_and_platform_scope_isolation(client):
     )).json()
     assert tech_profile["total_articles"] == 1
     assert opinion_profile["total_articles"] == 1
-    assert tech_profile["by_article_type"] == {"technical": 1}
-    assert opinion_profile["by_article_type"] == {"opinion": 1}
+    assert tech_profile["by_article_type"] == {"deep_analysis": 1}
+    assert opinion_profile["by_article_type"] == {"opinion_commentary": 1}
 
 
 # ---- 风格试写：选历史范文 + 新主题 ----
@@ -645,7 +645,7 @@ async def test_style_trial_with_reference_article(client):
     assert result["reference_article_id"] == article["id"]
     assert result["reference_title"] == article["title"]
     assert result["platform"] == "wechat"
-    assert result["article_type"] == "technical"
+    assert result["article_type"] == "deep_analysis"
     assert result["plain"] != result["styled"]
     assert "先说结论" in result["styled"]
 

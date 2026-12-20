@@ -226,6 +226,8 @@ class AIService:
         source_refs: list[str] = []
         material_chunks: list[str] = []
         platform = "generic"
+        article_type = ""
+        effective_style_snapshot: dict = {}
 
         async with self._factory() as session:
             resolved_source_ids: list[str] = []
@@ -244,6 +246,9 @@ class AIService:
                 if run_row is not None:
                     snap = dict(run_row.config_snapshot or {})
                     platform = str(snap.get("platform") or "generic")
+                    article_type = str(snap.get("article_type") or "")
+                    if isinstance(snap.get("effective_style"), dict):
+                        effective_style_snapshot = dict(snap["effective_style"])
                     extra_ids = (run_row.extra or {}).get("source_ids") or []
                     for sid in extra_ids:
                         if sid and sid not in resolved_source_ids:
@@ -295,6 +300,15 @@ class AIService:
         except Exception:  # noqa: BLE001
             style_ctx = ""
 
+        from mediaflow.branding.style_profile import render_style_guidance
+        from mediaflow.pipeline.article_types import (
+            normalize_article_type,
+            render_article_type_guidance,
+            review_checklist_for,
+        )
+
+        article_type = normalize_article_type(article_type) if article_type else ""
+        author_style_guidance = render_style_guidance(effective_style_snapshot)
         rendered_prompt, template_version = await prompts.render(
             "paragraph_assist",
             {
@@ -307,6 +321,14 @@ class AIService:
                 "user_instruction": (instruction or "").strip(),
                 "reliable_material": reliable_material[:6000],
                 "style_context": style_ctx or None,
+                "article_type": article_type,
+                "article_type_guidance": render_article_type_guidance(article_type)
+                if article_type
+                else "",
+                "author_style_guidance": author_style_guidance,
+                "review_checklist": "\n".join(
+                    f"- {item}" for item in review_checklist_for(article_type)
+                ),
             },
         )
 

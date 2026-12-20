@@ -187,7 +187,7 @@ async def test_endings_vary_by_article_type_scoped_correctly(client):
     proposals = await _brand_proposals(client)
     tech_prop = _find(proposals, kind="ending", value=tech_ending)
     tutorial_prop = _find(proposals, kind="ending", value=tutorial_ending)
-    assert tech_prop["article_type"] == "technical"
+    assert tech_prop["article_type"] == "deep_analysis"
     assert tech_prop["platform"] == ""
     assert tutorial_prop["article_type"] == "tutorial"
 
@@ -197,7 +197,7 @@ async def test_endings_vary_by_article_type_scoped_correctly(client):
     # 全局结尾模板保持不变，仅写入技术解析类型覆盖
     assert config["ending_enabled"] is False
     assert config["ending_template"] != tech_ending
-    override = config["article_type_overrides"]["technical"]
+    override = config["article_type_overrides"]["deep_analysis"]
     assert override["ending_template"] == tech_ending
     assert override["ending_enabled"] is True
 

@@ -12,6 +12,13 @@
 【当前文章叙述类型与叙述方式（不要把所有文章改回统一模板，也不要删除类型差异）】
 {{ narrative_guidance }}
 {% endif %}
+{% if article_type_guidance %}
+【当前文章类型定位（修订不得破坏该类型的结构与读者价值）】
+{{ article_type_guidance }}
+{% endif %}
+{% if author_style_guidance %}
+{{ author_style_guidance }}
+{% endif %}
 {% if author_voice %}
 【作者独立观点与证据边界检测（修订后仍须保留独立观点，但无证据判断不得包装成事实）】
 {{ author_voice | tojson }}

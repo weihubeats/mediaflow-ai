@@ -36,6 +36,7 @@ from mediaflow.services.settings_service import (
     SettingsService,
 )
 from mediaflow.style.common import (
+    normalize_article_type,
     normalize_platform,
     rule_fingerprint,
 )
@@ -325,7 +326,7 @@ class StyleCompareService:
         if mode not in MODES:
             raise ValidationError(f"未知生成模式: {mode}（可选 {'/'.join(MODES)}）")
         platform = normalize_platform(str(payload.get("platform") or "generic"))
-        article_type = str(payload.get("article_type") or "").strip()[:32]
+        article_type = normalize_article_type(str(payload.get("article_type") or ""))
         instruction = str(payload.get("instruction") or "").strip()[:2000]
         try:
             target_words = int(payload.get("target_words") or DEFAULT_TARGET_WORDS)
@@ -1240,7 +1241,7 @@ class StyleCompareService:
                 "id": run.id,
                 "topic": run.topic,
                 "platform": run.platform,
-                "article_type": run.article_type,
+                "article_type": normalize_article_type(run.article_type),
                 "mode": run.mode,
             }
             sentences = list(feedback.disliked_sentences or [])
@@ -1351,7 +1352,7 @@ class StyleCompareService:
                     "confidence": proposal.confidence,
                     "source": proposal.source,
                     "platform": proposal.platform or "generic",
-                    "article_type": proposal.article_type,
+                    "article_type": normalize_article_type(proposal.article_type),
                     "evidence": proposal.evidence,
                     "suggested_action": proposal.suggested_action,
                 })
@@ -1452,7 +1453,7 @@ class StyleCompareService:
             "run_id": run.id,
             "topic": run.topic,
             "platform": run.platform,
-            "article_type": run.article_type,
+            "article_type": normalize_article_type(run.article_type),
             "mode": run.mode,
             "source_type": run.source_type,
             "source_id": run.source_id,

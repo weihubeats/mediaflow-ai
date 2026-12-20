@@ -45,6 +45,10 @@ from mediaflow.branding.models import (
 from mediaflow.branding.service import AuthorBrandingService
 from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
 from mediaflow.db.base import utcnow
+from mediaflow.pipeline.article_types import (
+    article_type_query_values,
+    normalize_article_type,
+)
 from mediaflow.style.models import FinalDraft
 
 logger = logging.getLogger(__name__)
@@ -105,7 +109,9 @@ class BrandLearningService:
             if platform:
                 stmt = stmt.where(FinalDraft.platform == platform)
             if article_type:
-                stmt = stmt.where(FinalDraft.article_type == article_type)
+                stmt = stmt.where(
+                    FinalDraft.article_type.in_(article_type_query_values(article_type))
+                )
             rows = (await session.execute(stmt)).scalars().all()
             rows = rows[-limit:] if len(rows) > limit else rows
             if not rows:
@@ -132,7 +138,7 @@ class BrandLearningService:
                     "title": row.title,
                     "content": row.content or "",
                     "platform": row.platform or "generic",
-                    "article_type": row.article_type or "",
+                    "article_type": normalize_article_type(row.article_type or ""),
                     "ai_content": ai_content,
                     "confirmed_at": row.confirmed_at,
                 })
@@ -464,10 +470,11 @@ class BrandLearningService:
             config["platform_overrides"] = bucket
             applied_fields = list(patch.keys())
         elif proposal.article_type:
+            type_key = normalize_article_type(proposal.article_type) or proposal.article_type
             bucket = dict(config.get("article_type_overrides") or {})
-            target = dict(bucket.get(proposal.article_type) or {})
+            target = dict(bucket.get(type_key) or {})
             target.update(patch)
-            bucket[proposal.article_type] = target
+            bucket[type_key] = target
             config["article_type_overrides"] = bucket
             applied_fields = list(patch.keys())
         else:
@@ -516,7 +523,12 @@ class BrandLearningService:
         if platform:
             return (config.get("platform_overrides") or {}).get(platform)
         if article_type:
-            return (config.get("article_type_overrides") or {}).get(article_type)
+            bucket = config.get("article_type_overrides") or {}
+            canonical = normalize_article_type(article_type)
+            for key, patch in bucket.items():
+                if key == article_type or (canonical and normalize_article_type(key) == canonical):
+                    return patch
+            return None
         return None
 
     # ------------------------------------------------------------------ 手动配置记录（手动优先）
