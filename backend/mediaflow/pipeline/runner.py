@@ -1245,10 +1245,24 @@ class PipelineRunner:
         versions: dict[str, dict] = {}
         for stage in stages:
             if stage.status == STAGE_SUCCESS and stage.template_key:
-                versions[stage.stage_key] = {
+                entry = {
                     "template": stage.template_key,
                     "version": stage.template_version,
                 }
+                prompt_hash = getattr(stage, "prompt_hash", "") or ""
+                prompt_meta = getattr(stage, "prompt_meta", None)
+                model_params = getattr(stage, "model_params", None)
+                if prompt_hash:
+                    entry["prompt_hash"] = prompt_hash
+                if isinstance(prompt_meta, dict) and prompt_meta:
+                    entry["active_source"] = prompt_meta.get("active_source", "")
+                    entry["db_version"] = prompt_meta.get("db_version")
+                    entry["file_hash"] = prompt_meta.get("file_hash", "")
+                    entry["db_content_hash"] = prompt_meta.get("db_content_hash", "")
+                    entry["sync_status"] = prompt_meta.get("sync_status", "")
+                if isinstance(model_params, dict) and model_params:
+                    entry["model_params"] = model_params
+                versions[stage.stage_key] = entry
         return versions
 
     # ---- 断点续跑 / 从指定阶段开始 ----

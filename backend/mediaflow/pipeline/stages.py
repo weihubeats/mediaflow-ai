@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -77,6 +78,7 @@ from mediaflow.pipeline.cost import compute_cost
 from mediaflow.pipeline.deai_guard import (
     check_deai_preservation,
     check_style_polish_preservation,
+    detect_provenance_or_certainty_upgrade,
     validate_polished_facts,
 )
 from mediaflow.pipeline.editorial import (
@@ -133,6 +135,13 @@ from mediaflow.pipeline.narrative import (
     resolve_narrative_type,
 )
 from mediaflow.pipeline.prompts import PromptManager
+from mediaflow.pipeline.quality_regression import (
+    CRITICAL_ISSUE_CODES,
+    build_stage_quality_trace,
+    detect_quality_issues,
+    summarize_quality_regression,
+    technical_review_issues,
+)
 from mediaflow.pipeline.research import (
     build_research_facts,
     build_research_prompt_payload,
@@ -290,6 +299,8 @@ class StageDeps:
         self._call_counts: dict[str, int] = {}
         # 上下文诊断：按 stage_run_id 暂存审计记录，在 end_ai 落库时自动合并进 StageRun.output
         self._pending_audits: dict[str, dict[str, Any]] = {}
+        self._pending_model_params: dict[str, dict[str, Any]] = {}
+        self._prompt_meta_by_stage: dict[str, dict[str, Any]] = {}
         self._report_cursors: dict[str, int] = {}
         self._warning_cursors: dict[str, int] = {}
 
@@ -321,19 +332,43 @@ class StageDeps:
             bucket["section_audit"] = section_audit
 
     def record_request_params(self, stage_run_id: str, request: GenerateRequest) -> None:
-        """记录本次 AI 调用的实际生成参数（含生效模型），随 end_ai 落进 StageRun.output。
-
-        用于跨模型评测：同一阶段在不同模型下 temperature/max_tokens 是否一致、思考模式
-        是否被适配逻辑改写，都可在事后审计。零 schema 改动，复用 pending_audit 通道。
-        """
-        bucket = self._pending_audits.setdefault(stage_run_id, {})
-        bucket["request_params"] = {
+        """记录本次 AI 调用的实际生成参数（含生效模型），同时落 StageRun.model_params/output。"""
+        params = {
             "model": self.model,
             "provider": self.provider_name,
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "json_mode": request.json_mode,
             "disable_thinking": request.disable_thinking,
+        }
+        self._pending_model_params[stage_run_id] = params
+        bucket = self._pending_audits.setdefault(stage_run_id, {})
+        bucket["request_params"] = params
+
+    def prompt_trace_meta(self, stage_key: str) -> dict[str, Any]:
+        """最近一次该阶段 AI 调用的 Prompt 溯源信息（供阶段质量 trace 记录）。"""
+        return dict(self._prompt_meta_by_stage.get(stage_key) or {})
+
+    async def _build_prompt_meta(
+        self, template_key: str, template_version: str, rendered_prompt: str | None
+    ) -> dict[str, Any]:
+        provenance: dict[str, Any] = {}
+        if template_key:
+            try:
+                provenance = await self.prompts.provenance(template_key)
+            except Exception:  # noqa: BLE001 溯源失败不能阻断生成
+                provenance = {"template_key": template_key, "active_source": "unknown"}
+        prompt_text = rendered_prompt or ""
+        rendered_hash = hashlib.sha256(prompt_text.encode()).hexdigest()
+        return {
+            **provenance,
+            "template_key": template_key,
+            "template_version": template_version,
+            "prompt_hash": rendered_hash,
+            "rendered_prompt_hash": rendered_hash,
+            "rendered_chars": len(prompt_text),
+            "model": self.model,
+            "provider": self.provider_name,
         }
 
     def consume_context_entries(self, ctx: GenerationContext, stage_key: str) -> list[dict[str, Any]]:
@@ -368,6 +403,10 @@ class StageDeps:
         """记录 StageRun RUNNING（含渲染后的 prompt 快照、尝试序号与调用序号）。"""
         call_index = self._call_counts.get(stage_key, 0) + 1
         self._call_counts[stage_key] = call_index
+        prompt_meta = await self._build_prompt_meta(
+            template_key, template_version, rendered_prompt
+        )
+        self._prompt_meta_by_stage[stage_key] = {**prompt_meta, "item_key": item_key}
         return await self.recorder.start_stage(
             self.run_id,
             stage_key,
@@ -379,10 +418,21 @@ class StageDeps:
             model=self.model,
             provider_name=self.provider_name,
             rendered_prompt=rendered_prompt,
+            prompt_hash=prompt_meta.get("prompt_hash", ""),
+            prompt_content=rendered_prompt,
+            prompt_meta=prompt_meta,
         )
 
     async def begin_local_stage(self, stage_key: str) -> str:
         """记录本地确定性阶段（无模型调用）的 StageRun，用于耗时/重试/失败观测。"""
+        prompt_meta = {
+            "template_key": "",
+            "template_version": "local",
+            "local": True,
+            "active_source": "local",
+            "prompt_hash": "",
+        }
+        self._prompt_meta_by_stage[stage_key] = prompt_meta
         return await self.recorder.start_stage(
             self.run_id,
             stage_key,
@@ -394,6 +444,7 @@ class StageDeps:
             model="",
             provider_name="",
             rendered_prompt=None,
+            prompt_meta=prompt_meta,
         )
 
     async def call_provider(self, stage_run_id: str, request: GenerateRequest) -> GenerateResult:
@@ -468,6 +519,7 @@ class StageDeps:
                 output_tokens or 0,
             )
         pending_audit = self._pending_audits.pop(stage_run_id, None)
+        model_params = self._pending_model_params.pop(stage_run_id, None)
         merged_output = dict(output or {}) if (output is not None or pending_audit) else None
         if pending_audit:
             merged_output = {**(merged_output or {}), **pending_audit}
@@ -481,6 +533,7 @@ class StageDeps:
             estimated_cost=cost,
             currency=currency,
             error_code=error_code,
+            model_params=model_params,
         )
 
 
@@ -941,6 +994,49 @@ def _targeted_evidence_for_section(ctx: GenerationContext, section_id: str) -> s
     if bundle.get("scope_instruction"):
         parts.append("证据边界：" + str(bundle["scope_instruction"]))
     return "\n".join(parts)[:4200]
+
+
+def _quality_trace_for_ctx(
+    ctx: GenerationContext,
+    stage_key: str,
+    before_content: str,
+    after_content: str,
+    *,
+    prompt_meta: dict[str, Any] | None = None,
+    extra_after_issues: list[dict[str, Any]] | None = None,
+    attempted_after_content: str | None = None,
+    reverted: bool = False,
+) -> dict[str, Any]:
+    """阶段级质量回归 trace：比较前后正文的 Claim 与风险问题。"""
+    facts = ((ctx.outputs.get("fact_extraction") or {}).get("facts") or [])
+    return build_stage_quality_trace(
+        stage_key,
+        before_content,
+        after_content,
+        facts,
+        _ctx_sources(ctx),
+        prompt_meta=prompt_meta,
+        extra_after_issues=extra_after_issues,
+        attempted_after_content=attempted_after_content,
+        reverted=reverted,
+    )
+
+
+def _collect_quality_traces(
+    outputs: dict[str, Any], final_trace: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """按阶段顺序收集质量 trace；历史 Run 缺 trace 时静默跳过（兼容旧数据）。"""
+    traces: list[dict[str, Any]] = []
+    for stage in STAGE_SEQUENCE:
+        output = outputs.get(stage)
+        if not isinstance(output, dict):
+            continue
+        trace = output.get("quality_trace")
+        if isinstance(trace, dict) and trace.get("stage"):
+            traces.append(trace)
+    if final_trace and all(trace.get("stage") != final_trace.get("stage") for trace in traces):
+        traces.append(final_trace)
+    return traces
 
 
 def _assembled_content(ctx: GenerationContext) -> str:
@@ -4699,7 +4795,8 @@ async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dic
     )
     skipped_images = match_skipped + inject_skipped
     parts = [str(section.get("content") or "").strip() for section in sections if str(section.get("content") or "").strip()]
-    assembled = "\n\n".join(parts)
+    writing_content = "\n\n".join(parts)
+    assembled = writing_content
     # 组装后由程序确定性应用固定开头/结尾/签名（不依赖 AI 遵守 Prompt；faithful 跳过）
     brand_report = _apply_author_brand(ctx, assembled)
     assembled = _normalize_ai_markdown(brand_report["content"])
@@ -4711,6 +4808,9 @@ async def stage_article_assembly(ctx: GenerationContext, deps: StageDeps) -> dic
         "images": used_images,
         "images_skipped": skipped_images,
         "brand": _brand_report_summary(brand_report),
+        "quality_trace": _quality_trace_for_ctx(
+            ctx, "article_assembly", writing_content, assembled
+        ),
     }
 
 
@@ -5194,6 +5294,13 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
     return {
         "content": final_content,
         "skipped": False,
+        "quality_trace": _quality_trace_for_ctx(
+            ctx,
+            "style_polish",
+            original,
+            final_content,
+            prompt_meta=deps.prompt_trace_meta("style_polish"),
+        ),
         "template_version": version,
         "chunks": total_chunks,
         "failed_chunks": failed_chunks,
@@ -5361,6 +5468,14 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             "narrative_plan": narrative_plan,
             "whole_article_report": whole_article_pre,
             "author_voice": whole_article_pre.get("author_voice") or {},
+            "issue_records": [],
+            "issues_total": 0,
+            "quality_trace": _quality_trace_for_ctx(
+                ctx,
+                "quality_review",
+                article_text,
+                article_text,
+            ),
             "article_type_review": {
                 "article_type": ctx.article_type or "",
                 "profile": quality_review_profile_for(ctx.article_type) if ctx.article_type else {},
@@ -5391,11 +5506,43 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         facts=facts.get("facts", []),
         claims=claim_report["claims"],
     )
-    issues = [str(i).strip() for i in (data.get("issues") or []) if str(i).strip()]
+    issue_records: list[dict[str, Any]] = []
+
+    def add_issue(
+        message: str,
+        *,
+        source: str,
+        issue_type: str = "",
+        claim_id: str = "",
+        excerpt: str = "",
+        action: str = "",
+        suggestion: str = "",
+    ) -> None:
+        text = str(message or "").strip()
+        if not text:
+            return
+        issue_records.append({
+            "issue_id": f"qr-{len(issue_records) + 1}",
+            "issue_type": issue_type or source,
+            "source": source,
+            "message": text,
+            "claim_id": claim_id,
+            "excerpt": excerpt[:240],
+            "action": action,
+            "suggestion": suggestion,
+        })
+
+    for item in data.get("issues") or []:
+        add_issue(str(item), source="model", issue_type="model_review")
     for item in data.get("whole_article_edits") or []:
         if isinstance(item, dict) and str(item.get("message") or "").strip():
-            issues.append(
-                f"[whole-model:{item.get('issue_type') or 'editing'}] {str(item.get('message')).strip()}"
+            add_issue(
+                f"[whole-model:{item.get('issue_type') or 'editing'}] {str(item.get('message')).strip()}",
+                source="whole_model",
+                issue_type=str(item.get("issue_type") or "editing"),
+                excerpt=str(item.get("excerpt") or ""),
+                action=str(item.get("action") or ""),
+                suggestion=str(item.get("suggestion") or ""),
             )
     author_voice = analyze_author_voice(
         article_text,
@@ -5412,7 +5559,14 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         article_type=ctx.article_type,
     )
     for item in whole_article_report.get("must_edit") or []:
-        issues.append(f"[whole:{item['issue_type']}] {item['message']}")
+        add_issue(
+            f"[whole:{item['issue_type']}] {item['message']}",
+            source="whole_article",
+            issue_type=str(item.get("issue_type") or ""),
+            excerpt=str(item.get("excerpt") or ""),
+            action=str(item.get("action") or ""),
+            suggestion=str(item.get("suggestion") or ""),
+        )
     for warning in whole_article_report.get("warnings") or []:
         _add_warning_once(ctx, f"整体阅读：{warning}")
     for item in claim_report["unverified_claims"]:
@@ -5424,12 +5578,34 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             item.get("claim_type") or ""
         ).upper() not in ("DIRECT_FACT", "MEASURED_RESULT", "CONFLICT"):
             continue
-        issues.append(
+        add_issue(
             f"[claim:{item['claim_id']}] 重要结论缺少明确证据：{str(item['claim_text'])[:60]}"
-            f"（{item['reason']}）"
+            f"（{item['reason']}）",
+            source="claim",
+            issue_type="claim_unverified",
+            claim_id=str(item.get("claim_id") or ""),
+            excerpt=str(item.get("line") or item.get("claim_text") or ""),
         )
-    for item in claim_report["conflicts"][:6]:
-        issues.append(f"[claim-conflict:{item['kind']}] {item['message']}")
+    for item in claim_report["conflicts"]:
+        add_issue(
+            f"[claim-conflict:{item['kind']}] {item['message']}",
+            source="claim_conflict",
+            issue_type=str(item.get("kind") or "claim_conflict"),
+            claim_id=",".join(str(cid) for cid in item.get("claim_ids") or []),
+            excerpt=str(item.get("excerpt") or ""),
+            suggestion=str(item.get("suggestion") or ""),
+        )
+    # 确定性质量扫描（事实分层五类风险）也进入问题清单，供 quality_revise 完整消费。
+    for item in detect_quality_issues(
+        article_text, facts.get("facts", []), _ctx_sources(ctx)
+    ):
+        add_issue(
+            f"[quality:{item['code']}] {item['message']}：{item['excerpt']}",
+            source="quality_scan",
+            issue_type=item["code"],
+            excerpt=item["excerpt"],
+            suggestion="降级为推断/补充限定或删除无证据的确定性结论，不得删除技术细节与原始证据",
+        )
     for warning in claim_report["warnings"]:
         if warning not in ctx.warnings:
             ctx.warnings.append(warning)
@@ -5440,9 +5616,19 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         _add_warning_once(ctx, f"章节信息增量：{warning}")
     for issue in increment_report["issues"][:6]:
         _add_warning_once(ctx, f"章节信息增量：{issue}")
+    quality_trace = _quality_trace_for_ctx(
+        ctx,
+        "quality_review",
+        article_text,
+        article_text,
+        prompt_meta=deps.prompt_trace_meta("quality_review"),
+    )
     return {
         "score": data.get("score"),
-        "issues": issues[:12],
+        "issues": [record["message"] for record in issue_records],
+        "issue_records": issue_records,
+        "issues_total": len(issue_records),
+        "quality_trace": quality_trace,
         "suggestions": [str(s) for s in (data.get("suggestions") or [])][:5],
         "claims": claim_report["claims"],
         "claim_report": {k: v for k, v in claim_report.items() if k != "claims"},
@@ -5550,6 +5736,10 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
     original = _normalize_ai_markdown(_assembled_content(ctx))
     review = ctx.outputs.get("quality_review") or {}
     issues = [str(item).strip() for item in (review.get("issues") or []) if str(item).strip()]
+    review_records = [
+        item for item in (review.get("issue_records") or [])
+        if isinstance(item, dict) and str(item.get("message") or "").strip()
+    ]
     editorial = ctx.outputs.get("editorial_quality_review") or {}
     editorial_revisions = [
         item for item in (editorial.get("required_revisions") or [])
@@ -5569,23 +5759,51 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
     ]
     if ctx.mode == "faithful":
         return {"content": original, "skipped": True, "reason": "faithful"}
-    if not issues and not editorial_revisions and not whole_edits and not fulltext_revisions:
-        return {"content": original, "skipped": True, "reason": "no_issues"}
+    if (
+        not issues and not review_records
+        and not editorial_revisions and not whole_edits and not fulltext_revisions
+    ):
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "no_issues",
+            "issues_forwarded": 0,
+            "forwarded_issue_ids": [],
+            "quality_trace": _quality_trace_for_ctx(
+                ctx, "quality_revise", original, original
+            ),
+        }
 
     await deps.progress("quality_revise", "按质量检查问题清单修订正文")
     facts = ctx.output("fact_extraction")
     review_facts, _ = _select_compact_facts(
         ctx, "quality_revise", facts.get("facts", []), ctx.budget("facts_for_review"), "事实清单"
     )
-    issues_payload = [
-        {
-            "issue_id": f"qr-{index}",
-            "issue_type": "quality_review",
-            "message": text,
-            "excerpt": "",
-        }
-        for index, text in enumerate(issues, start=1)
-    ]
+    if review_records:
+        issues_payload = [
+            {
+                "issue_id": str(record.get("issue_id") or f"qr-{index}"),
+                "issue_type": str(record.get("issue_type") or "quality_review"),
+                "source": str(record.get("source") or ""),
+                "message": str(record.get("message") or ""),
+                "excerpt": str(record.get("excerpt") or ""),
+                "claim_id": str(record.get("claim_id") or ""),
+                "action": str(record.get("action") or ""),
+                "suggestion": str(record.get("suggestion") or ""),
+            }
+            for index, record in enumerate(review_records, start=1)
+        ]
+    else:
+        # 历史 Run 兼容：旧 quality_review 只有 issues 字符串，没有 issue_records。
+        issues_payload = [
+            {
+                "issue_id": f"qr-{index}",
+                "issue_type": "quality_review",
+                "message": text,
+                "excerpt": "",
+            }
+            for index, text in enumerate(issues, start=1)
+        ]
     for revision in editorial_revisions:
         issues_payload.append({
             "issue_id": revision.get("revision_id") or f"eq-{len(issues_payload) + 1}",
@@ -5635,7 +5853,12 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                     {"issue": "claim_conflict", "message": c.get("message", ""),
                      "suggestion": c.get("suggestion", "")}
                     for c in (review.get("claim_report") or {}).get("conflicts", [])
-                ][:10],
+                ]
+                + [
+                    {"issue": "claim_certainty_violation", "message": c.get("reason", ""),
+                     "claim_text": c.get("claim_text", "")}
+                    for c in (review.get("claim_report") or {}).get("certainty_violations", [])
+                ],
                 ensure_ascii=False,
             ),
             "editorial_revisions": editorial_revisions,
@@ -5679,6 +5902,12 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "skipped": True,
             "reason": "provider_error",
             "error": str(exc),
+            "issues_forwarded": len(issues_payload),
+            "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
+            "quality_trace": _quality_trace_for_ctx(
+                ctx, "quality_revise", original, original,
+                prompt_meta=deps.prompt_trace_meta("quality_revise"),
+            ),
         }
 
     revised = _normalize_ai_markdown(str(data.get("revised_content") or "").strip())
@@ -5690,6 +5919,12 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "skipped": True,
             "reason": "invalid_output",
             "tokens": tokens,
+            "issues_forwarded": len(issues_payload),
+            "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
+            "quality_trace": _quality_trace_for_ctx(
+                ctx, "quality_revise", original, original,
+                prompt_meta=deps.prompt_trace_meta("quality_revise"),
+            ),
         }
     if revised == original.strip():
         return {
@@ -5698,6 +5933,12 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "reason": "unchanged",
             "summary": str(data.get("summary") or ""),
             "tokens": tokens,
+            "issues_forwarded": len(issues_payload),
+            "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
+            "quality_trace": _quality_trace_for_ctx(
+                ctx, "quality_revise", original, original,
+                prompt_meta=deps.prompt_trace_meta("quality_revise"),
+            ),
         }
 
     # 事实保护 + Claim 重检：允许删除/降调「证据不足」的结论，但禁止新增无来源事实，
@@ -5724,16 +5965,55 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             "fact_failures": claim_recheck["fact_guard_failures"],
             "claim_recheck": claim_recheck,
             "tokens": tokens,
+            "issues_forwarded": len(issues_payload),
+            "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
+            "quality_trace": _quality_trace_for_ctx(
+                ctx, "quality_revise", original, original,
+                prompt_meta=deps.prompt_trace_meta("quality_revise"),
+                attempted_after_content=revised,
+                reverted=True,
+            ),
         }
     for item in claim_recheck["fact_guard_warnings"]:
         ctx.warnings.append(f"质量修订：{item}")
+    prompt_meta = deps.prompt_trace_meta("quality_revise")
+    quality_trace = _quality_trace_for_ctx(
+        ctx, "quality_revise", original, revised, prompt_meta=prompt_meta
+    )
+    introduced_critical = [
+        item for item in quality_trace["introduced_issues"]
+        if item.get("code") in CRITICAL_ISSUE_CODES
+    ]
+    if introduced_critical:
+        # 修订稿引入新的高风险事实/限定问题：回退原文，避免问题流入 deai。
+        detail = "；".join(item["message"] for item in introduced_critical[:3])
+        ctx.warnings.append(f"质量修订引入新的质量回归（保留原文）：{detail}")
+        return {
+            "content": original,
+            "skipped": True,
+            "reason": "quality_regression",
+            "introduced_issues": [item["code"] for item in introduced_critical],
+            "issues_forwarded": len(issues_payload),
+            "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
+            "quality_trace": _quality_trace_for_ctx(
+                ctx, "quality_revise", original, original,
+                prompt_meta=prompt_meta,
+                attempted_after_content=revised,
+                reverted=True,
+            ),
+            "claim_recheck": claim_recheck,
+            "tokens": tokens,
+        }
     return {
         "content": revised,
         "skipped": False,
         "summary": str(data.get("summary") or ""),
         "applied_issue_ids": [str(i) for i in (data.get("applied_issue_ids") or [])],
+        "issues_forwarded": len(issues_payload),
+        "forwarded_issue_ids": [str(item.get("issue_id")) for item in issues_payload],
         "fact_guard_warnings": claim_recheck["fact_guard_warnings"],
         "claim_recheck": claim_recheck,
+        "quality_trace": quality_trace,
         "template_version": version,
         "tokens": tokens,
     }
@@ -5860,6 +6140,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     )
 
     outputs: list[str] = []
+    attempted_outputs: list[str] = []
     failed_chunks = 0
     guarded_chunks = 0
     guard_details: list[dict] = []
@@ -5919,6 +6200,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         if result is None:
             failed_chunks += 1
             outputs.append(soften_ai_cliches(chunk))
+            attempted_outputs.append(soften_ai_cliches(chunk))
             ctx.warnings.append(
                 f"去 AI 味第 {index}/{total_chunks} 段降级为保留原文（{error}）"
             )
@@ -5932,6 +6214,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         if not revised or len(revised) < len(chunk) * 0.5:
             failed_chunks += 1
             outputs.append(soften_ai_cliches(chunk))
+            attempted_outputs.append(soften_ai_cliches(chunk))
             await deps.end_ai(
                 stage_run_id,
                 status=STAGE_SUCCESS,
@@ -5950,6 +6233,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         if guard["blocked"]:
             guarded_chunks += 1
             outputs.append(soften_ai_cliches(chunk))
+            attempted_outputs.append(revised)
             guard_details.append({"chunk_index": index, **guard})
             await deps.end_ai(
                 stage_run_id,
@@ -5972,6 +6256,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         if preservation["blocked"]:
             guarded_chunks += 1
             outputs.append(soften_ai_cliches(chunk))
+            attempted_outputs.append(revised)
             preservation_guards.append({"chunk_index": index, **preservation})
             await deps.end_ai(
                 stage_run_id,
@@ -5990,6 +6275,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             for warning in preservation["warnings"][:2]:
                 _add_warning_once(ctx, f"去 AI 味第 {index}/{total_chunks} 段：{warning}")
         outputs.append(revised)
+        attempted_outputs.append(revised)
         await deps.end_ai(
             stage_run_id,
             status=STAGE_SUCCESS,
@@ -6008,6 +6294,15 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     brand_report = _apply_author_brand(ctx, base_content)
     final_content = _normalize_ai_markdown(brand_report["content"])
     brand_summary = _brand_report_summary(brand_report)
+    chunk_guard_attempted = bool(guarded_chunks) or bool(preservation_guards)
+    attempted_base = (
+        soften_ai_cliches(body_for_deai)
+        if all_failed
+        else _normalize_ai_markdown("\n\n".join(attempted_outputs))
+    )
+    attempted_content = _normalize_ai_markdown(
+        _apply_author_brand(ctx, attempted_base)["content"]
+    )
 
     # 全文残差保护：若跨块拼接/兜底仍造成技术细节或关键论证丢失，回退到去 AI 味前原文
     residual_preservation = check_deai_preservation(
@@ -6022,36 +6317,132 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         final_content = original
         brand_report = _apply_author_brand(ctx, final_content)
         final_content = brand_report["content"]
+        chunk_guard_attempted = True
 
-    # 去 AI 味后重跑 Claim 检查：以「去 AI 味前」的重要结论为基线，重新锚定到
-    # 去 AI 味后的正文并核查，防止改写过程把已验证结论改坏或引入新未验证结论。
-    review = ctx.outputs.get("quality_review") or {}
-    revise = ctx.outputs.get("quality_revise") or {}
-    pre_claim_report = (
-        (revise.get("claim_recheck") or {}).get("report")
-        or review.get("claim_report")
-        or {}
+    # 去 AI 味后重跑语义守卫：DeAI 只改表达，不得把 quality_revise 已修复的问题
+    # 重新引入，也不得删除事实限定、把 README 声称升级为已验证或把推断写成事实。
+    sources = _ctx_sources(ctx)
+    deai_prompt_meta = deps.prompt_trace_meta("deai")
+    audit_content = attempted_content if chunk_guard_attempted else final_content
+    before_report = build_claim_report(
+        original, [], all_facts, sources, derived=True
     )
-    before_claims = pre_claim_report.get("claims") or review.get("claims") or []
+    post_report = build_claim_report(
+        audit_content, [], all_facts, sources, derived=True
+    )
     claim_recheck = recheck_revision_claims(
         original_content=original,
-        revised_content=final_content,
-        before_claims=before_claims,
-        revised_claims_raw=before_claims,
+        revised_content=audit_content,
+        before_claims=before_report["claims"],
+        revised_claims_raw=post_report["claims"],
         facts=all_facts,
-        sources=_ctx_sources(ctx),
-        before_report=pre_claim_report,
-        derived=False,
+        sources=sources,
+        before_report=before_report,
     )
-    residual_guard = detect_risky_deai_introductions(original, final_content, all_facts)
-    for item in (residual_guard["introduced_risky"] + residual_guard.get("introduced_causal", []))[:3]:
-        _add_warning_once(
-            ctx, f"去 AI 味后仍存在未经核实的因果/性能结论：{item['sentence']}"
+    provenance_guard = detect_provenance_or_certainty_upgrade(original, audit_content)
+    residual_guard = detect_risky_deai_introductions(original, audit_content, all_facts)
+    attempted_trace = _quality_trace_for_ctx(
+        ctx,
+        "deai",
+        original,
+        audit_content,
+        prompt_meta=deai_prompt_meta,
+    )
+    introduced_critical = [
+        item for item in attempted_trace["introduced_issues"]
+        if item.get("code") in CRITICAL_ISSUE_CODES
+    ]
+    semantic_failures: list[str] = []
+    if introduced_critical:
+        semantic_failures.append(
+            "引入质量回归：" + "；".join(item["message"] for item in introduced_critical[:3])
         )
+    if provenance_guard.get("blocked"):
+        semantic_failures.extend(provenance_guard.get("failures") or [])
+    if claim_recheck.get("introduced_risky_claims"):
+        semantic_failures.append(
+            "改写引入未经核实的结论："
+            + "；".join(
+                str(item.get("claim_text") or "")[:70]
+                for item in claim_recheck["introduced_risky_claims"][:3]
+            )
+        )
+    if claim_recheck.get("introduced_numbers"):
+        semantic_failures.append(
+            "改写引入新数字：" + "、".join(claim_recheck["introduced_numbers"][:8])
+        )
+    if claim_recheck.get("fact_guard_failures"):
+        semantic_failures.extend(
+            f"事实保护：{item}" for item in claim_recheck["fact_guard_failures"][:3]
+        )
+    if residual_guard.get("blocked"):
+        semantic_failures.append(
+            "新增未经核实数字/因果结论："
+            + "；".join(
+                str(item.get("sentence") or "")[:70]
+                for item in (residual_guard["introduced_risky"] + residual_guard.get("introduced_causal", []))[:2]
+            )
+            + ("、".join(residual_guard["introduced_numbers"][:3]))
+        )
+    semantic_reverted = bool(semantic_failures)
+    guard_reverted = semantic_reverted or chunk_guard_attempted
+    if semantic_reverted:
+        ctx.warnings.append(
+            "去 AI 味改写未通过语义/事实限定复核（保留去 AI 味前原文）："
+            + "；".join(dict.fromkeys(semantic_failures))[:400]
+        )
+        final_content = original
+        brand_report = _apply_author_brand(ctx, final_content)
+        final_content = brand_report["content"]
+        brand_summary = _brand_report_summary(brand_report)
+    if semantic_reverted or chunk_guard_attempted:
+        quality_trace = _quality_trace_for_ctx(
+            ctx,
+            "deai",
+            original,
+            final_content,
+            prompt_meta=deai_prompt_meta,
+            attempted_after_content=attempted_content,
+            reverted=True,
+        )
+    else:
+        quality_trace = attempted_trace
+    if semantic_reverted:
+        # 最终正文已回退：供 technical_review 使用的 Claim 报告也必须是回退后的正文。
+        claim_recheck = recheck_revision_claims(
+            original_content=original,
+            revised_content=final_content,
+            before_claims=before_report["claims"],
+            revised_claims_raw=before_report["claims"],
+            facts=all_facts,
+            sources=sources,
+            before_report=before_report,
+        )
+    elif chunk_guard_attempted:
+        # 局部块被守卫拦截：最终正文安全，但 Claim 报告必须基于最终正文而非被拦截块。
+        final_report = build_claim_report(
+            final_content, [], all_facts, sources, derived=True
+        )
+        claim_recheck = recheck_revision_claims(
+            original_content=original,
+            revised_content=final_content,
+            before_claims=before_report["claims"],
+            revised_claims_raw=final_report["claims"],
+            facts=all_facts,
+            sources=sources,
+            before_report=before_report,
+        )
+    else:
+        for item in (residual_guard["introduced_risky"] + residual_guard.get("introduced_causal", []))[:3]:
+            _add_warning_once(
+                ctx, f"去 AI 味后仍存在未经核实的因果/性能结论：{item['sentence']}"
+            )
     for num in residual_guard["introduced_numbers"][:6]:
-        _add_warning_once(ctx, f"去 AI 味后新增无来源数字：{num}")
+        if not guard_reverted:
+            _add_warning_once(ctx, f"去 AI 味后新增无来源数字：{num}")
     for reg in claim_recheck["regressions"][:3]:
-        _add_warning_once(ctx, f"去 AI 味 Claim 重检：{reg}")
+        if not guard_reverted:
+            _add_warning_once(ctx, f"去 AI 味 Claim 重检：{reg}")
     deai_claim = {
         "claim_recheck": claim_recheck,
         "introduced_numbers": residual_guard["introduced_numbers"],
@@ -6060,6 +6451,24 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         "guarded_chunks": guarded_chunks,
         "guard_details": guard_details,
         "preservation_guards": preservation_guards,
+        "semantic_reverted": semantic_reverted,
+        "chunk_guard_attempted": chunk_guard_attempted,
+        "semantic_failures": list(dict.fromkeys(semantic_failures)),
+        "provenance_guard": provenance_guard,
+    }
+    semantic_guard = {
+        "blocked": guard_reverted,
+        "reverted": guard_reverted,
+        "whole_article_reverted": semantic_reverted,
+        "chunk_guard_attempted": chunk_guard_attempted,
+        "failures": list(dict.fromkeys(semantic_failures)),
+        "attempted_content_sha256": hashlib.sha256(
+            attempted_content.encode()
+        ).hexdigest(),
+        "attempted_issue_codes": list(attempted_trace["after"]["issue_codes"]),
+        "introduced_issue_codes": [item["code"] for item in introduced_critical],
+        "provenance": provenance_guard,
+        "claim_recheck": claim_recheck,
     }
 
     if all_failed:
@@ -6072,6 +6481,8 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             "failed_chunks": failed_chunks,
             "guarded_chunks": guarded_chunks,
             "claim_recheck": deai_claim,
+            "semantic_guard": semantic_guard,
+            "quality_trace": quality_trace,
             "style_guard": deai_style_guard,
             "tokens": {"input": tokens_in, "output": tokens_out},
             "brand": brand_summary,
@@ -6084,6 +6495,8 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
         "failed_chunks": failed_chunks,
         "guarded_chunks": guarded_chunks,
         "claim_recheck": deai_claim,
+        "semantic_guard": semantic_guard,
+        "quality_trace": quality_trace,
         "style_guard": deai_style_guard,
         "style_guard_after": _style_guard_for_ctx(ctx, final_content),
         "tokens": {"input": tokens_in, "output": tokens_out},
@@ -6139,6 +6552,14 @@ async def stage_technical_review(ctx: GenerationContext, deps: StageDeps) -> dic
     for problem in report["problems"][:10]:
         _add_warning_once(ctx, f"技术审查：{problem['message']}")
 
+    technical_issues = technical_review_issues(report)
+    quality_trace = _quality_trace_for_ctx(
+        ctx,
+        "technical_review",
+        content,
+        content,
+        extra_after_issues=technical_issues,
+    )
     return {
         "report": report,
         "verdicts": report["verdicts"],
@@ -6148,6 +6569,7 @@ async def stage_technical_review(ctx: GenerationContext, deps: StageDeps) -> dic
         "contradictions": report["contradictions"],
         "ok": report["ok"],
         "summary": report["summary"],
+        "quality_trace": quality_trace,
     }
 
 
@@ -6158,6 +6580,7 @@ async def stage_technical_review(ctx: GenerationContext, deps: StageDeps) -> dic
 async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dict:
     await deps.progress("final_validation", "最终校验")
     deai = ctx.output("deai")
+    pre_final_content = str(deai.get("content") or "") if isinstance(deai, dict) else ""
     facts = ctx.output("fact_extraction")
     understanding = ctx.output("understand")
     titles = ctx.output("title_generation")
@@ -6166,10 +6589,18 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
     # 修订/去 AI 味后已重跑 Claim 检查；优先展示去 AI 味后的口径，其次修订后、再次质检
     deai_claim_recheck = (deai.get("claim_recheck") or {}).get("claim_recheck") or {}
     claim_recheck = deai_claim_recheck or (revise.get("claim_recheck") or {})
-    claim_report = claim_recheck.get("report") or (review.get("claim_report") or {})
-    if not claim_report.get("claims") and review.get("claims"):
+    # 质检/修订阶段的 Claim 报告是面向用户的权威口径；DeAI 的派生 Claim 仅用于
+    # 语义复核与最终重提取，不用它覆盖 quality_review 的 Claim 列表/覆盖率。
+    revise_report = (revise.get("claim_recheck") or {}).get("report") or {}
+    review_report = dict(review.get("claim_report") or {})
+    if not review_report.get("claims") and review.get("claims"):
         # 质检阶段把 claims 单独存，claim_report 只存统计；合并后再对外展示
-        claim_report = {**claim_report, "claims": review["claims"]}
+        review_report = {**review_report, "claims": review["claims"]}
+    claim_report = (
+        revise_report if revise_report.get("claims")
+        else review_report if review_report.get("claims")
+        else (claim_recheck.get("report") or review_report)
+    )
 
     brand_config = _brand_config_for_ctx(ctx)
     brand_title = _brand_article_title(ctx)
@@ -6523,6 +6954,30 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "errors": markdown_analysis["errors"],
         "warnings": markdown_analysis["warnings"],
     }
+    # 阶段级质量回归：汇总各阶段 before/after Claim 与问题变化，定位首次引入/重新引入。
+    final_quality_trace = _quality_trace_for_ctx(
+        ctx, "final_validation", pre_final_content, content
+    )
+    quality_traces = _collect_quality_traces(ctx.outputs, final_quality_trace)
+    quality_regression = summarize_quality_regression(quality_traces)
+    report["quality_regression"] = {
+        "summary": quality_regression["summary"],
+        "open_issues": quality_regression["open_issues"],
+        "blocked_reverted_issues": quality_regression["blocked_reverted_issues"],
+        "issues": quality_regression["issues"],
+        "stages": quality_regression["stages"],
+        "prompt_provenance": quality_regression["prompt_provenance"],
+    }
+    for item in quality_regression["open_issues"][:8]:
+        _add_warning_once(
+            ctx,
+            f"质量回归：{item['message']}（首次出现：{item['first_seen_stage']}"
+            + (
+                f"，重新引入：{','.join(item['reintroduced_stages'])}"
+                if item.get("reintroduced_stages") else ""
+            )
+            + "）",
+        )
 
     return {
         "content": content,
@@ -6565,6 +7020,8 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
             "introduced_numbers": claim_recheck.get("introduced_numbers", []),
             "introduced_risky_claims": claim_recheck.get("introduced_risky_claims", []),
         } if claim_recheck else {},
+        "quality_regression": quality_regression,
+        "quality_trace": final_quality_trace,
         "context_report": list(ctx.context_report),
         "material_source": {
             "source_id": ctx.source_id,

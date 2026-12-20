@@ -168,20 +168,41 @@ PROJECT_MEASURED_MARKERS = (
 # 安全/隔离保证：技术方案（如 WebAssembly 沙箱）不能直接推导「安全保证/让用户放心」
 # 这类产品级安全结论，除非有明确的安全审计/测试证据。
 SECURITY_GUARANTEE_MARKERS = (
-    "安全保证", "安全可靠", "安全无忧", "绝对安全", "完全安全", "值得放心",
+    "安全保证", "安全保障", "安全可靠", "安全无忧", "绝对安全", "完全安全", "值得放心",
     "让用户放心", "用户放心", "放心使用", "安全隔离保证", "保证安全", "确保安全",
     "安全性有保障", "安全不出问题", "不会有安全问题", "隔离保证", "沙箱保证",
+)
+SECURITY_EVIDENCE_MARKERS = (
+    "安全审计", "渗透测试", "security audit", "penetration test", "沙箱逃逸",
+    "sandbox escape", "安全测试", "security test", "威胁模型", "threat model",
+    "cve-", "漏洞修复", "安全认证", "security review",
+)
+# 不能由 README/项目自述直接升级为「已实际验证」的措辞
+VERIFICATION_CLAIM_MARKERS = (
+    "已经过实际验证", "经过实际验证", "实际验证", "实际验证过", "已验证", "验证通过",
+    "源码验证", "源码已验证", "实测确认", "源码确认", "已经验证", "已经测试",
+    "实际测试", "生产可用", "成熟产品", "可用产品能力", "稳定可用",
+)
+READINESS_TIME_MARKERS = (
+    "就绪时间", "项目就绪", "索引就绪", "可检索时间", "启动完成", "可用时间",
+    "即可就绪", "即可使用", "即可检索", "可以检索", "开始检索", "可检索",
+    "ready time", "index ready", "ready to search",
+)
+WINDOW_OPEN_TIME_MARKERS = (
+    "窗口启动", "窗口打开", "开窗时间", "开窗耗时", "窗口耗时", "打开窗口",
+    "窗口打开耗时", "窗口启动耗时", "window launch", "window open",
 )
 # 成熟度升级：把 README/技术方案描述写成「成熟产品能力 / 生产可用 / 经过验证」
 MATURITY_MARKERS = (
     "成熟产品", "产品级", "生产可用", "生产级", "已经过验证", "经过实际验证",
-    "实际验证过的", "成熟稳定", "稳定可用", "达到生产标准", "已是成熟", "成熟可靠",
-    "可用的产品能力", "产品能力", "稳定版本", "正式版", "正式可用", "GA 版本",
+    "实际验证过的", "实际验证", "已验证", "成熟可用", "成熟稳定", "稳定可用", "达到生产标准",
+    "已是成熟", "成熟可靠", "可用的产品能力", "产品能力", "稳定版本", "正式版",
+    "正式可用", "GA 版本",
 )
 # 稀有性/对比推断：从「提供复现入口」推导「性能声明在开源项目不多见」等跨项目比较
 RARITY_MARKERS = (
-    "并不多见", "不多见", "少见", "罕见", "在开源项目中", "同类项目中", "同类产品",
-    "市面上少见", "很少见到", "屈指可数", "为数不多", "领先于", "少有的",
+    "并不多见", "不多见", "少见", "很少见", "罕见", "在开源项目中", "同类项目中",
+    "同类产品", "市面上少见", "很少见到", "屈指可数", "为数不多", "领先于", "少有的",
 )
 # 机制细节补全：无证据的技术解释里补充具体实现（如把「暖缓存」说成「第二次打开」）
 MECHANISM_DETAIL_MARKERS = (
@@ -223,6 +244,14 @@ def _conclusion_domains(text: str) -> set[str]:
         domains.add("rarity")
     if any(m in t for m in MECHANISM_DETAIL_MARKERS):
         domains.add("mechanism_detail")
+    if (
+        (any(m in t for m in READINESS_TIME_MARKERS) and _numbers(t))
+        or (
+            any(m in t for m in WINDOW_OPEN_TIME_MARKERS)
+            and any(m in t for m in READINESS_TIME_MARKERS)
+        )
+    ):
+        domains.add("time_scope")
     return domains
 
 
@@ -437,6 +466,29 @@ def coerce_claim(raw: Any, index: int, content: str = "") -> dict:
         hedging_required=bool(raw.get("hedging_required", False)),
     )
     return claim.to_dict()
+
+
+def _confuses_window_and_readiness(claim_text: str, evidence_full: str) -> bool:
+    """窗口打开/启动时间与项目就绪/可检索时间混同。"""
+    text = str(claim_text or "")
+    if _has_explicit_negative_status(text) or any(
+        marker in text for marker in ("不能把", "不能将", "不是", "不等于", "并非", "别把")
+    ):
+        return False
+    claim_ready = any(marker in text for marker in READINESS_TIME_MARKERS)
+    claim_window = any(marker in text for marker in WINDOW_OPEN_TIME_MARKERS)
+    has_time = bool(_numbers(text))
+    evidence = str(evidence_full or "")
+    explicit_no_ready = bool(
+        re.search(r"(未给出|没有给出|未说明|没有说明|未提供|缺少)[^。；]{0,18}就绪", evidence)
+    )
+    evidence_ready = any(marker in evidence for marker in READINESS_TIME_MARKERS) and not explicit_no_ready
+    evidence_window = any(marker in evidence for marker in WINDOW_OPEN_TIME_MARKERS)
+    if claim_ready and claim_window:
+        return not evidence_ready
+    if claim_ready and has_time and (explicit_no_ready or (evidence_window and not evidence_ready)):
+        return True
+    return False
 
 
 def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None = None) -> dict:
@@ -722,8 +774,8 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
     # (f) 安全保证：技术方案（沙箱/隔离/协议）不能直接推导产品级安全结论。
     # 只有明确的安全审计/测试证据（benchmark 出处或 implementation 级源码）才允许保留。
     if "security" in domains:
-        has_security_evidence = benchmark_present or any(
-            fact_evidence_strength(f) == "implementation" for f in matched
+        has_security_evidence = any(
+            marker in evidence_full for marker in SECURITY_EVIDENCE_MARKERS
         )
         if not has_security_evidence:
             status, confidence = _downgrade_to_inference(
@@ -734,7 +786,9 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
             note = note or "方案层设计不能作为产品安全保证，需明确标注为推断并说明边界"
 
     # (g) 成熟度：README/技术方案描述不能升级成「成熟产品/生产可用/经过实际验证」
-    if "maturity" in domains and result["claim_type"] in ("DIRECT_FACT", "MEASURED_RESULT", "SOURCE_CLAIM"):
+    if "maturity" in domains and result["claim_type"] in (
+        "DIRECT_FACT", "MEASURED_RESULT", "SOURCE_CLAIM", "UNKNOWN"
+    ):
         status, confidence = _downgrade_to_inference(
             result, gaps, status, confidence,
             "成熟度结论缺少独立验证证据，不能把 README/技术方案描述写成成熟产品能力",
@@ -751,14 +805,46 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
         )
         note = note or "当前素材没有同类项目对比数据，稀有性判断只能作为作者推断"
 
-    # (i) 机制细节补全：无证据技术解释禁止补充具体实现（如暖缓存=第二次打开）
-    if "mechanism_detail" in domains and not matched:
+    # (i) 机制细节补全：即使命中了宽泛事实，没有机制证据也不能补充具体实现
+    # （例如素材只说「热缓存窗口启动 0.9 秒」，不能推出「第二次打开」）。
+    if "mechanism_detail" in domains:
+        mechanism_supported = any(
+            marker in evidence_full for marker in MECHANISM_DETAIL_MARKERS
+        )
+        if not mechanism_supported:
+            status, confidence = _downgrade_to_inference(
+                result, gaps, status, confidence,
+                "无证据的技术解释禁止补充具体实现细节（如把机制名解释成具体行为）",
+                "具体机制细节没有证据来源，只能保留现象描述并使用保留措辞，不能当作已证实实现",
+            )
+            note = note or "当前素材不足以确认这一具体机制实现，请勿补充实现细节"
+
+    # (j) README/项目自述不能升级为「已实际验证/成熟产品能力」
+    if any(marker in claim_text for marker in VERIFICATION_CLAIM_MARKERS) and matched:
+        documentation_only = all(
+            fact_claim_type_hint(f) == "SOURCE_CLAIM"
+            or fact_evidence_strength(f) in ("documentation", "structural")
+            for f in matched
+        )
+        if documentation_only and not benchmark_present:
+            status, confidence = _downgrade_to_inference(
+                result, gaps, status, confidence,
+                "README/项目自述不等于实际验证，不能写成已验证或成熟产品能力",
+                "项目文档或 README 声称只能作为项目自述，需标注尚未独立验证",
+            )
+            note = note or "README/项目文档自述不能作为源码验证或实测确认"
+
+    # (k) 窗口打开时间不能直接写成项目就绪/可检索时间
+    if _confuses_window_and_readiness(claim_text, evidence_full):
+        if "time_scope" not in domains:
+            domains.add("time_scope")
+            result["conclusion_domain"] = "|".join(sorted(domains))
         status, confidence = _downgrade_to_inference(
             result, gaps, status, confidence,
-            "无证据的技术解释禁止补充具体实现细节（如把机制名解释成具体行为）",
-            "具体机制细节没有证据来源，只能保留现象描述并使用保留措辞，不能当作已证实实现",
+            "把窗口打开/启动时间当作项目就绪或可检索时间，缺少就绪时间证据",
+            "窗口启动耗时与索引/项目就绪时间不是同一口径，需保留限定或补充就绪测量",
         )
-        note = note or "当前素材不足以确认这一具体机制实现，请勿补充实现细节"
+        note = note or "当前素材没有给出项目就绪/可检索时间，不能与窗口打开时间混同"
 
     result["verification_status"] = status
     result["confidence"] = round(float(confidence), 2)

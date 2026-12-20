@@ -207,6 +207,10 @@ class StageRecorder:
         call_index: int = 1,
         item_key: str = "",
         rendered_prompt: str | None = None,
+        prompt_hash: str = "",
+        prompt_content: str | None = None,
+        prompt_meta: dict | None = None,
+        model_params: dict | None = None,
     ) -> str:
         async with self._factory() as session:
             stage = StageRun(
@@ -220,6 +224,14 @@ class StageRecorder:
                 template_version=template_version,
                 model=model,
                 provider_name=provider_name,
+                prompt_content=(
+                    prompt_content
+                    if prompt_content is not None
+                    else (rendered_prompt if rendered_prompt is not None else None)
+                ),
+                prompt_hash=prompt_hash or "",
+                prompt_meta=prompt_meta or None,
+                model_params=model_params or None,
                 input_snapshot={"prompt": rendered_prompt[:_MAX_INPUT_SNAPSHOT]} if rendered_prompt else None,
                 started_at=_now(),
             )
@@ -239,6 +251,7 @@ class StageRecorder:
         estimated_cost: float | None = None,
         currency: str = "",
         error_code: str = "",
+        model_params: dict | None = None,
     ) -> None:
         async with self._factory() as session:
             stage = await session.get(StageRun, stage_run_id)
@@ -253,6 +266,8 @@ class StageRecorder:
             stage.output_tokens = output_tokens
             stage.estimated_cost = estimated_cost
             stage.currency = currency or ""
+            if model_params is not None:
+                stage.model_params = model_params
             stage.duration_ms = _duration_ms(stage.started_at, finished_at)
             stage.finished_at = finished_at
             await session.commit()

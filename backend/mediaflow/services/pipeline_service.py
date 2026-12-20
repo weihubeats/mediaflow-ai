@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 
 from sqlalchemy import func, select, update
@@ -466,6 +467,26 @@ class PipelineService:
         ).scalars().all()
         result = []
         for row in rows:
+            snapshot = row.input_snapshot or {}
+            legacy_prompt = str(snapshot.get("prompt") or "")
+            prompt_hash = str(getattr(row, "prompt_hash", "") or "")
+            prompt_meta = dict(getattr(row, "prompt_meta", None) or {})
+            if not prompt_hash and legacy_prompt:
+                # 历史 StageRun 只有截断 input_snapshot：给出可追溯的 legacy 哈希，
+                # 但明确标记它不能等同于完整渲染 Prompt 的哈希。
+                prompt_hash = hashlib.sha256(legacy_prompt.encode()).hexdigest()
+            if not prompt_meta:
+                prompt_meta = {
+                    "template_key": row.template_key,
+                    "template_version": row.template_version,
+                    "prompt_hash": prompt_hash,
+                    "legacy": True,
+                    "active_source": "unknown",
+                    "prompt_snapshot_truncated": bool(legacy_prompt),
+                }
+            else:
+                prompt_meta.setdefault("legacy", False)
+                prompt_meta.setdefault("prompt_hash", prompt_hash)
             result.append({
                 "stage_key": row.stage_key,
                 "attempt": row.attempt,
@@ -484,7 +505,13 @@ class PipelineService:
                 "error_code": row.error_code or "",
                 "output": row.output,
                 "error_message": row.error_message,
-                "input_preview": (row.input_snapshot or {}).get("prompt", "")[:400],
+                # 实际使用的完整 Prompt、哈希与模板生效版本（文件 vs 数据库）
+                "prompt_content": getattr(row, "prompt_content", None) or legacy_prompt,
+                "prompt_hash": prompt_hash,
+                "prompt_meta": prompt_meta,
+                "model_params": getattr(row, "model_params", None) or {},
+                "input_preview": legacy_prompt[:400],
+                "input_snapshot": row.input_snapshot,
                 "started_at": row.started_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.started_at else None,
                 "finished_at": row.finished_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.finished_at else None,
             })
@@ -1318,6 +1345,18 @@ class PipelineService:
         provider = build_provider(ai_cfg)
         recorder = StageRecorder(self._factory)
         attempt = await recorder.next_stage_attempt(run_id, "title_generation")
+        provenance = await self._prompts.provenance("titles")
+        prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
+        prompt_meta = {
+            **provenance,
+            "template_key": "titles",
+            "template_version": version,
+            "prompt_hash": prompt_hash,
+            "rendered_prompt_hash": prompt_hash,
+            "rendered_chars": len(prompt),
+            "model": getattr(provider, "model", "") or "",
+            "provider": getattr(provider, "name", "") or "",
+        }
         stage_run_id = await recorder.start_stage(
             run_id,
             "title_generation",
@@ -1329,6 +1368,9 @@ class PipelineService:
             model=getattr(provider, "model", "") or "",
             provider_name=getattr(provider, "name", "") or "",
             rendered_prompt=prompt,
+            prompt_hash=prompt_hash,
+            prompt_content=prompt,
+            prompt_meta=prompt_meta,
         )
         timeout = 0.0
         try:

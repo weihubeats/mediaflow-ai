@@ -204,7 +204,8 @@ async def list_prompts(request: Request) -> dict:
     container = get_container(request)
     templates = await container.prompt_manager.list_templates()
     style_rules = await container.prompt_manager.style_rules()
-    return {"templates": templates, "style_rules": style_rules}
+    summary = await container.prompt_manager.prompt_provenance_summary()
+    return {"templates": templates, "style_rules": style_rules, "summary": summary}
 
 
 @router.put("/prompts/style-rules")
@@ -237,4 +238,14 @@ async def update_prompt(key: str, request: Request, body: dict) -> dict:
 async def prompt_versions(key: str, request: Request) -> list[dict]:
     container = get_container(request)
     return await container.prompt_manager.versions(key)
+
+
+@router.post("/prompts/{key}/sync-from-file")
+async def sync_prompt_from_file(key: str, request: Request) -> dict:
+    """显式把当前 .j2 文件同步到数据库（不自动覆盖在线编辑）。"""
+    container = get_container(request)
+    try:
+        return await container.prompt_manager.sync_from_file(key)
+    except KeyError as exc:
+        raise NotFoundError(f"Prompt 文件不存在: {key}") from exc
 

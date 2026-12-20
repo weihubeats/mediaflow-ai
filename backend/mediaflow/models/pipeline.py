@@ -100,6 +100,12 @@ class StageRun(Base, UUIDPkMixin):
     currency: Mapped[str] = mapped_column(String(8), default="")
     error_code: Mapped[str] = mapped_column(String(32), default="")
 
+    # 实际使用的 Prompt 快照与版本溯源：完整内容 + 哈希 + 文件/DB 生效版本 + 模型参数。
+    # 历史 StageRun 这些列可为空，读取端必须按旧字段（input_snapshot/template_version）降级。
+    prompt_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prompt_hash: Mapped[str] = mapped_column(String(64), default="")
+    prompt_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    model_params: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     input_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 渲染后的 prompt（截断存储）
     output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
