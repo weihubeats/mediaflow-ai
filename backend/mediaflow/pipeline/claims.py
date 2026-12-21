@@ -40,6 +40,12 @@ from mediaflow.pipeline.fact_evidence import (
 from mediaflow.pipeline.fact_evidence import (
     _keywords as _extract_keywords,
 )
+from mediaflow.pipeline.technical_fact_rules import (
+    TECHNICAL_CLAIM_EVIDENCE_REQUIREMENTS,
+    TECHNICAL_CLAIM_TYPES,
+    check_technical_evidence_requirements,
+    classify_technical_claim,
+)
 
 CLAIM_TYPES = (
     "DIRECT_FACT",
@@ -336,6 +342,8 @@ class Claim:
     has_test_conditions: bool = False
     unverified_limitations: list[str] = field(default_factory=list)  # 尚未验证的限制
     semantic_qualification: dict[str, Any] = field(default_factory=dict)
+    # ---- 跨文章类型统一技术 Claim 分类（technical_fact_rules.py 为唯一来源） ----
+    technical_claim_type: str = ""  # 9 类技术 Claim 之一或 NONE
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -497,6 +505,7 @@ def coerce_claim(raw: Any, index: int, content: str = "") -> dict:
             dict(raw.get("semantic_qualification") or {})
             if isinstance(raw.get("semantic_qualification"), dict) else {}
         ),
+        technical_claim_type=str(raw.get("technical_claim_type") or "").upper(),
     )
     return claim.to_dict()
 
@@ -923,6 +932,19 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
     # ---- 技术结论严格证据边界：性能归因/因果关系/架构优势/资源消耗 ----
     domains = _conclusion_domains(claim_text)
     result["conclusion_domain"] = "|".join(sorted(domains)) if domains else ""
+    # 技术 Claim 分类只反映结论内容，不反映证据充分性。用「声明类型/原始正文」
+    # 计算，避免被前面的证据降级（DIRECT_FACT→UNKNOWN/INFERENCE）误归为推断。
+    technical_type = classify_technical_claim(
+        {
+            "claim_text": claim_text,
+            "claim_type": str(result.get("declared_claim_type") or ctype),
+            "conclusion_domain": "|".join(sorted(domains)) if domains else "",
+            "is_readme_claim": result.get("is_readme_claim"),
+        },
+        declared=str(result.get("declared_technical_claim_type") or ""),
+        facts=matched,
+    )
+    result["technical_claim_type"] = technical_type
     strengths = [fact_evidence_strength(f) for f in matched]
     benchmark_present = any(fact_has_benchmark_provenance(f) for f in matched)
     evidence_full = " ".join(
@@ -1112,6 +1134,23 @@ def verify_claim(claim: dict, facts: list[dict], *, sources: list[dict] | None =
                 "项目自述不等于用户侧实际验证，需标注尚未独立验证或补充验证证据",
             )
             note = note or "README/项目文档自述不能作为用户侧验证或实测确认"
+
+    # (m) 跨文章类型公共技术事实规则：按分类检查证据要求。
+    # 这里只补证据缺口与必要的推断措辞要求，不改变既有 claim_type/status
+    # 判定；带证据边界（hedge / 否定 / 来源限定）的分析不会被判为错误。
+    if technical_type in TECHNICAL_CLAIM_TYPES:
+        tech_gaps = check_technical_evidence_requirements(
+            result, matched, technical_claim_type=technical_type
+        )
+        req = TECHNICAL_CLAIM_EVIDENCE_REQUIREMENTS[technical_type]
+        if tech_gaps:
+            message = f"{req['rule']}：{req['message']}"
+            if message not in gaps:
+                gaps.append(message)
+        if "unhedged" in " ".join(tech_gaps) or "unsupported" in " ".join(tech_gaps):
+            result["hedging_required"] = True
+            if not _has_hedge(f"{claim_text} {note}"):
+                note = note or "该技术结论缺少证据边界，需标注为推断/待验证或补充证据"
 
     result["verification_status"] = status
     result["confidence"] = round(float(confidence), 2)

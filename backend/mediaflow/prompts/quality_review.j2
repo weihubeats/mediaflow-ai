@@ -37,6 +37,10 @@
 文章策划报告 EditorialBrief（全文应服务其核心问题与核心判断）：{{ brief | default({}) | tojson }}
 目标字数：{{ target_words }}
 
+{{ common_technical_rules | default('') }}
+
+{{ benchmark_evidence_rules | default('') }}
+
 通用检查项（所有文章类型共同红线）：
 1. 事实准确性：数字/参数/版本号/功能状态是否与事实清单和素材一致；是否把「项目作者声称/README 自述/计划/规划/推断/观点」写成已证实事实；是否出现事实清单和素材原文都没有依据的编造数据。事实清单中 UNVERIFIED/CONFLICTED 的项不要写成确定结论，也不要重复算作编造；事实清单已完整提供，不要声称「清单里没有」除非确实不存在。
 2. 表述冲突：前后结论是否矛盾，同一功能是否出现不同状态，数值/单位/对象是否不一致，计划/路线图是否被写成已实现，协议能力是否被写成产品能力，相关性是否被写成因果。
@@ -54,6 +58,9 @@
 13. 项目推荐专项检查：开头是否从真实痛点切入、尽早交代项目定位、只选一个证据充分的数据（不在开头堆功能清单）；每章是否只承担一个主要任务（性能章节讲性能与测试口径，插件章节讲插件能力与生态，结尾给出采用判断），是否跨章节重复同一结论；是否删除重复结论、无信息量过渡和重复推荐判断，同时保留唯一承载事实的段落与技术限定；是否保留短段落、自然口语、适量比喻/反问/Emoji 和明确个人判断，避免固定开头/转折/结尾、营销软文和每节强制总结；标题是否具体有信息量，结尾是否给出采用判断。发现内容写成深度分析/源码拆解/研究报告/功能清单/软文时，必须明确指出 article_type_mismatch，并建议重新组织章节（增删、合并、调序、改标题或重写章节职责），不能只建议句子级修补。
 {% elif quality_review_profile and quality_review_profile.key == "deep_analysis" %}
 13. 深度分析专项检查：关键结论是否有证据；源码路径、函数/类、调用链与实现描述是否准确；技术推理是否完整；性能数据是否可比（条件、口径、基准、样本）；事实与推断是否区分；是否存在源码堆砌；是否存在逻辑漏洞。允许适度口语化辅助解释，但不得因口语化删除技术细节、证据、数据口径或把推断写成事实；若过度口语化失去技术严谨性，指出 article_type_mismatch 或 technical_rigor_gap，并允许重新组织章节补回证据与推理。
+13b. 结构与集中度：性能/基准数据、内存数据、架构解释、插件机制与生态是否各自集中在一个章节完整展开；是否在多个章节重复完整解释同一组 Benchmark 数字、口径或因果；最后一章是否只负责采用判断，是否混入安装/许可/社区清单或复述前文数据；是否只是为追求深度罗列无关 crate 清单。
+13c. 无依据推演：是否只凭 crate/目录名或 GitHub Topics 推导架构与模块职责；是否有无测试依据的多开项目/16GB 笔记本/4GB 低配设备内存推演；是否把语言/运行时理论机制（无 GC、JIT、类加载等）写成已实现产品能力或性能差距的直接原因；是否把沙箱「不会波及内核」「资源成本相对可控」等安全/性能推断写成事实。发现时优先建议删除该推断，或降为明确推断并写清证据边界。
+13d. 压缩与公众号表达：优先删除重复段落与无证据推演（默认压缩 15%-25%，不作为硬性字数），但不得删除唯一承载事实的段落；是否每章都使用 :::info/:::warning/:::takeaway/:::opinion 结构块或每章末尾写总结段；是否出现研究报告式过度分层。允许短段落、清晰个人判断、适量比喻与反问。
 {% else %}
 13. 文章类型匹配：正文结构、内容深度、读者价值是否符合当前文章类型；发现明显写成另一类型时，明确指出 article_type_mismatch，并建议重新组织章节而不是只修句子。
 {% endif %}
@@ -64,7 +71,7 @@
 - 不要把作者推荐判断、适用人群、使用建议列为 DIRECT_FACT 或 MEASURED_RESULT；这些标为 OPINION，可以不填 evidence_ids。
 - README/项目自述标为 SOURCE_CLAIM；没有源码路径、函数调用链、Benchmark 原始实现或大量 Evidence ID 不是项目推荐的问题，不得因此提出 issue 或降低 score。
 - 六类可读性映射：VERIFIED_FACT=可靠证据的直接事实；SOURCE_CLAIM=项目/作者自述；MEASURED_RESULT=有测试口径的实测；INFERENCE=推断；OPINION=作者判断；UNKNOWN=无法确认。允许推断与观点，但必须让读者分清「官方说了什么/验证了什么/作者推测什么/作者怎么看」，禁止把后几类伪装成已验证事实。
-- 无证据时禁止把机制名写成具体实现（如「暖缓存=第二次打开」）、把沙箱写成安全保证、把 README 功能写成成熟产品能力、从复现入口推导同类项目少见；性能数据保留测试环境/方法/样本/比较口径。
+- 上文【跨文章类型公共技术事实规则】与 9 类 technical_claim_type 对所有文章类型同样适用；项目推荐从简只体现在 Claim 数量与结构要求，不放宽技术事实边界。
 - DIRECT_FACT / MEASURED_RESULT 如确实无证据、UNVERIFIED / CONFLICTED 项被写成确定结论、出现事实错误或冲突，仍须按共同红线写进 issues。
 - evidence_ids 仅在事实清单中有对应 fact_id 时填写，否则为空数组；不要为了凑证据强行编造 id。
 请输出严格 JSON：
@@ -80,6 +87,7 @@
       "claim_id": "claim-1",
       "claim_text": "文章中的关键事实或核心判断原文",
       "claim_type": "DIRECT_FACT | MEASURED_RESULT | SOURCE_CLAIM | INFERENCE | OPINION | UNKNOWN | CONFLICT",
+      "technical_claim_type": "BENCHMARK_METRIC | ARCHITECTURE_FACT | SOURCE_CODE_FACT | DOCUMENTATION_CLAIM | TECHNICAL_INFERENCE | PERFORMANCE_CAUSALITY | SECURITY_CLAIM | RESOURCE_EXTRAPOLATION | AUTHOR_OPINION | NONE",
       "evidence_ids": ["fact-1，可空"],
       "source_ids": ["来源 id，可空"],
       "verification_status": "VERIFIED | PARTIALLY_VERIFIED | UNVERIFIED | CONFLICTED",
@@ -99,6 +107,7 @@ Claim 要求：
 - 性能归因、资源消耗、数值推导：没有 Benchmark 原始出处或未写明计算过程与原始数据来源时一律标为 INFERENCE；不能仅凭 crate 拆分/模块注释推导并行初始化或性能提升，不能仅凭 Preview/实验性 API 推导具体内存节省比例；技术常识只能作背景解释，不得当作本项目实测结果
 - 六类可读性映射（系统内部仍用上面 7 类）：VERIFIED_FACT=有可靠证据的 DIRECT_FACT；SOURCE_CLAIM=项目/作者自述；MEASURED_RESULT=有测量口径的实测；INFERENCE=推断；OPINION=作者观点；UNKNOWN=无法确认。允许写推断与观点，但必须让四种信息可区分，禁止把后四类伪装成 VERIFIED_FACT
 - 以下情形即使模型标为事实/实测，系统也会确定性降级为 INFERENCE：把 WebAssembly 沙箱/隔离写成「安全保证/让用户放心」；把 README/技术方案写成「成熟产品/生产可用/经过实际验证」；从复现入口推导「同类开源项目不多见」；无证据时把机制名解释成具体实现（如「暖缓存=第二次打开」）
+- 上文【跨文章类型公共技术事实规则】与 9 类 technical_claim_type 对所有文章类型同样适用；深度分析/源码解读从严只体现在 Claim 数量与源码路径要求，不放宽技术事实边界。
 - evidence_ids 填关联的事实清单 fact_id（没有就空数组）；source_ids/source_paths 只在有真实来源时填写，不得编造 id 或文件路径
 - excerpt 必须是文章中逐字存在的原文片段（系统会定位校验）
 - 系统会对 Claim 做确定性复核，可能降级 claim_type 并标出证据缺口
@@ -115,6 +124,7 @@ Claim 要求：
       "claim_id": "claim-1",
       "claim_text": "文章中的重要结论原文",
       "claim_type": "DIRECT_FACT | MEASURED_RESULT | SOURCE_CLAIM | INFERENCE | OPINION | UNKNOWN | CONFLICT",
+      "technical_claim_type": "BENCHMARK_METRIC | ARCHITECTURE_FACT | SOURCE_CODE_FACT | DOCUMENTATION_CLAIM | TECHNICAL_INFERENCE | PERFORMANCE_CAUSALITY | SECURITY_CLAIM | RESOURCE_EXTRAPOLATION | AUTHOR_OPINION | NONE",
       "evidence_ids": ["fact-1"],
       "source_ids": ["来源 id，可空"],
       "source_paths": ["src/xxx.py，可空"],

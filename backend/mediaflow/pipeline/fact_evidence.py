@@ -105,6 +105,11 @@ class FactEvidence:
     # 来源研究链路：source_research 产出的源码事实，便于审计/测试与区分 README 事实
     fact_evidence_source: str = ""
     research_origin: str = ""
+    # Benchmark 研究链路：可选的技术证据扩展（metric_name/definition/method/scope/
+    # environment/conditions/limitations 等）。仅性能/指标事实带此字段；与 FactEvidence
+    # 重复的 evidence_* / verified_status 字段不在这里重复存储，由
+    # benchmark_research.benchmark_evidence_view() 统一映射。
+    benchmark: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -798,6 +803,7 @@ def coerce_fact(raw: dict, index: int) -> dict:
             raw.get("fact_evidence_source") or evidence_raw.get("fact_evidence_source") or ""
         ),
         research_origin=str(raw.get("research_origin") or evidence_raw.get("research_origin") or ""),
+        benchmark=dict(raw.get("benchmark") or evidence_raw.get("benchmark") or {}),
     )
     if fact.source_excerpt == "" and source_ref and not _looks_like_path(source_ref):
         fact.source_location = fact.source_location or source_ref
@@ -2045,6 +2051,18 @@ def compact_facts_for_prompt(
             "evidence_strength": fact_evidence_strength(fact),
             "has_benchmark_provenance": fact_has_benchmark_provenance(fact),
         }
+        # Benchmark 指标事实：把定义/口径/限制精简注入，避免写作阶段只看数字不看口径。
+        metric = fact.get("benchmark") or {}
+        if isinstance(metric, dict) and metric.get("metric_name"):
+            item["benchmark_metric"] = {
+                key: metric.get(key, "")
+                for key in (
+                    "metric_name", "metric_definition", "measurement_method",
+                    "measurement_scope", "test_environment", "test_conditions",
+                    "statistics_method", "limitations",
+                )
+                if metric.get(key)
+            }
         # 省略空字段，避免 30 条事实时 Prompt 被键名/空串撑爆
         compact.append(
             {

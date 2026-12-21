@@ -60,6 +60,10 @@ from mediaflow.pipeline.article_types import (
     type_fit_warnings,
 )
 from mediaflow.pipeline.author_voice import analyze_author_voice
+from mediaflow.pipeline.benchmark_research import (
+    build_benchmark_facts_from_analysis,
+    render_benchmark_evidence_rules,
+)
 from mediaflow.pipeline.claims import (
     attach_semantic_qualification,
     build_claim_report,
@@ -167,6 +171,7 @@ from mediaflow.pipeline.style_polish_policy import (
     render_style_polish_guidance,
     style_polish_profile_for,
 )
+from mediaflow.pipeline.technical_fact_rules import render_common_technical_rules
 from mediaflow.pipeline.technical_review import build_technical_review
 from mediaflow.pipeline.validators import (
     detect_experience_fabrication,
@@ -932,6 +937,8 @@ def _type_style_vars(ctx: GenerationContext) -> dict[str, Any]:
         quality_review_profile_for(ctx.article_type) if ctx.article_type else {}
     )
     return {
+        "common_technical_rules": render_common_technical_rules(),
+        "benchmark_evidence_rules": render_benchmark_evidence_rules(),
         "article_type": ctx.article_type or "",
         "article_type_label": article_type_label(ctx.article_type) if ctx.article_type else "",
         "article_type_guidance": _article_type_guidance_for_ctx(ctx),
@@ -3500,6 +3507,29 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
             existing_fact_keys.add(key)
             verified.append(fact)
             research_facts_added += 1
+    # Benchmark 指标定义事实：从已采样的 perf/compare 文档确定性提取指标口径，
+    # 与 research_facts 一样经过 verify_facts 核验后并入，避免事实清单只有数字没有口径。
+    github_analysis = ctx.material.get("github_analysis")
+    benchmark_facts_raw = build_benchmark_facts_from_analysis(
+        github_analysis if isinstance(github_analysis, dict) else None,
+        source_id=str(sources[0].get("id") or "") if sources else "",
+    )
+    benchmark_facts_added = 0
+    if benchmark_facts_raw:
+        benchmark_facts_verified = verify_facts(
+            benchmark_facts_raw, sources, **_material_kwargs(ctx)
+        )
+        for fact in benchmark_facts_verified:
+            key = (
+                re.sub(r"\s+", "", str(fact.get("fact_text") or "")),
+                str(fact.get("source_file_path") or ""),
+                fact.get("source_line_start"),
+            )
+            if key in existing_fact_keys:
+                continue
+            existing_fact_keys.add(key)
+            verified.append(fact)
+            benchmark_facts_added += 1
     # 横向冲突检测（不同分块/来源对同一模板给出不同数值）
     conflicts = detect_fact_conflicts(verified)
     conflict_ids = {str(c["fact_id"]) for c in conflicts} | {
@@ -3575,6 +3605,7 @@ async def stage_fact_extraction(ctx: GenerationContext, deps: StageDeps) -> dict
         "chunks": total_chunks,
         "duplicates_merged": duplicates,
         "research_fact_count": research_facts_added,
+        "benchmark_fact_count": benchmark_facts_added,
         "tokens": {"input": tokens_in, "output": tokens_out},
         "_layered": {
             "prompt_version": current_prompt_version,
@@ -5040,6 +5071,18 @@ def _style_polish_metrics(
                 "issues": (after_ed.get("project_editorial") or {}).get("metrics", {}).get("issues", 0),
             },
         },
+        "deep_analysis_editorial": {
+            "before": {
+                "score": (before_ed.get("deep_analysis_editorial") or {}).get("score"),
+                "ok": (before_ed.get("deep_analysis_editorial") or {}).get("ok"),
+                "issues": (before_ed.get("deep_analysis_editorial") or {}).get("metrics", {}).get("issues", 0),
+            },
+            "after": {
+                "score": (after_ed.get("deep_analysis_editorial") or {}).get("score"),
+                "ok": (after_ed.get("deep_analysis_editorial") or {}).get("ok"),
+                "issues": (after_ed.get("deep_analysis_editorial") or {}).get("metrics", {}).get("issues", 0),
+            },
+        },
         "style_compliance": {
             "ok": bool(after_style.get("ok")),
             "before_ok": bool(before_style.get("ok")),
@@ -5963,6 +6006,7 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
         "issues": report["issues"],
         "article_type": report.get("article_type") or {},
         "project_editorial": report.get("project_editorial") or {},
+        "deep_analysis_editorial": report.get("deep_analysis_editorial") or {},
         "report": report,
     }
 
@@ -7543,6 +7587,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "required_revisions": editorial_quality["must_fix_paragraphs"][:10],
         "article_type": editorial_quality.get("article_type") or {},
         "project_editorial": editorial_quality.get("project_editorial") or {},
+        "deep_analysis_editorial": editorial_quality.get("deep_analysis_editorial") or {},
     }
     final_fulltext_plan = build_fulltext_edit_plan(
         content,
@@ -7733,6 +7778,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "increment_report": increment_report,
         "editorial_quality_report": editorial_quality,
         "project_editorial": editorial_quality.get("project_editorial") or {},
+        "deep_analysis_editorial": editorial_quality.get("deep_analysis_editorial") or {},
         "article_type_plan": ctx.article_type_plan or {
             "article_type": ctx.article_type,
             "source": ctx.article_type_source,

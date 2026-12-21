@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { Eye, RotateCcw, Smartphone } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { Eye, Maximize2, Minimize2, RotateCcw, Smartphone } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { ArticleRendererPreview } from "@/components/markdown/ArticleRendererPreview";
 import { Button } from "@/components/ui/Button";
@@ -45,6 +46,22 @@ export function EditorRenderPreviewPanel({
   const viewport = useRenderStore((s) => s.previewViewport);
   const setViewport = useRenderStore((s) => s.setPreviewViewport);
   const activateWechatReading = useRenderStore((s) => s.activateWechatReading);
+  const [expanded, setExpanded] = useState(false);
+
+  // 全屏放大：Esc 退出 + 锁定背景滚动，避免长预览时父容器滚动干扰阅读
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setExpanded(false);
+    };
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [expanded]);
 
   const catalog = useRenderCatalog();
   const branding = useQuery({
@@ -83,6 +100,7 @@ export function EditorRenderPreviewPanel({
   const wechatReading = platform === "wechat" && viewport === "mobile";
 
   return (
+    <>
     <div className={cn("flex h-full min-h-0 flex-col bg-background/40", className)}>
       <div
         data-testid="editor-render-toolbar"
@@ -195,6 +213,17 @@ export function EditorRenderPreviewPanel({
           <RotateCcw size={11} /> 恢复默认主题
         </Button>
 
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 px-2 text-[11px]"
+          aria-label="放大预览"
+          title="全屏放大预览（按 Esc 退出）"
+          onClick={() => setExpanded(true)}
+        >
+          <Maximize2 size={11} /> 放大
+        </Button>
+
         <span className="ml-auto hidden text-[10px] text-muted xl:inline">
           预览配置只影响显示，不会修改正文
         </span>
@@ -216,5 +245,57 @@ export function EditorRenderPreviewPanel({
         className="min-h-0 flex-1"
       />
     </div>
+
+    {expanded &&
+      createPortal(
+        <div
+          data-testid="render-preview-expanded"
+          role="dialog"
+          aria-modal="true"
+          aria-label="全屏预览"
+          className="fixed inset-0 z-[100] flex flex-col bg-slate-100"
+        >
+          <div className="flex shrink-0 items-center gap-3 border-b border-border bg-white px-4 py-2">
+            <Eye size={14} className="text-muted" />
+            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground">
+              {title || "文章预览"}
+            </span>
+            <span className="hidden text-[11px] text-muted sm:inline">
+              {platform} · {theme || "默认主题"}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-[11px]"
+              aria-label="退出全屏"
+              title="退出全屏（Esc）"
+              onClick={() => setExpanded(false)}
+            >
+              <Minimize2 size={12} /> 退出全屏
+            </Button>
+          </div>
+          <div className="min-h-0 flex-1">
+            <ArticleRendererPreview
+              markdown={markdown}
+              title={title}
+              platform={platform}
+              theme={theme}
+              themeFingerprint={selectedThemeOption?.updated_at ?? null}
+              articleType={articleType}
+              articleId={articleId}
+              authorBrand={authorBrand}
+              viewport={viewport}
+              debounceMs={debounceMs}
+              fill
+              expanded
+              testId="render-preview-expanded-frame"
+              showQualityPanel={false}
+              className="h-full"
+            />
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }

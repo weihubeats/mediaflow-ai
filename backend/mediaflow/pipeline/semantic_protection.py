@@ -30,6 +30,10 @@ from mediaflow.pipeline.claims import (
     verify_claim,
 )
 from mediaflow.pipeline.fact_evidence import fact_has_benchmark_provenance
+from mediaflow.pipeline.technical_fact_rules import (
+    TECHNICAL_CLAIM_EVIDENCE_REQUIREMENTS,
+    detect_technical_fact_violations,
+)
 
 _SENTENCE_RE = re.compile(r"[^。！？!?；;\n]+[。！？!?；;]?")
 _ASCII_TECH_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.+/#-]{2,}")
@@ -632,6 +636,25 @@ def detect_semantic_regressions(
                 domain="number",
                 reason=f"改写引入原文和事实清单之外的新数字：{number}",
             )
+
+    # 5) 跨文章类型公共技术事实规则：改写新引入的技术事实违规也必须回退。
+    # 只检查改写稿中「原文没有」的句子，带证据边界的分析由规则模块自动放行。
+    technical_violations = detect_technical_fact_violations(revised, facts_list)
+    for violation in technical_violations:
+        modified = str(violation.get("excerpt") or "")
+        if not modified or _normalize(modified) in original_sentence_set:
+            continue
+        ctype = str(violation.get("technical_claim_type") or "")
+        req = TECHNICAL_CLAIM_EVIDENCE_REQUIREMENTS.get(ctype, {})
+        add(
+            violation["rule"],
+            modified_text=modified,
+            domain=ctype.lower(),
+            reason=(
+                f"改写引入跨文章类型技术事实违规（{ctype}）："
+                + str(violation.get("message") or req.get("message") or "")
+            ),
+        )
 
     # 按句中位置稳定排序，便于最终校验展示。
     order = {sentence: idx for idx, sentence in enumerate(revised_sentences)}

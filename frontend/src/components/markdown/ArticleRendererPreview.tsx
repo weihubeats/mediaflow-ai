@@ -18,6 +18,7 @@ export function RenderDocumentFrame({
   title,
   testId = "render-preview",
   fill = false,
+  expanded = false,
   className,
 }: {
   html: string;
@@ -26,6 +27,8 @@ export function RenderDocumentFrame({
   title?: string;
   testId?: string;
   fill?: boolean;
+  /** 全屏放大模式：窄屏手机壳撑满可用高度、桌面 iframe 撑满，便于阅读完整长文。 */
+  expanded?: boolean;
   className?: string;
 }) {
   if (viewport === "mobile") {
@@ -34,15 +37,24 @@ export function RenderDocumentFrame({
         data-testid={testId}
         data-platform={platform}
         data-viewport="mobile"
-        className={cn("mx-auto flex w-full min-h-0 justify-center", className)}
+        className={cn(
+          "mx-auto flex w-full min-h-0 justify-center",
+          expanded && "h-full",
+          className,
+        )}
       >
         <div
           data-testid={`${testId}-device`}
-          className="flex h-[680px] w-[375px] max-w-full flex-col overflow-hidden rounded-[2rem] border-[7px] border-slate-900 bg-white shadow-xl"
+          className={cn(
+            "flex w-[375px] max-w-full flex-col overflow-hidden rounded-[2rem] border-[7px] border-slate-900 bg-white shadow-xl",
+            expanded ? "h-full rounded-none border-0" : "h-[680px]",
+          )}
         >
-          <div className="flex shrink-0 items-center justify-center bg-slate-900 py-1 text-[10px] font-medium text-white/80">
-            公众号阅读效果预览 · 375px 窄屏
-          </div>
+          {!expanded && (
+            <div className="flex shrink-0 items-center justify-center bg-slate-900 py-1 text-[10px] font-medium text-white/80">
+              公众号阅读效果预览 · 375px 窄屏
+            </div>
+          )}
           <iframe
             data-testid={`${testId}-iframe`}
             title={title ?? "公众号阅读效果预览"}
@@ -96,6 +108,8 @@ export interface ArticleRendererPreviewProps {
   debounceMs?: number;
   enabled?: boolean;
   fill?: boolean;
+  /** 全屏放大模式：仅影响显示尺寸，不改变渲染配置或正文。 */
+  expanded?: boolean;
   className?: string;
   testId?: string;
   /** 已有渲染结果时直接复用（发布中心用 /publish/preview 的同一份渲染产物） */
@@ -122,6 +136,7 @@ export function ArticleRendererPreview({
   debounceMs = DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS,
   enabled = true,
   fill = false,
+  expanded = false,
   className,
   testId = "render-preview",
   result,
@@ -196,7 +211,12 @@ export function ArticleRendererPreview({
           message={`渲染预览失败：${(query.error as Error | null)?.message ?? "未知错误"}`}
         />
       ) : data ? (
-        <div className="min-h-0 flex-1 overflow-auto bg-slate-100/60 p-3">
+        <div
+          className={cn(
+            "min-h-0 flex-1 overflow-auto bg-slate-100/60",
+            expanded ? "p-0" : "p-3",
+          )}
+        >
           <RenderDocumentFrame
             html={data.preview_html}
             platform={platform}
@@ -204,6 +224,7 @@ export function ArticleRendererPreview({
             title={title || data.title || "文章预览"}
             testId={testId}
             fill={fill}
+            expanded={expanded}
           />
         </div>
       ) : null}

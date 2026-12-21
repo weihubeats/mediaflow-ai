@@ -259,6 +259,93 @@ describe("文章渲染器预览（编辑器实时预览）", () => {
   });
 });
 
+describe("编辑器预览全屏放大", () => {
+  function installPreviewFetch() {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        const body =
+          init?.body && typeof init.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : null;
+        if (url.pathname === "/api/v1/render/catalog") return jsonResponse(CATALOG);
+        if (url.pathname === "/api/v1/branding") {
+          return jsonResponse({
+            default_theme: "serif",
+            author_name: "阿伟",
+            author_signature: "",
+            default_platform: "wechat",
+          });
+        }
+        if (url.pathname === "/api/v1/render/preview" && method === "POST") {
+          return jsonResponse(buildRenderResult(body ?? {}));
+        }
+        return jsonResponse({ code: "not_found", message: `未模拟: ${method} ${url.pathname}` }, 404);
+      }),
+    );
+  }
+
+  it("放大后铺满全屏、共用同一渲染结果，Esc 退出且不改动正文", async () => {
+    installPreviewFetch();
+    renderWithClient(
+      <EditorRenderPreviewPanel title="放大测试文章" markdown={SAMPLE_MARKDOWN} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("render-preview-iframe")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("render-preview-expanded")).not.toBeInTheDocument();
+
+    // 放大：portal 全屏层出现，body 滚动被锁定
+    fireEvent.click(screen.getByRole("button", { name: "放大预览" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("render-preview-expanded")).toBeInTheDocument();
+    });
+    expect(document.body.style.overflow).toBe("hidden");
+    const expandedFrame = await screen.findByTestId("render-preview-expanded-frame-iframe");
+    expect(expandedFrame.getAttribute("srcdoc")).toContain("RENDERED_MARKER");
+    expect(screen.getByTestId("render-preview-expanded-frame-root")).toHaveAttribute(
+      "data-render-updating",
+      "false",
+    );
+
+    // 退出全屏：覆盖层移除、滚动锁恢复
+    fireEvent.click(screen.getByRole("button", { name: "退出全屏" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("render-preview-expanded")).not.toBeInTheDocument();
+    });
+    expect(document.body.style.overflow).not.toBe("hidden");
+
+    // Esc 退出
+    fireEvent.click(screen.getByRole("button", { name: "放大预览" }));
+    await screen.findByTestId("render-preview-expanded");
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("render-preview-expanded")).not.toBeInTheDocument();
+    });
+
+    const renders = vi
+      .mocked(fetch)
+      .mock.calls.filter((call) => String(call[0]).includes("/api/v1/render/preview"));
+    expect(renders.length).toBeGreaterThan(0);
+    for (const call of renders) {
+      const body = JSON.parse(String(call[1]?.body)) as Record<string, unknown>;
+      expect(body.markdown).toBe(SAMPLE_MARKDOWN);
+    }
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.some(
+          (call) =>
+            String(call[0]).includes("/api/v1/articles") &&
+            ["POST", "PATCH", "PUT", "DELETE"].includes(String(call[1]?.method)),
+        ),
+    ).toBe(false);
+  });
+});
+
 describe("发布中心与编辑器共用同一渲染结果", () => {
   const COPY_HTML =
     '<section id="mediaflow-wechat-content" style="font-size:16px"><h2>统一排版样本</h2><p>复制内容标记</p></section>';

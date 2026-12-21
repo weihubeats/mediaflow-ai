@@ -36,6 +36,13 @@ from mediaflow.pipeline.fact_evidence import (
     fact_has_benchmark_provenance,
     normalize_sources,
 )
+from mediaflow.pipeline.technical_fact_rules import (
+    TECHNICAL_CLAIM_EVIDENCE_REQUIREMENTS,
+    TECHNICAL_CLAIM_TYPES,
+    check_technical_evidence_requirements,
+    classify_technical_claim,
+    detect_technical_fact_violations,
+)
 
 VERDICTS = ("VERIFIED", "INFERENCE", "UNSUPPORTED")
 
@@ -51,6 +58,18 @@ _CODE_EXT_RE = re.compile(
     r"\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|c|cpp|h|cs|swift|vue|svelte|sh|rb|php)$",
     re.IGNORECASE,
 )
+
+# 由公共技术规则模块（7e）统一输出的证据缺口前缀，避免与 evidence_gaps 重复计数
+_COMMON_TECHNICAL_GAP_PREFIXES = (
+    "technical_", "architecture_evidence", "benchmark_context", "benchmark_metric",
+    "benchmark_environment", "benchmark_conditions", "source_code_locator",
+    "documentation_claim", "performance_causality", "security_claim",
+    "resource_extrapolation", "author_opinion",
+)
+
+
+def _is_common_technical_gap(gap: str) -> bool:
+    return str(gap or "").startswith(_COMMON_TECHNICAL_GAP_PREFIXES)
 
 
 def _compact(text: str) -> str:
@@ -439,6 +458,30 @@ def build_technical_review(
             })
             claim_problems.append("semantic_limitation_missing")
 
+        # 检查 7e：跨文章类型公共技术事实规则——统一技术 Claim 分类 + 按类型证据要求。
+        # 所有文章类型共用同一套边界；带 hedge/否定/来源限定的分析会被 classify 与
+        # check_evidence 内部放行，不会被判为错误。
+        technical_type = str(claim.get("technical_claim_type") or "")
+        if technical_type not in TECHNICAL_CLAIM_TYPES:
+            technical_type = classify_technical_claim(
+                claim, declared="", facts=evidence_facts
+            )
+        if technical_type in TECHNICAL_CLAIM_TYPES:
+            tech_gaps = check_technical_evidence_requirements(
+                claim, evidence_facts, technical_claim_type=technical_type
+            )
+            for gap in tech_gaps:
+                req = TECHNICAL_CLAIM_EVIDENCE_REQUIREMENTS[technical_type]
+                problems.append({
+                    "rule": f"technical_{technical_type.lower()}_{gap}",
+                    "rule_code": gap,
+                    "claim_id": str(claim.get("claim_id") or ""),
+                    "technical_claim_type": technical_type,
+                    "message": f"[{technical_type}] {req['message']}：{claim_text[:44]}",
+                    "excerpt": excerpt[:120],
+                })
+                claim_problems.append(gap)
+
         # 检查 8：没有来源的因果关系
         if any(marker in claim_text for marker in CAUSAL_MARKERS) and not has_benchmark:
             problems.append({
@@ -451,6 +494,9 @@ def build_technical_review(
 
         # 过度归因（证据范围越界）已在 verify_claim 落 evidence_gaps，这里显式列出
         for gap in claim.get("evidence_gaps") or []:
+            if _is_common_technical_gap(gap):
+                # 公共技术规则缺口已由 7e 统一输出，避免重复计数
+                continue
             if "范围超出证据" in str(gap):
                 problems.append({
                     "rule": "over_attribution",
@@ -485,6 +531,7 @@ def build_technical_review(
             "excerpt": excerpt[:160],
             "verdict": verdict,
             "claim_type": claim.get("claim_type"),
+            "technical_claim_type": claim.get("technical_claim_type") or technical_type,
             "verification_status": claim.get("verification_status"),
             "conclusion_domain": domain,
             "evidence": evidence,
@@ -507,6 +554,22 @@ def build_technical_review(
     # 检查 9：参考来源支撑
     reference_problems = _reference_support(claim_list, facts, normalized_sources)
     problems.extend(reference_problems)
+
+    # 检查 9b：跨文章类型公共技术事实规则——全文句子级违规检测（10 条规则）。
+    # 对没有进入 Claim 的典型错误（如「CPU Ready 代表全部初始化完成」「Rust 没有 GC
+    # 所以内存分配都在编译期确定」）也能定位；带证据边界的分析自动放行。
+    technical_violations = detect_technical_fact_violations(
+        content, facts, claims=review_claims
+    )
+    for violation in technical_violations:
+        problems.append({
+            "rule": violation["rule"],
+            "rule_code": violation["rule"],
+            "technical_claim_type": violation["technical_claim_type"],
+            "message": violation["message"],
+            "excerpt": violation["excerpt"][:120],
+            "position": violation["position"],
+        })
 
     # 检查 10a：重要事实遗漏（已核实事实从未进入正文）
     coverage = check_fact_coverage(
@@ -537,7 +600,7 @@ def build_technical_review(
                        "calculation_error", "inference_as_fact", "unsourced_causality",
                        "reference_missing_path", "reference_missing_url")
         for p in problems
-    )
+    ) or bool(technical_violations)
 
     return {
         "ok": not (unsupported_important or blocking),
@@ -549,6 +612,13 @@ def build_technical_review(
         "omitted_facts": omitted[:20],
         "contradictions": contradictions[:20],
         "reference_problems": reference_problems[:20],
+        "technical_violations": technical_violations[:20],
+        "technical_claim_type_counts": {
+            ctype: sum(
+                1 for c in review_claims if c.get("technical_claim_type") == ctype
+            )
+            for ctype in TECHNICAL_CLAIM_TYPES
+        },
         "metrics": {
             "claims_total": len(review_claims),
             "verified": verdict_counter["VERIFIED"],
@@ -558,6 +628,7 @@ def build_technical_review(
             "required_actions": len(required_actions),
             "omitted_facts": len(omitted),
             "contradictions": len(contradictions),
+            "technical_violations": len(technical_violations),
         },
         "summary": (
             f"技术审查：{verdict_counter['VERIFIED']} 条已验证 / "

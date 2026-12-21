@@ -14,6 +14,10 @@ import hashlib
 import re
 from typing import Any
 
+from mediaflow.pipeline.benchmark_research import (
+    detect_architecture_overreach,
+    detect_metric_confusion,
+)
 from mediaflow.pipeline.claims import (
     HEDGE_MARKERS,
     RARITY_MARKERS,
@@ -21,6 +25,7 @@ from mediaflow.pipeline.claims import (
     build_claim_report,
 )
 from mediaflow.pipeline.fact_evidence import claim_supported_by_text, fact_claim_type_hint
+from mediaflow.pipeline.technical_fact_rules import detect_technical_fact_violations
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 _SPACE_RE = re.compile(r"\s+")
@@ -124,6 +129,21 @@ ISSUE_DEFINITIONS: dict[str, dict[str, str]] = {
         "category": "technical_review",
         "severity": "medium",
         "message": "技术审查要求推断结论使用明确的不确定措辞",
+    },
+    "cross_type_technical_fact_violation": {
+        "category": "technical_fact",
+        "severity": "high",
+        "message": "违反跨文章类型公共技术事实规则（所有文章类型适用）",
+    },
+    "benchmark_metric_confusion": {
+        "category": "benchmark",
+        "severity": "high",
+        "message": "把不同 Benchmark 指标等同/互换（窗口/Ready/CPU 时间/USS/空闲 CPU/退出时间口径不同）",
+    },
+    "architecture_evidence_overreach": {
+        "category": "architecture",
+        "severity": "high",
+        "message": "把 README/Cargo manifest/Topics 当成实现证据或架构证明",
     },
 }
 
@@ -278,6 +298,49 @@ def detect_quality_issues(
     report = claim_report
     if report is None:
         report = build_claim_report(content, claims or [], facts, sources, derived=not claims)
+    # 跨文章类型公共技术事实规则：所有文章类型共用同一批技术事实边界检测，
+    # 结果作为 quality_scan 问题进入 quality_review issue_records，再传给 quality_revise。
+    for violation in detect_technical_fact_violations(content, facts, claims=claims):
+        code = "cross_type_technical_fact_violation"
+        detail = _define_issue(
+            code,
+            str(violation.get("excerpt") or ""),
+            int(violation.get("position") or 0),
+            source="technical_fact_rules",
+        )
+        detail["code"] = str(violation.get("rule") or code)
+        detail["issue_type"] = detail["code"]
+        detail["technical_claim_type"] = violation.get("technical_claim_type") or ""
+        detail["message"] = str(violation.get("message") or detail["message"])
+        detail["issue_id"] = f"{detail['code']}:{hashlib.sha1(_compact(detail['excerpt']).encode()).hexdigest()[:10]}"
+        if detail["issue_id"] in seen:
+            continue
+        seen.add(detail["issue_id"])
+        issues.append(detail)
+
+    # Benchmark 指标口径与架构证据边界：确定性检测指标互换/等同与 README/manifest 过度推断。
+    for detector, base_code in (
+        (detect_metric_confusion, "benchmark_metric_confusion"),
+        (detect_architecture_overreach, "architecture_evidence_overreach"),
+    ):
+        for violation in detector(content):
+            detail = _define_issue(
+                base_code,
+                str(violation.get("excerpt") or ""),
+                int(violation.get("position") or 0),
+                source="benchmark_research",
+            )
+            detail["code"] = str(violation.get("rule") or base_code)
+            detail["issue_type"] = detail["code"]
+            detail["message"] = str(violation.get("message") or detail["message"])
+            if violation.get("metric_name"):
+                detail["metric_name"] = violation["metric_name"]
+            detail["issue_id"] = f"{detail['code']}:{hashlib.sha1(_compact(detail['excerpt']).encode()).hexdigest()[:10]}"
+            if detail["issue_id"] in seen:
+                continue
+            seen.add(detail["issue_id"])
+            issues.append(detail)
+
     for claim in report.get("claims") or []:
         text = str(claim.get("claim_text") or "")
         domains = str(claim.get("conclusion_domain") or "").split("|")

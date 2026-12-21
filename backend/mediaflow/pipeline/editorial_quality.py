@@ -2525,6 +2525,652 @@ def _analyze_project_editorial(
     return report, issues
 
 
+# ---------------------------------------------------------------------------
+# 深度分析专属编辑质量标准（章节职责集中度、Benchmark 重复、结构块密度）
+# ---------------------------------------------------------------------------
+_DEEP_PERF_TITLE_MARKERS = (
+    "性能", "速度", "延迟", "基准", "benchmark", "跑分", "耗时", "启动",
+)
+_DEEP_MEMORY_TITLE_MARKERS = ("内存", "memory", "USS", "RSS")
+_DEEP_ARCH_TITLE_MARKERS = (
+    "架构", "内核", "源码", "实现", "设计", "语言支持", "crate", "Rust",
+)
+_DEEP_PLUGIN_TITLE_MARKERS = ("插件", "plugin", "扩展机制", "沙箱")
+_DEEP_ADOPTION_TITLE_MARKERS = (
+    "适合", "采用", "值不值", "判断", "边界", "先等等", "该不该", "结论",
+    "谁用", "要不要",
+)
+_DEEP_BENCHMARK_CONTEXT_MARKERS = (
+    "测试环境", "warm cache", "热缓存", "中位数", "测试条件", "基准测试", "基准数据",
+)
+_DEEP_FINAL_NON_ADOPTION_MARKERS = (
+    "许可证", "Apache", "LICENSE", "THIRD_PARTY", "安装", "Homebrew", "brew install",
+    "Releases", "下载", "Discord", "QQ", "微信群", "CONTRIBUTING", "贡献指引",
+    "多语言 README", "社区渠道", "版权",
+)
+_DEEP_UNIT_TOKEN_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|％|ms|毫秒|秒|分钟|s|倍|MB|GB|KB|QPS|TPS)",
+    re.IGNORECASE,
+)
+_DEEP_MEMORY_METRIC_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:MB|GB|KB)", re.IGNORECASE)
+_DEEP_STRUCTURE_BLOCK_RE = re.compile(r"^\s*:::\s*([A-Za-z][A-Za-z0-9_-]*)?\s*$")
+_DEEP_CRATE_PATH_RE = re.compile(r"crates/[A-Za-z0-9_-]+")
+_DEEP_TOPIC_LABELS = {
+    "performance": "性能/基准数据",
+    "memory": "内存数据",
+    "architecture": "架构解释",
+    "plugin": "插件机制与生态",
+}
+
+
+def _deep_issue(
+    issue_type: str,
+    message: str,
+    *,
+    section: str = "",
+    paragraph_id: str = "",
+    line_start: int | None = None,
+    excerpt: str = "",
+    reason: str = "",
+    suggestion: str = "",
+    action: str = "rewrite",
+    severity: str = "major",
+    must_fix: bool = True,
+) -> dict:
+    issue = _project_issue(
+        issue_type,
+        message,
+        section=section,
+        paragraph_id=paragraph_id,
+        line_start=line_start,
+        excerpt=excerpt,
+        reason=reason,
+        suggestion=suggestion,
+        action=action,
+        severity=severity,
+        must_fix=must_fix,
+    )
+    issue["dimension"] = "deep_analysis_editorial"
+    return issue
+
+
+def _deep_topic_signals(section: dict) -> dict[str, bool]:
+    title = _as_text(section.get("title"))
+    body = _as_text(section.get("content"))
+    title_lower = title.lower()
+    body_lower = body.lower()
+    tokens = _DEEP_UNIT_TOKEN_RE.findall(body)
+
+    def title_hit(markers: tuple[str, ...]) -> bool:
+        return any(marker.lower() in title_lower for marker in markers)
+
+    perf_context = any(
+        marker.lower() in body_lower
+        for marker in (
+            "CPU Ready", "CPU 时间", "窗口显示", "窗口打开", "退出耗时", "退出时间",
+            "启动耗时", "启动时间", "延迟",
+        )
+    )
+    performance = title_hit(_DEEP_PERF_TITLE_MARKERS) or bool(
+        re.search(r"\d+(?:\.\d+)?\s*(?:秒|ms|毫秒|倍)", title, re.IGNORECASE)
+    ) or (perf_context and len(tokens) >= 2)
+    memory = title_hit(_DEEP_MEMORY_TITLE_MARKERS) or (
+        any(marker in body for marker in ("内存占用", "内存指标", "内存账", "USS", "RSS"))
+        and bool(_DEEP_MEMORY_METRIC_RE.search(body))
+    )
+    plugin = title_hit(_DEEP_PLUGIN_TITLE_MARKERS) or (
+        body.count("插件") >= 2
+        and any(marker in body for marker in ("WebAssembly", "WASM", "wasm"))
+    )
+    arch_hits = [
+        marker for marker in ("Rust", "JVM", "crate", "Cargo", "源码", "模块", "运行时", "JIT", "编译", "架构", "内核")
+        if marker.lower() in body_lower
+    ]
+    architecture = title_hit(_DEEP_ARCH_TITLE_MARKERS) or len(arch_hits) >= 3
+    adoption = title_hit(_DEEP_ADOPTION_TITLE_MARKERS) or (
+        any(marker in body for marker in ("适合", "不适合"))
+        and any(marker in body for marker in ("采用", "建议", "先等等", "值得"))
+    )
+    return {
+        "performance": performance,
+        "memory": memory,
+        "architecture": architecture,
+        "plugin": plugin,
+        "adoption": adoption,
+    }
+
+
+def _deep_title_role(title: str) -> str:
+    lowered = _as_text(title).lower()
+    if any(marker in lowered for marker in _DEEP_PLUGIN_TITLE_MARKERS):
+        return "plugin"
+    if any(marker in lowered for marker in _DEEP_MEMORY_TITLE_MARKERS):
+        return "memory"
+    if any(marker in lowered for marker in _DEEP_PERF_TITLE_MARKERS) or re.search(
+        r"\d+(?:\.\d+)?\s*(?:秒|ms|毫秒|倍)", lowered, re.IGNORECASE
+    ):
+        return "performance"
+    if any(marker in lowered for marker in _DEEP_ARCH_TITLE_MARKERS):
+        return "architecture"
+    if any(marker in lowered for marker in _DEEP_ADOPTION_TITLE_MARKERS):
+        return "adoption"
+    return ""
+
+
+def _deep_primary_role(title: str, signals: dict[str, bool]) -> str:
+    role = _deep_title_role(title)
+    if role:
+        return role
+    if signals["performance"] and not signals["memory"]:
+        return "performance"
+    if signals["architecture"]:
+        return "architecture"
+    if signals["plugin"]:
+        return "plugin"
+    if signals["adoption"]:
+        return "adoption"
+    return "other"
+
+
+def _deep_structure_blocks(content: str, sections: list[dict]) -> list[dict]:
+    blocks: list[dict] = []
+    title_by_line = {
+        int(section.get("line_start") or 0): _as_text(section.get("title"))
+        for section in sections
+    }
+    current_title = ""
+    in_block = False
+    block_start = 0
+    block_type = ""
+    for line_no, raw in enumerate((content or "").split("\n"), start=1):
+        if line_no in title_by_line:
+            current_title = title_by_line[line_no]
+        match = _DEEP_STRUCTURE_BLOCK_RE.match(raw.strip())
+        if not match:
+            continue
+        name = (match.group(1) or "").lower()
+        if not name:
+            if in_block:
+                blocks.append({
+                    "type": block_type,
+                    "section": current_title,
+                    "line_start": block_start,
+                })
+                in_block = False
+            continue
+        in_block = True
+        block_start = line_no
+        block_type = name
+    if in_block:
+        blocks.append({"type": block_type, "section": current_title, "line_start": block_start})
+    return blocks
+
+
+def _deep_repeated_paragraphs(sections: list[dict]) -> list[dict]:
+    """跨章节高相似段落（例如重复整段测试环境说明），排除同章内部重复。"""
+    items: list[dict] = []
+    seen: list[tuple[str, dict, set[str]]] = []
+    for section in sections:
+        title = _as_text(section.get("title"))
+        for paragraph in section.get("paragraphs") or []:
+            text = str(paragraph.get("text") or "")
+            compact = _compact(text)
+            if len(compact) < 50:
+                continue
+            grams = _bigrams(text)
+            for prev_title, prev_paragraph, prev_grams in seen:
+                if prev_title == title:
+                    continue
+                similarity = 0.5 * _containment(grams, prev_grams) + 0.5 * _jaccard(
+                    grams, prev_grams
+                )
+                if similarity >= 0.72:
+                    items.append({
+                        "section": title,
+                        "paragraph_id": paragraph.get("paragraph_id") or "",
+                        "line_start": paragraph.get("line_start"),
+                        "similar_to_section": prev_title,
+                        "similar_to_paragraph_id": prev_paragraph.get("paragraph_id") or "",
+                        "similarity": round(similarity, 2),
+                        "excerpt": text[:180],
+                    })
+                    break
+            seen.append((title, paragraph, grams))
+    return items
+
+
+def _deep_locate(
+    sections: list[dict], excerpt: str
+) -> tuple[str, str, int | None]:
+    needle = _compact(excerpt)[:24]
+    if not needle:
+        return "", "", None
+    for section in sections:
+        for paragraph in section.get("paragraphs") or []:
+            if needle in _compact(paragraph.get("text")):
+                return (
+                    _as_text(section.get("title")),
+                    str(paragraph.get("paragraph_id") or ""),
+                    paragraph.get("line_start"),
+                )
+    return "", "", None
+
+
+def _analyze_deep_analysis_editorial(
+    content: str,
+    sections: list[dict],
+    *,
+    facts: list[dict],
+    claims: list[dict],
+    repetition: dict | None = None,
+    increment: dict | None = None,
+    template_expressions: dict | None = None,
+) -> tuple[dict, list[dict]]:
+    """深度分析编辑质量：主题集中度、Benchmark 重复、无依据推演、结构块密度。"""
+    text = content or ""
+    total_chars = len(re.sub(r"\s+", "", text))
+    assessable = len(sections) >= 2 and total_chars >= 160
+    repetition = repetition or {}
+    increment = increment or {}
+    template_expressions = template_expressions or {}
+    issues: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(issue: dict) -> None:
+        key = (
+            str(issue.get("issue_type") or ""),
+            str(issue.get("section") or ""),
+            str(issue.get("excerpt") or "")[:48],
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        issues.append(issue)
+
+    style_metrics = author_style_metrics(text)
+    section_reports: list[dict] = []
+    topic_sections: dict[str, dict[str, list[str]]] = {
+        topic: {"primary": [], "secondary": []}
+        for topic in _DEEP_TOPIC_LABELS
+    }
+    final_report: dict = {}
+    repeated_tokens: dict[str, list[str]] = {}
+    blocks: list[dict] = []
+    summary_sections: list[dict] = []
+
+    if assessable:
+        for index, section in enumerate(sections):
+            title = _as_text(section.get("title"))
+            signals = _deep_topic_signals(section)
+            role = _deep_primary_role(title, signals)
+            is_last = index == len(sections) - 1
+            section_reports.append({
+                "section": title,
+                "primary_role": role,
+                "secondary_topics": [
+                    topic for topic in _DEEP_TOPIC_LABELS
+                    if signals[topic] and topic != role
+                ],
+                "is_last": is_last,
+            })
+            for topic in _DEEP_TOPIC_LABELS:
+                if role == topic:
+                    topic_sections[topic]["primary"].append(title)
+                elif signals[topic]:
+                    topic_sections[topic]["secondary"].append(title)
+            # 统计章节内的数字指标 token
+            body = _as_text(section.get("content"))
+            for match in _DEEP_UNIT_TOKEN_RE.findall(body):
+                token = re.sub(r"\s+", "", match).lower()
+                owners = repeated_tokens.setdefault(token, [])
+                if title not in owners:
+                    owners.append(title)
+
+        # 1) 同一主题跨章节展开：性能/内存/架构/插件应各自集中在一个章节。
+        for topic, label in _DEEP_TOPIC_LABELS.items():
+            primary = topic_sections[topic]["primary"]
+            secondary = topic_sections[topic]["secondary"]
+            involved = list(dict.fromkeys(primary + secondary))
+            if len(involved) < 2:
+                continue
+            if not primary and len(secondary) < 2:
+                continue
+            # 插件章节内解释沙箱/内核交互属于该章职责，不把插件主章算作架构散落。
+            if topic == "architecture":
+                plugin_primary = set(topic_sections["plugin"]["primary"])
+                secondary = [title for title in secondary if title not in plugin_primary]
+                involved = list(dict.fromkeys(primary + secondary))
+                if len(involved) < 2:
+                    continue
+            add(_deep_issue(
+                "deep_topic_scattered",
+                f"{label}分散在 {len(involved)} 个章节展开（" + "、".join(involved) + "）",
+                section=involved[0],
+                excerpt=label,
+                reason=f"{label}应集中在一个章节完整说明，其他章节只用一句话承接或指向主章节",
+                suggestion=(
+                    f"选定一个主章节集中给出{label}的完整数据/机制/边界，"
+                    "其他章节删除重复解释或改为「详见第 X 章」一句话承接"
+                ),
+            ))
+
+        # 2) 同一组 Benchmark 指标在多章节重复解释。
+        shared_tokens = {
+            token: owners for token, owners in repeated_tokens.items() if len(owners) >= 2
+        }
+        if len(shared_tokens) >= 2:
+            top_tokens = sorted(
+                shared_tokens, key=lambda token: (-len(shared_tokens[token]), token)
+            )[:8]
+            sections_involved = list(dict.fromkeys(
+                title for token in top_tokens for title in shared_tokens[token]
+            ))
+            add(_deep_issue(
+                "deep_benchmark_repeated_across_sections",
+                f"同一组 Benchmark 指标在 {len(sections_involved)} 个章节重复出现："
+                + "、".join(top_tokens),
+                section=sections_involved[0],
+                excerpt="、".join(top_tokens),
+                reason="多章节重复给出同一组性能/内存数字，读者会读到重复论证而非新信息",
+                suggestion=(
+                    "每个指标只在一个章节写完整数值、测试口径与解释；"
+                    "其他章节不要再次列出相同数字或重复因果，只承接结论并指向主章节"
+                ),
+            ))
+
+        # 3) 跨章节重复段落（例如两章各放一遍测试环境说明）。
+        duplicates = _deep_repeated_paragraphs(sections)
+        for item in duplicates:
+            benchmark_context = any(
+                marker.lower() in item.get("excerpt", "").lower()
+                for marker in _DEEP_BENCHMARK_CONTEXT_MARKERS
+            )
+            issue_type = (
+                "deep_duplicate_benchmark_context"
+                if benchmark_context else "deep_duplicate_paragraph"
+            )
+            add(_deep_issue(
+                issue_type,
+                f"「{item['section']}」与「{item['similar_to_section']}」段落高度重复"
+                f"（相似度 {int(item['similarity'] * 100)}%）",
+                section=item["section"],
+                paragraph_id=item["paragraph_id"],
+                line_start=item["line_start"],
+                excerpt=item["excerpt"],
+                reason="同一段测试条件/背景说明跨章节重复，属于低信息增量内容",
+                suggestion="只在一个章节完整写明测试环境与口径，删除另一处重复段落或改为一句引用",
+                action="delete",
+            ))
+
+        # 4) 结构块密度：全文不超过 4 处，且同一章节不叠堆多个结构块。
+        blocks = _deep_structure_blocks(text, sections)
+        block_counts: dict[str, list[str]] = {}
+        for block in blocks:
+            block_counts.setdefault(block["section"], []).append(block["type"])
+        if len(blocks) > 4:
+            block_types: dict[str, int] = {}
+            for block in blocks:
+                block_types[block["type"]] = block_types.get(block["type"], 0) + 1
+            add(_deep_issue(
+                "deep_structure_blocks_overused",
+                f"全文使用 {len(blocks)} 个结构块（"
+                + "、".join(f"{name}×{count}" for name, count in block_types.items())
+                + "），超过深度分析 2-4 处的上限",
+                excerpt=":::",
+                reason="结构块用得过密会让文章读起来像结构化报告，而不是公众号技术文章",
+                suggestion="只保留 2-4 个真正需要强化的块（关键判断/必要风险），其余改为普通短段落",
+                action="delete",
+            ))
+        for section_title, types in block_counts.items():
+            if len(types) < 2:
+                continue
+            add(_deep_issue(
+                "deep_section_block_density",
+                f"章节「{section_title}」叠放 {len(types)} 个结构块（{ '、'.join(types) }）",
+                section=section_title,
+                excerpt=section_title,
+                reason="同一章节连续使用 info/takeaway/opinion/warning 会过度分层，破坏阅读节奏",
+                suggestion="同一章节最多保留一个结构块，其余信息用短段落直接表达",
+                action="delete",
+            ))
+
+        # 5) 每章机械总结/收束块。
+        for section in sections:
+            paragraphs = section.get("paragraphs") or []
+            if not paragraphs:
+                continue
+            last_text = str(paragraphs[-1].get("text") or "")
+            last_compact = _compact(last_text)
+            if (
+                any(marker in last_text for marker in ("核心数据", "架构基础", "关键数据"))
+                or any(marker in last_text for marker in ("综合来看", "综上", "总的来说", "总而言之", "由此可见"))
+                or last_compact.startswith(("核心数据", "综上"))
+            ):
+                summary_sections.append({
+                    "section": _as_text(section.get("title")),
+                    "paragraph_id": paragraphs[-1].get("paragraph_id") or "",
+                    "line_start": paragraphs[-1].get("line_start"),
+                    "excerpt": last_text[:160],
+                })
+        if len(sections) >= 3 and len(summary_sections) >= 3 and (
+            len(summary_sections) / len(sections) >= 0.5
+        ):
+            add(_deep_issue(
+                "deep_section_summary_overuse",
+                f"{len(sections)} 个章节中有 {len(summary_sections)} 个以总结/核心结论收尾，存在每章机械收束",
+                section=summary_sections[0].get("section") or "",
+                paragraph_id=summary_sections[0].get("paragraph_id") or "",
+                line_start=summary_sections[0].get("line_start"),
+                excerpt=summary_sections[0].get("excerpt") or "",
+                reason="每章末尾都写总结会让文章变成研究报告体，且重复前文信息",
+                suggestion="大多数章节直接收在最后一个具体事实/判断上，只保留一处真正需要的总结或数据块",
+                action="delete",
+            ))
+
+        # 6) 最后一章职责：只做采用判断，不混入安装/许可/社区等说明。
+        last_section = sections[-1]
+        last_title = _as_text(last_section.get("title"))
+        last_body = _as_text(last_section.get("content"))
+        adoption_markers = [
+            marker for marker in (
+                "适合", "不适合", "值得先试", "值得试", "先等等", "采用", "建议", "判断",
+                "下一步", "核对",
+            )
+            if marker in last_body
+        ]
+        non_adoption_markers = [
+            marker for marker in _DEEP_FINAL_NON_ADOPTION_MARKERS
+            if marker.lower() in (last_title + "\n" + last_body).lower()
+        ]
+        last_paragraphs = last_section.get("paragraphs") or []
+        last_para = last_paragraphs[-1] if last_paragraphs else {}
+        final_report = {
+            "section": last_title,
+            "adoption_judgment_present": bool(adoption_markers),
+            "adoption_markers": adoption_markers[:8],
+            "non_adoption_markers": non_adoption_markers[:10],
+            "scope_only_adoption": bool(adoption_markers) and not non_adoption_markers,
+            "excerpt": last_body[:180],
+        }
+        if not adoption_markers:
+            add(_deep_issue(
+                "deep_final_chapter_missing_adoption",
+                f"最后一章「{last_title}」没有给出明确的采用判断",
+                section=last_title,
+                paragraph_id=str(last_para.get("paragraph_id") or ""),
+                line_start=last_para.get("line_start"),
+                excerpt=last_body[:160],
+                reason="深度分析最后一章应回答读者是否/什么条件下值得采用，而不是停在背景说明或资料整理",
+                suggestion="结尾明确谁适合试、谁先等等，以及采用前要核对的一两个条件；不要复述前文性能/内存结论",
+            ))
+        if len(non_adoption_markers) >= 2:
+            add(_deep_issue(
+                "deep_final_chapter_mixed_scope",
+                f"最后一章「{last_title}」混入 " + "、".join(non_adoption_markers[:5])
+                + " 等非采用判断内容",
+                section=last_title,
+                paragraph_id=str(last_para.get("paragraph_id") or ""),
+                line_start=last_para.get("line_start"),
+                excerpt=last_body[:160],
+                reason="最后一章职责只应是采用判断；许可/安装/社区资料应并入前文或删除，避免结尾变成资料罗列",
+                suggestion="把许可与安装事实压缩为采用判断的前提（一句话），删掉社区渠道等清单；最后一章只保留适用人群、边界与下一步核对条件",
+                action="restructure",
+            ))
+
+        # 7) 无依据技术推演/因果/元数据推断：复用既有确定性检测器，不让其只停在 quality_regression。
+        from mediaflow.pipeline.benchmark_research import (
+            detect_architecture_overreach,
+            detect_metric_confusion,
+        )
+        from mediaflow.pipeline.technical_fact_rules import (
+            detect_technical_fact_violations,
+        )
+
+        detectors = (
+            (detect_technical_fact_violations(text, facts, claims=claims), "technical_fact"),
+            (detect_architecture_overreach(text), "architecture_overreach"),
+            (detect_metric_confusion(text), "metric_confusion"),
+        )
+        for violations, source in detectors:
+            for violation in violations:
+                excerpt = str(violation.get("excerpt") or "")
+                rule = str(violation.get("rule") or source)
+                section_title, paragraph_id, line_start = _deep_locate(sections, excerpt)
+                message = str(violation.get("message") or rule)
+                issue = _deep_issue(
+                    "deep_unsupported_inference",
+                    f"{message}：{excerpt[:120]}",
+                    section=section_title,
+                    paragraph_id=paragraph_id,
+                    line_start=line_start,
+                    excerpt=excerpt,
+                    reason=f"deterministic_rule={rule}; source={source}",
+                    suggestion=(
+                        "删除没有源码/测试依据的推演或因果归因；"
+                        "若保留则降为明确推断并写清证据边界，不把理论机制写成已实现能力"
+                    ),
+                )
+                issue["rule"] = rule
+                issue["detector_source"] = source
+                if violation.get("technical_claim_type"):
+                    issue["technical_claim_type"] = violation["technical_claim_type"]
+                add(issue)
+
+        # 8) crate 清单堆砌：单段罗列 3 个以上 crate 名称却无函数/行号实现证据。
+        for section in sections:
+            for paragraph in section.get("paragraphs") or []:
+                p_text = str(paragraph.get("text") or "")
+                crates = list(dict.fromkeys(_DEEP_CRATE_PATH_RE.findall(p_text)))
+                has_impl = any(
+                    marker in p_text for marker in ("函数", "行号", "调用", "实现细节", "源码")
+                ) and bool(_IDENTIFIER_RE.search(p_text))
+                if len(crates) >= 3 and not has_impl:
+                    add(_deep_issue(
+                        "deep_crate_inventory",
+                        f"段落罗列 {len(crates)} 个 crate 名称（" + "、".join(crates[:5])
+                        + "）并推导模块职责，缺少函数/行号实现证据",
+                        section=_as_text(section.get("title")),
+                        paragraph_id=str(paragraph.get("paragraph_id") or ""),
+                        line_start=paragraph.get("line_start"),
+                        excerpt=p_text[:160],
+                        reason="crate/目录名称只能说明包边界，不能证明模块具体功能；堆砌 crate 清单会显得像研究报告目录",
+                        suggestion="删掉逐 crate 职责清单；只保留与文章结论直接相关、且有函数/调用/行号证据的实现细节",
+                        action="delete",
+                    ))
+
+    # 事实保留度（与项目推荐同口径，不因压缩删掉唯一承载事实的段落）。
+    fact_retention: dict = {
+        "checked": bool(facts),
+        "facts_total": len(facts),
+        "facts_present": 0,
+        "ratio": 1.0,
+        "missing_fact_ids": [],
+        "missing_facts": [],
+    }
+    if facts:
+        present = 0
+        missing_ids: list[str] = []
+        missing_texts: list[str] = []
+        for fact in facts:
+            if _fact_matches(fact, text):
+                present += 1
+            else:
+                missing_ids.append(_as_text(fact.get("fact_id")))
+                missing_texts.append(_fact_text(fact)[:120])
+        fact_retention.update({
+            "facts_present": present,
+            "ratio": round(present / len(facts), 3) if facts else 1.0,
+            "missing_fact_ids": missing_ids,
+            "missing_facts": missing_texts,
+        })
+
+    repeated_conclusions = repetition.get("repeated_conclusions") or []
+    compression = {
+        "content_chars": total_chars,
+        "repeated_conclusions": len(repeated_conclusions),
+        "meaningless_repetitions": len(repetition.get("meaningless_repetitions") or []),
+        "section_topic_duplicates": len(repetition.get("section_topic_duplicates") or []),
+        "empty_transitions": len(template_expressions.get("empty_transitions") or []),
+        "low_increment_sections": len(increment.get("low_increment_sections") or []),
+        "chapter_repetition_degree": repetition.get("degree", 0),
+        "information_increment_score": increment.get("score", 0),
+    }
+    penalties = sum(15 if issue.get("must_fix") else 5 for issue in issues)
+    score = max(0.0, 100.0 - penalties)
+    report = {
+        "applicable": True,
+        "article_type": "deep_analysis",
+        "ok": not any(issue.get("must_fix") for issue in issues),
+        "score": round(score, 1),
+        "sections": section_reports,
+        "topic_concentration": topic_sections,
+        "final_chapter": final_report,
+        "structure_blocks": {
+            "total": len(blocks),
+            "by_type": {
+                name: count for name, count in (
+                    (name, sum(1 for block in blocks if block["type"] == name))
+                    for name in dict.fromkeys(block["type"] for block in blocks)
+                )
+            },
+            "per_section": {
+                title: count for title, count in (
+                    (title, sum(1 for block in blocks if block["section"] == title))
+                    for title in dict.fromkeys(block["section"] for block in blocks)
+                )
+            },
+        },
+        "style": style_metrics,
+        "compression": compression,
+        "fact_retention": fact_retention,
+        "issues": issues,
+        "metrics": {
+            "issues": len(issues),
+            "must_fix": sum(1 for issue in issues if issue.get("must_fix")),
+            "unsupported_inference_issues": sum(
+                1 for issue in issues if issue.get("issue_type") == "deep_unsupported_inference"
+            ),
+            "topic_scatter_issues": sum(
+                1 for issue in issues if issue.get("issue_type") == "deep_topic_scattered"
+            ),
+            "repeated_benchmark_tokens": sum(
+                1 for owners in repeated_tokens.values() if len(owners) >= 2
+            ) if assessable else 0,
+            "structure_blocks": len(blocks),
+            "summary_sections": len(summary_sections),
+            "final_chapter_adoption_present": bool(final_report.get("adoption_judgment_present")),
+            "final_chapter_scope_only_adoption": bool(final_report.get("scope_only_adoption")),
+            "fact_retention_ratio": fact_retention["ratio"],
+            "content_chars": total_chars,
+            "short_paragraph_ratio": style_metrics.get("short_paragraph_ratio", 0),
+            "explicit_judgment_count": style_metrics.get("explicit_judgment_count", 0),
+            "question_count": style_metrics.get("question_count", 0),
+            "metaphor_count": style_metrics.get("metaphor_count", 0),
+        },
+    }
+    return report, issues
+
+
 def _build_required_revisions(issues: list[dict]) -> list[dict]:
     revisions: list[dict] = []
     seen: set[tuple] = set()
@@ -2616,10 +3262,12 @@ def _all_issues(
     sections: list[dict],
     type_issues: list[dict] | None = None,
     project_issues: list[dict] | None = None,
+    deep_issues: list[dict] | None = None,
 ) -> list[dict]:
     issues: list[dict] = []
     issues.extend(type_issues or [])
     issues.extend(project_issues or [])
+    issues.extend(deep_issues or [])
     issues.extend(repetition_issues)
     issues.extend(argumentation_issues)
     issues.extend(completeness_issues)
@@ -2764,6 +3412,26 @@ def build_editorial_quality_review(
             "metrics": {},
         }
         project_issues = []
+    if canonical_type == "deep_analysis":
+        deep_editorial, deep_issues = _analyze_deep_analysis_editorial(
+            content or "",
+            article_sections,
+            facts=fact_list,
+            claims=claim_list,
+            repetition=repetition,
+            increment=increment,
+            template_expressions=template_expressions,
+        )
+    else:
+        deep_editorial = {
+            "applicable": False,
+            "article_type": canonical_type,
+            "ok": True,
+            "score": 100.0,
+            "issues": [],
+            "metrics": {},
+        }
+        deep_issues = []
     all_issues = _all_issues(
         repetition_issues,
         increment,
@@ -2773,6 +3441,7 @@ def build_editorial_quality_review(
         article_sections,
         type_issues=type_issues,
         project_issues=project_issues,
+        deep_issues=deep_issues,
     )
     revisions = _build_required_revisions(all_issues)
     must_fix = [item for item in revisions if item.get("must_fix")]
@@ -2788,6 +3457,8 @@ def build_editorial_quality_review(
     ]
     if project_editorial.get("applicable"):
         quality_components.append(float(project_editorial.get("score") or 0))
+    if deep_editorial.get("applicable"):
+        quality_components.append(float(deep_editorial.get("score") or 0))
     overall = round(sum(quality_components) / len(quality_components), 1)
     summary = (
         f"章节重复度 {repetition['degree']}%，信息增量 {increment['score']}/100，"
@@ -2796,6 +3467,10 @@ def build_editorial_quality_review(
         + (
             f"项目推荐编辑问题 {len(project_issues)} 处，"
             if project_editorial.get("applicable") else ""
+        )
+        + (
+            f"深度分析编辑问题 {len(deep_issues)} 处，"
+            if deep_editorial.get("applicable") else ""
         )
         + f"必须修改段落 {len(must_fix)} 处"
     )
@@ -2843,6 +3518,20 @@ def build_editorial_quality_review(
             "completeness_ok": bool(completeness.get("ok")),
             "project_editorial_score": project_editorial.get("score") if project_editorial.get("applicable") else None,
             "project_editorial_issues": len(project_issues) if project_editorial.get("applicable") else 0,
+            "deep_analysis_editorial_score": deep_editorial.get("score") if deep_editorial.get("applicable") else None,
+            "deep_analysis_editorial_issues": len(deep_issues) if deep_editorial.get("applicable") else 0,
+            "deep_topic_scatter_issues": (
+                deep_editorial.get("metrics", {}).get("topic_scatter_issues", 0)
+                if deep_editorial.get("applicable") else 0
+            ),
+            "deep_repeated_benchmark_tokens": (
+                deep_editorial.get("metrics", {}).get("repeated_benchmark_tokens", 0)
+                if deep_editorial.get("applicable") else 0
+            ),
+            "deep_structure_blocks": (
+                deep_editorial.get("metrics", {}).get("structure_blocks", 0)
+                if deep_editorial.get("applicable") else 0
+            ),
             "target_words": target_words,
         },
         "warnings": [
@@ -2860,4 +3549,5 @@ def build_editorial_quality_review(
             "review_profile": quality_review_profile_for(canonical_type) if canonical_type else {},
         },
         "project_editorial": project_editorial,
+        "deep_analysis_editorial": deep_editorial,
     }

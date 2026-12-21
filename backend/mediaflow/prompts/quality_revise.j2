@@ -28,6 +28,16 @@
 {{ author_voice | tojson }}
 {% endif %}
 
+{{ common_technical_rules | default('') }}
+
+{{ benchmark_evidence_rules | default('') }}
+
+跨文章类型修订边界（所有文章类型共同适用）：
+- 修订不得放宽公共技术事实边界：性能数据保留指标定义/环境/条件，测试指标不混淆，README 自述不写成已验证事实，沙箱/设计不写成安全或成熟保证；
+- 无证据的推断允许保留，但必须降为明确的推测措辞并写清证据边界，不要为「稳妥」删除全部技术分析与作者观点；
+- 技术概念（语言/运行时/内存管理、CPU Ready、USS、Topics 等）不得被错误解释或线性外推；
+- 修订后声称的技术分类应与 technical_claim_type 对应，且不得新增原文与事实清单都没有的数字、来源或结论。
+
 待修复问题清单（JSON）：
 <<<ISSUES_JSON>>>
 {{ issues_json }}
@@ -85,7 +95,10 @@ Claim 检查发现的未验证结论与前后冲突（JSON，可能为空数组�
 深度分析修订边界：
 - 不得因口语化或去 AI 味删除源码路径、函数/调用链、技术推理、性能口径、事实限定或作者观点；
 - 发现正文只剩功能罗列/项目推荐式介绍或过度口语化失去技术严谨性时，按 article_type_mismatch / technical_rigor_gap 重新组织章节，补回证据、推理与边界；
-- 新增或保留的性能/资源结论必须有基准或来源；推断保留为推断并写清不确定性。
+- 新增或保留的性能/资源结论必须有基准或来源；推断保留为推断并写清不确定性；
+- 结构与集中度：性能/基准数据、内存数据、架构解释、插件机制与生态各集中在一个章节；删除跨章节重复的同一组 Benchmark 数字/口径/因果，只保留一句承接并指向主章节；最后一章收束为采用判断，删除混入的安装/许可/社区清单与前文数据复述；
+- 无依据推演：删除只凭 crate/目录名或 GitHub Topics 的架构推测、无测试依据的多开/低配设备内存推演、未经验证的性能因果；把理论机制（无 GC、JIT、沙箱隔离、资源可控等）改为明确推断或删除，不得包装成已实现产品能力；保留有源码/测试/文档证据的路径、模块与实现；
+- 压缩与公众号表达：优先删除重复段落与无证据推演（约 15%-25%，不必机械凑字数），不得删除唯一承载事实的段落；保留短段落、清晰个人判断与适量比喻/反问；结构块控制在 2-4 处、不要每章都用，删除每章机械总结段与研究报告式分层。
 {% endif %}
 
 个人风格规则（可能为空）：
@@ -107,6 +120,7 @@ Claim 检查发现的未验证结论与前后冲突（JSON，可能为空数组�
       "claim_id": "修订后重要结论的 id",
       "claim_text": "修订后仍存在的重要结论原文",
       "claim_type": "DIRECT_FACT | MEASURED_RESULT | SOURCE_CLAIM | INFERENCE | OPINION | UNKNOWN | CONFLICT",
+      "technical_claim_type": "BENCHMARK_METRIC | ARCHITECTURE_FACT | SOURCE_CODE_FACT | DOCUMENTATION_CLAIM | TECHNICAL_INFERENCE | PERFORMANCE_CAUSALITY | SECURITY_CLAIM | RESOURCE_EXTRAPOLATION | AUTHOR_OPINION | NONE",
       "evidence_ids": [],
       "excerpt": "修订后正文中逐字存在的片段"
     }
