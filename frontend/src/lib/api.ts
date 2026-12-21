@@ -692,6 +692,23 @@ export const api = {
       `/api/v1/prompts/${encodeURIComponent(key)}/debug-render`,
       body,
     ),
+  debugRunPrompt: (
+    key: string,
+    body: {
+      variables?: Record<string, unknown>;
+      style_rules?: string;
+      style_context?: string;
+      model?: string;
+      temperature?: number;
+      max_tokens?: number;
+      json_mode?: boolean;
+      system?: string;
+    } = {},
+  ) =>
+    post<import("./types").PromptDebugRunResult>(
+      `/api/v1/prompts/${encodeURIComponent(key)}/debug-run`,
+      body,
+    ),
   saveStyleRules: (rules: string) =>
     put<{ rules: string }>("/api/v1/prompts/style-rules", { rules }),
 

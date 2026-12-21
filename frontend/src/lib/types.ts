@@ -2202,6 +2202,23 @@ export interface PromptDebugResult {
   catalog_variables: PromptDebugCatalogVariable[];
 }
 
+export interface PromptDebugRunResult extends PromptDebugResult {
+  provider?: string;
+  model?: string;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  finish_reason?: string | null;
+  latency_ms?: number;
+  model_output: string;
+  debug_error?: string;
+  model_params?: {
+    model_override?: string;
+    temperature?: number;
+    max_tokens?: number;
+    json_mode?: boolean;
+  };
+}
+
 // ---- 段落级 AI 辅助 ----
 
 export type ParagraphAction =

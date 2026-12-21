@@ -396,3 +396,33 @@ async def test_prompt_variable_contracts_cover_all_templates_and_samples_render(
         assert TEMPLATE_VARIABLES[key]["call_sites"], key
     # 历史模板 style_import 无现役调用方
     assert TEMPLATE_VARIABLES["style_import"]["call_sites"] == []
+
+
+async def test_debug_run_calls_model_and_returns_usage_without_writing(client):
+    """Prompt 单阶段调试：真实调用模型（当前配置），返回输出与 Token，不写库。"""
+    payload = (
+        await client.post(
+            "/api/v1/prompts/quality_review/debug-render", json={}
+        )
+    ).json()
+    assert payload["model_called"] is False
+
+    resp = await client.post(
+        "/api/v1/prompts/quality_review/debug-run",
+        json={"model": "debug-model-x", "max_tokens": 512},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["model_called"] is True
+    assert data["model_output"]
+    assert data["rendered"] == payload["rendered"]
+    assert data["model_params"]["max_tokens"] == 512
+    assert data["model_params"]["model_override"] == "debug-model-x"
+    assert data["input_tokens"] is not None and data["output_tokens"] is not None
+    assert data["latency_ms"] >= 0
+    # 不写库：生效版本与 Hash 不变
+    after = (
+        await client.post("/api/v1/prompts/quality_review/debug-render", json={})
+    ).json()
+    assert after["content_hash"] == payload["content_hash"]
+    assert after["db_version"] == payload["db_version"]

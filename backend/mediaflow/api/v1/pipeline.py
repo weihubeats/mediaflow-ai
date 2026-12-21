@@ -443,6 +443,101 @@ async def debug_render_prompt(key: str, request: Request, body: dict | None = No
         raise NotFoundError(f"Prompt 模板不存在: {key}") from exc
 
 
+@router.post("/prompts/{key}/debug-run")
+async def debug_run_prompt(key: str, request: Request, body: dict | None = None) -> dict:
+    """Prompt 单阶段调试（模式 2）：渲染后按当前模型配置真实调用一次模型。
+
+    仅用于调试：不写库、不创建 Run、不改变当前生效 Prompt。可选 model 覆盖模型名，
+    temperature / max_tokens / json_mode / system 控制单次请求；错误与输出统一脱敏。
+    """
+    import time
+
+    from mediaflow.ai.base import GenerateRequest
+    from mediaflow.ai.config import pin_provider_config
+    from mediaflow.services.ai_service import _collect_secrets, _scrub_text
+    from mediaflow.services.settings_service import SETTING_AI
+
+    container = get_container(request)
+    body = body or {}
+    variables = body.get("variables")
+    if variables is not None and not isinstance(variables, dict):
+        raise ValidationError("variables 必须是对象（变量名 → 值）")
+    render = await container.prompt_manager.debug_render(
+        key,
+        variables,
+        style_rules=body.get("style_rules"),
+        style_context=body.get("style_context"),
+    )
+    if render.get("render_error") or not render.get("rendered"):
+        return {
+            **render,
+            "model_called": False,
+            "model_output": "",
+            "debug_error": "Prompt 渲染失败，未调用模型",
+        }
+    saved = await container.settings_service.get(SETTING_AI)
+    model_override = str(body.get("model") or "").strip()
+    config = (
+        pin_provider_config(saved, model=model_override) if model_override else saved
+    )
+    secrets = _collect_secrets(config)
+    provider = container.ai_service.build_provider(config)
+    temperature = body.get("temperature")
+    max_tokens = int(body.get("max_tokens") or 2000)
+    effective_temperature = float(temperature) if temperature is not None else 0.7
+    json_mode = bool(body.get("json_mode"))
+    started = time.perf_counter()
+    try:
+        result = await provider.generate(
+            GenerateRequest(
+                prompt=str(render["rendered"]),
+                system=str(body.get("system") or "").strip() or None,
+                max_tokens=max_tokens,
+                temperature=effective_temperature,
+                json_mode=json_mode,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - 调试请求失败返回脱敏错误信息，不抛 500
+        return {
+            **render,
+            "test_render": False,
+            "model_called": True,
+            "model_output": "",
+            "debug_error": _scrub_text(str(exc) or exc.__class__.__name__, secrets),
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+            "model_params": {
+                "model_override": model_override,
+                "temperature": effective_temperature,
+                "max_tokens": max_tokens,
+                "json_mode": json_mode,
+            },
+        }
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    return {
+        **render,
+        "test_render": False,
+        "model_called": True,
+        "disclaimer": (
+            "单阶段模型调试会真实调用当前模型并消耗 Token；只返回结果，不写库、不创建 Run，"
+            "也不会修改当前生效 Prompt。"
+        ),
+        "provider": result.provider,
+        "model": result.model,
+        "input_tokens": result.input_tokens,
+        "output_tokens": result.output_tokens,
+        "finish_reason": result.finish_reason,
+        "latency_ms": elapsed_ms,
+        "model_output": _scrub_text(result.text or "", secrets),
+        "model_params": {
+            "model_override": model_override,
+            "temperature": effective_temperature,
+            "max_tokens": max_tokens,
+            "json_mode": json_mode,
+        },
+    }
+
+
+
 @router.post("/prompts/{key}/sync-from-file")
 async def sync_prompt_from_file(key: str, request: Request) -> dict:
     """显式把当前 .j2 文件同步到数据库（不自动覆盖在线编辑）。"""

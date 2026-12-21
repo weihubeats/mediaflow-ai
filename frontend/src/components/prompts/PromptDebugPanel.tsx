@@ -172,7 +172,41 @@ export function PromptDebugPanel({ templateKey }: { templateKey: string }) {
   const pushToast = useUiStore((s) => s.pushToast);
   const [variablesText, setVariablesText] = useState("{}");
   const [localError, setLocalError] = useState("");
+  const [modelOverride, setModelOverride] = useState("");
   const initializedRef = useRef(false);
+
+  const runMutation = useMutation({
+    mutationFn: (variables: Record<string, unknown>) =>
+      api.debugRunPrompt(templateKey, {
+        variables,
+        model: modelOverride.trim() || undefined,
+      }),
+    onSuccess: () => setLocalError(""),
+    onError: (error) => {
+      setLocalError((error as ApiError).message || "模型调试请求失败");
+    },
+  });
+
+  const parseVariables = (): Record<string, unknown> | null => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(variablesText || "{}");
+    } catch (error) {
+      setLocalError(`测试变量 JSON 解析失败：${(error as Error).message}`);
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setLocalError("测试变量必须是 JSON 对象（变量名 → 值）");
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  };
+
+  const handleRunModel = () => {
+    const parsed = parseVariables();
+    if (!parsed) return;
+    runMutation.mutate(parsed);
+  };
 
   const debugMutation = useMutation({
     mutationFn: (variables?: Record<string, unknown>) =>
@@ -474,6 +508,63 @@ export function PromptDebugPanel({ templateKey }: { templateKey: string }) {
           <p className="text-[11px] leading-relaxed text-muted">
             上方展示的是模板经过 Jinja2 渲染后的完整 Prompt 文本（与真实调用同一渲染口径），仅用于检查变量注入效果；这里没有调用模型，也不产生 Token 费用。
           </p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardContent className="space-y-3" data-testid="prompt-model-debug">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="text-[12.5px] font-semibold">调用模型测试（单阶段）</div>
+            <Badge tone="warning">真实调用模型 · 消耗 Token</Badge>
+            <Badge tone="info">不写库 · 不创建 Run</Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              aria-label="覆盖模型名"
+              value={modelOverride}
+              onChange={(event) => setModelOverride(event.target.value)}
+              placeholder="模型（留空使用当前配置）"
+              className="h-8 w-56 rounded-md border border-border bg-background px-2 text-[12px] outline-none focus:border-primary"
+            />
+            <Button
+              size="sm"
+              onClick={handleRunModel}
+              disabled={runMutation.isPending || Boolean(result.render_error)}
+            >
+              <Play size={12} /> {runMutation.isPending ? "调用中…" : "用当前配置调用模型"}
+            </Button>
+            {runMutation.isPending && <Spinner />}
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted">
+            使用上方「测试变量」对应的渲染结果按当前模型配置发起一次真实请求；返回模型输出、Token 与耗时，敏感配置已脱敏。
+          </p>
+          {runMutation.data && (
+            <div className="space-y-2">
+              {runMutation.data.debug_error && (
+                <div
+                  role="alert"
+                  className="rounded-md border border-danger/30 bg-danger-bg/50 px-2.5 py-1.5 text-[11.5px] text-danger"
+                >
+                  模型调用失败：{runMutation.data.debug_error}
+                </div>
+              )}
+              <div className="flex flex-wrap gap-1.5">
+                <Badge tone="muted">模型 {runMutation.data.model || "—"}</Badge>
+                <Badge tone="muted">Provider {runMutation.data.provider || "—"}</Badge>
+                <Badge tone="muted">输入 Token {runMutation.data.input_tokens ?? "—"}</Badge>
+                <Badge tone="muted">输出 Token {runMutation.data.output_tokens ?? "—"}</Badge>
+                <Badge tone="muted">耗时 {runMutation.data.latency_ms ?? "—"} ms</Badge>
+              </div>
+              {runMutation.data.model_output && (
+                <pre
+                  data-testid="debug-model-output"
+                  className="max-h-96 overflow-auto rounded-md border border-border bg-muted-bg/30 p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap"
+                >
+                  {runMutation.data.model_output}
+                </pre>
+              )}
+            </div>
+          )}
         </CardContent>
       </Card>
 
