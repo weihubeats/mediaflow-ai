@@ -9,7 +9,17 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from mediaflow.db.base import Base, TimestampMixin, UUIDPkMixin, utcnow
@@ -121,6 +131,16 @@ class PromptTemplate(Base, TimestampMixin):
     content: Mapped[str] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, default=1)        # 每次编辑 +1
     content_hash: Mapped[str] = mapped_column(String(64), default="")
+    # 系统模板版本管理（迁移 0021）：
+    # source=system 表示内容来自 .j2 基线（可被自动更新）；user 表示用户在线编辑过。
+    # baseline_hash 记录最后一次与 .j2 对齐时的文件 hash（空=历史行/未对齐基线）。
+    # is_user_modified 一旦为真，自动更新永不覆盖；只能通过显式 sync-from-file 交还系统管理。
+    source: Mapped[str] = mapped_column(String(16), default="system", server_default="system")
+    baseline_hash: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    is_user_modified: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0"
+    )
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class PromptTemplateVersion(Base, UUIDPkMixin):

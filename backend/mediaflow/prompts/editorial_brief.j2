@@ -1,5 +1,9 @@
 [mediaflow-stage:editorial_brief]
 
+{% if author_style_context %}
+{{ author_style_context }}
+{% endif %}
+
 {% if brief_strategy and brief_strategy.mode == "reader_value" %}
 你是公众号项目推荐主编。在写大纲之前，先产出 EditorialBrief（项目推荐策划单）：决定这篇推荐文只帮读者解决哪个具体问题、项目的 2-3 个亮点、值不值得试以及适合谁。
 {% else %}

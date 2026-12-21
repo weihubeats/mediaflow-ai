@@ -72,6 +72,8 @@ async def publish_to_platform(platform: str, request: Request, body: dict | None
     options = dict(body.get("options") or {}) if isinstance(body.get("options"), dict) else {}
     if body.get("confirm_warnings"):
         options["confirm_warnings"] = True
+    if body.get("confirm_quality"):
+        options["confirm_quality"] = True
     return await container.publish_service.publish(
         platform,
         article_id,
@@ -102,7 +104,11 @@ async def publish_thread(request: Request, body: dict) -> dict:
     if not article_id:
         raise ValidationError("缺少 article_id")
     platform = str(body.get("platform") or "twitter")
-    options = body.get("options") if isinstance(body.get("options"), dict) else {}
+    options = dict(body.get("options") or {}) if isinstance(body.get("options"), dict) else {}
+    if body.get("confirm_warnings"):
+        options["confirm_warnings"] = True
+    if body.get("confirm_quality"):
+        options["confirm_quality"] = True
     tweets = body.get("tweets")
     if tweets is not None and not isinstance(tweets, list):
         raise ValidationError("tweets 必须是数组")

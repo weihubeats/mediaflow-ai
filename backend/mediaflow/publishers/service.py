@@ -68,6 +68,14 @@ from mediaflow.publishers.renderers import get_renderer
 from mediaflow.publishers.theme_service import ThemeService
 from mediaflow.publishers.themes import Theme, theme_snapshot
 from mediaflow.publishers.thread import ThreadComposer, validate_thread_tweets
+from mediaflow.quality.publish_gate import (
+    build_quality_confirmation,
+    evaluate_publish_quality_gate,
+    hash_content,
+    load_latest_valid_quality_report,
+    quality_audit_meta,
+    quality_warning_items,
+)
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.settings_service import SETTING_PUBLISH, SettingsService
 from mediaflow.storage.base import StorageProvider
@@ -100,6 +108,34 @@ def _json_obj(text: str | None) -> dict:
 
 def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _as_dict(value: Any) -> dict:
+    """兼容 JSON 列可能返回 dict 或字符串的情况。"""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
 
 
 def _normalize_request_id(request_id: str | None) -> str:
@@ -197,6 +233,97 @@ class PublishService:
                 f"{cap['label']}需要用户授权配置：缺少 {'、'.join(cap['missing'])}（在设置页填写并保存后重试）"
             )
         return cap
+
+    # ---- 发布前质量门禁（预览与正式发布共用） ----
+
+    async def _quality_gate_for_article(
+        self, article, *, reference_report: dict | None  # noqa: ANN001
+    ) -> dict:
+        """读取当前内容对应的最新有效质量报告并计算门禁（预览与发布共用）。"""
+        report_state = await load_latest_valid_quality_report(
+            self._factory,
+            article.id,
+            hash_content(article.content or ""),
+        )
+        return evaluate_publish_quality_gate(
+            creation_source=getattr(article, "creation_source", "") or "",
+            report_state=report_state,
+            reference_report=reference_report,
+        )
+
+    @staticmethod
+    def _quality_gate_response(gate: dict) -> dict:
+        return {
+            "quality_gate": gate,
+            "quality_report": gate.get("report"),
+            "quality_status": gate.get("status"),
+            "quality_blockers": len(gate.get("blockers") or []),
+            "quality_warnings": len(gate.get("warnings") or []),
+            "quality_suggestions": len(gate.get("suggestions") or []),
+            "quality_requires_confirmation": bool(gate.get("requires_confirmation")),
+        }
+
+    @staticmethod
+    def _enforce_quality_gate(gate: dict, options: dict) -> dict:
+        """正式发布前强制执行门禁：阻断项不可绕过，警告项需确认并记录。"""
+        if gate.get("blocked"):
+            messages = "；".join(
+                str(item.get("message") or "") for item in (gate.get("blockers") or [])[:5]
+            )
+            raise ValidationError(
+                "发布前质量门禁未通过：" + (messages or str(gate.get("summary") or "存在阻断项"))
+            )
+        if not gate.get("requires_confirmation"):
+            return {}
+        quality_warnings = quality_warning_items(gate)
+        reference_only = bool(gate.get("warnings")) and not quality_warnings
+        confirm_quality = bool((options or {}).get("confirm_quality"))
+        confirm_warnings = bool((options or {}).get("confirm_warnings"))
+        confirmed_at = utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        if reference_only and (confirm_warnings or confirm_quality):
+            return build_quality_confirmation(
+                gate,
+                confirmed=True,
+                method="confirm_quality" if confirm_quality else "confirm_warnings",
+                confirmed_at=confirmed_at,
+            )
+        if not confirm_quality:
+            messages = "；".join(
+                str(item.get("message") or "") for item in (gate.get("warnings") or [])[:5]
+            )
+            raise ValidationError(
+                "发布前质量检查存在需确认项，请确认后重试（options.confirm_quality=true）："
+                + messages
+            )
+        return build_quality_confirmation(
+            gate,
+            confirmed=True,
+            method="confirm_quality",
+            confirmed_at=confirmed_at,
+        )
+
+    @staticmethod
+    def _quality_audit(gate: dict, confirmation: dict) -> dict:
+        meta = quality_audit_meta(gate)
+        return {
+            "quality_report_id": meta.get("quality_report_id"),
+            "quality_report_version": int(meta.get("quality_report_version") or 0),
+            "quality_confirmed_at": _parse_iso_datetime(
+                confirmation.get("confirmed_at")
+            ),
+            "quality_gate": gate,
+            "quality_confirmation": confirmation,
+        }
+
+    @staticmethod
+    def _quality_options(gate: dict, confirmation: dict) -> dict:
+        meta = quality_audit_meta(gate)
+        return {
+            "quality_gate": gate,
+            "quality_confirmation": confirmation,
+            "quality_report_id": meta.get("quality_report_id"),
+            "quality_report_version": int(meta.get("quality_report_version") or 0),
+        }
 
     # ---- 预览 ----
 
@@ -301,6 +428,21 @@ class PublishService:
             else "needs_confirmation" if reference_warnings > 0
             else "passed"
         )
+        quality_gate = await self._quality_gate_for_article(
+            article, reference_report=reference_report
+        )
+        quality_fields = self._quality_gate_response(quality_gate)
+        can_publish = (
+            bool(cap["can_publish"])
+            and not preview_errors
+            and not quality_gate["blocked"]
+        )
+        requires_confirmation = bool(
+            quality_gate["requires_confirmation"]
+            and not preview_errors
+            and not quality_gate["blocked"]
+        )
+        publishable = bool(can_publish and quality_gate["publishable"])
         preview.update({
             "article_id": article.id,
             "article_title": article.title,
@@ -313,13 +455,11 @@ class PublishService:
             "reference_status": reference_status,
             "reference_blockers": reference_blockers,
             "reference_warnings": reference_warnings,
-            "requires_confirmation": bool(
-                reference_warnings > 0 and reference_blockers == 0 and not preview_errors
-            ),
-            "can_publish": bool(cap["can_publish"]) and not preview_errors,
-            "publishable": bool(cap["can_publish"])
-            and not preview_errors
-            and reference_warnings == 0,
+            "blocked": bool(quality_gate["blocked"] or preview_errors),
+            "requires_confirmation": requires_confirmation,
+            "can_publish": can_publish,
+            "publishable": publishable,
+            **quality_fields,
             "title": preview.get("title") if preview.get("title") is not None else article.title,
             "markdown": preview.get("markdown")
             or preview.get("normalized_markdown")
@@ -352,6 +492,20 @@ class PublishService:
         reference_report = analyze_markdown(article.content)["reference_report"]
         reference_blockers = int(reference_report.get("blockers") or 0)
         reference_warnings = int(reference_report.get("warnings") or 0)
+        quality_gate = await self._quality_gate_for_article(
+            article, reference_report=reference_report
+        )
+        quality_fields = self._quality_gate_response(quality_gate)
+        can_publish = (
+            bool(cap["can_publish"])
+            and not result["errors"]
+            and not quality_gate["blocked"]
+        )
+        requires_confirmation = bool(
+            quality_gate["requires_confirmation"]
+            and not result["errors"]
+            and not quality_gate["blocked"]
+        )
         result.update({
             "provider": cap["label"],
             "capability": cap,
@@ -361,13 +515,13 @@ class PublishService:
                 else "needs_confirmation" if reference_warnings > 0
                 else "passed"
             ),
-            "requires_confirmation": bool(
-                reference_warnings > 0 and reference_blockers == 0 and not result["errors"]
-            ),
-            "can_publish": bool(cap["can_publish"]) and not result["errors"],
-            "publishable": bool(cap["can_publish"])
-            and not result["errors"]
-            and reference_warnings == 0,
+            "reference_blockers": reference_blockers,
+            "reference_warnings": reference_warnings,
+            "blocked": bool(quality_gate["blocked"] or result["errors"]),
+            "requires_confirmation": requires_confirmation,
+            "can_publish": can_publish,
+            "publishable": bool(can_publish and quality_gate["publishable"]),
+            **quality_fields,
             "article_id": article.id,
             "article_title": article.title,
         })
@@ -502,12 +656,21 @@ class PublishService:
         warning_items = [
             issue for issue in reference_warnings if issue.get("level") == "WARNING"
         ]
-        if warning_items and not (options or {}).get("confirm_warnings"):
+        if warning_items and not (
+            (options or {}).get("confirm_warnings") or (options or {}).get("confirm_quality")
+        ):
             messages = "；".join(str(issue.get("message") or "") for issue in warning_items[:3])
             raise ValidationError(
                 "发布前参考来源存在 WARNING，请确认后重试（options.confirm_warnings=true）："
                 + messages
             )
+
+        quality_gate = await self._quality_gate_for_article(
+            article, reference_report=reference_report
+        )
+        confirmation = self._enforce_quality_gate(quality_gate, options or {})
+        quality_audit = self._quality_audit(quality_gate, confirmation)
+        quality_options = self._quality_options(quality_gate, confirmation)
 
         if platform == "twitter":
             return await self._publish_twitter_single(
@@ -515,6 +678,7 @@ class PublishService:
                 config=config,
                 request_id=request_id,
                 mark_published=mark_published,
+                options={**dict(options or {}), **quality_options},
             )
 
         secrets = _secret_values(platform, config)
@@ -557,6 +721,7 @@ class PublishService:
                 word_count=word_count_of(article.content),
                 error_message=message[:2000],
                 theme_snapshot=theme_snap,
+                **quality_audit,
             )
             await self._articles.record_export_publication(
                 article.id,
@@ -585,6 +750,7 @@ class PublishService:
             images_copied=result.images_copied,
             word_count=word_count_of(article.content),
             theme_snapshot=theme_snap,
+            **quality_audit,
         )
         await self._articles.record_export_publication(
             article.id,
@@ -627,6 +793,7 @@ class PublishService:
         config: dict,
         request_id: str | None,
         mark_published: bool,
+        options: dict | None = None,
     ) -> dict:
         rid = _normalize_request_id(request_id)
         existing = await self._find_request_by_request_id(rid)
@@ -661,7 +828,7 @@ class PublishService:
             platform="twitter",
             mode="single",
             tweets=tweets,
-            options={},
+            options=dict(options or {}),
         )
         if not created:
             self._ensure_not_in_progress(req)
@@ -704,6 +871,28 @@ class PublishService:
             return detail
 
         options = dict(options or {})
+        pre_analysis = await self._pre_publish_analysis(article)
+        pre_errors = list(pre_analysis["errors"])
+        if pre_errors:
+            raise ValidationError("发布前 Markdown 校验未通过：" + "；".join(pre_errors))
+        reference_report = pre_analysis.get("reference_report") or {}
+        reference_warnings = list(reference_report.get("issues") or [])
+        warning_items = [
+            issue for issue in reference_warnings if issue.get("level") == "WARNING"
+        ]
+        if warning_items and not (
+            options.get("confirm_warnings") or options.get("confirm_quality")
+        ):
+            messages = "；".join(str(issue.get("message") or "") for issue in warning_items[:3])
+            raise ValidationError(
+                "发布前参考来源存在 WARNING，请确认后重试（options.confirm_warnings=true）："
+                + messages
+            )
+        quality_gate = await self._quality_gate_for_article(
+            article, reference_report=reference_report
+        )
+        confirmation = self._enforce_quality_gate(quality_gate, options)
+        quality_options = self._quality_options(quality_gate, confirmation)
         if tweets is not None:
             normalized = validate_thread_tweets(
                 tweets,
@@ -711,7 +900,7 @@ class PublishService:
                 article_version_no=article.current_version_no,
             )
             mode = "thread" if len(normalized) > 1 else "single"
-            stored_options = {**options, "custom_tweets": True}
+            stored_options = {**options, "custom_tweets": True, **quality_options}
         else:
             composer = ThreadComposer()
             composed = composer.compose(
@@ -732,7 +921,7 @@ class PublishService:
                 article_version_no=article.current_version_no,
             )
             mode = composed["mode"]
-            stored_options = {**options, **composed["options"]}
+            stored_options = {**options, **composed["options"], **quality_options}
 
         req, created = await self._create_request(
             request_id=rid,
@@ -958,6 +1147,14 @@ class PublishService:
             version_no = request.article_version_no
             root_url = request.root_url
             error_message = request.error_message
+            request_options = _json_obj(request.options)
+            quality_gate = _as_dict(request_options.get("quality_gate")) or None
+            quality_confirmation = _as_dict(request_options.get("quality_confirmation"))
+            quality_report_id = str(request_options.get("quality_report_id") or "") or None
+            quality_report_version = int(request_options.get("quality_report_version") or 0)
+            quality_confirmed_at = _parse_iso_datetime(
+                quality_confirmation.get("confirmed_at")
+            )
             existing = (
                 await session.execute(
                     select(ExportRecord)
@@ -970,6 +1167,11 @@ class PublishService:
                 existing.url = request.root_url
                 existing.target_url = request.root_url
                 existing.error_message = request.error_message
+                existing.quality_report_id = quality_report_id
+                existing.quality_report_version = quality_report_version
+                existing.quality_confirmed_at = quality_confirmed_at
+                existing.quality_gate = quality_gate
+                existing.quality_confirmation = quality_confirmation
                 record = existing
             else:
                 record = ExportRecord(
@@ -988,6 +1190,11 @@ class PublishService:
                     word_count=word_count_of(snapshot.get("content", "")),
                     publish_request_id=request.id,
                     theme_snapshot=_dumps(snapshot.get("theme_snapshot") or {}),
+                    quality_report_id=quality_report_id,
+                    quality_report_version=quality_report_version,
+                    quality_confirmed_at=quality_confirmed_at,
+                    quality_gate=quality_gate,
+                    quality_confirmation=quality_confirmation,
                 )
                 session.add(record)
             await session.commit()
@@ -1290,6 +1497,11 @@ class PublishService:
         error_message: str | None = None,
         publish_request_id: str | None = None,
         theme_snapshot: dict | None = None,
+        quality_report_id: str | None = None,
+        quality_report_version: int = 0,
+        quality_confirmed_at: datetime | None = None,
+        quality_gate: dict | None = None,
+        quality_confirmation: dict | None = None,
     ) -> dict:
         async with self._factory() as session:
             record = ExportRecord(
@@ -1308,6 +1520,11 @@ class PublishService:
                 word_count=word_count,
                 publish_request_id=publish_request_id,
                 theme_snapshot=_dumps(theme_snapshot or {}),
+                quality_report_id=quality_report_id,
+                quality_report_version=int(quality_report_version or 0),
+                quality_confirmed_at=quality_confirmed_at,
+                quality_gate=quality_gate,
+                quality_confirmation=quality_confirmation,
             )
             session.add(record)
             await session.commit()
@@ -1373,6 +1590,12 @@ def serialize_publish_request(request: PublishRequest, tweets: list[PublishTweet
         "root_url": request.root_url,
         "article_snapshot": _json_obj(request.article_snapshot),
         "options": _json_obj(request.options),
+        "quality_gate": _as_dict(_json_obj(request.options).get("quality_gate")) or None,
+        "quality_confirmation": _as_dict(
+            _json_obj(request.options).get("quality_confirmation")
+        ),
+        "quality_report_id": _json_obj(request.options).get("quality_report_id"),
+        "quality_report_version": _json_obj(request.options).get("quality_report_version"),
         "tweets": serialized_tweets,
         "created_at": _iso(request.created_at),
         "updated_at": _iso(request.updated_at),
@@ -1398,5 +1621,10 @@ def serialize_record(r: ExportRecord) -> dict:
         "word_count": r.word_count,
         "publish_request_id": r.publish_request_id,
         "theme_snapshot": _json_obj(getattr(r, "theme_snapshot", "{}") or "{}"),
+        "quality_report_id": getattr(r, "quality_report_id", None),
+        "quality_report_version": int(getattr(r, "quality_report_version", 0) or 0),
+        "quality_confirmed_at": _iso(getattr(r, "quality_confirmed_at", None)),
+        "quality_gate": _as_dict(getattr(r, "quality_gate", None)) or None,
+        "quality_confirmation": _as_dict(getattr(r, "quality_confirmation", None)),
         "created_at": r.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if r.created_at else None,
     }

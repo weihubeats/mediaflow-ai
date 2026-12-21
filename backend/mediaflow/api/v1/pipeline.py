@@ -208,6 +208,61 @@ async def list_prompts(request: Request) -> dict:
     return {"templates": templates, "style_rules": style_rules, "summary": summary}
 
 
+@router.get("/prompts/sync-status")
+async def prompt_sync_status(request: Request) -> dict:
+    """模板同步状态总览：过期需关注列表 + 各状态计数 + 每个模板的生命周期状态。
+
+    只读，不触发同步；用于管理页展示「哪一个模板为什么没有生效」。
+    """
+    container = get_container(request)
+    summary = await container.prompt_manager.prompt_provenance_summary()
+    templates = await container.prompt_manager.list_templates()
+    return {
+        "summary": summary,
+        "templates": [
+            {
+                "key": t["key"],
+                "template_status": t["template_status"],
+                "source": t["source"],
+                "is_user_modified": t["is_user_modified"],
+                "update_available": t["update_available"],
+                "auto_update_allowed": t["auto_update_allowed"],
+                "db_version": t["db_version"],
+                "db_content_hash": t["db_content_hash"],
+                "file_hash": t["file_hash"],
+                "baseline_hash": t["baseline_hash"],
+                "synced_at": t["synced_at"],
+                "warning": t["warning"],
+            }
+            for t in templates
+        ],
+    }
+
+
+@router.get("/prompts/{key}/sync-status")
+async def prompt_sync_status_one(key: str, request: Request) -> dict:
+    """单模板同步状态：含 DB↔文件 unified diff，供「查看差异后手动同步」使用。"""
+    container = get_container(request)
+    try:
+        return await container.prompt_manager.sync_status(key)
+    except KeyError as exc:
+        raise NotFoundError(f"Prompt 模板不存在: {key}") from exc
+
+
+@router.post("/prompts/sync-system")
+async def sync_system_prompts(request: Request, body: dict | None = None) -> dict:
+    """手动触发系统模板对齐（与启动时同一逻辑，幂等）。
+
+    只自动升级未修改且内容仍等于基线的系统模板；用户修改行需逐条
+    POST /prompts/{key}/sync-from-file 显式同步。legacy 行默认跳过，
+    管理员确认无自定义后可传 {"force_legacy": true} 批量纳入系统管理。
+    同步失败逐条记录，不抛 500。
+    """
+    container = get_container(request)
+    force_legacy = bool((body or {}).get("force_legacy", False))
+    return await container.prompt_manager.sync_system_templates(force_legacy=force_legacy)
+
+
 @router.put("/prompts/style-rules")
 async def update_style_rules(request: Request, body: dict) -> dict:
     """个人风格规则（第七节：注入写作要求）。"""

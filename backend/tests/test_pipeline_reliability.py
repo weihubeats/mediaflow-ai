@@ -1250,8 +1250,10 @@ async def test_context_selection_truncation_warnings_and_report(client, scripted
     assert "UNRELATED_FAR_MARKER" not in writing_prompts[0]
     assert any("事实清单因上下文预算被截断" in p for p in writing_prompts)
     # 只传递必要的前文摘要（previous_context 预算 60）；固定开销含 EditorialBrief、
-    # 章节职责字段、文章类型/风格指引与写作规则模板，不应随素材长度线性增长
-    assert len(writing_prompts[0]) < len(material) + 9000
+    # 章节职责字段、文章类型/风格指引与写作规则模板，不应随素材长度线性增长。
+    # 统一作者风格上下文（任务二）是另一段固定开销（约 0.3-1KB，随配置字段多少浮动），
+    # 同样不随素材长度增长，故在原有 9000 预留上放宽到 10500。
+    assert len(writing_prompts[0]) < len(material) + 10500
 
     # 截断记录写入最终输出，并在 run 告警中明确提示
     final = run["stage_outputs"]["final_validation"]

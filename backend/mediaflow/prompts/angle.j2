@@ -1,5 +1,9 @@
 [mediaflow-stage:angle_selection]
 
+{% if author_style_context %}
+{{ author_style_context }}
+{% endif %}
+
 你是技术文章策划编辑。基于素材理解结果，为本次创作选定唯一的主要问题与写作角度。
 
 素材摘要：{{ summary }}

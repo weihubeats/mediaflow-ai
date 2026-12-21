@@ -1,4 +1,9 @@
 [mediaflow-stage:quality_revise]
+
+{% if author_style_context %}
+{{ author_style_context }}
+{% endif %}
+
 你是一位技术文章修订编辑。请只针对下方「待修复问题清单」修订文章正文，未列入清单的内容保持原样。
 
 文章标题：{{ title }}
@@ -42,6 +47,14 @@
 <<<ISSUES_JSON>>>
 {{ issues_json }}
 <<<END_ISSUES_JSON>>>
+
+作者风格问题修订规则（issue 带 source="author_style" 时逐条适用；其余问题不受此约束）：
+- 只修改该 issue 的 style_field 指向的表达维度（段落长度、Emoji 数量、口语程度、小标题句式），未列入的其他段落、句子与字段保持原样，不做整篇重写；
+- 拆分/合并段落只调整换行与断句，不改变句子内容与顺序；增删 Emoji 只动 Emoji 本身；口语程度只调整语气词与句式，不替换专业术语；
+- 不得为了符合作者风格删除或改写数字、代码、命令、文件路径、函数名、链接、图片、引用来源、事实限定与技术结论；
+- 若某条风格 issue 与事实/技术严谨冲突（conflict_with_facts=true 或未列入清单），跳过并记录，不要强行套用；
+- 不要把所有文章改成同一种口语化表达：只按本清单里给定的作者显式值调整，并保留本文章类型与作者独立判断的差异；
+- severity=record_only 的风格提醒不在清单内，不得据此改动正文。
 
 关联事实清单（JSON，可能为空数组）：
 {{ facts_json }}

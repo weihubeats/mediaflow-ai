@@ -1,13 +1,23 @@
-"""Prompt 管理（第七节）：模板文件 + 数据库覆盖 + 版本记录。
+"""Prompt 管理（第七节 + 模板版本管理）：模板文件 + 数据库覆盖 + 版本记录。
 
-- 模板文件在 mediaflow/prompts/*.j2（首次读取即入库作为 v1 基线）；
+- 模板文件在 mediaflow/prompts/*.j2（源码唯一的系统模板来源）；
 - 数据库 override：prompt_templates 表，编辑走 API，version 自增；
 - 版本历史：prompt_template_versions 表；
 - render() 返回 (渲染文本, 版本标识)，StageRun 记录每次实际使用的版本。
+
+系统模板版本管理（迁移 0021）：
+- 系统行（source=system）记录 baseline_hash（最后一次与 .j2 对齐的文件 hash）；
+  当且仅当 baseline_hash 非空、DB 内容仍等于该基线、且 .j2 已变化时自动升级。
+- 用户在线编辑（PUT /prompts/{key}）标记 is_user_modified=True，自动升级永不覆盖；
+  需显式 POST /prompts/{key}/sync-from-file 才交还系统管理。
+- 历史行 baseline_hash='' 属于 legacy：无法判断来源，永不自动覆盖，状态查询会
+  提示 legacy_baseline_missing，需一次性显式同步后才纳入自动管理。
+- 任何同步异常都被吞掉并降级为「继续使用当前生效内容」，不影响文章生成。
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import logging
@@ -24,6 +34,10 @@ from mediaflow.models.setting import Setting
 
 logger = logging.getLogger(__name__)
 
+# 与 pipeline/author_style_context.py 的 AUTHOR_STYLE_CONTEXT_MARKER 保持一致。
+# 此处内联字面量而非 import，避免 style.deai → pipeline.prompts 的循环导入。
+AUTHOR_STYLE_CONTEXT_MARKER = "【作者风格统一约束"
+
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
 # 写作阶段的模式 → 模板 key 映射（article=creative 默认，faithful/technical/summary 独立模板）
@@ -38,6 +52,20 @@ WRITING_TEMPLATE_BY_MODE = {
 SETTING_STYLE = "style"
 
 DEFAULT_SETTINGS_STYLE = {"rules": ""}
+
+# 模板来源与同步状态
+SOURCE_SYSTEM = "system"
+SOURCE_USER = "user"
+
+# 同步策略状态（provenance.sync_status）
+SYNC_SYSTEM_SYNCED = "synced"                       # DB 内容 == 基线 == 文件
+SYNC_SYSTEM_UPDATE_AVAILABLE = "system_update_available"  # 系统模板有新版本，可自动更新
+SYNC_USER_MODIFIED = "user_modified"                # 用户改过且文件未变
+SYNC_USER_MODIFIED_UPDATE_AVAILABLE = "user_modified_update_available"  # 用户改过且文件有新版
+SYNC_LEGACY_BASELINE_MISSING = "legacy_baseline_missing"  # 历史行，需一次性显式同步
+SYNC_FILE_MISSING = "file_missing"
+SYNC_DB_NOT_SEEDED = "db_not_seeded"
+SYNC_SYSTEM_DIRTY = "system_dirty"                  # 系统行但 DB 内容 ≠ 基线（保护，不覆盖）
 
 
 def _content_hash(content: str) -> str:
@@ -58,6 +86,18 @@ def _iso_utc(value: datetime | None) -> str:
 
 def normalize_style_rules(rules: str) -> str:
     return (rules or "").strip()
+
+
+def _inject_author_style_block(rendered: str, block: str) -> str:
+    """把统一作者风格块插到阶段标记行之后；无阶段标记时插到最前面。
+
+    仅用于渲染期兜底（旧 DB 模板无占位符），模板本身已渲染同名标记时不会调用。
+    """
+    lines = rendered.split("\n")
+    insert_at = 1 if lines and lines[0].startswith("[mediaflow-stage:") else 0
+    return "\n".join(
+        [*lines[:insert_at], "", block.strip(), "", *lines[insert_at:]]
+    ).strip()
 
 
 class PromptManager:
@@ -150,6 +190,7 @@ class PromptManager:
         else:
             sync_status = "db_overrides_file"
         database_overrides_file = bool(row is not None and file_exists and file_hash != db_hash)
+        lifecycle = self._template_lifecycle(row, file_hash, file_exists)
         warning = ""
         if database_overrides_file:
             warning = (
@@ -159,7 +200,18 @@ class PromptManager:
             )
         elif sync_status == "file_missing":
             warning = f"Prompt 文件 {key}.j2 不存在，当前仅使用数据库版本 v{db_version}"
+        if lifecycle["template_status"] == SYNC_LEGACY_BASELINE_MISSING:
+            warning = (
+                f"Prompt {key}.j2 的数据库行缺少同步基线（历史数据，来源不可判定），"
+                "不会被自动更新；确认无用户自定义后请显式执行 sync-from-file 纳入系统管理"
+            )
+        elif lifecycle["template_status"] == SYNC_USER_MODIFIED_UPDATE_AVAILABLE:
+            warning = (
+                f"Prompt {key}.j2 有新版本 ({file_hash[:12]})，但该模板已被用户修改，"
+                "自动更新已跳过；请查看差异后手动同步（sync-from-file）"
+            )
         return {
+            **lifecycle,
             "key": key,
             "template_key": key,
             "active_source": active_source,
@@ -187,17 +239,77 @@ class PromptManager:
             "warning": warning,
         }
 
+    def _template_lifecycle(
+        self, row: PromptTemplate | None, file_hash: str, file_exists: bool
+    ) -> dict[str, Any]:
+        """确定性计算模板生命周期状态（不改 DB）。
+
+        优先级：legacy 无基线 > 用户修改 > 系统过期 > 已同步。
+        user 与 system_dirty 都不属于「可自动更新」——任何非基线来源的内容都不被覆盖。
+        """
+        if row is None:
+            return {
+                "source": SOURCE_SYSTEM if file_exists else "",
+                "baseline_hash": "",
+                "is_user_modified": False,
+                "synced_at": "",
+                "template_status": SYNC_DB_NOT_SEEDED if file_exists else SYNC_FILE_MISSING,
+                "update_available": False,
+                "auto_update_allowed": False,
+            }
+        baseline = str(row.baseline_hash or "")
+        source = str(row.source or SOURCE_SYSTEM)
+        user_modified = bool(row.is_user_modified) or source == SOURCE_USER
+        update_available = bool(file_exists and file_hash and file_hash != baseline)
+        if user_modified:
+            status = (
+                SYNC_USER_MODIFIED_UPDATE_AVAILABLE if update_available
+                else SYNC_USER_MODIFIED
+            )
+            auto_update = False
+        elif not baseline:
+            # 历史行：既非显式用户修改也无基线，保守处理，禁止自动覆盖。
+            status = SYNC_LEGACY_BASELINE_MISSING if file_exists else SYNC_FILE_MISSING
+            auto_update = False
+        elif not file_exists:
+            status, auto_update = SYNC_FILE_MISSING, False
+        elif row.content_hash != baseline:
+            # DB 内容偏离基线且未标记用户修改：宁可不动，提示人工核对。
+            status, auto_update = SYNC_SYSTEM_DIRTY, False
+        elif update_available:
+            status, auto_update = SYNC_SYSTEM_UPDATE_AVAILABLE, True
+        else:
+            status, auto_update = SYNC_SYSTEM_SYNCED, False
+        return {
+            "source": source,
+            "baseline_hash": baseline,
+            "is_user_modified": user_modified,
+            "synced_at": _iso_utc(row.synced_at),
+            "template_status": status,
+            "update_available": update_available,
+            "auto_update_allowed": auto_update,
+        }
+
     async def sync_from_file(self, key: str) -> dict:
-        """把当前 .j2 文件内容写入数据库（显式操作，不自动覆盖在线编辑）。"""
+        """把当前 .j2 文件内容写入数据库（显式操作，兼容原有调用签名）。
+
+        这是「查看差异后手动同步」的执行入口：无论当前行是 user/legacy/system，
+        都显式交还系统管理（source=system / is_user_modified=False / baseline_hash=文件 hash）。
+        自动更新路径绝不调用本方法。
+        """
         file_content = self._file_content(key)
         if file_content is None:
             raise KeyError(f"Prompt 模板不存在: {key}")
-        result = await self.save(key, file_content)
+        result = await self.save(key, file_content, source=SOURCE_SYSTEM, force=True)
         provenance = await self.provenance(key)
         return {**result, **provenance}
 
     async def _ensure_seeded(self, key: str) -> None:
-        """首次访问时把文件内容写入 DB 作为 v1 基线（幂等，容忍并发首访）。"""
+        """首次访问时把文件内容写入 DB 作为基线（幂等，容忍并发首访）。
+
+        只做「DB 不存在→新增模板自动初始化」；已存在的过期/用户模板一律不在此覆盖，
+        避免每次 render 无条件写库。
+        """
         async with self._factory() as session:
             row = await session.get(PromptTemplate, key)
             if row is not None:
@@ -206,7 +318,7 @@ class PromptManager:
         if file_content is None:
             return
         try:
-            await self.save(key, file_content, bump_version=False)
+            await self.save(key, file_content, bump_version=False, source=SOURCE_SYSTEM)
         except IntegrityError:
             # 多个 run 并发首次渲染同一模板时，另一事务已写入基线；
             # 只要 DB 中已存在该模板即视为成功。
@@ -215,7 +327,19 @@ class PromptManager:
                 if row is None:
                     raise
 
-    async def save(self, key: str, content: str, *, bump_version: bool = True) -> dict:
+    async def save(
+        self,
+        key: str,
+        content: str,
+        *,
+        bump_version: bool = True,
+        source: str = SOURCE_USER,
+        force: bool = False,
+    ) -> dict:
+        """写入模板。source=system 表示与 .j2 对齐（刷新基线）；默认 user 表示在线编辑。
+
+        force 仅允许把 legacy/user 行显式交还系统管理；自动同步路径永不传 force。
+        """
         if not content.strip():
             from mediaflow.core.errors import ValidationError
 
@@ -230,11 +354,22 @@ class PromptManager:
         except (jinja2.exceptions.UndefinedError, TypeError, ValueError):
             pass  # 变量缺失在渲染期兜底，语法本身 OK
 
+        now_hash = _content_hash(content)
+        is_system = source == SOURCE_SYSTEM
+        now = datetime.now(UTC).replace(tzinfo=None)
         async with self._factory() as session:
             row = await session.get(PromptTemplate, key)
-            now_hash = _content_hash(content)
             if row is None:
-                row = PromptTemplate(key=key, content=content, version=1, content_hash=now_hash)
+                row = PromptTemplate(
+                    key=key,
+                    content=content,
+                    version=1,
+                    content_hash=now_hash,
+                    source=SOURCE_SYSTEM if is_system else SOURCE_USER,
+                    baseline_hash=now_hash if is_system else "",
+                    is_user_modified=not is_system,
+                    synced_at=now if is_system else None,
+                )
                 version = 1
             elif bump_version and row.content_hash != now_hash:
                 row.version += 1
@@ -246,6 +381,20 @@ class PromptManager:
                 if not bump_version:
                     row.content = content
                     row.content_hash = now_hash
+            # 来源/基线只在显式同步（system）时更新；在线编辑保留原基线以便展示差异。
+            if is_system:
+                if force or not bool(row.is_user_modified) or not str(row.baseline_hash or ""):
+                    row.source = SOURCE_SYSTEM
+                    row.is_user_modified = False
+                    row.baseline_hash = now_hash
+                    row.synced_at = now
+                else:
+                    # 未 force 的用户修改行不应从这里被静默接管（sync_from_file 会传 force）。
+                    raise ValueError(f"模板 {key} 已被用户修改，需 force=True 才能交还系统管理")
+            elif row is not None:
+                row.source = SOURCE_USER
+                row.is_user_modified = True
+                row.synced_at = None
             session.add(row)
             session.add(
                 PromptTemplateVersion(key=key, version=version, content=content)
@@ -269,6 +418,98 @@ class PromptManager:
              "content": r.content}
             for r in rows
         ]
+
+    def _template_diff(self, db_content: str, file_content: str, key: str) -> str:
+        """生成 DB→文件的 unified diff（供管理页查看差异，最多 120 行）。"""
+        if db_content == file_content:
+            return ""
+        diff = difflib.unified_diff(
+            (db_content or "").splitlines(),
+            (file_content or "").splitlines(),
+            fromfile=f"db:{key}.j2",
+            tofile=f"file:{key}.j2",
+            lineterm="",
+        )
+        return "\n".join(list(diff)[:120])
+
+    async def sync_status(self, key: str) -> dict:
+        """单模板同步状态（含 DB↔文件差异），供管理页展示；不写 DB。"""
+        prov = await self.provenance(key)
+        file_content = self._file_content(key) or ""
+        row_content = ""
+        async with self._factory() as session:
+            row = await session.get(PromptTemplate, key)
+            if row is not None:
+                row_content = row.content
+        return {
+            **prov,
+            "diff": self._template_diff(row_content, file_content, key),
+            "file_content": file_content,
+            "db_content": row_content,
+        }
+
+    async def sync_system_templates(self, *, force_legacy: bool = False) -> dict:
+        """启动/手动触发的系统模板对齐。
+
+        - 新增模板（DB 无行）：自动初始化；
+        - 系统模板（未用户修改且内容==基线）且 .j2 有新版：自动升级；
+        - 用户修改 / system_dirty：一律跳过，仅报告，等待显式 sync-from-file；
+        - legacy 无基线：默认跳过（来源不可判定）；管理员确认无自定义后可传
+          force_legacy=True 一次性纳入系统管理（等价逐条 sync-from-file）；
+        - 单模板失败不阻断整体，也不影响生成（生成继续用当前 DB 内容）。
+        """
+        report: dict[str, Any] = {
+            "scanned": 0,
+            "seeded": [],
+            "auto_updated": [],
+            "skipped_user_modified": [],
+            "skipped_legacy": [],
+            "skipped_dirty": [],
+            "unchanged": [],
+            "file_missing": [],
+            "errors": [],
+        }
+        try:
+            keys = sorted(p.stem for p in PROMPTS_DIR.glob("*.j2"))
+        except Exception as exc:  # noqa: BLE001 目录不可读不阻断启动
+            report["errors"].append({"key": "*", "error": str(exc)})
+            return report
+        for key in keys:
+            report["scanned"] += 1
+            try:
+                info = self._file_info(key)
+                if not info["exists"]:
+                    report["file_missing"].append(key)
+                    continue
+                async with self._factory() as session:
+                    row = await session.get(PromptTemplate, key)
+                if row is None:
+                    await self.save(key, info["content"], bump_version=False,
+                                     source=SOURCE_SYSTEM)
+                    report["seeded"].append(key)
+                    continue
+                life = self._template_lifecycle(row, info["hash"], True)
+                status = life["template_status"]
+                if status == SYNC_SYSTEM_UPDATE_AVAILABLE:
+                    await self.save(key, info["content"], source=SOURCE_SYSTEM)
+                    report["auto_updated"].append(key)
+                elif status in (SYNC_USER_MODIFIED, SYNC_USER_MODIFIED_UPDATE_AVAILABLE):
+                    report["skipped_user_modified"].append(key)
+                elif status == SYNC_LEGACY_BASELINE_MISSING:
+                    if force_legacy:
+                        await self.save(key, info["content"], source=SOURCE_SYSTEM, force=True)
+                        report["auto_updated"].append(key)
+                    else:
+                        report["skipped_legacy"].append(key)
+                elif status == SYNC_SYSTEM_DIRTY:
+                    report["skipped_dirty"].append(key)
+                elif status == SYNC_SYSTEM_SYNCED:
+                    report["unchanged"].append(key)
+                else:
+                    report["file_missing"].append(key)
+            except Exception as exc:  # noqa: BLE001 单模板失败隔离
+                report["errors"].append({"key": key, "error": str(exc)})
+        return report
 
     # ---- 渲染 ----
 
@@ -300,8 +541,17 @@ class PromptManager:
             from mediaflow.core.errors import ValidationError
 
             raise ValidationError(f"模板 {key} 渲染失败: {exc}") from exc
+        rendered = rendered.strip()
+        # 统一作者风格上下文的渲染期兜底：
+        # 旧数据库模板（尤其 deai）可能不含 {{ author_style_context }} 占位符，
+        # 且 legacy 行默认不自动同步。只要调用方传入了非空上下文且模板里没有该标记，
+        # 就在阶段标记行之后注入同一份文本，避免「传了变量但模板不渲染」导致风格丢失。
+        # 这不会覆盖/改写数据库模板，也不影响未传该变量的普通渲染。
+        author_style = str(merged.get("author_style_context") or "")
+        if author_style and AUTHOR_STYLE_CONTEXT_MARKER not in rendered:
+            rendered = _inject_author_style_block(rendered, author_style)
         version_label = f"{key}@{content_hash[:12]}" + (f":dbv{db_version}" if db_version else "")
-        return rendered.strip(), version_label
+        return rendered, version_label
 
     async def writing_template_key(self, mode: str, article_type: str | None = None) -> str:
         """写作模板选择：faithful/technical/summary 按模式固定；creative 按文章类型路由。"""
@@ -369,6 +619,13 @@ class PromptManager:
                 "sync_status": prov["sync_status"],
                 "database_overrides_file": prov["database_overrides_file"],
                 "file_changed_after_db": prov["file_changed_after_db"],
+                "source": prov["source"],
+                "baseline_hash": prov["baseline_hash"],
+                "is_user_modified": prov["is_user_modified"],
+                "synced_at": prov["synced_at"],
+                "template_status": prov["template_status"],
+                "update_available": prov["update_available"],
+                "auto_update_allowed": prov["auto_update_allowed"],
                 "warning": prov["warning"],
             })
         return result
@@ -376,8 +633,22 @@ class PromptManager:
     async def prompt_provenance_summary(self) -> dict:
         templates = await self.list_templates()
         stale = [t["key"] for t in templates if t["database_overrides_file"]]
+        by_status: dict[str, list[str]] = {}
+        for item in templates:
+            by_status.setdefault(item["template_status"], []).append(item["key"])
+        attention = [
+            t["key"] for t in templates
+            if t["template_status"] in (
+                SYNC_USER_MODIFIED_UPDATE_AVAILABLE,
+                SYNC_LEGACY_BASELINE_MISSING,
+                SYNC_SYSTEM_DIRTY,
+            )
+        ]
         return {
             "templates_total": len(templates),
             "database_overrides_file_keys": stale,
             "synced": len([t for t in templates if t["sync_status"] == "synced"]),
+            "needs_attention": attention,
+            "by_template_status": by_status,
+            "auto_update_candidates": by_status.get(SYNC_SYSTEM_UPDATE_AVAILABLE, []),
         }

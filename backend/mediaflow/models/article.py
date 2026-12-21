@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    JSON,
     DateTime,
     ForeignKey,
     Integer,
@@ -289,4 +290,10 @@ class ExportRecord(Base, UUIDPkMixin):
     publish_request_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     # 发布/导出时的主题快照 JSON：后续编辑/删除自定义主题不反写历史记录
     theme_snapshot: Mapped[str] = mapped_column(Text, default="{}")
+    # 发布前质量门禁快照与手动确认记录（对应质量报告版本、确认行为与时间）
+    quality_report_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    quality_report_version: Mapped[int] = mapped_column(Integer, default=0)
+    quality_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    quality_gate: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    quality_confirmation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

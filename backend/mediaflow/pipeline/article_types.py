@@ -360,13 +360,17 @@ _ARTICLE_TYPES: dict[str, dict[str, Any]] = {
             "是否存在源码堆砌：堆叠路径/符号/代码却缺少解释与取舍",
             "是否存在逻辑漏洞：无证据因果、相关性当因果、前后矛盾、范围越界",
         ],
+        # 职责边界：文章类型只决定内容深度/专业程度（technical_simplification=technical、
+        # opinion_strength=moderate、heading/title=analytical 保持不变），表达层字段只做
+        # 作者未设置时的温和兜底（medium / low），避免深度分析默认长段落+零口语+无 Emoji
+        # 把文章写成研究报告。medium 是「按主题自然使用」的上限，不是每段必须套用。
         "default_style_baseline": {
-            "colloquial_level": "low",
-            "paragraph_length_preference": "long",
-            "emoji_level": "none",
+            "colloquial_level": "medium",
+            "paragraph_length_preference": "medium",
+            "emoji_level": "low",
             "heading_style": "statement",
-            "metaphor_tendency": "low",
-            "rhetorical_question_tendency": "low",
+            "metaphor_tendency": "medium",
+            "rhetorical_question_tendency": "medium",
             "opinion_strength": "moderate",
             "technical_simplification": "technical",
             "title_style_preference": "analytical",

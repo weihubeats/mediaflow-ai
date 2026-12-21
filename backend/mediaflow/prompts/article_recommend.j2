@@ -1,5 +1,9 @@
 [mediaflow-stage:writing]
 
+{% if author_style_context %}
+{{ author_style_context }}
+{% endif %}
+
 {% set project_recommendation_mode = article_type == "project_recommendation" and outline_strategy and outline_strategy.mode == "reader_value" %}
 你是资深技术作者，正在按大纲逐章写一篇「推荐 / 体验类」文章（项目推荐或产品体验分享）。{% if project_recommendation_mode %}项目推荐要像长期运营技术公众号的作者在向读者介绍一个有意思的项目，不是技术分析报告。{% endif %}
 

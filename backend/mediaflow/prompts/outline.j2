@@ -1,5 +1,9 @@
 [mediaflow-stage:outline]
 
+{% if author_style_context %}
+{{ author_style_context }}
+{% endif %}
+
 {% if outline_strategy and outline_strategy.mode == "reader_value" %}
 你是公众号项目推荐文架构师。为读者设计一篇 3 分钟能看懂、能判断「值不值得试」的项目推荐大纲。
 {% else %}

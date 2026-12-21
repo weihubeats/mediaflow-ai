@@ -59,6 +59,11 @@ from mediaflow.pipeline.article_types import (
     target_words_guidance_for_type,
     type_fit_warnings,
 )
+from mediaflow.pipeline.author_style_context import (
+    build_author_style_context,
+    build_author_style_text,
+    effective_style_from_ctx,
+)
 from mediaflow.pipeline.author_voice import analyze_author_voice
 from mediaflow.pipeline.benchmark_research import (
     build_benchmark_facts_from_analysis,
@@ -161,6 +166,12 @@ from mediaflow.pipeline.section_evidence import build_section_evidence_index
 from mediaflow.pipeline.semantic_protection import (
     detect_semantic_regressions,
     repair_semantic_regressions,
+)
+from mediaflow.pipeline.style_issue_review import (
+    MAX_STYLE_REVISION_ROUNDS,
+    SEVERITY_RECORD_ONLY,
+    build_author_style_issues,
+    compare_style_revision,
 )
 from mediaflow.pipeline.style_polish_policy import (
     apply_style_structure_plan,
@@ -869,23 +880,16 @@ def _writing_identity(
 
 
 def _effective_style_for_ctx(ctx: GenerationContext) -> dict[str, Any]:
-    """读取运行快照里的风格继承结果；快照缺失时按类型基线 + 作者显式配置重算。"""
-    stored = ctx.effective_style if isinstance(ctx.effective_style, dict) else {}
-    if isinstance(stored.get("effective_style"), dict):
-        return stored
-    if stored:
-        return {"effective_style": dict(stored), "sources": {}}
-    config: dict[str, Any] = {}
-    if ctx.writing_context is not None and ctx.writing_context.structured_style:
-        config = dict(ctx.writing_context.structured_style)
-    elif isinstance(ctx.author_brand, dict) and ctx.author_brand:
-        config = dict(ctx.author_brand)
-    return resolve_effective_style(
-        config,
-        article_type=ctx.article_type,
-        platform=ctx.platform,
-        mode=ctx.mode,
-    )
+    """读取运行快照里的风格继承结果；快照缺失时按类型基线 + 作者显式配置重算。
+
+    实现下沉到 ``author_style_context``，与统一作者风格上下文共用同一口径。
+    """
+    return effective_style_from_ctx(ctx)
+
+
+def _author_style_context_for_ctx(ctx: GenerationContext) -> str:
+    """统一作者风格约束文本（9 个字段，stage 无关）；供所有写作/改写阶段共用。"""
+    return build_author_style_text(ctx)
 
 
 def _style_guidance_for_ctx(ctx: GenerationContext, *, max_chars: int = 700) -> str:
@@ -943,6 +947,7 @@ def _type_style_vars(ctx: GenerationContext) -> dict[str, Any]:
         "article_type_label": article_type_label(ctx.article_type) if ctx.article_type else "",
         "article_type_guidance": _article_type_guidance_for_ctx(ctx),
         "author_style_guidance": _style_guidance_for_ctx(ctx),
+        "author_style_context": _author_style_context_for_ctx(ctx),
         "review_checklist": _review_checklist_text_for_ctx(ctx),
         "quality_review_profile": review_profile,
         "quality_review_guidance": (
@@ -4450,6 +4455,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                         ),
                         "style_context": ctx.style_context or None,
                         "writing_context": section_writing_context or None,
+                        "author_style_context": _author_style_context_for_ctx(ctx),
                     },
                 )
             else:
@@ -5201,6 +5207,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "writing_context": writing_context,
                 "style_habits_guidance": style_habits_guidance,
                 "style_guard_guidance": style_guard_guidance,
+                "author_style_context": _author_style_context_for_ctx(ctx),
             },
             style_rules=ctx.style_rules,
         )
@@ -5275,6 +5282,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "structure_plan_summary": plan_summary,
                 "style_habits_guidance": style_habits_guidance,
                 "style_guard_guidance": style_guard_guidance,
+                "author_style_context": _author_style_context_for_ctx(ctx),
             },
             style_rules=ctx.style_rules,
         )
@@ -5799,11 +5807,12 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         excerpt: str = "",
         action: str = "",
         suggestion: str = "",
+        **extra: Any,
     ) -> None:
         text = str(message or "").strip()
         if not text:
             return
-        issue_records.append({
+        record = {
             "issue_id": f"qr-{len(issue_records) + 1}",
             "issue_type": issue_type or source,
             "source": source,
@@ -5812,7 +5821,9 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             "excerpt": excerpt[:240],
             "action": action,
             "suggestion": suggestion,
-        })
+        }
+        record.update(extra)
+        issue_records.append(record)
 
     for item in data.get("issues") or []:
         add_issue(str(item), source="model", issue_type="model_review")
@@ -5888,6 +5899,31 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             excerpt=item["excerpt"],
             suggestion="降级为推断/补充限定或删除无证据的确定性结论，不得删除技术细节与原始证据",
         )
+    # 作者风格一致性（任务四）：显式风格被违反 → must_fix/suggest 结构化 issue 进修订清单；
+    # 事实边界冲突 / 类型兜底 / 未知来源 → record_only 只告警不强制修订。
+    author_style_review = build_author_style_issues(
+        article_text,
+        _effective_style_for_ctx(ctx),
+        article_type=ctx.article_type or "",
+        style_rules=ctx.style_rules or "",
+    )
+    for style_issue in author_style_review["actionable"]:
+        add_issue(
+            style_issue["message"],
+            source="author_style",
+            issue_type="author_style_mismatch",
+            excerpt=str(style_issue.get("excerpt") or ""),
+            action=str(style_issue.get("action") or ""),
+            suggestion=str(style_issue.get("suggestion") or ""),
+            severity=style_issue["severity"],
+            fixable=style_issue["fixable"],
+            style_field=style_issue["style_field"],
+            dimensional_source=style_issue["fingerprint"],
+            local_only=True,
+            preserve_facts=True,
+        )
+    for style_issue in author_style_review[SEVERITY_RECORD_ONLY]:
+        _add_warning_once(ctx, f"作者风格（仅记录）：{style_issue['message']}")
     for warning in claim_report["warnings"]:
         if warning not in ctx.warnings:
             ctx.warnings.append(warning)
@@ -5941,6 +5977,7 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         "narrative_plan": narrative_plan,
         "whole_article_report": whole_article_report,
         "author_voice": author_voice,
+        "author_style_review": author_style_review,
         "tokens": {"input": input_tokens, "output": output_tokens},
     }
 
@@ -6024,6 +6061,23 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         item for item in (review.get("issue_records") or [])
         if isinstance(item, dict) and str(item.get("message") or "").strip()
     ]
+    # 防循环：作者风格修订按 run 计数，超过上限的单篇不再转发风格 issue（其余质量 issue 照常）。
+    style_round = int(ctx.extra.get("style_revision_round") or 0)
+    style_round_exhausted = style_round >= MAX_STYLE_REVISION_ROUNDS
+    if style_round_exhausted:
+        style_messages = {
+            str(item.get("message") or "")
+            for item in review_records
+            if item.get("source") == "author_style"
+        }
+        review_records = [
+            item for item in review_records
+            if item.get("source") != "author_style"
+        ]
+        issues = [item for item in issues if item not in style_messages]
+        _add_warning_once(
+            ctx, "作者风格修订已达单篇轮次上限，本轮不再转发风格 issue（防循环）"
+        )
     editorial = ctx.outputs.get("editorial_quality_review") or {}
     editorial_revisions = [
         item for item in (editorial.get("required_revisions") or [])
@@ -6074,6 +6128,18 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "claim_id": str(record.get("claim_id") or ""),
                 "action": str(record.get("action") or ""),
                 "suggestion": str(record.get("suggestion") or ""),
+                **(
+                    {
+                        "severity": str(record.get("severity") or ""),
+                        "fixable": bool(record.get("fixable")),
+                        "style_field": str(record.get("style_field") or ""),
+                        "fingerprint": str(record.get("dimensional_source") or ""),
+                        "local_only": bool(record.get("local_only")),
+                        "preserve_facts": bool(record.get("preserve_facts")),
+                    }
+                    if record.get("source") == "author_style"
+                    else {}
+                ),
             }
             for index, record in enumerate(review_records, start=1)
         ]
@@ -6257,6 +6323,18 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
             original,
             content,
             prompt_meta=prompt_meta,
+        )
+
+    def _style_comparison(content: str) -> dict[str, Any]:
+        return compare_style_revision(
+            original,
+            content,
+            _effective_style_for_ctx(ctx),
+            article_type=ctx.article_type or "",
+            forwarded=[
+                item for item in issues_payload if item.get("source") == "author_style"
+            ],
+            round_no=style_round + 1,
         )
 
     claim_recheck = _revise_recheck(revised)
@@ -6457,6 +6535,16 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         }
     for item in claim_recheck["fact_guard_warnings"]:
         ctx.warnings.append(f"质量修订：{item}")
+    style_comparison = _style_comparison(revised)
+    if not style_comparison["facts_and_conclusions_preserved"]:
+        _add_warning_once(
+            ctx,
+            "作者风格修订疑似丢失引用/来源："
+            + "、".join(style_comparison["reference_preservation"]["lost"][:3]),
+        )
+    # 只有真正转发并执行了风格 issue 才占用一轮，避免把无风格问题的修订计入循环上限。
+    if any(item.get("source") == "author_style" for item in issues_payload):
+        ctx.extra["style_revision_round"] = style_round + 1
     return {
         "content": revised,
         "skipped": False,
@@ -6469,6 +6557,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         "semantic_guard": _semantic_stage_output("quality_revise", [], []),
         "semantic_repairs": [],
         "quality_trace": quality_trace,
+        "style_revision": style_comparison,
         "template_version": version,
         "tokens": tokens,
     }
@@ -6622,6 +6711,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "author_style_guidance": _style_guidance_for_ctx(ctx),
                 "style_guard_guidance": deai_style_guard_guidance,
                 "style_habits_guidance": deai_style_habits,
+                "author_style_context": build_author_style_text(ctx, stage="deai"),
             },
         )
         deai_item_key = f"chunk-{index}" if total_chunks > 1 else ""
@@ -7427,6 +7517,20 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         article_type=ctx.article_type,
     )
     report["style"] = style_checks
+    # 记录与生成/改写阶段完全一致的统一作者风格约束（确定性校验阶段无 LLM Prompt，
+    # 但报告必须携带同一份上下文，供追溯与前端展示；不参与任何评分判定）。
+    unified_style = build_author_style_context(ctx)
+    report["author_style_context"] = {
+        "rendered": unified_style.render(),
+        "fields": {
+            name: getattr(unified_style, name)
+            for name in (
+                "expression_habits", "colloquial_level", "paragraph_length",
+                "emoji_level", "title_habit", "opening_ending",
+                "opinion_expression", "technical_explanation", "forbidden_expressions",
+            )
+        },
+    }
     for issue in (style_checks.get("issues") or [])[:6]:
         _add_warning_once(ctx, f"风格校验：{issue}")
     # 模板化表达 / 篇内重复句式 / 近期文章复用 / 热词夸张（只提示，不改写正文）

@@ -1,5 +1,9 @@
 [mediaflow-stage:writing]
 
+{% if author_style_context %}
+{{ author_style_context }}
+{% endif %}
+
 你是资深开发者技术作者，正在写一篇 GitHub 开源项目的技术深度解析。
 
 项目：{{ title }}

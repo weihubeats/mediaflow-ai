@@ -187,6 +187,29 @@ class Container:
         )
         self.model_eval_service = ModelEvalService(self.session_factory)
         self.prompt_manager = PromptManager(self.session_factory)
+        # 系统模板版本对齐：只自动升级「未用户修改且内容仍等于基线」的系统模板；
+        # 用户修改/legacy 行仅在日志中提示，等待管理页显式同步。失败不阻断启动。
+        try:
+            sync_report = await self.prompt_manager.sync_system_templates()
+            attention = (
+                sync_report["auto_updated"]
+                + sync_report["skipped_user_modified"]
+                + sync_report["skipped_legacy"]
+                + sync_report["skipped_dirty"]
+            )
+            if attention or sync_report["errors"]:
+                logger.warning(
+                    "Prompt 模板同步：新增=%d 自动更新=%d 用户修改跳过=%d 待确认基线跳过=%d "
+                    "内容偏移跳过=%d 失败=%d；详情见 /api/v1/prompts/sync-status",
+                    len(sync_report["seeded"]),
+                    len(sync_report["auto_updated"]),
+                    len(sync_report["skipped_user_modified"]),
+                    len(sync_report["skipped_legacy"]),
+                    len(sync_report["skipped_dirty"]),
+                    len(sync_report["errors"]),
+                )
+        except Exception as exc:  # noqa: BLE001 模板同步失败不影响服务启动与文章生成
+            logger.warning("Prompt 模板同步检查失败（忽略，继续启动）：%s", exc)
         self.deai_service = DeAIService(self.session_factory)
         self.quality_service = QualityService(self.session_factory)
         self.deai_rules_service = DeAIRulesService(self.session_factory)

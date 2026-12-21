@@ -1,0 +1,75 @@
+========================================================================
+任务三交付物：文章类型默认风格 vs 作者个人风格 优先级验证
+========================================================================
+
+=== 一、8 种文章类型 effective_style 对比（作者未配置任何风格时）===
+
+字段                            project_rec     tutorial  deep_analys     hot_take  opinion_com  product_exp  technical_e  product_com
+------------------------------------------------------------------------------------------------------------------------------------
+colloquial_level                     high       medium       medium       medium       medium         high          low          low
+paragraph_length_preference         short       medium       medium       medium       medium        short       medium       medium
+emoji_level                           low          low          low          low          low       medium         none         none
+heading_style                       mixed     numbered    statement    statement    statement     question     question    statement
+metaphor_tendency                  medium          low       medium       medium       medium       medium       medium          low
+rhetorical_question_tendency       medium          low       medium       medium         high       medium         high          low
+opinion_strength                 moderate        light     moderate       strong       strong     moderate        light     moderate
+technical_simplification       accessible   accessible    technical   accessible     balanced   accessible    technical     balanced
+title_style_preference           concrete      benefit   analytical         hook     judgment        scene      concept   comparison
+
+说明：以上为 resolve_effective_style({}, article_type=K) 的实测输出，
+      等价于各类型的 default_style_baseline(K)；9 种字段全部来自 type_default。
+
+=== 二、DEEP_ANALYSIS 调整前后（表达层放宽，内容层不降级）===
+
+字段                                     调整前           调整后  类别
+------------------------------------------------------------------------
+colloquial_level                       low        medium  表达层
+paragraph_length_preference           long        medium  表达层
+emoji_level                           none           low  表达层
+metaphor_tendency                      low        medium  表达层
+rhetorical_question_tendency           low        medium  表达层
+opinion_strength                      (未变)      moderate  内容层
+technical_simplification              (未变)     technical  内容层
+heading_style                         (未变)     statement  结构层
+title_style_preference                (未变)    analytical  结构层
+
+结论：仅 5 个表达字段按任务要求调整；technical_simplification=technical、
+      opinion_strength=moderate、heading_style=statement、
+      title_style_preference=analytical 全部保持不变，技术深度与分析严谨度未降低。
+
+=== 三、优先级测试结果：article_override > author_explicit > type_default ===
+
+字段                                   生效值                    来源
+------------------------------------------------------------------------
+emoji_level                         high      article_override
+opinion_strength                  strong      article_override
+colloquial_level                     low       author_explicit
+technical_simplification       technical          type_default
+
+emoji_level:    类型 low → 作者 low → 单篇 high ⇒ 单篇覆盖生效 ✔
+colloquial_level: 类型 medium → 作者按类型 low ⇒ 作者显式覆盖生效 ✔
+technical_simplification: 作者/单篇未设置 ⇒ 类型默认 technical 兜底 ✔
+
+逐字段兜底：作者仅设置 colloquial_level → author_explicit=['colloquial_level']
+            其余 8 个字段仍为 type_default=['paragraph_length_preference', 'emoji_level', 'heading_style', 'metaphor_tendency', 'rhetorical_question_tendency', 'opinion_strength', 'technical_simplification', 'title_style_preference']
+
+--- 边界场景 ---
+显式关闭 emoji_level=none → 生效 none (来源 author_explicit)，压过类型 low ✔
+空字符串/None → emoji_level 生效 low (来源 type_default)，视为未设置 ✔
+faithful 模式 → type_baseline_applied=False，effective_style={'colloquial_level': 'low'} ✔
+旧类型 key 'technical' → 归一化 deep_analysis；旧别名 书面/不用 → low/none ✔
+
+=== 四、medium 非机械化与事实边界验证 ===
+
+[emoji_level=low] 整篇 0-4 个 Emoji（按主题自然使用，主题不适合时可不用；只放在小标题或要点开头，不放在正文句中）
+[emoji_level=medium] 每节 0-2 个 Emoji（按主题自然使用，非每段必须；用于小标题或要点提示，不堆砌）
+[metaphor_tendency=low] 比喻克制：非必要不用比喻，优先直接说明
+[metaphor_tendency=medium] 比喻适度：按主题自然使用，可在需要解释抽象概念时用 1 个生活化比喻；不是每段都必须有比喻，禁止机械套用，比喻不能改变事实含义
+[rhetorical_question_tendency=low] 少用反问/设问
+[rhetorical_question_tendency=medium] 反问适度：按主题自然使用，可在引出下文时用 1 个反问/设问；不是每段都必须有反问，禁止机械套用，不要连续追问
+
+深度分析实际渲染文案中的事实边界检查：
+  含『不得改变事实』: True
+  含『边界』: True
+  含『自然使用』: True
+  不含枚举值 'medium'（渲染为可执行文案）: True
