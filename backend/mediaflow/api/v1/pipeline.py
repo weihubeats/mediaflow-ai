@@ -202,10 +202,25 @@ async def update_run_fact(run_id: str, fact_id: str, request: Request, body: dic
 @router.get("/prompts")
 async def list_prompts(request: Request) -> dict:
     container = get_container(request)
+    from mediaflow.pipeline.prompt_catalog import PROMPT_CATEGORIES
+
     templates = await container.prompt_manager.list_templates()
     style_rules = await container.prompt_manager.style_rules()
     summary = await container.prompt_manager.prompt_provenance_summary()
-    return {"templates": templates, "style_rules": style_rules, "summary": summary}
+    return {
+        "templates": templates,
+        "style_rules": style_rules,
+        "summary": summary,
+        "categories": PROMPT_CATEGORIES,
+    }
+
+
+@router.post("/prompts/validate")
+async def validate_prompt(request: Request, body: dict) -> dict:
+    """保存前 Jinja2 语法校验 + 变量提取（只读，不写库）。"""
+    container = get_container(request)
+    content = str((body or {}).get("content") or "")
+    return container.prompt_manager.validate_template(content)
 
 
 @router.get("/prompts/sync-status")
@@ -285,7 +300,8 @@ async def get_prompt(key: str, request: Request) -> dict:
 async def update_prompt(key: str, request: Request, body: dict) -> dict:
     container = get_container(request)
     content = str((body or {}).get("content") or "")
-    result = await container.prompt_manager.save(key, content)
+    note = str((body or {}).get("note") or "")
+    result = await container.prompt_manager.save(key, content, note=note)
     return result
 
 
@@ -293,6 +309,31 @@ async def update_prompt(key: str, request: Request, body: dict) -> dict:
 async def prompt_versions(key: str, request: Request) -> list[dict]:
     container = get_container(request)
     return await container.prompt_manager.versions(key)
+
+
+@router.get("/prompts/{key}/versions/diff")
+async def prompt_version_diff(
+    key: str,
+    request: Request,
+    from_version: int = Query(..., ge=1),
+    to_version: int = Query(..., ge=1),
+) -> dict:
+    """两个历史版本之间的 unified diff。"""
+    container = get_container(request)
+    try:
+        return await container.prompt_manager.version_diff(key, from_version, to_version)
+    except KeyError as exc:
+        raise NotFoundError(str(exc)) from exc
+
+
+@router.post("/prompts/{key}/versions/{version}/restore")
+async def restore_prompt_version(key: str, version: int, request: Request) -> dict:
+    """回滚到指定历史版本：基于历史内容生成新版本，不删除任何历史记录。"""
+    container = get_container(request)
+    try:
+        return await container.prompt_manager.restore_version(key, version)
+    except KeyError as exc:
+        raise NotFoundError(str(exc)) from exc
 
 
 @router.post("/prompts/{key}/sync-from-file")

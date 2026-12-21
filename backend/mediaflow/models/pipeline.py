@@ -149,6 +149,10 @@ class PromptTemplateVersion(Base, UUIDPkMixin):
     key: Mapped[str] = mapped_column(String(64), index=True)
     version: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
+    # 版本修改来源：system（系统同步/自动升级）/ user（在线编辑）/ rollback（历史回滚）/
+    # legacy（迁移前的历史版本，来源不可判定）。迁移 0023 新增。
+    source: Mapped[str] = mapped_column(String(16), default="legacy", server_default="legacy")
+    note: Mapped[str] = mapped_column(String(255), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

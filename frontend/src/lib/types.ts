@@ -1798,13 +1798,122 @@ export interface PipelineStage {
   label: string;
 }
 
+export interface PromptCategory {
+  key: string;
+  label: string;
+  order: number;
+  description: string;
+}
+
+export interface PromptStageUsage {
+  stage: string;
+  label: string;
+  kind?: string;
+  detail?: string;
+}
+
 export interface PromptTemplateInfo {
   key: string;
+  name?: string;
+  category?: string;
+  category_label?: string;
+  description?: string;
+  stages?: PromptStageUsage[];
+  variables?: string[];
+  chars?: number;
+  lines?: number;
   version: number;
   content_hash: string;
   is_overridden: boolean;
   content: string;
-  file_chars: number;
+  file_chars?: number;
+  file_content?: string;
+  file_hash?: string;
+  file_content_hash?: string;
+  file_version?: string;
+  file_modified_at?: string;
+  file_exists?: boolean;
+  db_version?: number;
+  db_content_hash?: string;
+  db_updated_at?: string;
+  active_source?: string;
+  active_hash?: string;
+  active_full_hash?: string;
+  active_version?: string;
+  effective_version?: string;
+  sync_status?: string;
+  has_sync_diff?: boolean;
+  database_overrides_file?: boolean;
+  file_changed_after_db?: boolean;
+  last_modified_at?: string;
+  source?: string;
+  baseline_hash?: string;
+  is_user_modified?: boolean;
+  synced_at?: string;
+  template_status?: string;
+  update_available?: boolean;
+  auto_update_allowed?: boolean;
+  warning?: string;
+}
+
+export interface PromptProvenanceSummary {
+  templates_total: number;
+  database_overrides_file_keys: string[];
+  synced: number;
+  needs_attention: string[];
+  by_template_status: Record<string, string[]>;
+  auto_update_candidates: string[];
+}
+
+export interface PromptListResponse {
+  templates: PromptTemplateInfo[];
+  style_rules: string;
+  summary?: PromptProvenanceSummary;
+  categories?: PromptCategory[];
+}
+
+export interface PromptSyncStatus extends PromptTemplateInfo {
+  diff: string;
+  file_content: string;
+  db_content: string;
+  variables?: string[];
+  file_variables?: string[];
+}
+
+export interface PromptVersionInfo {
+  version: number;
+  created_at: string;
+  content: string;
+  source: "system" | "user" | "rollback" | "legacy" | string;
+  note: string;
+  content_hash: string;
+  chars: number;
+  is_current: boolean;
+}
+
+export interface PromptValidateResult {
+  valid: boolean;
+  error: string;
+  variables: string[];
+  lines: number;
+  chars: number;
+}
+
+export interface PromptVersionDiffResult {
+  key: string;
+  from_version: number;
+  to_version: number;
+  from_content_hash: string;
+  to_content_hash: string;
+  identical: boolean;
+  diff: string;
+}
+
+export interface PromptSaveResult {
+  key: string;
+  version: number;
+  content_hash: string;
+  changed?: boolean;
 }
 
 // ---- 段落级 AI 辅助 ----

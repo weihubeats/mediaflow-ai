@@ -10,9 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from pathlib import Path
 
-from jinja2 import Template
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -23,6 +21,7 @@ from mediaflow.db.base import utcnow
 from mediaflow.models.source import SOURCE_FETCHED
 from mediaflow.models.task import TASK_CANCELLED, TASK_FAILED, TASK_SUCCESS
 from mediaflow.models.topic import TOPIC_STATUSES, TrendingTopic
+from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.repositories.topics import SqlAlchemyTopicRepository
 from mediaflow.services.settings_service import SETTING_TRENDING, SETTING_TWITTER, SettingsService
 from mediaflow.tasks.context import TaskCancelledError, TaskContext
@@ -48,7 +47,6 @@ TASK_TYPE_TRENDING_COMPOSE = "trending_compose"
 
 NEWS_SOURCES = ("hackernews", "v2ex", "rss", "custom_rss", "reddit", "producthunt", "x")
 MIN_ARTICLE_CHARS = 280
-_PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "trending_analyze.j2"
 
 # 兼容旧测试与调用方
 TopicItem = TopicDraft
@@ -81,6 +79,7 @@ class TrendingService:
         self._factory = session_factory
         self._tasks = task_service
         self._settings = settings_service
+        self._prompts = PromptManager(session_factory)
 
     async def list_topics(
         self,
@@ -267,7 +266,7 @@ class TrendingService:
                 "published_at": topic.published_at.isoformat() if topic.published_at else "",
                 "category": topic.category,
             }
-        prompt = Template(_PROMPT_PATH.read_text(encoding="utf-8")).render(**snapshot)
+        prompt, _version = await self._prompts.render("trending_analyze", snapshot)
         ai_config = await self._settings.get("ai")
         provider = build_provider(ai_config)
         result = await provider.generate(GenerateRequest(prompt=prompt, max_tokens=1800, temperature=0.3))

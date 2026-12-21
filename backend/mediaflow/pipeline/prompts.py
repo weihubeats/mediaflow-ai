@@ -26,11 +26,13 @@ from pathlib import Path
 from typing import Any
 
 import jinja2
+import jinja2.meta
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mediaflow.models.pipeline import PromptTemplate, PromptTemplateVersion
 from mediaflow.models.setting import Setting
+from mediaflow.pipeline.prompt_catalog import template_meta
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,17 @@ DEFAULT_SETTINGS_STYLE = {"rules": ""}
 # 模板来源与同步状态
 SOURCE_SYSTEM = "system"
 SOURCE_USER = "user"
+
+# 版本记录修改来源（prompt_template_versions.source，迁移 0023）
+VERSION_SOURCE_SYSTEM = "system"      # 首次初始化 / 系统自动升级 / 显式从本地文件同步
+VERSION_SOURCE_USER = "user"          # 用户在线编辑保存
+VERSION_SOURCE_ROLLBACK = "rollback"  # 回滚到指定历史版本
+VERSION_SOURCE_LEGACY = "legacy"      # 迁移前的历史版本，来源不可判定
+
+# Jinja2 内置全局名，不属于模板业务变量
+_JINJA_BUILTINS = frozenset(
+    {"range", "dict", "lipsum", "cycler", "joiner", "namespace", "loop", "self", "super"}
+)
 
 # 同步策略状态（provenance.sync_status）
 SYNC_SYSTEM_SYNCED = "synced"                       # DB 内容 == 基线 == 文件
@@ -234,6 +247,7 @@ class PromptManager:
             "file_modified_at": file_info["modified_at"],
             "file_exists": file_exists,
             "sync_status": sync_status,
+            "has_sync_diff": sync_status != "synced",
             "database_overrides_file": database_overrides_file,
             "file_changed_after_db": sync_status == "file_changed_after_db",
             "warning": warning,
@@ -300,7 +314,14 @@ class PromptManager:
         file_content = self._file_content(key)
         if file_content is None:
             raise KeyError(f"Prompt 模板不存在: {key}")
-        result = await self.save(key, file_content, source=SOURCE_SYSTEM, force=True)
+        result = await self.save(
+            key,
+            file_content,
+            source=SOURCE_SYSTEM,
+            force=True,
+            version_source=VERSION_SOURCE_SYSTEM,
+            note="从本地 .j2 文件同步",
+        )
         provenance = await self.provenance(key)
         return {**result, **provenance}
 
@@ -318,7 +339,14 @@ class PromptManager:
         if file_content is None:
             return
         try:
-            await self.save(key, file_content, bump_version=False, source=SOURCE_SYSTEM)
+            await self.save(
+                key,
+                file_content,
+                bump_version=False,
+                source=SOURCE_SYSTEM,
+                version_source=VERSION_SOURCE_SYSTEM,
+                note="首次初始化",
+            )
         except IntegrityError:
             # 多个 run 并发首次渲染同一模板时，另一事务已写入基线；
             # 只要 DB 中已存在该模板即视为成功。
@@ -326,6 +354,51 @@ class PromptManager:
                 row = await session.get(PromptTemplate, key)
                 if row is None:
                     raise
+
+    def extract_variables(self, content: str) -> list[str]:
+        """从 Jinja2 模板 AST 静态提取未声明的业务变量名（排序去重）。"""
+        if not content:
+            return []
+        try:
+            ast = self._env.parse(content)
+            names = jinja2.meta.find_undeclared_variables(ast)
+        except jinja2.TemplateSyntaxError:
+            return []
+        return sorted(name for name in names if name not in _JINJA_BUILTINS)
+
+    def validate_template(self, content: str) -> dict:
+        """Jinja2 语法校验 + 变量提取（保存前调用，不写库）。"""
+        content = content or ""
+        lines = content.count("\n") + 1 if content else 0
+        if not content.strip():
+            return {
+                "valid": False,
+                "error": "模板内容不能为空",
+                "variables": [],
+                "lines": lines,
+                "chars": len(content),
+            }
+        try:
+            ast = self._env.parse(content)
+            # 编译一次，捕获 parse 之外可能出现的语法问题
+            self._env.from_string(content)
+        except jinja2.TemplateSyntaxError as exc:
+            return {
+                "valid": False,
+                "error": f"模板语法错误: {exc}",
+                "variables": [],
+                "lines": lines,
+                "chars": len(content),
+            }
+        names = jinja2.meta.find_undeclared_variables(ast)
+        variables = sorted(name for name in names if name not in _JINJA_BUILTINS)
+        return {
+            "valid": True,
+            "error": "",
+            "variables": variables,
+            "lines": lines,
+            "chars": len(content),
+        }
 
     async def save(
         self,
@@ -335,10 +408,13 @@ class PromptManager:
         bump_version: bool = True,
         source: str = SOURCE_USER,
         force: bool = False,
+        version_source: str | None = None,
+        note: str = "",
     ) -> dict:
         """写入模板。source=system 表示与 .j2 对齐（刷新基线）；默认 user 表示在线编辑。
 
         force 仅允许把 legacy/user 行显式交还系统管理；自动同步路径永不传 force。
+        每次内容变化都会新增一条 PromptTemplateVersion（不覆盖历史版本）。
         """
         if not content.strip():
             from mediaflow.core.errors import ValidationError
@@ -356,7 +432,11 @@ class PromptManager:
 
         now_hash = _content_hash(content)
         is_system = source == SOURCE_SYSTEM
+        resolved_version_source = version_source or (
+            VERSION_SOURCE_SYSTEM if is_system else VERSION_SOURCE_USER
+        )
         now = datetime.now(UTC).replace(tzinfo=None)
+        changed = False
         async with self._factory() as session:
             row = await session.get(PromptTemplate, key)
             if row is None:
@@ -371,16 +451,24 @@ class PromptManager:
                     synced_at=now if is_system else None,
                 )
                 version = 1
-            elif bump_version and row.content_hash != now_hash:
-                row.version += 1
+                changed = True
+            elif row.content_hash != now_hash:
+                changed = True
+                if bump_version:
+                    row.version += 1
                 row.content = content
                 row.content_hash = now_hash
                 version = row.version
             else:
-                version = row.version  # 内容未变或显式不升版
-                if not bump_version:
-                    row.content = content
-                    row.content_hash = now_hash
+                version = row.version  # 内容未变：不升版、不重复写版本记录
+                if not is_system:
+                    # 在线保存但内容与 DB 完全一致：不标记用户修改、不产生重复版本
+                    return {
+                        "key": key,
+                        "version": version,
+                        "content_hash": now_hash,
+                        "changed": False,
+                    }
             # 来源/基线只在显式同步（system）时更新；在线编辑保留原基线以便展示差异。
             if is_system:
                 if force or not bool(row.is_user_modified) or not str(row.baseline_hash or ""):
@@ -391,21 +479,35 @@ class PromptManager:
                 else:
                     # 未 force 的用户修改行不应从这里被静默接管（sync_from_file 会传 force）。
                     raise ValueError(f"模板 {key} 已被用户修改，需 force=True 才能交还系统管理")
-            elif row is not None:
+            elif changed:
                 row.source = SOURCE_USER
                 row.is_user_modified = True
                 row.synced_at = None
             session.add(row)
-            session.add(
-                PromptTemplateVersion(key=key, version=version, content=content)
-            )
+            if changed:
+                session.add(
+                    PromptTemplateVersion(
+                        key=key,
+                        version=version,
+                        content=content,
+                        source=resolved_version_source,
+                        note=note[:255],
+                    )
+                )
             await session.commit()
-        return {"key": key, "version": version, "content_hash": now_hash}
+        return {
+            "key": key,
+            "version": version,
+            "content_hash": now_hash,
+            "changed": changed,
+        }
 
     async def versions(self, key: str) -> list[dict]:
         from sqlalchemy import select
 
         async with self._factory() as session:
+            current = await session.get(PromptTemplate, key)
+            current_version = int(current.version) if current is not None else 0
             rows = (
                 await session.execute(
                     select(PromptTemplateVersion)
@@ -414,10 +516,84 @@ class PromptManager:
                 )
             ).scalars().all()
         return [
-            {"version": r.version, "created_at": r.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-             "content": r.content}
+            {
+                "version": r.version,
+                "created_at": r.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "content": r.content,
+                "source": r.source or VERSION_SOURCE_LEGACY,
+                "note": r.note or "",
+                "content_hash": _content_hash(r.content),
+                "chars": len(r.content),
+                "is_current": r.version == current_version,
+            }
             for r in rows
         ]
+
+    async def version_diff(self, key: str, from_version: int, to_version: int) -> dict:
+        """两个历史版本之间的 unified diff（不写库）。"""
+        from sqlalchemy import select
+
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(PromptTemplateVersion).where(
+                        PromptTemplateVersion.key == key,
+                        PromptTemplateVersion.version.in_([from_version, to_version]),
+                    )
+                )
+            ).scalars().all()
+        by_version: dict[int, PromptTemplateVersion] = {}
+        for row in rows:
+            by_version.setdefault(row.version, row)
+        if from_version not in by_version:
+            raise KeyError(f"Prompt 版本不存在: {key} v{from_version}")
+        if to_version not in by_version:
+            raise KeyError(f"Prompt 版本不存在: {key} v{to_version}")
+        from_content = by_version[from_version].content
+        to_content = by_version[to_version].content
+        diff = difflib.unified_diff(
+            from_content.splitlines(),
+            to_content.splitlines(),
+            fromfile=f"{key}:v{from_version}",
+            tofile=f"{key}:v{to_version}",
+            lineterm="",
+        )
+        return {
+            "key": key,
+            "from_version": from_version,
+            "to_version": to_version,
+            "from_content_hash": _content_hash(from_content),
+            "to_content_hash": _content_hash(to_content),
+            "identical": from_content == to_content,
+            "diff": "\n".join(diff),
+        }
+
+    async def restore_version(self, key: str, version: int) -> dict:
+        """恢复指定历史版本：基于历史内容生成新版本，绝不覆盖/删除历史记录。"""
+        from sqlalchemy import select
+
+        async with self._factory() as session:
+            target = (
+                await session.execute(
+                    select(PromptTemplateVersion)
+                    .where(
+                        PromptTemplateVersion.key == key,
+                        PromptTemplateVersion.version == version,
+                    )
+                    .order_by(PromptTemplateVersion.created_at.desc())
+                )
+            ).scalars().first()
+        if target is None:
+            raise KeyError(f"Prompt 版本不存在: {key} v{version}")
+        result = await self.save(
+            key,
+            target.content,
+            source=SOURCE_USER,
+            version_source=VERSION_SOURCE_ROLLBACK,
+            note=f"回滚到 v{version}",
+        )
+        provenance = await self.provenance(key)
+        return {**result, "restored_from": version, **provenance}
 
     def _template_diff(self, db_content: str, file_content: str, key: str) -> str:
         """生成 DB→文件的 unified diff（供管理页查看差异，最多 120 行）。"""
@@ -446,6 +622,8 @@ class PromptManager:
             "diff": self._template_diff(row_content, file_content, key),
             "file_content": file_content,
             "db_content": row_content,
+            "variables": self.extract_variables(row_content),
+            "file_variables": self.extract_variables(file_content),
         }
 
     async def sync_system_templates(self, *, force_legacy: bool = False) -> dict:
@@ -484,20 +662,39 @@ class PromptManager:
                 async with self._factory() as session:
                     row = await session.get(PromptTemplate, key)
                 if row is None:
-                    await self.save(key, info["content"], bump_version=False,
-                                     source=SOURCE_SYSTEM)
+                    await self.save(
+                        key,
+                        info["content"],
+                        bump_version=False,
+                        source=SOURCE_SYSTEM,
+                        version_source=VERSION_SOURCE_SYSTEM,
+                        note="首次初始化",
+                    )
                     report["seeded"].append(key)
                     continue
                 life = self._template_lifecycle(row, info["hash"], True)
                 status = life["template_status"]
                 if status == SYNC_SYSTEM_UPDATE_AVAILABLE:
-                    await self.save(key, info["content"], source=SOURCE_SYSTEM)
+                    await self.save(
+                        key,
+                        info["content"],
+                        source=SOURCE_SYSTEM,
+                        version_source=VERSION_SOURCE_SYSTEM,
+                        note="系统模板自动升级",
+                    )
                     report["auto_updated"].append(key)
                 elif status in (SYNC_USER_MODIFIED, SYNC_USER_MODIFIED_UPDATE_AVAILABLE):
                     report["skipped_user_modified"].append(key)
                 elif status == SYNC_LEGACY_BASELINE_MISSING:
                     if force_legacy:
-                        await self.save(key, info["content"], source=SOURCE_SYSTEM, force=True)
+                        await self.save(
+                            key,
+                            info["content"],
+                            source=SOURCE_SYSTEM,
+                            force=True,
+                            version_source=VERSION_SOURCE_SYSTEM,
+                            note="legacy 基线显式纳入系统管理",
+                        )
                         report["auto_updated"].append(key)
                     else:
                         report["skipped_legacy"].append(key)
@@ -589,7 +786,7 @@ class PromptManager:
     # ---- 列表 ----
 
     async def list_templates(self) -> list[dict]:
-        """全部模板（文件 + DB 实际生效版本 + 同步状态）。"""
+        """全部模板（文件 + DB 实际生效版本 + 同步状态 + 分类/变量/调用阶段元数据）。"""
         keys = sorted(p.stem for p in PROMPTS_DIR.glob("*.j2"))
         result = []
         for key in keys:
@@ -597,8 +794,18 @@ class PromptManager:
             file_content = file_info["content"] or ""
             content, db_version, content_hash = await self.resolve_content(key)
             prov = await self.provenance(key)
+            meta = template_meta(key)
+            active_source = prov["active_source"]
             result.append({
                 "key": key,
+                "name": meta["name"],
+                "category": meta["category"],
+                "category_label": meta["category_label"],
+                "description": meta["description"],
+                "stages": meta["stages"],
+                "variables": self.extract_variables(content),
+                "chars": len(content),
+                "lines": content.count("\n") + 1 if content else 0,
                 "version": db_version,
                 "content_hash": content_hash,
                 "is_overridden": db_version > 0,
@@ -609,16 +816,24 @@ class PromptManager:
                 "file_content_hash": prov["file_content_hash"],
                 "file_version": prov["file_version"],
                 "file_modified_at": prov["file_modified_at"],
+                "file_exists": prov["file_exists"],
                 "db_version": prov["db_version"],
                 "db_content_hash": prov["db_content_hash"],
                 "db_updated_at": prov["db_updated_at"],
-                "active_source": prov["active_source"],
+                "active_source": active_source,
                 "active_hash": prov["active_hash"],
+                "active_full_hash": prov["active_full_hash"],
                 "active_version": prov["active_version"],
                 "effective_version": prov["effective_version"],
                 "sync_status": prov["sync_status"],
+                "has_sync_diff": prov["has_sync_diff"],
                 "database_overrides_file": prov["database_overrides_file"],
                 "file_changed_after_db": prov["file_changed_after_db"],
+                "last_modified_at": (
+                    prov["db_updated_at"]
+                    if active_source == "database"
+                    else prov["file_modified_at"]
+                ),
                 "source": prov["source"],
                 "baseline_hash": prov["baseline_hash"],
                 "is_user_modified": prov["is_user_modified"],

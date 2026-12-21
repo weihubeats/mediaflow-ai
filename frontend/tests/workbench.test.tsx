@@ -25,7 +25,7 @@ function renderWithProviders(ui: React.ReactNode) {
 }
 
 describe("Prompt 05 workbench UI", () => {
-  it("defines the 9 primary navigation items in exact order", () => {
+  it("defines the 10 primary navigation items in exact order", () => {
     expect(NAV_ITEMS.map((i) => i.label)).toEqual([
       "工作台",
       "文章管理",
@@ -35,6 +35,7 @@ describe("Prompt 05 workbench UI", () => {
       "图片资产",
       "个人风格",
       "发布中心",
+      "Prompt 管理",
       "设置",
     ]);
 

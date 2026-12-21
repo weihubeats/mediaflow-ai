@@ -636,13 +636,50 @@ export const api = {
   stageCatalog: () =>
     get<{ stages: import("./types").PipelineStage[] }>("/api/v1/pipeline/stages"),
   listPrompts: () =>
-    get<{ templates: import("./types").PromptTemplateInfo[]; style_rules: string }>(
-      "/api/v1/prompts",
+    get<import("./types").PromptListResponse>("/api/v1/prompts"),
+  getPrompt: (key: string) =>
+    get<import("./types").PromptTemplateInfo>(
+      `/api/v1/prompts/${encodeURIComponent(key)}`,
     ),
-  updatePrompt: (key: string, content: string) =>
-    put<{ key: string; version: number; content_hash: string }>(`/api/v1/prompts/${key}`, {
-      content,
-    }),
+  validatePrompt: (content: string) =>
+    post<import("./types").PromptValidateResult>("/api/v1/prompts/validate", { content }),
+  updatePrompt: (key: string, content: string, note?: string) =>
+    put<import("./types").PromptSaveResult>(
+      `/api/v1/prompts/${encodeURIComponent(key)}`,
+      note ? { content, note } : { content },
+    ),
+  getPromptSyncStatus: (key: string) =>
+    get<import("./types").PromptSyncStatus>(
+      `/api/v1/prompts/${encodeURIComponent(key)}/sync-status`,
+    ),
+  syncPromptFromFile: (key: string) =>
+    post<import("./types").PromptTemplateInfo & { changed?: boolean; restored_from?: number }>(
+      `/api/v1/prompts/${encodeURIComponent(key)}/sync-from-file`,
+    ),
+  syncSystemPrompts: (forceLegacy = false) =>
+    post<{
+      scanned: number;
+      seeded: string[];
+      auto_updated: string[];
+      skipped_user_modified: string[];
+      skipped_legacy: string[];
+      skipped_dirty: string[];
+      unchanged: string[];
+      file_missing: string[];
+      errors: Array<{ key: string; error: string }>;
+    }>("/api/v1/prompts/sync-system", forceLegacy ? { force_legacy: true } : {}),
+  listPromptVersions: (key: string) =>
+    get<import("./types").PromptVersionInfo[]>(
+      `/api/v1/prompts/${encodeURIComponent(key)}/versions`,
+    ),
+  getPromptVersionDiff: (key: string, fromVersion: number, toVersion: number) =>
+    get<import("./types").PromptVersionDiffResult>(
+      `/api/v1/prompts/${encodeURIComponent(key)}/versions/diff?from_version=${fromVersion}&to_version=${toVersion}`,
+    ),
+  restorePromptVersion: (key: string, version: number) =>
+    post<import("./types").PromptSaveResult & { restored_from: number }>(
+      `/api/v1/prompts/${encodeURIComponent(key)}/versions/${version}/restore`,
+    ),
   saveStyleRules: (rules: string) =>
     put<{ rules: string }>("/api/v1/prompts/style-rules", { rules }),
 

@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import {
+  Code2,
   Compass,
   FileText,
   FolderKanban,
@@ -29,6 +30,7 @@ export const NAV_ITEMS = [
   { to: "/assets", label: "图片资产", icon: Images },
   { to: "/style", label: "个人风格", icon: Palette },
   { to: "/publish", label: "发布中心", icon: Send },
+  { to: "/prompts", label: "Prompt 管理", icon: Code2 },
   { to: "/settings", label: "设置", icon: Settings },
 ];
 
