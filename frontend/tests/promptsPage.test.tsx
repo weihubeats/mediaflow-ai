@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ToastViewport } from "@/components/ui/ToastViewport";
@@ -306,6 +306,163 @@ function installApi() {
         errors: [],
       });
     }
+    if (
+      url.pathname === "/api/v1/prompts/understand/debug-render" &&
+      method === "POST"
+    ) {
+      const rawVariables = body?.variables;
+      const usedSamples = rawVariables === undefined;
+      const variables = (rawVariables ?? {
+        content: "示例素材正文",
+        title: "示例标题",
+      }) as Record<string, unknown>;
+      if (variables.trigger_error === "syntax") {
+        return jsonResponse({
+          key: "understand",
+          template_content: template.content,
+          template_chars: template.content.length,
+          template_version: "understand@dbhash1234:dbv2",
+          content_hash: "dbhash1234567890",
+          db_version: 2,
+          active_source: "database",
+          effective_version: "understand@dbhash1234:dbv2",
+          sync_status: "db_overrides_file",
+          test_render: true,
+          model_called: false,
+          disclaimer:
+            "测试渲染仅执行本地 Jinja2 模板渲染，不会调用任何模型，也不产生 Token 费用。",
+          used_sample_defaults: false,
+          variables_input: variables,
+          style_rules_effective: "",
+          style_context_effective: "",
+          rendered: null,
+          rendered_chars: 0,
+          author_style_fallback_injected: false,
+          render_error: {
+            type: "syntax_error",
+            message: "模板语法错误: unexpected end of template",
+          },
+          template_variables: ["content", "title"],
+          variable_rows: [],
+          checks: {
+            template_variables: ["content", "title"],
+            passed: Object.keys(variables),
+            missing: [],
+            empty: [],
+            truncated: [],
+            unused: [],
+            caller_missing: [],
+            caller_unused: [],
+            unknown_template_variables: [],
+            no_caller: false,
+          },
+          call_sites: [],
+          warnings: [],
+          catalog_known: true,
+          catalog_variables: [],
+        });
+      }
+      const referenced = ["content", "title"];
+      const missing = referenced.filter((name) => !(name in variables));
+      const unused = Object.keys(variables).filter(
+        (name) => !referenced.includes(name),
+      );
+      const makeRow = (name: string, typeLabel: string, description: string) => {
+        const passed = name in variables;
+        const value = passed ? variables[name] : undefined;
+        const text = value === undefined ? "" : String(value);
+        return {
+          name,
+          type: name === "content" ? "markdown" : "string",
+          type_label: typeLabel,
+          description,
+          sample: name === "content" ? "示例素材正文" : "示例标题",
+          origin: "caller",
+          in_catalog: true,
+          referenced: true,
+          passed,
+          input_source: passed ? "test_input" : "missing",
+          auto_injected: false,
+          empty: passed && !text,
+          value_type: passed ? "str" : "NoneType",
+          value_type_label: passed ? "字符串" : "空值",
+          value_chars: text.length,
+          value_preview: text.slice(0, 600),
+          value_preview_truncated: false,
+          truncation_rule: name === "content" ? "ctx.budget('material_for_understand')" : "",
+          truncation_limit: name === "content" ? 45000 : null,
+          truncated: false,
+          truncation_note: "",
+          unused: passed && !referenced.includes(name),
+          missing: !passed,
+        };
+      };
+      const rendered = `[mediaflow-stage:understand]\n理解 ${String(
+        variables.title ?? "",
+      )} 与 ${String(variables.content ?? "")}`;
+      return jsonResponse({
+        key: "understand",
+        template_content: template.content,
+        template_chars: template.content.length,
+        template_version: "understand@dbhash1234:dbv2",
+        content_hash: "dbhash1234567890",
+        db_version: 2,
+        active_source: "database",
+        effective_version: "understand@dbhash1234:dbv2",
+        sync_status: "db_overrides_file",
+        test_render: true,
+        model_called: false,
+        disclaimer:
+          "测试渲染仅执行本地 Jinja2 模板渲染，不会调用任何模型，也不产生 Token 费用。",
+        used_sample_defaults: usedSamples,
+        variables_input: variables,
+        style_rules_effective: "",
+        style_context_effective: "",
+        rendered,
+        rendered_chars: rendered.length,
+        author_style_fallback_injected: false,
+        render_error: null,
+        template_variables: referenced,
+        variable_rows: [
+          makeRow(
+            "content",
+            "Markdown 文本",
+            "素材正文（_writing_material_text(ctx)，按 material_for_understand 预算截断）",
+          ),
+          makeRow("title", "字符串", "素材/文章标题（ctx.material.title）"),
+        ],
+        checks: {
+          template_variables: referenced,
+          passed: Object.keys(variables),
+          missing,
+          empty: [],
+          truncated: [],
+          unused,
+          caller_missing: ["project_editorial_guidance"],
+          caller_unused: [],
+          unknown_template_variables: [],
+          no_caller: false,
+        },
+        call_sites: [
+          {
+            id: "stages.py::stage_understand",
+            file: "mediaflow/pipeline/stages.py",
+            function: "stage_understand",
+            kind: "pipeline",
+            variables: ["title", "content"],
+            variable_count: 2,
+            missing: [],
+            unused: [],
+            ok: true,
+          },
+        ],
+        warnings: missing.length
+          ? [`模板引用了未传入的变量：${missing.join(", ")}`]
+          : [],
+        catalog_known: true,
+        catalog_variables: [],
+      });
+    }
     return jsonResponse({ message: `unhandled ${method} ${url.pathname}` }, 404);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -442,5 +599,136 @@ describe("Prompt 管理页面", () => {
           call.path === "/api/v1/prompts/understand/versions/1/restore",
       ),
     ).toBe(true);
+  });
+
+  it("调试 Tab 展示原始模板、变量类型/实际值/长度、最终渲染结果与注入检查", async () => {
+    const { calls } = installApi();
+    renderPage();
+    await screen.findByLabelText("Prompt 模板编辑器");
+
+    fireEvent.click(screen.getByRole("tab", { name: "调试" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("debug-rendered").textContent).toContain(
+        "理解 示例标题 与 示例素材正文",
+      );
+    });
+    // 明确区分测试渲染与真实模型调用
+    expect(screen.getAllByText("测试渲染").length).toBeGreaterThan(0);
+    expect(screen.getByText("仅本地 Jinja2 · 不调用模型")).toBeInTheDocument();
+    expect(screen.getAllByText(/不会调用任何模型/).length).toBeGreaterThan(0);
+    expect(screen.getByText("模型调用：否（测试渲染）")).toBeInTheDocument();
+
+    // 原始模板、版本、最终渲染结果分开展示
+    expect(screen.getByTestId("debug-template-content").textContent).toContain(
+      "{{ title }}",
+    );
+    expect(screen.getAllByText("understand@dbhash1234:dbv2").length).toBeGreaterThan(0);
+    expect(screen.getByLabelText("测试变量 JSON")).toBeInTheDocument();
+    expect(screen.getAllByText("原始模板").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("最终渲染 Prompt").length).toBeGreaterThan(0);
+
+    // 变量类型 / 说明 / 实际值 / 字符长度 / 注入状态
+    const contentRow = screen.getByTestId("debug-var-content");
+    expect(within(contentRow).getByText("Markdown 文本")).toBeInTheDocument();
+    expect(within(contentRow).getByText("实际值类型：字符串")).toBeInTheDocument();
+    expect(within(contentRow).getByText("示例素材正文")).toBeInTheDocument();
+    expect(within(contentRow).getByText("6")).toBeInTheDocument();
+    expect(within(contentRow).getByText("模板引用")).toBeInTheDocument();
+    expect(within(contentRow).getByText("已传入")).toBeInTheDocument();
+    expect(within(contentRow).getByText(/素材正文（_writing_material_text/)).toBeInTheDocument();
+
+    const titleRow = screen.getByTestId("debug-var-title");
+    expect(within(titleRow).getByText("字符串")).toBeInTheDocument();
+    expect(within(titleRow).getByText("4")).toBeInTheDocument();
+
+    // 注入检查：模板缺失 / 调用点缺口 / 调用点契约
+    expect(screen.getByText("变量注入检查")).toBeInTheDocument();
+    expect(screen.getByText("模板缺失 0")).toBeInTheDocument();
+    expect(screen.getByText("调用点缺口 1")).toBeInTheDocument();
+    expect(screen.getByText("调用点变量契约（来自实际调用代码）")).toBeInTheDocument();
+    expect(screen.getByText("stages.py::stage_understand")).toBeInTheDocument();
+    expect(screen.getByText("变量一致")).toBeInTheDocument();
+    expect(screen.getAllByText("project_editorial_guidance").length).toBeGreaterThan(0);
+
+    const debugCalls = calls.filter(
+      (call) => call.path === "/api/v1/prompts/understand/debug-render",
+    );
+    expect(debugCalls).toHaveLength(1);
+    expect(debugCalls[0].method).toBe("POST");
+    expect(debugCalls[0].body).toEqual({});
+  });
+
+  it("调试 Tab 支持修改测试变量重新渲染并检查缺失与未使用变量", async () => {
+    const { calls } = installApi();
+    renderPage();
+    await screen.findByLabelText("Prompt 模板编辑器");
+
+    fireEvent.click(screen.getByRole("tab", { name: "调试" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("debug-rendered").textContent).toContain(
+        "理解 示例标题 与 示例素材正文",
+      );
+    });
+
+    const textarea = screen.getByLabelText("测试变量 JSON");
+    fireEvent.change(textarea, {
+      target: { value: JSON.stringify({ content: "新素材", extra: "x" }) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /重新渲染/ }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("debug-rendered").textContent).toContain(
+        "理解  与 新素材",
+      );
+    });
+    expect(screen.getByText("模板缺失 1")).toBeInTheDocument();
+    expect(screen.getAllByText(/模板引用了未传入的变量：title/).length).toBeGreaterThan(0);
+    const titleRow = screen.getByTestId("debug-var-title");
+    expect(within(titleRow).getAllByText("未传入").length).toBeGreaterThanOrEqual(2);
+    expect(within(titleRow).getByText("缺失")).toBeInTheDocument();
+    expect(screen.getAllByText("extra").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("未使用变量 1").length).toBeGreaterThan(0);
+
+    const debugCalls = calls.filter(
+      (call) => call.path === "/api/v1/prompts/understand/debug-render",
+    );
+    expect(debugCalls).toHaveLength(2);
+    expect(debugCalls[1].body).toEqual({
+      variables: { content: "新素材", extra: "x" },
+    });
+  });
+
+  it("调试 Tab 区分渲染错误与 JSON 解析错误，渲染错误时不显示最终 Prompt", async () => {
+    const { calls } = installApi();
+    renderPage();
+    await screen.findByLabelText("Prompt 模板编辑器");
+
+    fireEvent.click(screen.getByRole("tab", { name: "调试" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("debug-rendered")).toBeInTheDocument();
+    });
+
+    const textarea = screen.getByLabelText("测试变量 JSON");
+    fireEvent.change(textarea, { target: { value: "{bad json" } });
+    fireEvent.click(screen.getByRole("button", { name: /重新渲染/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("测试变量 JSON 解析失败");
+    expect(
+      calls.filter((call) => call.path === "/api/v1/prompts/understand/debug-render"),
+    ).toHaveLength(1);
+
+    fireEvent.change(textarea, {
+      target: { value: JSON.stringify({ trigger_error: "syntax" }) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /重新渲染/ }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("debug-render-error")).toBeInTheDocument();
+    });
+    const errorBox = screen.getByTestId("debug-render-error");
+    expect(errorBox).toHaveTextContent("模板语法错误");
+    expect(errorBox).toHaveTextContent("unexpected end of template");
+    expect(screen.queryByTestId("debug-rendered")).not.toBeInTheDocument();
+    expect(screen.getAllByText(/渲染失败时不会产生最终 Prompt/).length).toBeGreaterThan(0);
   });
 });

@@ -750,6 +750,111 @@ class PromptManager:
         version_label = f"{key}@{content_hash[:12]}" + (f":dbv{db_version}" if db_version else "")
         return rendered, version_label
 
+    async def debug_render(
+        self,
+        key: str,
+        variables: dict[str, Any] | None = None,
+        *,
+        style_rules: str | None = None,
+        style_context: str | None = None,
+    ) -> dict[str, Any]:
+        """测试渲染（Task 2）：纯本地 Jinja2 渲染，不调用模型、不写库。
+
+        与 render() 同口径：DB 优先取生效模板；自动注入 style_rules / style_context；
+        使用 ChainableUndefined；结果 strip；缺失 author_style_context 标记时做同样的
+        兜底注入。返回原始模板、变量实际值/类型/长度、最终渲染结果、渲染错误、
+        Prompt 版本与变量注入检查（缺失 / 为空 / 未引用 / 截断 / 未使用 / 调用点缺口）。
+        """
+        from mediaflow.pipeline.prompt_variables import (
+            evaluate_injection,
+            sample_variables,
+            template_variable_meta,
+        )
+
+        content, db_version, content_hash = await self.resolve_content(key)
+        prov = await self.provenance(key)
+        if variables is None:
+            provided: dict[str, Any] = sample_variables(key)
+            used_sample_defaults = True
+        else:
+            provided = {str(name): value for name, value in variables.items()}
+            used_sample_defaults = False
+
+        merged = dict(provided)
+        resolved_rules = normalize_style_rules(
+            style_rules if style_rules is not None else str(merged.get("style_rules") or "")
+        )
+        merged["style_rules"] = resolved_rules
+        resolved_context = (
+            style_context if style_context is not None else str(merged.get("style_context") or "")
+        )
+        merged["style_context"] = resolved_context
+
+        template_refs = self.extract_variables(content)
+        rendered: str | None = None
+        render_error: dict[str, str] | None = None
+        author_style_fallback = False
+        try:
+            env = self._env.overlay(undefined=jinja2.ChainableUndefined)
+            text = env.from_string(content).render(**merged)
+            text = text.strip()
+            author_style = str(merged.get("author_style_context") or "")
+            if author_style and AUTHOR_STYLE_CONTEXT_MARKER not in text:
+                text = _inject_author_style_block(text, author_style)
+                author_style_fallback = True
+            rendered = text
+        except jinja2.TemplateSyntaxError as exc:
+            render_error = {"type": "syntax_error", "message": f"模板语法错误: {exc}"}
+        except jinja2.exceptions.TemplateError as exc:
+            render_error = {
+                "type": "runtime_error",
+                "message": f"{exc.__class__.__name__}: {exc}",
+            }
+        except Exception as exc:  # noqa: BLE001
+            render_error = {
+                "type": "runtime_error",
+                "message": f"{exc.__class__.__name__}: {exc}",
+            }
+
+        evaluation = evaluate_injection(
+            key,
+            template_refs,
+            provided,
+            merged,
+            fallback_variables={"author_style_context"} if author_style_fallback else None,
+        )
+        version_label = f"{key}@{content_hash[:12]}" + (f":dbv{db_version}" if db_version else "")
+        meta = template_variable_meta(key)
+        return {
+            "key": key,
+            "template_content": content,
+            "template_chars": len(content),
+            "template_version": version_label,
+            "content_hash": content_hash,
+            "db_version": db_version,
+            "active_source": prov.get("active_source"),
+            "effective_version": prov.get("effective_version"),
+            "sync_status": prov.get("sync_status"),
+            "test_render": True,
+            "model_called": False,
+            "disclaimer": "测试渲染仅执行本地 Jinja2 模板渲染，不会调用任何模型，也不产生 Token 费用。",
+            "used_sample_defaults": used_sample_defaults,
+            "variables_input": provided,
+            "style_rules_effective": resolved_rules,
+            "style_context_effective": resolved_context,
+            "rendered": rendered,
+            "rendered_chars": len(rendered) if rendered is not None else 0,
+            "author_style_fallback_injected": author_style_fallback,
+            "render_error": render_error,
+            "template_variables": template_refs,
+            "variable_rows": evaluation["rows"],
+            "checks": evaluation["checks"],
+            "call_sites": evaluation["call_sites"],
+            "warnings": evaluation["warnings"],
+            "catalog_known": evaluation["catalog_known"],
+            "catalog_variables": meta["variables"],
+        }
+
     async def writing_template_key(self, mode: str, article_type: str | None = None) -> str:
         """写作模板选择：faithful/technical/summary 按模式固定；creative 按文章类型路由。"""
         from mediaflow.pipeline.article_types import writing_template_for_type

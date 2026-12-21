@@ -336,6 +336,35 @@ async def restore_prompt_version(key: str, version: int, request: Request) -> di
         raise NotFoundError(str(exc)) from exc
 
 
+@router.post("/prompts/{key}/debug-render")
+async def debug_render_prompt(key: str, request: Request, body: dict | None = None) -> dict:
+    """Prompt 在线调试：纯本地 Jinja2 测试渲染 + 变量注入检查（不调用模型、不写库）。
+
+    body.variables 省略时使用按实际调用点整理的示例变量；显式传入对象时严格按该对象渲染
+    （用于验证缺失/为空/截断/未使用变量等场景）。
+    """
+    container = get_container(request)
+    body = body or {}
+    variables = body.get("variables")
+    if variables is not None and not isinstance(variables, dict):
+        raise ValidationError("variables 必须是对象（变量名 → 值）")
+    style_rules = body.get("style_rules")
+    if style_rules is not None and not isinstance(style_rules, str):
+        raise ValidationError("style_rules 必须是字符串")
+    style_context = body.get("style_context")
+    if style_context is not None and not isinstance(style_context, str):
+        raise ValidationError("style_context 必须是字符串")
+    try:
+        return await container.prompt_manager.debug_render(
+            key,
+            variables,
+            style_rules=style_rules,
+            style_context=style_context,
+        )
+    except KeyError as exc:
+        raise NotFoundError(f"Prompt 模板不存在: {key}") from exc
+
+
 @router.post("/prompts/{key}/sync-from-file")
 async def sync_prompt_from_file(key: str, request: Request) -> dict:
     """显式把当前 .j2 文件同步到数据库（不自动覆盖在线编辑）。"""

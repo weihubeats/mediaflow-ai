@@ -1916,6 +1916,100 @@ export interface PromptSaveResult {
   changed?: boolean;
 }
 
+export interface PromptDebugVariableRow {
+  name: string;
+  type: string;
+  type_label: string;
+  description: string;
+  sample: unknown;
+  origin: string;
+  in_catalog: boolean;
+  referenced: boolean;
+  passed: boolean;
+  input_source: "test_input" | "prompt_manager" | "missing" | string;
+  auto_injected: boolean;
+  empty: boolean;
+  value_type: string;
+  value_type_label: string;
+  value_chars: number;
+  value_preview: string;
+  value_preview_truncated: boolean;
+  truncation_rule: string;
+  truncation_limit: number | null;
+  truncated: boolean;
+  truncation_note: string;
+  unused: boolean;
+  missing: boolean;
+  fallback_injected?: boolean;
+}
+
+export interface PromptDebugCallSite {
+  id: string;
+  file: string;
+  function: string;
+  kind: "pipeline" | "service" | string;
+  variables: string[];
+  variable_count: number;
+  missing: string[];
+  unused: string[];
+  ok: boolean;
+}
+
+export interface PromptDebugChecks {
+  template_variables: string[];
+  passed: string[];
+  missing: string[];
+  empty: string[];
+  truncated: string[];
+  unused: string[];
+  caller_missing: string[];
+  caller_unused: string[];
+  unknown_template_variables: string[];
+  no_caller: boolean;
+}
+
+export interface PromptDebugCatalogVariable {
+  name: string;
+  type: string;
+  type_label: string;
+  description: string;
+  sample: unknown;
+  origin: string;
+  auto_injected: boolean;
+  truncation_rule: string;
+  truncation_limit: number | null;
+}
+
+export interface PromptDebugResult {
+  key: string;
+  template_content: string;
+  template_chars: number;
+  template_version: string;
+  content_hash: string;
+  db_version: number;
+  active_source?: string;
+  effective_version?: string;
+  sync_status?: string;
+  test_render: boolean;
+  model_called: boolean;
+  disclaimer: string;
+  used_sample_defaults: boolean;
+  variables_input: Record<string, unknown>;
+  style_rules_effective: string;
+  style_context_effective: string;
+  rendered: string | null;
+  rendered_chars: number;
+  author_style_fallback_injected: boolean;
+  render_error: { type: string; message: string } | null;
+  template_variables: string[];
+  variable_rows: PromptDebugVariableRow[];
+  checks: PromptDebugChecks;
+  call_sites: PromptDebugCallSite[];
+  warnings: string[];
+  catalog_known: boolean;
+  catalog_variables: PromptDebugCatalogVariable[];
+}
+
 // ---- 段落级 AI 辅助 ----
 
 export type ParagraphAction =

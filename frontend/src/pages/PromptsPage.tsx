@@ -18,6 +18,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { PromptCodeEditor } from "@/components/prompts/PromptCodeEditor";
+import { PromptDebugPanel } from "@/components/prompts/PromptDebugPanel";
 import { Button } from "@/components/ui/Button";
 import {
   Badge,
@@ -41,7 +42,7 @@ import type {
 import { cn, formatTime } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
-type PageTab = "editor" | "file_diff" | "history" | "variables";
+type PageTab = "editor" | "debug" | "file_diff" | "history" | "variables";
 type FeedbackTone = "success" | "danger" | "info";
 
 const FALLBACK_CATEGORIES: PromptCategory[] = [
@@ -826,6 +827,7 @@ export function PromptsPage() {
                 onChange={setTab}
                 options={[
                   { value: "editor", label: "编辑" },
+                  { value: "debug", label: "调试" },
                   {
                     value: "file_diff",
                     label: "本地文件 Diff",
@@ -909,6 +911,13 @@ export function PromptsPage() {
                     </p>
                   </CardContent>
                 </Card>
+              )}
+
+              {tab === "debug" && (
+                <PromptDebugPanel
+                  key={`${selectedTemplate.key}:${selectedTemplate.version}:${selectedTemplate.content_hash}`}
+                  templateKey={selectedTemplate.key}
+                />
               )}
 
               {tab === "file_diff" && (

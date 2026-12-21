@@ -680,6 +680,18 @@ export const api = {
     post<import("./types").PromptSaveResult & { restored_from: number }>(
       `/api/v1/prompts/${encodeURIComponent(key)}/versions/${version}/restore`,
     ),
+  debugRenderPrompt: (
+    key: string,
+    body: {
+      variables?: Record<string, unknown>;
+      style_rules?: string;
+      style_context?: string;
+    } = {},
+  ) =>
+    post<import("./types").PromptDebugResult>(
+      `/api/v1/prompts/${encodeURIComponent(key)}/debug-render`,
+      body,
+    ),
   saveStyleRules: (rules: string) =>
     put<{ rules: string }>("/api/v1/prompts/style-rules", { rules }),
 
