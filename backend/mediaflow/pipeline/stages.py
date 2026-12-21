@@ -531,6 +531,7 @@ class StageDeps:
         input_tokens: int | None = None,
         output_tokens: int | None = None,
         error_code: str = "",
+        raw_output: str | None = None,
     ) -> None:
         cost: float | None = None
         currency = ""
@@ -558,6 +559,7 @@ class StageDeps:
             currency=currency,
             error_code=error_code,
             model_params=model_params,
+            raw_output=raw_output,
         )
 
 
@@ -626,6 +628,7 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
             error_code="empty_response",
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            raw_output=raw_text,
         )
         raise error
     repaired = False
@@ -670,6 +673,7 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
                 error_code="empty_response",
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                raw_output=raw_text,
             )
             raise error from exc
         try:
@@ -693,6 +697,7 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
                 error_code="invalid_json",
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                raw_output=raw_text,
             )
             raise error from exc2
     await deps.end_ai(
@@ -701,6 +706,7 @@ async def _generate_json(deps: StageDeps, stage_key: str, prompt: str,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         output={"json_repair": True} if repaired else None,
+        raw_output=raw_text,
     )
     return data, input_tokens, output_tokens
 
@@ -3032,6 +3038,7 @@ async def stage_article_type_selection(ctx: GenerationContext, deps: StageDeps) 
                 },
                 input_tokens=tokens["input"],
                 output_tokens=tokens["output"],
+                raw_output=result.text or "",
             )
 
     fit_warnings = type_fit_warnings(
@@ -4769,6 +4776,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                     error_code="empty_response",
                     input_tokens=inp,
                     output_tokens=outp,
+                    raw_output=result.text or "",
                 )
                 raise error
             await deps.end_ai(
@@ -4777,6 +4785,7 @@ async def stage_writing(ctx: GenerationContext, deps: StageDeps) -> dict:
                 output={"section_id": section_id, "chars": len(content)},
                 input_tokens=inp,
                 output_tokens=outp,
+                raw_output=result.text or "",
             )
             overlap = section_overlap_warning(content, previous_contents)
             if overlap:
@@ -5335,6 +5344,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 output={"kept_original": True, "empty_response": not bool(revised)},
                 input_tokens=inp,
                 output_tokens=outp,
+                raw_output=result.text or "",
             )
             ctx.warnings.append(
                 f"风格润色第 {index}/{total_chunks} 段输出异常（空内容或明显过短），保留原文"
@@ -5397,6 +5407,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                     },
                     input_tokens=inp,
                     output_tokens=outp,
+                    raw_output=result.text or "",
                 )
                 ctx.warnings.append(
                     f"风格润色第 {index}/{total_chunks} 段发现语义回归，已优先回退 "
@@ -5412,6 +5423,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 output={"kept_original": True, "claim_guard": True, **chunk_guard},
                 input_tokens=inp,
                 output_tokens=outp,
+                raw_output=result.text or "",
             )
             failure_text = "；".join(
                 list(chunk_guard.get("failures", [])[:2])
@@ -5455,6 +5467,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
             output={"chunk_index": index, "chars": len(revised)},
             input_tokens=inp,
             output_tokens=outp,
+            raw_output=result.text or "",
         )
 
     all_failed = failed_chunks == total_chunks
@@ -6769,6 +6782,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 output={"kept_original": True, "empty_response": not bool(revised)},
                 input_tokens=inp,
                 output_tokens=outp,
+                raw_output=result.text or "",
             )
             ctx.warnings.append(
                 f"去 AI 味第 {index}/{total_chunks} 段输出异常（空内容或明显过短），保留原文"
@@ -6834,6 +6848,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                     },
                     input_tokens=inp,
                     output_tokens=outp,
+                    raw_output=result.text or "",
                 )
                 ctx.warnings.append(
                     f"去 AI 味第 {index}/{total_chunks} 段发现语义回归，已优先回退 "
@@ -6860,6 +6875,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 },
                 input_tokens=inp,
                 output_tokens=outp,
+                raw_output=result.text or "",
             )
             risk_preview = "；".join(
                 str(item.get("sentence") or "")[:60]
@@ -6893,6 +6909,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
                 output={"kept_original": True, "preservation_guard": True, **preservation},
                 input_tokens=inp,
                 output_tokens=outp,
+                raw_output=result.text or "",
             )
             detail_preview = "；".join(preservation["failures"][:2])
             ctx.warnings.append(
@@ -6911,6 +6928,7 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
             output={"chunk_index": index, "chars": len(revised)},
             input_tokens=inp,
             output_tokens=outp,
+            raw_output=result.text or "",
         )
 
     all_failed = failed_chunks == total_chunks

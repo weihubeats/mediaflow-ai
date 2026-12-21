@@ -6,6 +6,7 @@ Prompt 03：阶段尝试次数、耗时、Token、费用、错误分类与 run �
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -35,6 +36,18 @@ def _duration_ms(started_at: datetime | None, finished_at: datetime) -> int | No
     if started_at is None:
         return None
     return max(0, int((finished_at - started_at).total_seconds() * 1000))
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _token_usage(input_tokens: int | None, output_tokens: int | None) -> dict | None:
+    if input_tokens is None and output_tokens is None:
+        return None
+    inp = int(input_tokens or 0)
+    outp = int(output_tokens or 0)
+    return {"input": inp, "output": outp, "total": inp + outp}
 
 
 class StageRecorder:
@@ -213,6 +226,12 @@ class StageRecorder:
         model_params: dict | None = None,
     ) -> str:
         async with self._factory() as session:
+            prompt_text = (
+                prompt_content if prompt_content is not None else rendered_prompt
+            )
+            resolved_input_hash = prompt_hash or (
+                _sha256_text(prompt_text) if prompt_text is not None else ""
+            )
             stage = StageRun(
                 run_id=run_id,
                 stage_key=stage_key,
@@ -224,14 +243,12 @@ class StageRecorder:
                 template_version=template_version,
                 model=model,
                 provider_name=provider_name,
-                prompt_content=(
-                    prompt_content
-                    if prompt_content is not None
-                    else (rendered_prompt if rendered_prompt is not None else None)
-                ),
-                prompt_hash=prompt_hash or "",
+                prompt_content=prompt_text,
+                prompt_hash=resolved_input_hash,
                 prompt_meta=prompt_meta or None,
                 model_params=model_params or None,
+                input_hash=resolved_input_hash,
+                input_chars=len(prompt_text) if prompt_text is not None else None,
                 input_snapshot={"prompt": rendered_prompt[:_MAX_INPUT_SNAPSHOT]} if rendered_prompt else None,
                 started_at=_now(),
             )
@@ -252,6 +269,7 @@ class StageRecorder:
         currency: str = "",
         error_code: str = "",
         model_params: dict | None = None,
+        raw_output: str | None = None,
     ) -> None:
         async with self._factory() as session:
             stage = await session.get(StageRun, stage_run_id)
@@ -268,6 +286,13 @@ class StageRecorder:
             stage.currency = currency or ""
             if model_params is not None:
                 stage.model_params = model_params
+            # 原始模型输出与指纹：None 表示未记录，"" 表示模型确实返回空文本；
+            # 输出指纹/字符数只基于真实模型原始输出，不用解析结果或审计 JSON 冒充。
+            if raw_output is not None:
+                stage.raw_output = raw_output
+                stage.output_hash = _sha256_text(raw_output)
+                stage.output_chars = len(raw_output)
+            stage.token_usage = _token_usage(input_tokens, output_tokens)
             stage.duration_ms = _duration_ms(stage.started_at, finished_at)
             stage.finished_at = finished_at
             await session.commit()

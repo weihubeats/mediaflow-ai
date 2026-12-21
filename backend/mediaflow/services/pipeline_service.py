@@ -1444,6 +1444,7 @@ class PipelineService:
                 output_tokens=outp,
                 estimated_cost=cost,
                 currency=currency,
+                raw_output=raw_text,
             )
             await _refresh_run_usage()
             raise error
@@ -1460,6 +1461,7 @@ class PipelineService:
                 output_tokens=outp,
                 estimated_cost=cost,
                 currency=currency,
+                raw_output=raw_text,
             )
             await _refresh_run_usage()
             raise error from exc
@@ -1470,6 +1472,7 @@ class PipelineService:
             output_tokens=outp,
             estimated_cost=cost,
             currency=currency,
+            raw_output=raw_text,
         )
         titles = []
         for item in (data.get("titles") or [])[:8]:

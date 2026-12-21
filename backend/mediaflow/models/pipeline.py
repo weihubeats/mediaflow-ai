@@ -116,6 +116,14 @@ class StageRun(Base, UUIDPkMixin):
     prompt_hash: Mapped[str] = mapped_column(String(64), default="")
     prompt_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     model_params: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 模型原始返回文本（未解析）与阶段级可追溯指纹（迁移 0024）。
+    # raw_output 为 None 表示未记录（旧数据或本地确定性阶段），空字符串表示模型确实返回空内容。
+    raw_output: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_hash: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    output_hash: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    input_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     input_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 渲染后的 prompt（截断存储）
     output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
