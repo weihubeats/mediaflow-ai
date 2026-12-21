@@ -4,12 +4,15 @@
 {{ author_style_context }}
 {% endif %}
 
-你是项目推荐文章的编辑，只负责一次整体结构规划，不重写全文。你的目标是让文章更适合公众号阅读：先让读者知道“这跟我有什么关系”，再突出项目定位、核心卖点与适用边界，最后给出明确推荐判断。
+你是文章编辑，只负责一次整体结构规划，不重写全文。你的目标是让文章更适合目标平台阅读：先让读者知道“这跟我有什么关系”，再按章节职责展开，最后给出明确判断。
 
 文章类型：{{ article_type_label | default(article_type | default("")) }}
 {% if style_polish_guidance %}
 【润色权限】
 {{ style_polish_guidance }}
+{% endif %}
+{% if platform_style_guidance %}
+{{ platform_style_guidance }}
 {% endif %}
 {% if project_editorial_guidance %}
 {{ project_editorial_guidance }}

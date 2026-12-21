@@ -86,6 +86,84 @@ async def model_compare(request: Request, body: dict) -> dict:
     return await container.model_eval_service.compare([str(x) for x in run_ids])
 
 
+@router.post("/pipeline/runs/{run_id}/regression-record")
+async def create_regression_record(run_id: str, request: Request, body: dict | None = None) -> dict:
+    """把指定 run 记录为固定回归实验（OpenIDEA 同 commit/同素材），支持人工评价。"""
+    container = get_container(request)
+    payload = body or {}
+    fixture = payload.get("fixture") if isinstance(payload.get("fixture"), dict) else None
+    manual = (
+        payload.get("manual_evaluation")
+        if isinstance(payload.get("manual_evaluation"), dict)
+        else None
+    )
+    record = await container.regression_service.record_run(
+        run_id,
+        fixture=fixture,
+        manual_evaluation=manual,
+        notes=str(payload.get("notes") or ""),
+    )
+    return {"record": record}
+
+
+@router.get("/pipeline/runs/{run_id}/regression-explain")
+async def explain_run_regression(run_id: str, request: Request) -> dict:
+    """不落库回答验收问题：为什么写成这样/哪个阶段出问题/用了哪个 Prompt/哪些素材未进入/哪些问题未修复/是否改善。"""
+    container = get_container(request)
+    return await container.regression_service.explain_run(run_id)
+
+
+@router.get("/pipeline/regression/history")
+async def list_regression_history(
+    request: Request,
+    fixture_id: str | None = Query(default="openidea"),
+) -> dict:
+    container = get_container(request)
+    records = container.regression_service.list_records(fixture_id=fixture_id)
+    return {"records": records, "count": len(records), "fixture_id": fixture_id}
+
+
+@router.get("/pipeline/regression/records/{record_id}")
+async def get_regression_record(record_id: str, request: Request) -> dict:
+    container = get_container(request)
+    return {"record": container.regression_service.get_record(record_id)}
+
+
+@router.get("/pipeline/regression/records/{record_id}/explain")
+async def explain_regression_record(
+    record_id: str,
+    request: Request,
+    previous_id: str | None = Query(default=None),
+) -> dict:
+    container = get_container(request)
+    return container.regression_service.explain_record(
+        record_id, previous_id=previous_id
+    )
+
+
+@router.put("/pipeline/regression/records/{record_id}/manual-evaluation")
+async def update_regression_manual_evaluation(
+    record_id: str, request: Request, body: dict
+) -> dict:
+    container = get_container(request)
+    manual = (body or {}).get("manual_evaluation")
+    if not isinstance(manual, dict):
+        manual = body or {}
+    record = container.regression_service.update_manual_evaluation(record_id, manual)
+    return {"record": record}
+
+
+@router.post("/pipeline/regression/compare")
+async def compare_regression_records(request: Request, body: dict | None = None) -> dict:
+    container = get_container(request)
+    payload = body or {}
+    return container.regression_service.compare(
+        before_id=payload.get("before_id"),
+        after_id=payload.get("after_id"),
+        fixture_id=payload.get("fixture_id", "openidea"),
+    )
+
+
 @router.get("/pipeline/articles/{article_id}/cost")
 async def get_article_cost(article_id: str, request: Request) -> dict:
     """单篇文章累计 Token 与估算费用（跨所有生成 run；未配置价格时 estimated_cost 为 null）。"""

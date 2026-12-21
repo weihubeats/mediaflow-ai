@@ -19,7 +19,15 @@ from mediaflow.sources.base import (
     SourceProvider,
 )
 from mediaflow.sources.github.analysis import RepositoryAnalysisBuilder
-from mediaflow.sources.github.analyzer import RepositoryAnalyzer, SampledFile
+from mediaflow.sources.github.analyzer import (
+    DEFAULT_LIMITS,
+    SKIP_BUDGET_EXHAUSTED,
+    SKIP_EMPTY_CONTENT,
+    SKIP_FETCH_FAILED,
+    SKIP_FILE_TOO_LARGE,
+    RepositoryAnalyzer,
+    SampledFile,
+)
 from mediaflow.sources.github.client import GitHubClient, GitHubNotFoundError
 from mediaflow.sources.github.images import (
     classify_image_role,
@@ -32,6 +40,7 @@ from mediaflow.sources.github.markdown_sections import (
     collect_excluded_sections,
     parse_markdown_sections,
 )
+from mediaflow.sources.github.symbol_slicing import slice_source
 from mediaflow.sources.github.urls import GitHubTarget, parse_github_url
 from mediaflow.sources.urls import normalize_url
 
@@ -45,6 +54,59 @@ class GitHubProvider(SourceProvider):
 
     def __init__(self, client: GitHubClient | None = None):
         self._client = client or GitHubClient()
+
+    async def _sample_one(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        branch: str,
+        path: str,
+        category: str,
+        analyzer: RepositoryAnalyzer,
+        warnings: list[str],
+        enable_symbol_slicing: bool = True,
+    ) -> SampledFile:
+        """拉取单文件原文 → （源码）符号切片 → 预算截断。任何失败都返回明确标记 skipped 的记录。
+
+        绝不返回 0 字符空壳作为成功采集；也不把跳过记录加入 evidence_index。
+        """
+        fetch_cap = int(analyzer.limits["source_fetch_max_chars"])
+        per_file_cap = (
+            analyzer.limits["readme_max_chars"] if category == "readme"
+            else analyzer.limits["doc_file_max_chars"] if category == "doc"
+            else analyzer.limits["source_file_max_chars"]
+        )
+        try:
+            raw = await self._client.get_blob_content(
+                owner, repo, branch, path, max_chars=fetch_cap
+            )
+        except Exception as exc:  # noqa: BLE001 单文件失败不阻断
+            warnings.append(f"文件 {path} 读取失败: {exc}")
+            return analyzer.skipped(path, category, SKIP_FETCH_FAILED)
+
+        if not raw or not raw.strip():
+            warnings.append(f"跳过空文件 {path}")
+            return analyzer.skipped(path, category, SKIP_EMPTY_CONTENT)
+
+        symbols_meta: list[dict] = []
+        content_to_budget = raw
+        if enable_symbol_slicing and category == "source":
+            sliced = slice_source(raw, path, max_chars=int(per_file_cap))
+            content_to_budget = sliced["text"] or raw[:int(per_file_cap)]
+            symbols_meta = sliced.get("symbols") or []
+            if sliced.get("sliced") and sliced.get("coverage", 1.0) < 1.0:
+                warnings.append(
+                    f"源码 {path} 按符号切片：采纳 {len(symbols_meta)}/{sliced.get('identified_symbols', 0)} "
+                    f"个符号（优先保留入口/核心类/关键函数）"
+                )
+
+        sampled = analyzer.truncate(path, category, content_to_budget)
+        if sampled is None:
+            warnings.append(f"预算耗尽，跳过文件 {path}（不计入成功采集）")
+            return analyzer.skipped(path, category, SKIP_BUDGET_EXHAUSTED, original_chars=len(raw))
+        sampled.symbols = symbols_meta
+        return sampled
 
     # ---- inspect：轻探测 ----
 
@@ -115,10 +177,7 @@ class GitHubProvider(SourceProvider):
     async def _fetch_repo_analysis(self, url: str, normalized: str, target: GitHubTarget,
                                    options: dict) -> SourceDocument:
         warnings: list[str] = []
-        limits = {k: v for k, v in options.items() if k in (
-            "readme_max_chars", "source_file_max_chars", "max_source_files",
-            "max_doc_files", "max_total_chars", "max_file_size_bytes",
-        )}
+        limits = {k: v for k, v in options.items() if k in DEFAULT_LIMITS}
         analyzer = RepositoryAnalyzer(limits=limits)
 
         repo = await self._client.get_repo(target.owner, target.repo)
@@ -143,7 +202,7 @@ class GitHubProvider(SourceProvider):
         tree_files = analyzer.analyze_tree(tree_data, primary_languages)
         plan = analyzer.plan(tree_files)
 
-        # README
+        # README（专用接口，独立预算池；不参与符号切片）
         await self._progress("获取 README")
         readme_text = ""
         try:
@@ -154,6 +213,9 @@ class GitHubProvider(SourceProvider):
             warnings.append("仓库没有 README")
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"README 获取失败: {exc}")
+        if readme_text and not readme_text.strip():
+            warnings.append("README 内容为空，跳过")
+            readme_text = ""
 
         # README 章节语义识别：只做标注，原文与图片清单完整保留
         readme_sections = parse_markdown_sections(readme_text) if readme_text else []
@@ -190,33 +252,34 @@ class GitHubProvider(SourceProvider):
                 "（原文完整保留，可在素材中心手动恢复）"
             )
 
-        # 采样文件内容
+        # 采样文件内容（含 skipped 记录，供采集诊断统计；skipped 不进 evidence_index）
         sampled: list[SampledFile] = []
         analyzer.reset_budget()
         if readme_text:
-            sampled.append(analyzer.truncate("README.md", "readme", readme_text))
+            readme_sample = analyzer.truncate("README.md", "readme", readme_text)
+            if readme_sample is not None:
+                sampled.append(readme_sample)
+            else:
+                warnings.append("README 超出独立预算池，跳过")
         total_planned = sum(len(items) for items in plan.values())
+        planned_count = total_planned + (1 if readme_text else 0)
         done = 0
         for category, items in plan.items():
             for tree_file in items:
-                if tree_file.size > analyzer.limits["max_file_size_bytes"]:
-                    sampled.append(SampledFile(
-                        path=tree_file.path, category=tree_file.category, content="",
-                        chars=0, truncated=False,
-                    ))
-                    warnings.append(f"跳过大文件 {tree_file.path}（{tree_file.size} bytes）")
-                    continue
                 done += 1
                 if done % 3 == 0 or done == total_planned:
                     await self._progress(f"采样源码 {done}/{total_planned}")
-                try:
-                    content = await self._client.get_blob_content(
-                        target.owner, target.repo, branch, tree_file.path,
-                        max_chars=analyzer.limits["source_file_max_chars"] + 2000,
-                    )
-                    sampled.append(analyzer.truncate(tree_file.path, category, content))
-                except Exception as exc:  # noqa: BLE001 单文件失败不阻断
-                    warnings.append(f"文件 {tree_file.path} 读取失败: {exc}")
+                if tree_file.size > analyzer.limits["max_file_size_bytes"]:
+                    warnings.append(f"跳过大文件 {tree_file.path}（{tree_file.size} bytes）")
+                    sampled.append(analyzer.skipped(
+                        tree_file.path, tree_file.category, SKIP_FILE_TOO_LARGE, tree_file.size))
+                    continue
+                sampled.append(await self._sample_one(
+                    owner=target.owner, repo=target.repo, branch=branch,
+                    path=tree_file.path, category=category,
+                    analyzer=analyzer, warnings=warnings,
+                ))
+        _ = planned_count  # 诊断用：计划文件数（README + plan）
 
         # 图片提取：README + 文档文件
         await self._progress("提取图片链接")
@@ -247,6 +310,9 @@ class GitHubProvider(SourceProvider):
         except Exception:  # noqa: BLE001
             warnings.append("Issues 获取失败")
 
+        # 采集诊断（Task 4）：成功率 / 预算分配 / 截断与空内容文件清单
+        collection_diagnostics = _build_collection_diagnostics(analyzer, sampled, planned_count)
+
         # 报告（确定性事实，可追溯）：保留 commit SHA 以便证据链定位到具体版本
         commit_sha = ""
         if commits:
@@ -260,6 +326,7 @@ class GitHubProvider(SourceProvider):
             commit_sha=commit_sha,
             repo_url=f"https://github.com/{repo.get('full_name') or target.slug}",
             branch=branch,
+            collection_diagnostics=collection_diagnostics,
         )
         analysis = builder.build()
         analysis["generated_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -302,6 +369,7 @@ class GitHubProvider(SourceProvider):
                 "languages": languages,
                 "tree_stats": analyzer.tree_stats,
                 "sampling_limits": analyzer.limits,
+                "collection_diagnostics": collection_diagnostics,
                 "analysis": analysis,  # RepositoryAnalysis 报告（事实可追溯）
                 # 章节语义标注与默认过滤结果（均不删改原始 SourceDocument）
                 "markdown_sections": readme_section_dicts,
@@ -341,16 +409,20 @@ class GitHubProvider(SourceProvider):
         analyzer.reset_budget()
 
         sampled: list[SampledFile] = []
+        planned_count = sum(len(items) for items in plan.values())
         for category, items in plan.items():
             for tree_file in items:
-                try:
-                    content = await self._client.get_blob_content(
-                        target.owner, target.repo, branch, tree_file.path,
-                        max_chars=analyzer.limits["source_file_max_chars"] + 2000,
-                    )
-                    sampled.append(analyzer.truncate(tree_file.path, category, content))
-                except Exception as exc:  # noqa: BLE001
-                    warnings.append(f"文件 {tree_file.path} 读取失败: {exc}")
+                if tree_file.size > analyzer.limits["max_file_size_bytes"]:
+                    warnings.append(f"跳过大文件 {tree_file.path}（{tree_file.size} bytes）")
+                    sampled.append(analyzer.skipped(
+                        tree_file.path, tree_file.category, SKIP_FILE_TOO_LARGE, tree_file.size))
+                    continue
+                sampled.append(await self._sample_one(
+                    owner=target.owner, repo=target.repo, branch=branch,
+                    path=tree_file.path, category=category,
+                    analyzer=analyzer, warnings=warnings,
+                ))
+        subtree_diagnostics = _build_collection_diagnostics(analyzer, sampled, planned_count)
 
         images: list[SourceImage] = []
         for doc_file in sampled:
@@ -361,11 +433,12 @@ class GitHubProvider(SourceProvider):
                 ))
         images = _dedupe_images(images)[:15]
 
+        collected_files = [f for f in sampled if f.collected]
         body_lines = [f"# {target.owner}/{target.repo} 子目录：{target.path}", ""]
-        for f in sampled:
+        for f in collected_files:
             if f.category == "doc":
                 body_lines.append(f.content)
-        for f in sampled:
+        for f in collected_files:
             if f.category == "source":
                 lang = f.path.rsplit(".", 1)[-1] if "." in f.path else ""
                 body_lines.append(f"\n## {f.path}\n\n```{lang}\n{f.content}\n```")
@@ -386,7 +459,12 @@ class GitHubProvider(SourceProvider):
                 "branch": branch,
                 "path": target.path,
                 "repo": {"full_name": repo.get("full_name"), "description": repo.get("description")},
-                "sampled": [{"path": f.path, "category": f.category, "chars": f.chars} for f in sampled],
+                "sampled": [
+                    {"path": f.path, "category": f.category, "chars": f.chars,
+                     "status": f.status, "skip_reason": f.skip_reason}
+                    for f in sampled
+                ],
+                "collection_diagnostics": subtree_diagnostics,
             },
             fetch_status="fetched",
             warnings=warnings,
@@ -563,6 +641,38 @@ class GitHubProvider(SourceProvider):
         hook = getattr(self, "_progress_hook", None)
         if hook is not None:
             await hook(message)
+
+
+def _build_collection_diagnostics(
+    analyzer: RepositoryAnalyzer, sampled: list[SampledFile], planned_count: int
+) -> dict:
+    """汇总文件采集成功率、预算分配、截断/跳过/空内容清单（确定性，供诊断面板）。"""
+    total = len(sampled) or planned_count
+    succeeded = [f for f in sampled if f.collected]
+    skipped = [f for f in sampled if f.status == "skipped"]
+    truncated = [f for f in sampled if f.truncated and f.collected]
+    empty = [f for f in sampled if f.status == "skipped" and f.skip_reason in ("empty_content",)]
+    return {
+        "planned_files": planned_count,
+        "attempted_files": total,
+        "collected_files": len(succeeded),
+        "skipped_files": len(skipped),
+        "success_rate": round(len(succeeded) / total, 4) if total else 0.0,
+        "budget": analyzer.budget_report(),
+        "truncated_files": [
+            {"path": f.path, "original_chars": f.original_chars,
+             "kept_chars": max(0, f.original_chars - f.omitted_chars),
+             "omitted_chars": f.omitted_chars}
+            for f in truncated
+        ],
+        "empty_files": [
+            {"path": f.path, "reason": f.skip_reason} for f in empty
+        ],
+        "skipped_files_detail": [
+            {"path": f.path, "reason": f.skip_reason, "original_chars": f.original_chars}
+            for f in skipped
+        ],
+    }
 
 
 def _dedupe_images(images: list[SourceImage]) -> list[SourceImage]:

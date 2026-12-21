@@ -121,6 +121,39 @@ def _is_source_code_file(path: str, evidence_type: str = "", category: str = "")
     return PurePosixPath(str(path or "")).suffix.lower() in _SOURCE_CODE_EXTENSIONS
 
 
+def _is_important_evidence(item: dict[str, Any]) -> bool:
+    """判定重要证据（源码/README 或高相关度），用于「未被使用的重要证据」诊断。"""
+    etype = str(item.get("evidence_type") or "").upper()
+    if etype in ("SOURCE_CODE", "README"):
+        return True
+    relevance = item.get("relevance")
+    try:
+        return relevance is not None and float(relevance) >= 0.7
+    except (TypeError, ValueError):
+        return False
+
+
+def _unused_important_evidence(
+    important_evidence: list[dict[str, Any]], *, used_paths: set[str]
+) -> list[dict[str, Any]]:
+    """未被写作阶段使用（既未进入 Prompt 摘录也未被正文引用）的重要证据。"""
+    unused: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in important_evidence or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not path or path in used_paths or path in seen:
+            continue
+        seen.add(path)
+        unused.append({
+            "path": path,
+            "evidence_type": str(item.get("evidence_type") or ""),
+            "relevance": item.get("relevance"),
+        })
+    return unused
+
+
 # ---------------------------------------------------------------------------
 # GitHub 采集概览
 # ---------------------------------------------------------------------------
@@ -134,11 +167,31 @@ def summarize_github_collection(analysis: Any) -> dict[str, Any] | None:
     raw_files = sampling.get("files") if isinstance(sampling.get("files"), list) else []
     files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    truncated_files: list[dict[str, Any]] = []
+    empty_files: list[dict[str, Any]] = []
+    skipped_files: list[dict[str, Any]] = []
     for raw in raw_files:
         if not isinstance(raw, dict):
             continue
         path = str(raw.get("path") or "").strip()
         if not path:
+            continue
+        status = str(raw.get("status") or "sampled")
+        skip_reason = str(raw.get("skip_reason") or "")
+        original_chars = raw.get("original_chars")
+        chars = raw.get("chars")
+        # 跳过/空内容文件不得计入成功采集与 collected_files
+        if status == "skipped":
+            if skip_reason == "empty_content":
+                empty_files.append({"path": path, "reason": skip_reason})
+            else:
+                skipped_files.append({
+                    "path": path, "reason": skip_reason,
+                    "original_chars": original_chars or 0,
+                })
+            continue
+        if not str(raw.get("content") or raw.get("excerpt") or "").strip() and not chars:
+            empty_files.append({"path": path, "reason": skip_reason or "empty_content"})
             continue
         entry = {
             "path": path,
@@ -148,6 +201,13 @@ def summarize_github_collection(analysis: Any) -> dict[str, Any] | None:
         if path not in seen_paths:
             seen_paths.add(path)
             files.append(entry)
+        if raw.get("truncated"):
+            truncated_files.append({
+                "path": path,
+                "original_chars": original_chars if original_chars is not None else chars or 0,
+                "kept_chars": chars or 0,
+                "omitted_chars": raw.get("omitted_chars") or 0,
+            })
     evidence_entries: list[dict[str, Any]] = []
     raw_evidence = analysis.get("evidence_index")
     if isinstance(raw_evidence, list) and raw_evidence:
@@ -167,6 +227,7 @@ def summarize_github_collection(analysis: Any) -> dict[str, Any] | None:
                     "claim_summary": str(
                         raw.get("claim_summary") or raw.get("summary") or raw.get("excerpt") or ""
                     ),
+                    "relevance": raw.get("relevance"),
                 }
             )
     elif files:
@@ -211,6 +272,14 @@ def summarize_github_collection(analysis: Any) -> dict[str, Any] | None:
     )
     readme_only = (not has_source_code) and (has_readme or bool(files))
     raw_sections = analysis.get("sections") if isinstance(analysis.get("sections"), list) else []
+    sampling_diag = sampling.get("diagnostics") if isinstance(sampling.get("diagnostics"), dict) else {}
+    attempted = int(sampling_diag.get("attempted_files") or sampling_diag.get("planned_files") or 0)
+    if not attempted:
+        attempted = len(files) + len(truncated_files) + len(empty_files) + len(skipped_files)
+    success_rate = sampling_diag.get("success_rate")
+    if success_rate is None:
+        success_rate = round(len(files) / attempted, 4) if attempted else 0.0
+    budget = sampling_diag.get("budget") if isinstance(sampling_diag.get("budget"), dict) else {}
     return {
         "collected_files": [item["path"] for item in files],
         "collected_files_count": len(files),
@@ -230,6 +299,23 @@ def summarize_github_collection(analysis: Any) -> dict[str, Any] | None:
         "has_source_code": bool(has_source_code),
         "has_readme": bool(has_readme),
         "readme_only": bool(readme_only),
+        # ---- Task 4 采集质量诊断 ----
+        "attempted_files": attempted,
+        "success_rate": success_rate,
+        "budget_allocation": budget,
+        "truncated_files": truncated_files,
+        "empty_files": empty_files,
+        "skipped_files": skipped_files,
+        "skipped_files_count": len(skipped_files),
+        "important_evidence": [
+            {
+                "path": str(item.get("path") or ""),
+                "evidence_type": str(item.get("evidence_type") or ""),
+                "relevance": item.get("relevance"),
+            }
+            for item in evidence_entries
+            if _is_important_evidence(item)
+        ],
     }
 
 
@@ -1211,6 +1297,14 @@ def build_run_context_diagnostics(
         "has_source_code": False,
         "has_readme": False,
         "readme_only": False,
+        "attempted_files": 0,
+        "success_rate": 0.0,
+        "budget_allocation": {},
+        "truncated_files": [],
+        "empty_files": [],
+        "skipped_files": [],
+        "skipped_files_count": 0,
+        "important_evidence": [],
     }
     collected_files = list(github_collection.get("collected_files") or [])
 
@@ -1299,6 +1393,22 @@ def build_run_context_diagnostics(
         },
         "all_prompt_files": all_stats["prompt_files"],
         "all_prompt_files_count": all_stats["prompt_count"],
+        # ---- Task 4 采集质量诊断 ----
+        "attempted_files": int(github_collection.get("attempted_files") or 0),
+        "collection_success_rate": github_collection.get("success_rate", 0.0),
+        "budget_allocation": github_collection.get("budget_allocation") or {},
+        "truncated_files": list(github_collection.get("truncated_files") or []),
+        "empty_files": list(github_collection.get("empty_files") or []),
+        "skipped_files": list(github_collection.get("skipped_files") or []),
+        "skipped_files_count": int(github_collection.get("skipped_files_count") or 0),
+        "writing_used_source_files": [
+            path for path in writing_excerpt
+            if _is_source_code_file(path)
+        ],
+        "unused_important_evidence": _unused_important_evidence(
+            github_collection.get("important_evidence") or [],
+            used_paths=set(writing_excerpt) | set(cited_files),
+        ),
         "funnel": [
             {
                 "key": "collected",
@@ -1430,6 +1540,7 @@ def build_run_context_diagnostics(
         unavailable_ids.extend(sec_unavail_ids)
         unavailable_paths.extend(sec_unavail_paths)
         excerpt_chars += int(audit.get("source_evidence_chars") or 0)
+        candidate_total = len(sec_ids) + len(sec_omitted_ids) + len(sec_unavail_ids)
         per_section.append(
             {
                 "section_id": audit.get("section_id"),
@@ -1442,6 +1553,10 @@ def build_run_context_diagnostics(
                 "unavailable_file_paths": sec_unavail_paths,
                 "source_evidence_budget": int(audit.get("source_evidence_budget") or 0),
                 "source_evidence_chars": int(audit.get("source_evidence_chars") or 0),
+                # 每章证据覆盖率：已注入 / (已注入 + 预算省略 + 无正文)
+                "evidence_coverage": round(len(sec_ids) / candidate_total, 4) if candidate_total else 0.0,
+                "evidence_complete": bool(audit.get("evidence_complete")),
+                "readme_only": bool(audit.get("readme_only")),
             }
         )
     source_evidence_overview = {

@@ -138,6 +138,8 @@ class SourceEvidenceCandidate:
     content: str
     excerpt: str
     url: str = ""
+    source_line_start: int | None = None
+    source_line_end: int | None = None
     keywords: set[str] = field(default_factory=set)
 
     def to_meta(self) -> dict[str, Any]:
@@ -170,6 +172,8 @@ class InjectedSourceEvidence:
     excerpt_end_line: int | None
     excerpt_truncated: bool
     url: str = ""
+    source_line_start: int | None = None
+    source_line_end: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,6 +183,8 @@ class InjectedSourceEvidence:
             "commit_sha": self.commit_sha,
             "line_start": self.line_start,
             "line_end": self.line_end,
+            "source_line_start": self.source_line_start,
+            "source_line_end": self.source_line_end,
             "claim_summary": self.claim_summary,
             "relevance": self.relevance,
             "excerpt": self.excerpt,
@@ -277,10 +283,13 @@ def _render_injected_block(item: InjectedSourceEvidence) -> str:
         meta.append(item.evidence_type)
     if item.commit_sha:
         meta.append(f"commit={item.commit_sha}")
-    if item.line_start is not None:
-        line = str(item.line_start)
-        if item.line_end is not None and item.line_end != item.line_start:
-            line += f"-{item.line_end}"
+    # 符号切片证据展示原始文件真实行号；普通证据展示摘录行号
+    shown_start = item.source_line_start or item.line_start
+    shown_end = item.source_line_end or item.line_end
+    if shown_start is not None:
+        line = str(shown_start)
+        if shown_end is not None and shown_end != shown_start:
+            line += f"-{shown_end}"
         meta.append(f"行 {line}")
     if meta:
         header += f"（{'；'.join(meta)}）"
@@ -414,7 +423,13 @@ class SectionEvidenceIndex:
                 relevance = _parse_relevance(raw.get("relevance"))
                 if relevance is None:
                     relevance = _default_relevance(evidence_type, path, summary, line_start)
-                content = content_by_path.get(path) or str(raw.get("excerpt") or "")
+                # 符号级证据自带符号正文（真实行号头），优先于整份切片正文；
+                # 这样章节级检索注入的是相关函数/类本身，而不是整份文件的头部。
+                content = (
+                    str(raw.get("content") or "")
+                    or content_by_path.get(path)
+                    or str(raw.get("excerpt") or "")
+                )
                 excerpt = str(raw.get("excerpt") or content or "")
                 self._add_candidate(
                     SourceEvidenceCandidate(
@@ -430,6 +445,8 @@ class SectionEvidenceIndex:
                         content=content,
                         excerpt=excerpt,
                         url=str(raw.get("url") or ""),
+                        source_line_start=_to_int(raw.get("source_line_start")),
+                        source_line_end=_to_int(raw.get("source_line_end")),
                     )
                 )
             return
@@ -550,6 +567,8 @@ class SectionEvidenceIndex:
                 excerpt_end_line=end_line,
                 excerpt_truncated=truncated,
                 url=candidate.url,
+                source_line_start=candidate.source_line_start,
+                source_line_end=candidate.source_line_end,
             )
             # 预算按实际注入的完整文本块（含证据头/代码围栏）计，不只按摘录字符，
             # 否则摘录很短但元数据很多时 Prompt 会超出独立源码预算。

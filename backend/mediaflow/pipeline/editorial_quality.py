@@ -37,6 +37,7 @@ from mediaflow.pipeline.article_types import (
 )
 from mediaflow.pipeline.author_voice import author_style_metrics
 from mediaflow.pipeline.claims import CAUSAL_MARKERS, CERTAINTY_MARKERS, HEDGE_MARKERS
+from mediaflow.pipeline.platform_style import analyze_platform_reading_experience
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])|\n+")
@@ -3263,11 +3264,13 @@ def _all_issues(
     type_issues: list[dict] | None = None,
     project_issues: list[dict] | None = None,
     deep_issues: list[dict] | None = None,
+    platform_issues: list[dict] | None = None,
 ) -> list[dict]:
     issues: list[dict] = []
     issues.extend(type_issues or [])
     issues.extend(project_issues or [])
     issues.extend(deep_issues or [])
+    issues.extend(platform_issues or [])
     issues.extend(repetition_issues)
     issues.extend(argumentation_issues)
     issues.extend(completeness_issues)
@@ -3344,10 +3347,12 @@ def build_editorial_quality_review(
     title: str = "",
     article_type: str = "",
     review_checklist: list[str] | None = None,
+    platform: str = "",
 ) -> dict:
     """Independent Editorial Quality Review（不调用模型，不与事实审查混同）。
 
     传入 `article_type` 时追加类型特征的确定性检查与类型审查清单（只提示不阻断）。
+    传入 `platform="wechat"` 时追加公众号阅读体验确定性检查（命中问题进入 must_fix）。
     """
     parsed = _parse_article(content or "")
     article_sections = parsed["sections"]
@@ -3432,6 +3437,13 @@ def build_editorial_quality_review(
             "metrics": {},
         }
         deep_issues = []
+    platform_review, platform_issues = analyze_platform_reading_experience(
+        content or "",
+        platform=platform,
+        article_type=canonical_type,
+        sections=article_sections,
+        repetition=repetition,
+    )
     all_issues = _all_issues(
         repetition_issues,
         increment,
@@ -3442,6 +3454,7 @@ def build_editorial_quality_review(
         type_issues=type_issues,
         project_issues=project_issues,
         deep_issues=deep_issues,
+        platform_issues=platform_issues,
     )
     revisions = _build_required_revisions(all_issues)
     must_fix = [item for item in revisions if item.get("must_fix")]
@@ -3459,6 +3472,8 @@ def build_editorial_quality_review(
         quality_components.append(float(project_editorial.get("score") or 0))
     if deep_editorial.get("applicable"):
         quality_components.append(float(deep_editorial.get("score") or 0))
+    if platform_review.get("applicable"):
+        quality_components.append(float(platform_review.get("score") or 0))
     overall = round(sum(quality_components) / len(quality_components), 1)
     summary = (
         f"章节重复度 {repetition['degree']}%，信息增量 {increment['score']}/100，"
@@ -3471,6 +3486,10 @@ def build_editorial_quality_review(
         + (
             f"深度分析编辑问题 {len(deep_issues)} 处，"
             if deep_editorial.get("applicable") else ""
+        )
+        + (
+            f"平台阅读体验问题 {len(platform_issues)} 处，"
+            if platform_review.get("applicable") else ""
         )
         + f"必须修改段落 {len(must_fix)} 处"
     )
@@ -3532,6 +3551,13 @@ def build_editorial_quality_review(
                 deep_editorial.get("metrics", {}).get("structure_blocks", 0)
                 if deep_editorial.get("applicable") else 0
             ),
+            "platform_reading_experience_score": (
+                platform_review.get("score") if platform_review.get("applicable") else None
+            ),
+            "platform_reading_experience_issues": (
+                len(platform_issues) if platform_review.get("applicable") else 0
+            ),
+            "platform": platform_review.get("platform") or "",
             "target_words": target_words,
         },
         "warnings": [
@@ -3550,4 +3576,5 @@ def build_editorial_quality_review(
         },
         "project_editorial": project_editorial,
         "deep_analysis_editorial": deep_editorial,
+        "platform_reading_experience": platform_review,
     }

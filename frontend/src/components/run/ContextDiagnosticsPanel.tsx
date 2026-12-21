@@ -421,6 +421,173 @@ function StageAuditRow({ audit }: { audit: ContextStageAudit }) {
 }
 
 /** 上下文诊断面板：确定性展示采集→入选→Prompt 注入→模型引用漏斗、预算/截断与章节证据完整性。 */
+function BudgetBar({
+  label,
+  used,
+  pool,
+  tone = "primary",
+}: {
+  label: string;
+  used: number;
+  pool: number;
+  tone?: "primary" | "info" | "success";
+}) {
+  const pct = pool > 0 ? Math.min(100, Math.round((used / pool) * 100)) : 0;
+  return (
+    <div className="space-y-1" data-testid={`budget-bar-${label}`}>
+      <div className="flex items-center justify-between text-[10.5px] text-muted">
+        <span>{label}</span>
+        <span className="tabular-nums">
+          {formatNumber(used)} / {formatNumber(pool)} 字符（{pct}%）
+        </span>
+      </div>
+      <div className="h-2 w-full overflow-hidden rounded-full bg-muted-bg">
+        <div
+          className={cn(
+            "h-full rounded-full",
+            tone === "info" ? "bg-info" : tone === "success" ? "bg-success" : "bg-primary",
+          )}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function CollectionQualitySection({ overview, sections }: {
+  overview: NonNullable<ContextDiagnostics["github_overview"]>;
+  sections: NonNullable<ContextDiagnostics["source_evidence_overview"]>["sections"];
+}) {
+  const attempted = overview.attempted_files ?? 0;
+  const successRate = overview.collection_success_rate ?? 0;
+  const budget = overview.budget_allocation || {};
+  const truncated = overview.truncated_files || [];
+  const empty = overview.empty_files || [];
+  const skipped = overview.skipped_files || [];
+  const writingUsedSource = overview.writing_used_source_files || [];
+  const unusedImportant = overview.unused_important_evidence || [];
+  const hasAny =
+    attempted > 0 ||
+    truncated.length > 0 ||
+    empty.length > 0 ||
+    skipped.length > 0 ||
+    Object.keys(budget).length > 0;
+  if (!hasAny) return null;
+  return (
+    <section
+      data-testid="collection-quality"
+      className="rounded-lg border border-border bg-white p-3"
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-foreground">
+          <FileCode2 size={13} className="text-primary" />
+          采集质量诊断
+        </div>
+        <Badge tone={successRate >= 0.8 ? "success" : successRate > 0 ? "warning" : "danger"}>
+          采集成功率 {formatPercent(successRate)}
+        </Badge>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="rounded-md border border-border bg-muted-bg/30 p-2" data-testid="quality-attempted">
+          <div className="text-[10.5px] text-muted">尝试采集</div>
+          <div className="text-lg font-semibold tabular-nums text-foreground">{attempted}</div>
+        </div>
+        <div className="rounded-md border border-border bg-muted-bg/30 p-2" data-testid="quality-collected">
+          <div className="text-[10.5px] text-muted">成功采集</div>
+          <div className="text-lg font-semibold tabular-nums text-success">
+            {overview.collected_files_count ?? overview.collected_files.length}
+          </div>
+        </div>
+        <div className="rounded-md border border-border bg-muted-bg/30 p-2" data-testid="quality-truncated-count">
+          <div className="text-[10.5px] text-muted">截断文件</div>
+          <div className="text-lg font-semibold tabular-nums text-warning">{truncated.length}</div>
+        </div>
+        <div className="rounded-md border border-border bg-muted-bg/30 p-2" data-testid="quality-empty-count">
+          <div className="text-[10.5px] text-muted">空内容 / 跳过</div>
+          <div className="text-lg font-semibold tabular-nums text-danger">
+            {empty.length + skipped.length}
+          </div>
+        </div>
+      </div>
+
+      {Object.keys(budget).length > 0 && (
+        <div className="mt-3 space-y-2" data-testid="budget-allocation">
+          <div className="text-[11px] font-medium text-foreground">预算分配（README 与源码分池）</div>
+          <BudgetBar label="README" used={budget.readme_used ?? 0} pool={budget.readme_pool ?? 0} tone="info" />
+          <BudgetBar label="源码" used={budget.source_used ?? 0} pool={budget.source_pool ?? 0} tone="success" />
+        </div>
+      )}
+
+      <div className="mt-3 grid gap-2 sm:grid-cols-2">
+        <CollapsibleFileList
+          title="截断文件"
+          paths={truncated.map(
+            (f) =>
+              `${f.path}（原 ${formatNumber(f.original_chars)} → 保留 ${formatNumber(f.kept_chars)}，省略 ${formatNumber(f.omitted_chars)} 字符）`,
+          )}
+          tone={truncated.length > 0 ? "warning" : "muted"}
+          testId="quality-truncated-files"
+          emptyText="没有文件被截断"
+        />
+        <CollapsibleFileList
+          title="空内容文件"
+          paths={empty.map((f) => `${f.path}（${f.reason}）`)}
+          tone={empty.length > 0 ? "danger" : "muted"}
+          testId="quality-empty-files"
+          emptyText="没有空内容文件"
+        />
+        <CollapsibleFileList
+          title="写作阶段实际使用的源码文件"
+          paths={writingUsedSource}
+          tone={writingUsedSource.length > 0 ? "success" : "muted"}
+          testId="quality-writing-source-files"
+          emptyText="写作阶段未使用源码摘录"
+        />
+        <CollapsibleFileList
+          title="未被使用的重要证据"
+          paths={unusedImportant.map((e) => e.path)}
+          tone={unusedImportant.length > 0 ? "warning" : "muted"}
+          testId="quality-unused-evidence"
+          emptyText="所有重要证据均已使用"
+        />
+      </div>
+
+      {sections.length > 0 && (
+        <div className="mt-3" data-testid="section-evidence-coverage">
+          <div className="mb-1.5 text-[11px] font-medium text-foreground">每章证据覆盖率</div>
+          <div className="space-y-1">
+            {sections.map((sec) => {
+              const pct = Math.round((sec.evidence_coverage ?? 0) * 100);
+              return (
+                <div
+                  key={sec.section_id}
+                  className="flex items-center gap-2 text-[10.5px]"
+                  data-testid={`section-coverage-${sec.section_id}`}
+                >
+                  <span className="w-28 shrink-0 truncate text-muted" title={sec.section_title}>
+                    {sec.section_title}
+                  </span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted-bg">
+                    <div
+                      className={cn(
+                        "h-full rounded-full",
+                        sec.evidence_complete ? "bg-success" : pct > 0 ? "bg-warning" : "bg-danger",
+                      )}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <span className="w-10 shrink-0 text-right tabular-nums text-foreground">{pct}%</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function ContextDiagnosticsPanel({ run }: { run: GenerationRunItem }) {
   const [truncationsOpen, setTruncationsOpen] = useState(false);
   const [stagesOpen, setStagesOpen] = useState(false);
@@ -639,6 +806,12 @@ export function ContextDiagnosticsPanel({ run }: { run: GenerationRunItem }) {
           </div>
         )}
       </section>
+
+      {/* Task 4 采集质量诊断 */}
+      <CollectionQualitySection
+        overview={overview}
+        sections={diagnostics.source_evidence_overview?.sections || []}
+      />
 
       {/* 预算使用 */}
       <section data-testid="budget-usage" className="rounded-lg border border-border bg-white p-3">

@@ -30,6 +30,15 @@
 {% if project_editorial_guidance %}
 {{ project_editorial_guidance }}
 {% endif %}
+{% if platform_style_guidance %}
+{{ platform_style_guidance }}
+{% endif %}
+{% if platform_quality_checks %}
+{{ platform_quality_checks }}
+{% endif %}
+{% if platform_quality_checks %}
+【must_fix_issues 输出要求】命中上方平台阅读体验检查的问题必须写入 must_fix_issues（属于 must_fix，不能只放 issues 或 suggestions）；修复只改表达、节奏、结构与开头结尾，不得删除事实、证据边界、源码证据或降低文章体裁的技术深度。
+{% endif %}
 {% if author_style_guidance %}
 {{ author_style_guidance }}
 {% endif %}
@@ -82,6 +91,9 @@
 {
   "score": 1-10,
   "issues": ["问题（注明位置；类型不匹配可写 article_type_mismatch：...，没有则空数组）"],
+  "must_fix_issues": [
+    {"issue_type": "platform_reading_experience", "message": "必须修复的平台阅读体验问题（公众号：开头钩子/超长段落/源码路径过度/素材不足表述/重复观点/读者收益/作者判断/结尾）", "excerpt": "原文片段", "suggestion": "只改表达与结构的修复建议"}
+  ],
   "suggestions": ["具体修改建议（最多 5 条；结构不匹配时建议重新组织章节）"],
   "whole_article_edits": [
     {"issue_type": "整体编辑问题类型", "message": "全文层面问题", "excerpt": "原文片段", "action": "rewrite_flow | restructure | hedge | add_info | adjust_narrative | adjust_article_type_fit", "suggestion": "具体修改建议"}
@@ -119,6 +131,9 @@ Claim 要求：
 {
   "score": 1-10,
   "issues": ["问题（注明位置；类型不匹配可写 article_type_mismatch：...，没有则空数组）"],
+  "must_fix_issues": [
+    {"issue_type": "platform_reading_experience", "message": "必须修复的平台阅读体验问题（公众号：开头钩子/超长段落/源码路径过度/素材不足表述/重复观点/读者收益/作者判断/结尾）", "excerpt": "原文片段", "suggestion": "只改表达与结构的修复建议"}
+  ],
   "suggestions": ["具体修改建议（最多 5 条；结构不匹配时建议重新组织章节）"],
   "whole_article_edits": [
     {"issue_type": "整体编辑问题类型", "message": "全文层面问题", "excerpt": "原文片段", "action": "rewrite_flow | restructure | hedge | add_info | adjust_narrative | adjust_article_type_fit", "suggestion": "具体修改建议"}

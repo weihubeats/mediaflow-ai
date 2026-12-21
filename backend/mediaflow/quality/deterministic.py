@@ -18,6 +18,7 @@ import re
 from collections import Counter
 from typing import Any
 
+from mediaflow.branding.style_profile import style_compliance_checks
 from mediaflow.pipeline.article_types import article_type_content_checks
 from mediaflow.pipeline.claims import build_claim_report
 from mediaflow.pipeline.editorial import (
@@ -26,6 +27,11 @@ from mediaflow.pipeline.editorial import (
 )
 from mediaflow.pipeline.editorial_quality import build_editorial_quality_review
 from mediaflow.pipeline.fact_evidence import check_fact_coverage
+from mediaflow.quality.final_audit import (
+    build_quality_report_sections,
+    run_final_audit,
+    summarize_quality_sections,
+)
 from mediaflow.quality.report import (
     DIMENSIONS,
     DISCLAIMER,
@@ -210,6 +216,8 @@ def run_deterministic_checks(
     manual_title: str = "",
     style_rules: str = "",
     article_type: str = "",
+    platform: str = "",
+    effective_style: dict | None = None,
     max_issues: int = 80,
 ) -> dict[str, Any]:
     """执行全部确定性检查，返回质量报告骨架（dimensions/issues/metrics）。"""
@@ -938,6 +946,7 @@ def run_deterministic_checks(
         target_words=target_words,
         title=title,
         article_type=article_type,
+        platform=platform,
     )
     type_checks = (
         article_type_content_checks(content, article_type) if article_type else None
@@ -1171,6 +1180,23 @@ def run_deterministic_checks(
         "structure_quality": base_structure,
         "completeness": base_completeness,
     }
+    # 最终确定性审计（不改变十个维度评分，只作为独立审计与 8 项分项报告输出）：
+    # 内部 fact ID、标题层级、错误转义、表格、admonition、参考来源、行号范围。
+    final_audit = run_final_audit(
+        content,
+        facts=fact_list,
+        sources=source_list,
+        platform=platform,
+        article_type=article_type,
+    )
+    from mediaflow.publishers.markdown_validation import analyze_markdown
+
+    markdown_analysis = analyze_markdown(content)
+    style_checks: dict[str, Any] = {}
+    if effective_style:
+        style_checks = style_compliance_checks(
+            content, effective_style, article_type=article_type
+        )
     checks_run = sorted({issue["issue_type"] for issue in issues})
     report = _finalize_report(
         issues=issues[:max_issues],
@@ -1180,6 +1206,30 @@ def run_deterministic_checks(
     )
     # 独立编辑质量报告与事实/来源维度分开呈现，不把事实审查等同于文章质量审查
     report["editorial_quality"] = editorial_quality
+    report["final_audit"] = {
+        "ok": final_audit["ok"],
+        "summary": final_audit["summary"],
+        "counts": final_audit["counts"],
+        "checks": {
+            key: {"ok": value.get("ok"), "issue_count": value.get("issue_count")}
+            for key, value in final_audit["checks"].items()
+        },
+        "issues": final_audit["issues"],
+    }
+    quality_sections = build_quality_report_sections(
+        content,
+        audit=final_audit,
+        claims=claim_report,
+        fact_coverage=coverage or {},
+        editorial_quality=editorial_quality,
+        style_checks=style_checks,
+        markdown_analysis=markdown_analysis,
+        image_report=markdown_analysis.get("image_report"),
+        article_type=article_type,
+        platform=platform,
+    )
+    report["quality_sections"] = quality_sections
+    report["quality_summary"] = summarize_quality_sections(quality_sections)
     return report
 
 

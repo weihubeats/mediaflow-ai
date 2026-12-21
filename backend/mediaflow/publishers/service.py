@@ -249,6 +249,7 @@ class PublishService:
             creation_source=getattr(article, "creation_source", "") or "",
             report_state=report_state,
             reference_report=reference_report,
+            content=article.content or "",
         )
 
     @staticmethod

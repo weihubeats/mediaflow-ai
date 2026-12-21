@@ -25,6 +25,7 @@ from mediaflow.pipeline.article_types import (
     role_legacy_map,
     section_roles_catalog,
 )
+from mediaflow.pipeline.platform_style import is_wechat_platform
 
 BRIEF_FIELDS = (
     "core_question",
@@ -1210,8 +1211,13 @@ def analyze_outline_quality(
     material_text: str = "",
     *,
     article_type: str = "",
+    platform: str = "",
 ) -> dict:
-    """大纲质量分析：职责重复、研究问题独立性、信息增量、标题句式、README 翻译、是否偏离核心问题。"""
+    """大纲质量分析：职责重复、研究问题独立性、信息增量、标题句式、README 翻译、是否偏离核心问题。
+
+    传入 platform="wechat" 时追加公众号阅读结构约束：第一章不得以测量口径/素材边界开篇；
+    重要技术限制必须保留但只在一处讲透，不得多个章节反复论述同一限制。
+    """
     raw_sections = [sec for sec in (sections or []) if isinstance(sec, dict)]
     ids = _outline_section_ids(raw_sections)
     strategy = outline_strategy_for_type(article_type)
@@ -1464,12 +1470,110 @@ def analyze_outline_quality(
                 "多个章节偏研究/评测视角，建议改成读者问题、亮点与价值组织"
             )
 
+    # 公众号阅读结构约束（只约束结构与阅读顺序，不降低文章体裁的技术深度与证据标准）
+    platform_issues: list[dict] = []
+    if is_wechat_platform(platform) and items:
+        scope_markers = (
+            "测量口径", "测试口径", "评测方法", "基准方法", "素材边界", "证据缺口",
+            "采样数量", "源码采样", "数据范围", "研究方法", "口径说明", "素材不足",
+            "资料不足", "证据不足", "研究范围", "数据来源说明",
+        )
+        first = items[0]
+        first_blob = " ".join(
+            [
+                first["title"],
+                first["section_purpose"],
+                first["core_message"],
+                first["research_question"],
+            ]
+        )
+        hit_markers = [marker for marker in scope_markers if marker in first_blob]
+        if hit_markers:
+            detail = (
+                f"大纲第一章「{first['title']}」以测量口径/素材边界/证据缺口开篇"
+                f"（命中：{'、'.join(hit_markers[:3])}）；第一章应从读者痛点、核心问题或"
+                "最吸引人的结论/场景切入，测量口径与素材边界放在对应能力章节或边界章节说明"
+            )
+            add_issue(detail)
+            platform_issues.append({
+                "kind": "outline_first_section_scope",
+                "section_id": first["section_id"],
+                "title": first["title"],
+                "markers": hit_markers[:5],
+                "message": detail,
+            })
+        limitation_markers = (
+            "限制", "局限", "不足", "门槛", "不支持", "不能", "风险", "边界",
+            "注意", "约束", "不适合", "代价", "缺点", "问题在于",
+        )
+
+        def _limitation_text(item: dict) -> str:
+            blob = " ".join(
+                [
+                    item["title"],
+                    item["section_purpose"],
+                    item["core_message"],
+                    item["main_question"],
+                    " ".join(item["necessary_facts"]),
+                    " ".join(item["key_points"]),
+                ]
+            )
+            clauses = re.split(r"[。；;！？!?，,、\n]", blob)
+            kept = [
+                clause.strip()
+                for clause in clauses
+                if clause.strip() and any(marker in clause for marker in limitation_markers)
+            ]
+            return "；".join(kept)
+
+        limitation_pairs: list[dict] = []
+        for index, left in enumerate(items):
+            left_limit = _limitation_text(left)
+            if not left_limit:
+                continue
+            for right in items[index + 1 :]:
+                right_limit = _limitation_text(right)
+                if not right_limit:
+                    continue
+                left_grams, right_grams = _bigrams(left_limit), _bigrams(right_limit)
+                jaccard = _jaccard(left_grams, right_grams)
+                containment = len(left_grams & right_grams) / max(
+                    1, min(len(left_grams), len(right_grams))
+                )
+                similarity = max(jaccard, containment)
+                if similarity >= 0.6:
+                    limitation_pairs.append({
+                        "left": left["section_id"],
+                        "right": right["section_id"],
+                        "left_title": left["title"],
+                        "right_title": right["title"],
+                        "similarity": round(similarity, 3),
+                    })
+                    detail = (
+                        f"多章反复论述同一技术限制：「{left['title']}」与「{right['title']}」"
+                        f"（相似度 {similarity:.2f}）；重要限制必须保留，但只在一处讲透，"
+                        "其他章节改为一句引用或不重复展开"
+                    )
+                    add_issue(detail)
+                    platform_issues.append({
+                        "kind": "outline_repeated_limitation",
+                        "left": left["section_id"],
+                        "right": right["section_id"],
+                        "left_title": left["title"],
+                        "right_title": right["title"],
+                        "similarity": round(similarity, 3),
+                        "message": detail,
+                    })
+        if not platform_issues:
+            platform_issues = []
     # 禁止凑数：明显超出目标字数/重复观点导致章节虚多（由 validate_outline 字数告警补充）
     ok = not issues
     return {
         "ok": ok,
         "issues": issues,
         "warnings": warnings,
+        "platform": "wechat" if is_wechat_platform(platform) else (platform or ""),
+        "platform_issues": platform_issues,
         "duplicate_pairs": duplicate_pairs,
         "missing_fields": missing_fields,
         "title_pattern_repeats": title_pattern_repeats,

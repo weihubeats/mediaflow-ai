@@ -33,6 +33,14 @@
 {% if article_type_guidance %}
 {{ article_type_guidance }}
 {% endif %}
+{% if platform_style_guidance %}
+{{ platform_style_guidance }}
+{% endif %}
+{% if platform == "wechat" %}
+【微信公众号大纲结构约束（只约束章节顺序与阅读结构，不降低文章体裁的技术深度与证据标准）】
+- 第一章禁止以测量口径、测试口径、评测方法、素材边界、证据缺口、源码采样数量、研究范围等作为开篇主题；第一章必须从读者痛点、核心问题或最吸引人的结论/场景切入。
+- 重要技术限制/风险必须保留，但放在对应的能力章节或边界章节中说明，不要单独成为第一章，也不要在多个章节反复论述同一个限制（同一限制只在一处讲透，其他章节不重复展开）。
+{% endif %}
 {% if writing_context %}
 【作者身份与文章习惯（用于章节组织、视角与观点形成；不改变事实与章节职责）】
 {{ writing_context }}

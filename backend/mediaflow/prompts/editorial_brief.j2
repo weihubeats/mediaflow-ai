@@ -30,6 +30,15 @@
 【文章类型定位（核心问题、目标读者、内容取舍与观点形成必须符合该类型）】
 {{ article_type_guidance }}
 {% endif %}
+{% if platform_style_guidance %}
+{{ platform_style_guidance }}
+{% endif %}
+{% if platform == "wechat" %}
+【微信公众号读者问题要求】
+- core_question 必须面向读者：从读者正在经历的痛点、场景或需要做的决定出发（读者能直接判断「这跟我有关」）；禁止写成「X 的测量口径/素材边界/证据缺口/源码采样范围是什么」。
+- reader_pain 用具体使用场景写；article_value 必须写清读者读完能做什么判断或下一步；excluded_topics 排除研究口径、采样统计等对读者决策无价值的内容。
+- 以上只改变选题表述与阅读视角，不改变文章体裁要求的技术深度、证据标准与覆盖范围（深度分析仍须保留源码证据、数据口径与技术推理）。
+{% endif %}
 {% if writing_context %}
 【作者身份与表达习惯（用于视角、选题角度、技术关注点与观点形成，不改变事实）】
 {{ writing_context }}

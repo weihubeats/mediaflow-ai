@@ -147,6 +147,12 @@ from mediaflow.pipeline.narrative import (
     render_narrative_guidance,
     resolve_narrative_type,
 )
+from mediaflow.pipeline.platform_style import (
+    normalize_platform,
+    platform_style_profile_for,
+    render_platform_quality_checks,
+    render_platform_style_guidance,
+)
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.quality_regression import (
     CRITICAL_ISSUE_CODES,
@@ -205,6 +211,11 @@ from mediaflow.pipeline.whole_article import build_whole_article_review
 from mediaflow.publishers.markdown_normalizer import (
     normalize_markdown,
     strip_reference_sections,
+)
+from mediaflow.quality.final_audit import (
+    build_quality_report_sections,
+    run_final_audit,
+    summarize_quality_sections,
 )
 from mediaflow.sources.material_view import ArticleMaterialView, build_material_view
 from mediaflow.style.expression_habits import render_stable_habits
@@ -971,6 +982,13 @@ def _type_style_vars(ctx: GenerationContext) -> dict[str, Any]:
         "target_words_guidance": target_words_guidance_for_type(
             ctx.article_type, ctx.target_words
         ),
+        # 发布平台表达风格（与文章体裁正交）：只影响段落/语言/标题节奏/开头结尾/Emoji/阅读体验
+        "platform": normalize_platform(ctx.platform),
+        "platform_style_profile": platform_style_profile_for(ctx.platform),
+        "platform_style_guidance": render_platform_style_guidance(
+            ctx.platform, article_type=ctx.article_type or ""
+        ),
+        "platform_quality_checks": render_platform_quality_checks(ctx.platform),
     }
 
 
@@ -3680,6 +3698,7 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
         "primary_question": str(data.get("primary_question") or ""),
         "rationale": str(data.get("rationale") or ""),
         "hook": str(data.get("hook") or ""),
+        "reader_payoff": str(data.get("reader_payoff") or ""),
         "excluded_angles": excluded_angles,
         "narrative_type": narrative_plan["narrative_type"],
         "narrative_label": narrative_plan["label"],
@@ -3927,6 +3946,7 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
         facts_list,
         material_text,
         article_type=ctx.article_type,
+        platform=ctx.platform,
     )
     review_facts, _ = _select_compact_facts(
         ctx, "outline_review", facts_list, ctx.budget("facts_for_outline"), "事实清单"
@@ -4025,6 +4045,7 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
                 facts_list,
                 material_text,
                 article_type=ctx.article_type,
+                platform=ctx.platform,
             )
             result["outline_quality"] = new_quality
             result["section_research_plan"] = new_quality.get("section_research_plan")
@@ -4057,6 +4078,7 @@ async def stage_outline_review(ctx: GenerationContext, deps: StageDeps) -> dict:
                 facts_list,
                 material_text,
                 article_type=ctx.article_type,
+                platform=ctx.platform,
             )
             result["outline_quality"] = repaired_quality
             result["section_research_plan"] = repaired_quality.get("section_research_plan")
@@ -4978,10 +5000,10 @@ def _style_polish_metrics(
     after_ed: dict[str, Any] = {}
     try:
         before_ed = build_editorial_quality_review(
-            before, article_type=ctx.article_type or ""
+            before, article_type=ctx.article_type or "", platform=ctx.platform
         )
         after_ed = build_editorial_quality_review(
-            after, article_type=ctx.article_type or ""
+            after, article_type=ctx.article_type or "", platform=ctx.platform
         )
         before_dup["chapter_repetition_degree"] = before_ed.get("chapter_repetition_degree", 0)
         after_dup["chapter_repetition_degree"] = after_ed.get("chapter_repetition_degree", 0)
@@ -5143,10 +5165,15 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
     if not guidance:
         return {"content": original, "skipped": True, "reason": "no_style"}
 
-    profile = style_polish_profile_for(ctx.article_type or "")
+    profile = style_polish_profile_for(ctx.article_type or "", platform=ctx.platform)
     canonical_type = profile.get("article_type") or ""
     restructure_allowed = bool(profile.get("restructure_allowed"))
-    style_polish_guidance = render_style_polish_guidance(ctx.article_type or "")
+    style_polish_guidance = render_style_polish_guidance(
+        ctx.article_type or "", platform=ctx.platform
+    )
+    platform_style_guidance = render_platform_style_guidance(
+        ctx.platform, article_type=ctx.article_type or ""
+    )
     project_editorial_guidance = render_project_editorial_guidance(ctx.article_type or "")
 
     brand_config = _brand_config_for_ctx(ctx)
@@ -5210,6 +5237,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ),
                 "style_polish_profile": profile,
                 "style_polish_guidance": style_polish_guidance,
+                "platform_style_guidance": platform_style_guidance,
                 "project_editorial_guidance": project_editorial_guidance,
                 "fulltext_edit_plan": render_fulltext_edit_plan(fulltext_plan),
                 "author_style_guidance": guidance,
@@ -5287,6 +5315,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "writing_context": writing_context,
                 "style_polish_profile": profile,
                 "style_polish_guidance": style_polish_guidance,
+                "platform_style_guidance": platform_style_guidance,
                 "project_editorial_guidance": project_editorial_guidance,
                 "structure_plan_summary": plan_summary,
                 "style_habits_guidance": style_habits_guidance,
@@ -5489,6 +5518,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
             "structure_plan": _style_structure_plan_output(plan_report),
             "style_polish_profile": {
                 "article_type": canonical_type,
+                "platform": profile.get("platform") or "",
                 "structure_policy": profile.get("structure_policy") or "preserve",
                 "restructure_allowed": restructure_allowed,
             },
@@ -5564,6 +5594,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 "structure_plan": _style_structure_plan_output(plan_report),
                 "style_polish_profile": {
                     "article_type": canonical_type,
+                    "platform": profile.get("platform") or "",
                     "structure_policy": profile.get("structure_policy") or "preserve",
                     "restructure_allowed": restructure_allowed,
                 },
@@ -5616,6 +5647,7 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
         "style_guard": style_guard,
         "style_polish_profile": {
             "article_type": canonical_type,
+            "platform": profile.get("platform") or "",
             "structure_policy": profile.get("structure_policy") or "preserve",
             "restructure_allowed": restructure_allowed,
         },
@@ -5840,6 +5872,29 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
 
     for item in data.get("issues") or []:
         add_issue(str(item), source="model", issue_type="model_review")
+    # 平台阅读体验问题：微信公众号等平台要求进入 must_fix（不只是 warning）
+    for item in data.get("must_fix_issues") or []:
+        if isinstance(item, dict):
+            message = str(item.get("message") or "").strip()
+            issue_type = str(item.get("issue_type") or "platform_reading_experience")
+            excerpt = str(item.get("excerpt") or "")
+            suggestion = str(item.get("suggestion") or "")
+        else:
+            message = str(item).strip()
+            issue_type = "platform_reading_experience"
+            excerpt = ""
+            suggestion = ""
+        if not message:
+            continue
+        add_issue(
+            message if message.startswith("[platform") else f"[platform:{normalize_platform(ctx.platform)}] {message}",
+            source="platform_reading_experience",
+            issue_type=issue_type,
+            excerpt=excerpt,
+            suggestion=suggestion,
+            severity="major",
+            must_fix=True,
+        )
     for item in data.get("whole_article_edits") or []:
         if isinstance(item, dict) and str(item.get("message") or "").strip():
             add_issue(
@@ -5984,6 +6039,7 @@ async def stage_quality_review(ctx: GenerationContext, deps: StageDeps) -> dict:
             "article_type": ctx.article_type or "",
             "profile": quality_review_profile_for(ctx.article_type) if ctx.article_type else {},
             "claim_policy": claim_policy,
+            "platform": normalize_platform(ctx.platform),
         },
         "narrative_type": narrative_plan["narrative_type"],
         "narrative_label": narrative_plan["label"],
@@ -6012,6 +6068,7 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
         target_words=ctx.target_words,
         title=str(ctx.material.get("title") or ""),
         article_type=ctx.article_type,
+        platform=ctx.platform,
     )
     for warning in report.get("warnings") or []:
         _add_warning_once(ctx, warning)
@@ -6057,6 +6114,7 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
         "article_type": report.get("article_type") or {},
         "project_editorial": report.get("project_editorial") or {},
         "deep_analysis_editorial": report.get("deep_analysis_editorial") or {},
+        "platform_reading_experience": report.get("platform_reading_experience") or {},
         "report": report,
     }
 
@@ -7694,6 +7752,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         target_words=ctx.target_words,
         title=final_title,
         article_type=ctx.article_type,
+        platform=ctx.platform,
     )
     report["editorial_quality"] = {
         "ok": editorial_quality["ok"],
@@ -7710,6 +7769,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "article_type": editorial_quality.get("article_type") or {},
         "project_editorial": editorial_quality.get("project_editorial") or {},
         "deep_analysis_editorial": editorial_quality.get("deep_analysis_editorial") or {},
+        "platform_reading_experience": editorial_quality.get("platform_reading_experience") or {},
     }
     final_fulltext_plan = build_fulltext_edit_plan(
         content,
@@ -7819,6 +7879,52 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "errors": markdown_analysis["errors"],
         "warnings": markdown_analysis["warnings"],
     }
+    # 最终确定性审计：内部 fact ID、标题层级、错误转义、表格、admonition、
+    # 参考来源、引用行号范围、固定开头/结尾位置（代码块/URL/正常转义不误判）。
+    final_audit = run_final_audit(
+        content,
+        facts=all_facts,
+        sources=sources,
+        references=source_refs,
+        brand_config=brand_config,
+        brand_validation=brand_validation,
+        platform=ctx.platform or "",
+        article_type=ctx.article_type or "",
+        reference_quality=reference_quality,
+    )
+    report["final_audit"] = {
+        "ok": final_audit["ok"],
+        "summary": final_audit["summary"],
+        "counts": final_audit["counts"],
+        "checks": {
+            key: {
+                "ok": value.get("ok"),
+                "issue_count": value.get("issue_count"),
+            }
+            for key, value in final_audit["checks"].items()
+        },
+        "issues": final_audit["issues"],
+    }
+    for item in final_audit["issues"]:
+        if item.get("severity") in ("critical", "major"):
+            _add_warning_once(ctx, f"最终校验：{item.get('message')}")
+    # 分项质量报告（8 项）：每项列出具体问题、原文位置与处理状态。
+    quality_sections = build_quality_report_sections(
+        content,
+        audit=final_audit,
+        claims=claim_report,
+        fact_coverage=coverage,
+        editorial_quality=editorial_quality,
+        style_checks=style_checks,
+        markdown_analysis=markdown_analysis,
+        reference_quality=reference_quality,
+        image_report=markdown_analysis.get("image_report"),
+        article_type=ctx.article_type or "",
+        platform=ctx.platform or "",
+    )
+    quality_section_summary = summarize_quality_sections(quality_sections)
+    report["quality_sections"] = quality_sections
+    report["quality_summary"] = quality_section_summary
     # 语义保护链路：汇总 style_polish / quality_revise / deai 的回归记录与段落回退，
     # 并把 final_validation 对最终落稿正文的语义复核作为最后一道防线。
     semantic_regression_log, semantic_repair_log = _collect_semantic_stage_logs(
@@ -7877,6 +7983,9 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "word_count": report["word_count"],
         "checks": report,
         "markdown_validation": report["markdown"],
+        "final_audit": report["final_audit"],
+        "quality_sections": report["quality_sections"],
+        "quality_summary": report["quality_summary"],
         "quality_review_score": review.get("score"),
         "quality_issues": review.get("issues", []),
         "warnings": list(ctx.warnings),

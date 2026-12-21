@@ -40,16 +40,16 @@ SIGNATURE = "—— 小奏技术"
 # ---- 纯函数：确定性应用 / 幂等 / 去重 / 校验 ----
 
 
-def test_apply_inserts_opening_after_heading_and_ending_signature_once():
+def test_apply_inserts_opening_before_all_headings_and_ending_signature_once():
     content = "### 第一节\n\n正文第一段。\n\n### 第二节\n\n正文第二段。"
     report = apply_brand_to_content_detailed(content, _brand())
     result = report["content"]
 
     assert report["changed"] is True
     assert report["applied"] == {"opening": True, "ending": True, "signature": True}
-    # 开头位于首个标题块之后，不破坏章节标题结构
-    assert result.startswith("### 第一节")
-    assert result.index("### 第一节") < result.index(OPENING) < result.index("正文第一段")
+    # 固定开头必须放在正文最前面、所有章节标题之前
+    assert result.startswith(OPENING)
+    assert result.index(OPENING) < result.index("### 第一节") < result.index("正文第一段")
     # 结尾在签名之前，签名在全文最后且各只出现一次
     assert result.count(OPENING) == 1
     assert result.count(ENDING) == 1
@@ -77,9 +77,10 @@ def test_apply_is_idempotent_and_mid_body_mention_not_treated_as_applied():
     report = apply_brand_to_content_detailed(mid, config)
     assert report["applied"]["opening"] is True
     assert any("正文中间" in warning for warning in report["warnings"])
-    # 不删除原引用段落
+    # 不删除原引用段落；固定开头位于正文最前
     assert report["content"].count(OPENING) == 2
-    assert report["content"].split("\n\n")[1] == OPENING
+    assert report["content"].split("\n\n")[0] == OPENING
+    assert report["content"].split("\n\n")[1] == "### 章"
 
 
 def test_similar_rewritten_opening_produces_warning_without_deleting_body():
@@ -208,7 +209,8 @@ async def test_pipeline_assembly_applies_brand_and_final_validation_ok(client, s
 
     article = (await client.get(f"/api/v1/articles/{run['article_id']}")).json()
     content = article["content"]
-    assert content.startswith("###")
+    assert content.startswith(OPENING)
+    assert content.index(OPENING) < content.index("###")
     assert content.count(OPENING) == 1
     assert content.count(ENDING) == 1
     assert content.count(SIGNATURE) == 1

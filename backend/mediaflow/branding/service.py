@@ -231,7 +231,7 @@ def apply_brand_to_content_detailed(
 
     规则：
     - 只按 *_enabled 开关决定是否插入（关闭绝不插入；faithful 由调用方跳过）；
-    - 开头优先插在标题块之后（没有标题则在最前）；结尾在末尾、签名在全文最后；
+    - 固定开头必须位于正文最前、所有章节标题之前；结尾在末尾、签名在全文最后；
     - 已存在完全相同的段落不重复插入；只在正文中间出现相同文字不视作已应用；
     - 语义相似的段落保留原文并给出重复告警，由用户决定是否删除。
     """
@@ -256,27 +256,34 @@ def apply_brand_to_content_detailed(
     ending = segments["ending"]
     signature = segments["signature"]
 
-    # 1) 固定开头：允许位于正文最前，或首个标题块之后（历史正文/真实文章结构）
+    # 1) 固定开头：必须位于正文最前、所有章节标题之前（不允许插在标题之后）
     if enabled["opening"] and opening:
         heading_count = _leading_heading_count(blocks)
         exact_indices = [i for i, block in enumerate(blocks) if _block_matches(block, opening)]
-        if heading_count in exact_indices:
+        if exact_indices and 0 in exact_indices:
             present["opening"] = True
             if len(exact_indices) > 1:
                 message = "固定开头在正文中出现多次，请确认是否重复"
                 warnings.append(message)
                 duplicates.append(message)
         else:
-            insert_at = min(heading_count, len(blocks))
-            if exact_indices:
-                message = "固定开头文本出现在正文中间，未视作已应用；已在预期位置插入固定开头"
+            if exact_indices == [heading_count] and heading_count > 0:
+                # 历史正文把自动插入的开头放在首个标题块之后：移动到所有标题之前
+                message = "固定开头不在正文最前，已移动到所有章节标题之前"
                 warnings.append(message)
                 duplicates.append(message)
-            elif insert_at < len(blocks) and _block_similar(blocks[insert_at], opening):
-                message = "检测到与固定开头相似的段落，已保留原段落并插入固定开头，请确认是否重复"
+                blocks.pop(heading_count)
+            elif exact_indices:
+                message = "固定开头文本出现在正文中间，未视作已应用；已在正文最前插入固定开头"
                 warnings.append(message)
                 duplicates.append(message)
-            blocks.insert(insert_at, opening)
+            elif blocks and _block_similar(
+                blocks[heading_count if heading_count < len(blocks) else 0], opening
+            ):
+                message = "检测到与固定开头相似的段落，已保留原段落并在正文最前插入固定开头，请确认是否重复"
+                warnings.append(message)
+                duplicates.append(message)
+            blocks.insert(0, opening)
             applied["opening"] = True
             present["opening"] = True
 
@@ -370,14 +377,15 @@ def detach_brand_segments(
 
     opening = segments["opening"]
     if rendered["enabled"]["opening"] and opening:
-        heading_count = _leading_heading_count(blocks)
-        allowed = heading_count if heading_count < len(blocks) else 0
-        if allowed < len(blocks) and _block_matches(blocks[allowed], opening):
-            blocks.pop(allowed)
-            removed["opening"] = True
-        elif blocks and _block_matches(blocks[0], opening):
+        if blocks and _block_matches(blocks[0], opening):
             blocks.pop(0)
             removed["opening"] = True
+        else:
+            # 兼容历史正文：固定开头曾插在首个标题块之后
+            heading_count = _leading_heading_count(blocks)
+            if heading_count < len(blocks) and _block_matches(blocks[heading_count], opening):
+                blocks.pop(heading_count)
+                removed["opening"] = True
     signature = segments["signature"]
     if rendered["enabled"]["signature"] and signature and blocks and _block_matches(blocks[-1], signature):
         blocks.pop()
@@ -418,7 +426,6 @@ def validate_brand_application(
     issues: list[str] = []
     checks: dict[str, Any] = {}
     blocks = _split_blocks(content or "")
-    heading_count = _leading_heading_count(blocks)
 
     def _enabled_error(name: str) -> bool:
         if name in template_errors:
@@ -435,15 +442,17 @@ def validate_brand_application(
         else:
             expected = segments["opening"]
             indices = [i for i, b in enumerate(blocks) if _block_matches(b, expected)]
-            passed = heading_count in indices if heading_count < len(blocks) else False
+            # 固定开头必须在正文最前（所有章节标题之前）
+            passed = bool(blocks) and _block_matches(blocks[0], expected)
             checks["opening"] = {
                 "enabled": True,
                 "passed": passed,
                 "found_count": len(indices),
+                "at_top": passed,
                 "expected": expected,
             }
             if not passed:
-                issues.append("固定开头未生效：正文未以预期开头开始")
+                issues.append("固定开头未生效：正文未以预期开头开始（必须位于所有章节标题之前）")
             elif len(indices) > 1:
                 issues.append(f"固定开头在正文中出现 {len(indices)} 次（应只出现一次）")
     else:
@@ -502,9 +511,9 @@ def validate_brand_application(
     # 重复自我介绍：排除合法的固定开头块后再扫描；没有合法开头时要求至少出现两次才叫「重复」
     check_blocks = list(blocks)
     legal_opening_removed = False
-    if enabled["opening"] and segments["opening"] and heading_count < len(check_blocks):
-        if _block_matches(check_blocks[heading_count], segments["opening"]):
-            check_blocks.pop(heading_count)
+    if enabled["opening"] and segments["opening"] and check_blocks:
+        if _block_matches(check_blocks[0], segments["opening"]):
+            check_blocks.pop(0)
             legal_opening_removed = True
     # 合法的固定结尾与签名不算「重复自我介绍」（如结尾模板里的「我是某某」）
     if (

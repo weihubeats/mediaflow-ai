@@ -1774,6 +1774,42 @@ export interface ContextGithubStageStats {
   excluded_by_budget_count?: number;
 }
 
+export interface ContextBudgetAllocation {
+  max_total_chars?: number;
+  readme_pool?: number;
+  readme_used?: number;
+  readme_remaining?: number;
+  source_reserve?: number;
+  source_pool?: number;
+  source_used?: number;
+  source_remaining?: number;
+  total_used?: number;
+}
+
+export interface ContextTruncatedFile {
+  path: string;
+  original_chars: number;
+  kept_chars: number;
+  omitted_chars: number;
+}
+
+export interface ContextEmptyFile {
+  path: string;
+  reason: string;
+}
+
+export interface ContextSkippedFile {
+  path: string;
+  reason: string;
+  original_chars?: number;
+}
+
+export interface ContextImportantEvidence {
+  path: string;
+  evidence_type: string;
+  relevance?: number | null;
+}
+
 export interface ContextGithubOverview {
   collected_files: string[];
   collected_files_count: number;
@@ -1799,7 +1835,47 @@ export interface ContextGithubOverview {
   writing?: ContextGithubStageStats;
   all_prompt_files?: string[];
   all_prompt_files_count?: number;
+  // Task 4 采集质量诊断
+  attempted_files?: number;
+  collection_success_rate?: number;
+  budget_allocation?: ContextBudgetAllocation;
+  truncated_files?: ContextTruncatedFile[];
+  empty_files?: ContextEmptyFile[];
+  skipped_files?: ContextSkippedFile[];
+  skipped_files_count?: number;
+  writing_used_source_files?: string[];
+  unused_important_evidence?: ContextImportantEvidence[];
   funnel: ContextGithubFunnelItem[];
+}
+
+export interface ContextSectionSourceEvidence {
+  section_id: string;
+  section_title: string;
+  injected_evidence_ids: string[];
+  injected_file_paths: string[];
+  omitted_evidence_ids: string[];
+  omitted_file_paths: string[];
+  unavailable_evidence_ids: string[];
+  unavailable_file_paths: string[];
+  source_evidence_budget: number;
+  source_evidence_chars: number;
+  evidence_coverage?: number;
+  evidence_complete?: boolean;
+  readme_only?: boolean;
+}
+
+export interface ContextSourceEvidenceOverview {
+  injected_evidence_ids: string[];
+  injected_file_paths: string[];
+  injected_file_count: number;
+  injected_excerpt_count: number;
+  omitted_evidence_ids: string[];
+  omitted_file_paths: string[];
+  omitted_excerpt_count: number;
+  unavailable_evidence_ids: string[];
+  unavailable_file_paths: string[];
+  total_excerpt_chars: number;
+  sections: ContextSectionSourceEvidence[];
 }
 
 export interface ContextDiagnosticsWarning {
@@ -1837,6 +1913,7 @@ export interface ContextDiagnostics {
   generated_from: string;
   github_overview: ContextGithubOverview;
   github_collection: Record<string, unknown>;
+  source_evidence_overview?: ContextSourceEvidenceOverview;
   stage_audits: ContextStageAudit[];
   stage_summaries: ContextStageSummary[];
   section_audits: ContextSectionAudit[];

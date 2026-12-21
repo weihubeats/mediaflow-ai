@@ -11,6 +11,7 @@ from typing import Any
 
 from mediaflow.deai.snapshot import extract_snapshot
 from mediaflow.pipeline.article_types import article_type_label, normalize_article_type
+from mediaflow.pipeline.platform_style import platform_style_polish_overlay
 
 _STYLE_PROFILES: dict[str, dict[str, Any]] = {
     "project_recommendation": {
@@ -93,8 +94,13 @@ _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 
 
-def style_polish_profile_for(raw: str | None) -> dict[str, Any]:
-    """返回文章类型的 style_polish 权限配置；未知类型使用保守默认值。"""
+def style_polish_profile_for(raw: str | None, *, platform: str | None = None) -> dict[str, Any]:
+    """返回文章类型 + 发布平台的 style_polish 权限配置；未知类型使用保守默认值。
+
+    平台与体裁解耦：微信公众号允许结构性调整（合并重复章节、拆分长段落、调序、改小标题、
+    加过渡、调整开头结尾），即使文章类型是 deep_analysis；但事实、数字与证据边界不可修改。
+    不传 platform 时保持原有仅按文章类型授权的行为。
+    """
     canonical = normalize_article_type(raw or "") if raw else ""
     base = _STYLE_PROFILES.get(canonical, _DEFAULT_STYLE_PROFILE)
     profile = {
@@ -104,15 +110,42 @@ def style_polish_profile_for(raw: str | None) -> dict[str, Any]:
         "allowed_actions": list(base.get("allowed_actions") or []),
         "protected": list(base.get("protected") or []),
     }
+    overlay = platform_style_polish_overlay(platform, article_type=canonical)
+    if overlay:
+        profile["platform"] = overlay.get("platform") or ""
+        if overlay.get("structure_policy"):
+            profile["structure_policy"] = overlay["structure_policy"]
+        if "restructure_allowed" in overlay:
+            profile["restructure_allowed"] = bool(overlay["restructure_allowed"])
+        # 合并动作与保护项（去重保序），不丢弃文章类型原有权限
+        profile["allowed_actions"] = list(dict.fromkeys(
+            list(profile["allowed_actions"]) + list(overlay.get("allowed_actions") or [])
+        ))
+        profile["protected"] = list(dict.fromkeys(
+            list(profile["protected"]) + list(overlay.get("protected") or [])
+        ))
+        if overlay.get("guidance"):
+            profile["guidance"] = str(profile.get("guidance") or "") + "\n【平台补充】" + str(overlay["guidance"])
+        profile["platform_reading_experience"] = True
+    else:
+        profile["platform"] = str(platform or "")
+        profile["platform_reading_experience"] = False
     return profile
 
 
-def render_style_polish_guidance(raw: str | None, *, max_chars: int = 1500) -> str:
-    profile = style_polish_profile_for(raw)
+def render_style_polish_guidance(
+    raw: str | None, *, max_chars: int = 1500, platform: str | None = None
+) -> str:
+    profile = style_polish_profile_for(raw, platform=platform)
     label = profile["label"] or "通用文章"
     lines = [
         "【本文章类型的 style_polish 权限】",
         f"文章类型：{label}（{profile['article_type'] or 'generic'}）",
+        (
+            f"发布平台：{profile['platform']}（平台只约束阅读体验，不改变体裁的技术深度与证据标准）"
+            if profile.get("platform") and profile.get("platform") != "generic"
+            else ""
+        ),
         f"结构策略：{'允许重组章节' if profile['restructure_allowed'] else '保留原有章节结构与论证链路'}",
         "允许动作：",
         *[f"- {item}" for item in profile["allowed_actions"]],

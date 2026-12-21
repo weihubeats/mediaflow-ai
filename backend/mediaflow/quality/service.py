@@ -78,6 +78,8 @@ class _EvalContext:
     manual_title: str = ""
     target_words: int = 0
     article_type: str = ""
+    platform: str = ""
+    effective_style: dict = field(default_factory=dict)
 
 
 def _truncate_content(content: str) -> str:
@@ -203,6 +205,8 @@ class QualityService:
             or (outputs.get("article_type_selection") or {}).get("article_type")
             or ""
         )
+        platform = str(snapshot.get("platform") or "")
+        effective_style = dict(snapshot.get("effective_style") or {})
         return _EvalContext(
             run_id=run.id,
             facts=facts,
@@ -211,6 +215,8 @@ class QualityService:
             manual_title=manual_title,
             target_words=int(run.target_words or 0),
             article_type=article_type,
+            platform=platform,
+            effective_style=effective_style,
         )
 
     # ---- 评估（确定性 + AI 审阅） ----
@@ -271,6 +277,8 @@ class QualityService:
             manual_title=ctx.manual_title,
             style_rules=style_rules,
             article_type=ctx.article_type,
+            platform=ctx.platform,
+            effective_style=ctx.effective_style,
         )
         if not use_ai:
             return report, "", ""

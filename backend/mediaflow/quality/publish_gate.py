@@ -49,6 +49,53 @@ ALLOW_WITHOUT_REPORT_SOURCES = (CREATION_SOURCE_MANUAL, CREATION_SOURCE_IMPORT)
 
 STYLE_DIMENSION = "style_consistency"
 FACT_DIMENSION = "factual_accuracy"
+PLATFORM_DIMENSION = "platform_reading_experience"
+
+# 明确阻断发布的问题类型（与严重度无关）：
+# 内部 fact ID 泄漏、Markdown 无法正常渲染、无效/伪造关键引用。
+INTERNAL_ID_TYPES = frozenset({
+    "internal_fact_id",
+    "internal_fact_id_leak",
+    "fact_id_leak",
+})
+MARKDOWN_RENDER_TYPES = frozenset({
+    "markdown_unrenderable",
+    "markdown_error",
+    "unclosed_code_fence",
+    "unclosed_directive",
+    "malformed_link",
+    "malformed_image",
+    "escaped_heading",
+    "escaped_link",
+    "escaped_image",
+    "table_separator_invalid",
+    "table_missing_separator",
+    "unclosed_admonition",
+    "stray_directive_close",
+    "empty_article",
+    "heading_missing_space",
+})
+REFERENCE_BLOCKER_TYPES = frozenset({
+    "invalid_reference",
+    "reference_blocker",
+    "reference_error",
+    "placeholder_reference_url",
+    "orphan_reference",
+    "missing_url",
+    "invalid_url",
+    "pseudo_source",
+    "file_path_not_found",
+    "file_path_url_mismatch",
+    "title_target_mismatch",
+    "line_out_of_range",
+    "citation_line_out_of_range",
+    "fact_line_out_of_range",
+    "invalid_line_range",
+    "invalid_line_number",
+    "line_anchor_mismatch",
+    "duplicate_reference_section",
+    "duplicate_reference",
+})
 
 TIER_BLOCKER = "blocker"
 TIER_WARNING = "warning"
@@ -156,24 +203,37 @@ async def load_latest_valid_quality_report(
 def classify_quality_issue(issue: dict) -> str:
     """将质量报告问题分为 blocker / warning / suggestion。
 
-    - 风格一致性（含普通表达偏好）永远只是 suggestion，不阻断发布；
-    - critical 任意维度 → blocker；
-    - factual_accuracy 的 major/critical、claim_conflict_* → blocker；
-    - 其他 major 且 need_regenerate（占位符/空章节/字数严重不足等）→ blocker；
-    - 其余 major → warning（需确认）；
-    - minor/info → suggestion。
+    阻断（不可通过确认绕过）：
+    - 内部 fact ID 泄漏（internal_fact_id*）；
+    - Markdown 无法正常渲染（未闭合围栏/扩展块、错误转义标题或链接、表格分隔行非法等）；
+    - 无效/伪造关键引用（参考来源 BLOCKER、行号越界、孤立来源、占位 URL 等）；
+    - critical 任意维度；factual_accuracy 的 major/critical、claim_conflict_*；
+    - 其他 major 且 need_regenerate（占位符/空章节/字数严重不足等）。
+    需确认（warning）：普通 major 质量问题、公众号阅读体验 major 问题。
+    仅建议（suggestion）：风格一致性、公众号阅读体验 minor/info、其他 minor/info；
+    不因少量 Emoji、没有问句等普通风格建议直接阻止发布。
     """
     severity = str(issue.get("severity") or "minor").lower()
     dimension = str(issue.get("dimension") or "")
     issue_type = str(issue.get("issue_type") or "")
     if dimension == STYLE_DIMENSION:
         return TIER_SUGGESTION
+    if issue_type in INTERNAL_ID_TYPES or "internal_fact_id" in issue_type:
+        return TIER_BLOCKER
+    if issue_type in REFERENCE_BLOCKER_TYPES:
+        return TIER_BLOCKER
+    if issue_type in MARKDOWN_RENDER_TYPES and severity in ("major", "critical"):
+        return TIER_BLOCKER
     if severity == "critical":
         return TIER_BLOCKER
     if dimension == FACT_DIMENSION and severity in ("major", "critical"):
         return TIER_BLOCKER
     if issue_type.startswith("claim_conflict"):
         return TIER_BLOCKER
+    if dimension == PLATFORM_DIMENSION:
+        if severity == "major":
+            return TIER_WARNING
+        return TIER_SUGGESTION
     if severity == "major":
         if issue.get("need_regenerate"):
             return TIER_BLOCKER
@@ -187,7 +247,13 @@ def _quality_issue_item(issue: dict, *, tier: str) -> dict:
     issue_type = str(issue.get("issue_type") or "")
     message = str(issue.get("message") or issue_type or "质量问题")
     if tier == TIER_BLOCKER:
-        if dimension == FACT_DIMENSION or issue_type.startswith("claim_conflict"):
+        if issue_type in INTERNAL_ID_TYPES or "internal_fact_id" in issue_type:
+            code = "internal_fact_id_leak"
+        elif issue_type in REFERENCE_BLOCKER_TYPES or dimension == "evidence_completeness":
+            code = "invalid_reference"
+        elif issue_type in MARKDOWN_RENDER_TYPES or dimension == "markdown_format":
+            code = "markdown_unrenderable"
+        elif dimension == FACT_DIMENSION or issue_type.startswith("claim_conflict"):
             code = "severe_fact_issue"
         elif severity == "critical":
             code = "critical_quality_issue"
@@ -260,13 +326,47 @@ def _reference_items(reference_report: dict | None) -> tuple[list[dict], list[di
     return blockers, warnings
 
 
+def _audit_issue_items(audit: dict | None) -> list[tuple[dict, str]]:
+    """把最终确定性审计问题转为门禁条目（按严重度/类型分级）。"""
+    items: list[tuple[dict, str]] = []
+    for issue in (audit or {}).get("issues") or []:
+        if not isinstance(issue, dict):
+            continue
+        normalized = {
+            "issue_id": f"audit-{issue.get('code')}-{issue.get('line') or 0}",
+            "dimension": str(issue.get("dimension") or "markdown_format"),
+            "severity": str(issue.get("severity") or "major"),
+            "issue_type": str(issue.get("code") or issue.get("issue_type") or "audit_issue"),
+            "message": str(issue.get("message") or issue.get("code") or "最终校验问题"),
+            "excerpt": str(issue.get("excerpt") or ""),
+            "line": issue.get("line"),
+            "why": str(issue.get("message") or ""),
+            "suggestion": str(issue.get("suggestion") or ""),
+            "need_regenerate": False,
+            "source": "final_audit",
+            "fixable": False,
+            "status": str(issue.get("status") or "open"),
+            "evidence": issue.get("evidence") or {},
+        }
+        tier = classify_quality_issue(normalized)
+        items.append((normalized, tier))
+    return items
+
+
 def evaluate_publish_quality_gate(
     *,
     creation_source: str,
     report_state: dict,
     reference_report: dict | None = None,
+    content: str | None = None,
+    final_audit: dict | None = None,
 ) -> dict[str, Any]:
-    """纯函数：根据报告状态、文章来源与参考来源报告计算发布前质量门禁。"""
+    """纯函数：根据报告状态、文章来源与参考来源报告计算发布前质量门禁。
+
+    传入 ``content``（或直接传 ``final_audit``）时追加最终确定性审计：
+    内部 fact ID 泄漏、Markdown 无法正常渲染、错误转义/表格/admonition 等直接阻断；
+    固定开头/结尾位置等作者风格问题作为需确认项，不因普通风格建议阻止发布。
+    """
     source = (creation_source or CREATION_SOURCE_MANUAL).strip() or CREATION_SOURCE_MANUAL
     state = str(report_state.get("state") or REPORT_STATE_MISSING)
     report_meta = report_state.get("report")
@@ -355,6 +455,28 @@ def evaluate_publish_quality_gate(
     reference_blockers, reference_warnings = _reference_items(reference_report)
     blockers.extend(reference_blockers)
     warnings.extend(reference_warnings)
+
+    audit = final_audit
+    if audit is None and content is not None:
+        from mediaflow.quality.final_audit import run_final_audit
+
+        audit = run_final_audit(
+            content,
+            include_references=not bool(reference_report),
+            include_brand=False,
+            include_line_ranges=False,
+        )
+    for issue, tier in _audit_issue_items(audit):
+        item = _quality_issue_item(issue, tier=tier)
+        item["source"] = "final_audit"
+        item["line"] = issue.get("line")
+        item["status"] = issue.get("status") or "open"
+        if tier == TIER_BLOCKER:
+            blockers.append(item)
+        elif tier == TIER_WARNING:
+            warnings.append(item)
+        else:
+            suggestions.append(item)
 
     blocked = bool(blockers)
     requires_confirmation = bool(warnings) and not blocked

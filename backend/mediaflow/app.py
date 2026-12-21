@@ -28,6 +28,7 @@ from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
 from mediaflow.publishers.service import PublishService
 from mediaflow.publishers.theme_service import ThemeService
+from mediaflow.quality.regression_experiment import RegressionHistoryStore
 from mediaflow.quality.service import QualityService
 from mediaflow.scheduler import MediaflowScheduler
 from mediaflow.services.ai_service import AIService
@@ -36,6 +37,7 @@ from mediaflow.services.asset_service import AssetService
 from mediaflow.services.backup_service import BackupService
 from mediaflow.services.model_eval_service import ModelEvalService
 from mediaflow.services.pipeline_service import PipelineService
+from mediaflow.services.regression_service import RegressionService
 from mediaflow.services.settings_service import SettingsService
 from mediaflow.services.source_service import SourceService
 from mediaflow.services.trending_service import TrendingService
@@ -111,6 +113,7 @@ class Container:
         self.source_service: SourceService | None = None
         self.pipeline_service: PipelineService | None = None
         self.model_eval_service: ModelEvalService | None = None
+        self.regression_service: RegressionService | None = None
         self.prompt_manager: PromptManager | None = None
         self.deai_service: DeAIService | None = None
         self.quality_service: QualityService | None = None
@@ -186,6 +189,12 @@ class Container:
             self.session_factory, task_service=self.task_service
         )
         self.model_eval_service = ModelEvalService(self.session_factory)
+        self.regression_service = RegressionService(
+            self.session_factory,
+            store=RegressionHistoryStore(
+                s.data_home / "regression" / "openidea_history.jsonl"
+            ),
+        )
         self.prompt_manager = PromptManager(self.session_factory)
         # 系统模板版本对齐：只自动升级「未用户修改且内容仍等于基线」的系统模板；
         # 用户修改/legacy 行仅在日志中提示，等待管理页显式同步。失败不阻断启动。

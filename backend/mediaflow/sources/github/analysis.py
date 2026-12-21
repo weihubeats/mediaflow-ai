@@ -50,6 +50,24 @@ def _excerpt(text: str, *, max_lines: int = 8, max_chars: int = 220) -> tuple[st
     return excerpt, max(1, len(picked))
 
 
+def _is_real_content(text: str) -> bool:
+    """判定是否为真实正文（排除空壳/仅截断说明）。
+
+    预算耗尽时旧实现会生成形如 `…（截断：原文件 N 字符，限额 0）` 的伪正文，
+    它不是可引用的源码事实，不得进入 evidence_index。
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    # 去掉截断标记行后仍有内容才算真实正文
+    meaningful = [
+        line for line in stripped.splitlines()
+        if line.strip() and not line.strip().startswith("…（截断")
+        and not line.strip().startswith("[系统提示")
+    ]
+    return bool(meaningful)
+
+
 def _file_evidence_type(category: str, path: str) -> str:
     if category == "readme" or path.lower().rsplit("/", 1)[-1] in ("readme.md", "readme.rst", "readme"):
         return "README"
@@ -73,10 +91,12 @@ class RepositoryAnalysisBuilder:
                  languages: dict, releases: list, commits: list, issues: list,
                  doc_files: list,                  images: list, tree_stats: dict,
                  sections: list[dict] | None = None,
-                 commit_sha: str = "", repo_url: str = "", branch: str = ""):  # noqa: ANN001
+                 commit_sha: str = "", repo_url: str = "", branch: str = "",
+                 collection_diagnostics: dict | None = None):  # noqa: ANN001
         self.repo = repo_info
         self.readme = readme_text or ""
         self.sampled = sampled_files or []
+        self.collection_diagnostics = collection_diagnostics or {}
         self.languages = languages or {}
         self.releases = releases or []
         self.commits = commits or []
@@ -465,6 +485,9 @@ class RepositoryAnalysisBuilder:
         for f in self.sampled:
             excerpt, line_end = _excerpt(f.content)
             evidence_type = _file_evidence_type(f.category, f.path)
+            status = getattr(f, "status", "sampled")
+            skip_reason = getattr(f, "skip_reason", "")
+            real = _is_real_content(f.content)
             sampling_files.append({
                 "path": f.path, "category": f.category, "chars": f.chars,
                 "truncated": getattr(f, "truncated", False),
@@ -472,10 +495,19 @@ class RepositoryAnalysisBuilder:
                 "excerpt": excerpt,
                 "line_start": 1 if excerpt else None,
                 "line_end": line_end if excerpt else None,
+                # 采集可追溯：原始长度/采集长度/省略长度/跳过原因/状态
+                "original_chars": getattr(f, "original_chars", f.chars),
+                "omitted_chars": getattr(f, "omitted_chars", 0),
+                "skip_reason": skip_reason,
+                "status": status,
+                "symbols": getattr(f, "symbols", []) or [],
                 # 完整（已按限额截断）的源码正文：供 writing 阶段章节级证据检索
                 # 注入实际源码摘录；不进入理解/写作阶段的索引压缩 Prompt。
                 "content": f.content,
             })
+            # 空内容 / 跳过文件 / 仅截断说明的空壳，绝不进入 evidence_index
+            if status == "skipped" or not real:
+                continue
             if excerpt:
                 evidence_index.append({
                     "path": f.path,
@@ -487,6 +519,37 @@ class RepositoryAnalysisBuilder:
                     "line_end": line_end,
                     "commit_sha": self.commit_sha,
                 })
+                # 符号级证据：每个入口/类/关键函数单独可定位，供章节级检索命中真实实现。
+                # content 用符号自身正文（带原始行号头），避免章节级检索把整份切片正文
+                # 按被打乱的行号锚定；source_line_start/end 保留真实行号供引用位置展示。
+                for symbol in getattr(f, "symbols", []) or []:
+                    if not isinstance(symbol, dict) or not symbol.get("name"):
+                        continue
+                    src_start = int(symbol.get("line_start") or 1)
+                    src_end = int(symbol.get("line_end") or src_start)
+                    symbol_body = str(symbol.get("text") or "").strip()
+                    symbol_content = (
+                        f"␟ {symbol.get('kind', 'function')} {symbol.get('name')} · "
+                        f"L{src_start}-{src_end} · {symbol.get('reason', 'symbol')}\n{symbol_body}"
+                        if symbol_body else str(symbol.get("signature") or symbol.get("name"))
+                    )
+                    evidence_index.append({
+                        "path": f.path,
+                        "kind": "file",
+                        "evidence_type": "SOURCE_CODE",
+                        "excerpt": str(symbol.get("signature") or symbol.get("name"))[:220],
+                        "content": symbol_content,
+                        "claim_summary": f"{symbol.get('reason', 'symbol')} {symbol.get('name')} "
+                                         f"@{f.path}:{src_start}-{src_end}",
+                        "location": f"{f.path}:{src_start}-{src_end}",
+                        "line_start": 1,
+                        "line_end": max(1, symbol_content.count("\n") + 1),
+                        "source_line_start": src_start,
+                        "source_line_end": src_end,
+                        "symbol": symbol.get("name"),
+                        "relevance": 0.7 + min(0.3, float(symbol.get("importance") or 0) / 10),
+                        "commit_sha": self.commit_sha,
+                    })
         seen_research_evidence = {
             (str(item.get("path") or ""), item.get("line_start"), item.get("line_end"),
              str(item.get("excerpt") or ""))
@@ -560,6 +623,7 @@ class RepositoryAnalysisBuilder:
             "sampling": {
                 "stats": self.tree_stats,
                 "files": sampling_files,
+                "diagnostics": self.collection_diagnostics,
             },
             "evidence_index": evidence_index,
             "research": research,

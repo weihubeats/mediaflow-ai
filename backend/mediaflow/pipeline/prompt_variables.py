@@ -208,6 +208,26 @@ TYPE_STYLE_SPECS: dict[str, dict[str, Any]] = {
         "目标字数指导（target_words_guidance_for_type）",
         "全文目标约 2500 字，各章按建议长度分配。",
     ),
+    "platform": _spec(
+        "string",
+        "发布平台 key（normalize_platform(ctx.platform)，缺省 generic）",
+        "wechat",
+    ),
+    "platform_style_profile": _spec(
+        "object",
+        "发布平台表达风格配置（platform_style_profile_for）",
+        {"key": "wechat", "label": "微信公众号", "applies_to_prompt": True},
+    ),
+    "platform_style_guidance": _spec(
+        "string",
+        "发布平台表达风格指导文本（render_platform_style_guidance；generic 为空）",
+        "【发布平台表达风格：微信公众号】短段落、自然口语、开头钩子、结尾行动建议。",
+    ),
+    "platform_quality_checks": _spec(
+        "string",
+        "发布平台阅读体验检查清单（render_platform_quality_checks；generic 为空）",
+        "【发布平台阅读体验检查】开头钩子/超长段落/源码路径过度/素材不足表述/读者收益。",
+    ),
 }
 
 TYPE_STYLE_KEYS = list(TYPE_STYLE_SPECS.keys())
@@ -997,6 +1017,11 @@ _register(
         "style_polish_guidance": _spec(
             "string", "风格润色指导（render_style_polish_guidance）", "【风格润色指导】保留事实与数字，只调整表达节奏。"
         ),
+        "platform_style_guidance": _spec(
+            "string",
+            "发布平台表达风格指导（render_platform_style_guidance；generic 为空）",
+            "【发布平台表达风格：微信公众号】短段落、自然口语。",
+        ),
         "project_editorial_guidance": _spec(
             "string", "项目编辑指导（render_project_editorial_guidance）", "【项目编辑指导】围绕真实使用场景给出判断。"
         ),
@@ -1031,6 +1056,7 @@ _register(
                 "article_type_label",
                 "style_polish_profile",
                 "style_polish_guidance",
+                "platform_style_guidance",
                 "project_editorial_guidance",
                 "fulltext_edit_plan",
                 "author_style_guidance",
@@ -1064,6 +1090,11 @@ _register(
             {"key": "deep_analysis", "label": "深度解读", "restructure_allowed": True},
         ),
         "style_polish_guidance": _spec("string", "风格润色指导", "【风格润色指导】保留事实与数字，只调整表达节奏。"),
+        "platform_style_guidance": _spec(
+            "string",
+            "发布平台表达风格指导（render_platform_style_guidance；generic 为空）",
+            "【发布平台表达风格：微信公众号】短段落、自然口语。",
+        ),
         "project_editorial_guidance": _spec("string", "项目编辑指导", "【项目编辑指导】围绕真实使用场景给出判断。"),
         "structure_plan_summary": _spec(
             "string", "结构规划摘要（render_structure_plan_summary）", "结构规划：保留 4 章，合并重复卖点。"
@@ -1091,6 +1122,7 @@ _register(
                 "writing_context",
                 "style_polish_profile",
                 "style_polish_guidance",
+                "platform_style_guidance",
                 "project_editorial_guidance",
                 "structure_plan_summary",
                 "style_habits_guidance",

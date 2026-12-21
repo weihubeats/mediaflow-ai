@@ -81,9 +81,22 @@ DEFAULT_LIMITS = {
     "max_doc_files": 8,
     "max_config_files": 6,
     "max_total_chars": 150000,
+    "min_source_budget_chars": 40000,      # 源码池最低预留：README/文档不得挤占
+    "source_fetch_max_chars": 60000,       # 单文件原文拉取上限（符号切片需要文件头以外的正文）
     "max_file_size_bytes": 400 * 1024,     # 超过直接跳过
     "max_tree_entries": 20000,             # 超大仓库树条目上限
 }
+
+# 采集状态：只有 sampled / truncated 算成功采集；skipped 绝不进 evidence_index。
+STATUS_SAMPLED = "sampled"
+STATUS_TRUNCATED = "truncated"
+STATUS_SKIPPED = "skipped"
+
+# 跳过原因（可追溯）
+SKIP_BUDGET_EXHAUSTED = "budget_exhausted"
+SKIP_EMPTY_CONTENT = "empty_content"
+SKIP_FILE_TOO_LARGE = "file_too_large"
+SKIP_FETCH_FAILED = "fetch_failed"
 
 
 @dataclass
@@ -102,6 +115,30 @@ class SampledFile:
     chars: int
     truncated: bool = False
     importance: float = 0.0
+    # ---- 采集可追溯字段 ----
+    original_chars: int = 0      # 原文长度（截断/符号切片之前）
+    omitted_chars: int = 0       # 因预算/切片省略的字符数
+    skip_reason: str = ""        # 空=未跳过；否则见 SKIP_*
+    status: str = STATUS_SAMPLED  # sampled | truncated | skipped
+    symbols: list[dict] = field(default_factory=list)  # 符号切片（入口/类/关键函数…）
+
+    @property
+    def collected(self) -> bool:
+        """是否算作成功采集（跳过文件不得计入成功率/证据索引）。"""
+        return self.status in (STATUS_SAMPLED, STATUS_TRUNCATED) and bool(self.content.strip())
+
+    def to_dict(self) -> dict:
+        return {
+            "path": self.path,
+            "category": self.category,
+            "chars": self.chars,
+            "original_chars": self.original_chars,
+            "omitted_chars": self.omitted_chars,
+            "truncated": self.truncated,
+            "skip_reason": self.skip_reason,
+            "status": self.status,
+            "symbols": self.symbols,
+        }
 
 
 @dataclass
@@ -176,8 +213,45 @@ class RepositoryAnalyzer:
 
     def __init__(self, limits: dict | None = None):
         self.limits = {**DEFAULT_LIMITS, **(limits or {})}
+        # README 与源码预算分开记账：README 独占 readme 池，源码/文档/配置/依赖共享 source 池。
+        # 源码池必须先预留 min_source_budget_chars，任何情况下不得被 README 挤占。
         self.total_chars = 0
+        self.readme_chars = 0
+        self.source_chars = 0
         self._last_tree_stats: dict = {}
+
+    # ---- 预算池 ----
+    @property
+    def source_reserve(self) -> int:
+        """源码最低预留额度（不超过总预算）。"""
+        return max(0, min(int(self.limits["min_source_budget_chars"] or 0),
+                          int(self.limits["max_total_chars"] or 0)))
+
+    @property
+    def readme_pool(self) -> int:
+        """README 可用预算：最多 readme_max_chars，且必须给源码留出 reserve。"""
+        total = int(self.limits["max_total_chars"] or 0)
+        return max(0, min(int(self.limits["readme_max_chars"] or 0), total - self.source_reserve))
+
+    @property
+    def source_pool(self) -> int:
+        """源码池预算：总预算扣掉 README 已用量，且不低于预留。"""
+        total = int(self.limits["max_total_chars"] or 0)
+        return max(self.source_reserve, total - self.readme_chars)
+
+    def budget_report(self) -> dict:
+        """给诊断面板用的预算分配快照。"""
+        return {
+            "max_total_chars": int(self.limits["max_total_chars"] or 0),
+            "readme_pool": self.readme_pool,
+            "readme_used": self.readme_chars,
+            "readme_remaining": max(0, self.readme_pool - self.readme_chars),
+            "source_reserve": self.source_reserve,
+            "source_pool": self.source_pool,
+            "source_used": self.source_chars,
+            "source_remaining": max(0, self.source_pool - self.source_chars),
+            "total_used": self.total_chars,
+        }
 
     # ---- 树分析 ----
 
@@ -243,30 +317,80 @@ class RepositoryAnalyzer:
 
     # ---- 内容截断 ----
 
-    def truncate(self, path: str, category: str, content: str) -> SampledFile:
-        if category == "readme":
-            cap = self.limits["readme_max_chars"]
-        elif category == "doc":
-            cap = self.limits["doc_file_max_chars"]
-        else:
-            cap = self.limits["source_file_max_chars"]
+    def truncate(self, path: str, category: str, content: str) -> SampledFile | None:
+        """按分类预算截断正文。
 
-        remaining_total = self.limits["max_total_chars"] - self.total_chars
-        cap = min(cap, max(remaining_total, 0))
-        truncated = len(content) > cap
+        规则（Task 4）：
+        - readme 走 readme 池，其余走 source 池；两池分开且源码有最低预留；
+        - 预算耗尽（可用额度 <= 0）或正文为空时直接返回 None，绝不创建 0 字符空壳证据；
+        - 记录 original_chars/kept_chars/omitted_chars 与 status，供证据索引与诊断使用。
+        """
+        original_chars = len(content or "")
+        if not content or not content.strip():
+            return None  # 空内容不进入后续分析，也不占预算
+
+        is_readme = category == "readme"
+        if is_readme:
+            per_file_cap = int(self.limits["readme_max_chars"] or 0)
+            used, pool = self.readme_chars, self.readme_pool
+        elif category == "doc":
+            per_file_cap = int(self.limits["doc_file_max_chars"] or 0)
+            used, pool = self.source_chars, self.source_pool
+        else:
+            per_file_cap = int(self.limits["source_file_max_chars"] or 0)
+            used, pool = self.source_chars, self.source_pool
+
+        remaining = max(0, pool - used)
+        # 全局硬上限同样约束（防止两个池的软上限叠加超过 max_total_chars）
+        remaining = min(remaining, max(0, int(self.limits["max_total_chars"] or 0) - self.total_chars))
+        cap = min(per_file_cap, remaining)
+        if cap <= 0:
+            return None  # 预算耗尽：跳过，不创建空壳
+
+        truncated = original_chars > cap
         if truncated:
-            content = content[:cap] + f"\n\n…（截断：原文件 {len(content)} 字符，限额 {cap}）"
-        self.total_chars += len(content)
+            kept = content[:cap]
+            omitted = original_chars - len(kept)
+            out = kept + f"\n\n…（截断：原文件 {original_chars} 字符，限额 {cap}）"
+        else:
+            out = content
+            omitted = 0
+
+        if is_readme:
+            self.readme_chars += len(out)
+        else:
+            self.source_chars += len(out)
+        self.total_chars += len(out)
         return SampledFile(
             path=path,
             category=category,
-            content=content,
-            chars=len(content),
+            content=out,
+            chars=len(out),
             truncated=truncated,
+            original_chars=original_chars,
+            omitted_chars=omitted,
+            status=STATUS_TRUNCATED if truncated else STATUS_SAMPLED,
+        )
+
+    @staticmethod
+    def skipped(path: str, category: str, reason: str, original_chars: int = 0) -> SampledFile:
+        """构造一个明确标记跳过的记录（不进 evidence_index，不算成功采集）。"""
+        return SampledFile(
+            path=path,
+            category=category,
+            content="",
+            chars=0,
+            truncated=False,
+            original_chars=original_chars,
+            omitted_chars=original_chars,
+            skip_reason=reason,
+            status=STATUS_SKIPPED,
         )
 
     def reset_budget(self) -> None:
         self.total_chars = 0
+        self.readme_chars = 0
+        self.source_chars = 0
 
     @property
     def tree_stats(self) -> dict:
