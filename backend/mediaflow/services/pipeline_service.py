@@ -35,6 +35,7 @@ from mediaflow.models.task import (
 from mediaflow.pipeline.context_diagnostics import build_run_context_diagnostics
 from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.pipeline.runner import PipelineRunner
+from mediaflow.pipeline.stage_trace import build_run_stage_trace
 from mediaflow.pipeline.stages import STAGE_SEQUENCE
 from mediaflow.services.generation_lease import ArticleGenerationLeaseService
 from mediaflow.services.settings_service import SETTING_AI, SETTING_PRICING, SettingsService
@@ -435,6 +436,7 @@ class PipelineService:
             item["context_diagnostics"] = build_run_context_diagnostics(
                 item, stage_rows, sources_info
             )
+            item["stage_trace"] = build_run_stage_trace(item, stage_rows)
             return item
 
     async def list_runs(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> dict:
@@ -510,6 +512,13 @@ class PipelineService:
                 "prompt_hash": prompt_hash,
                 "prompt_meta": prompt_meta,
                 "model_params": getattr(row, "model_params", None) or {},
+                # AI 调试可追溯字段：空值表示未记录，读取端不得伪造内容
+                "raw_output": getattr(row, "raw_output", None),
+                "input_hash": getattr(row, "input_hash", "") or "",
+                "output_hash": getattr(row, "output_hash", "") or "",
+                "input_chars": getattr(row, "input_chars", None),
+                "output_chars": getattr(row, "output_chars", None),
+                "token_usage": getattr(row, "token_usage", None),
                 "input_preview": legacy_prompt[:400],
                 "input_snapshot": row.input_snapshot,
                 "started_at": row.started_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.started_at else None,

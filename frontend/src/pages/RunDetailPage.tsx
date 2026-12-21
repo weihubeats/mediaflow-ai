@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   ArrowLeft,
+  Bug,
   ChevronDown,
   ExternalLink,
   ListTree,
@@ -25,6 +26,7 @@ import { ContextDiagnosticsPanel } from "@/components/run/ContextDiagnosticsPane
 import { RunFactCheckPanel } from "@/components/run/RunFactCheckPanel";
 import { RunMaterialSidebar } from "@/components/run/RunMaterialSidebar";
 import { RunPipelineSidebar, STAGE_LABELS } from "@/components/run/RunPipelineSidebar";
+import { RunTraceWorkbench } from "@/components/run/RunTraceWorkbench";
 import { Button } from "@/components/ui/Button";
 import { Badge, ErrorState, Spinner } from "@/components/ui/Card";
 import { Dialog } from "@/components/ui/Dialog";
@@ -64,6 +66,7 @@ export function RunDetailPage() {
   const editorRef = useRef<ArticleEditorHandle | null>(null);
   const [factsOpen, setFactsOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
+  const [traceOpen, setTraceOpen] = useState(false);
   const [regenerateOpen, setRegenerateOpen] = useState(false);
   const [regenInstruction, setRegenInstruction] = useState("");
   const [regenWords, setRegenWords] = useState(3000);
@@ -315,6 +318,17 @@ export function RunDetailPage() {
             上下文诊断
           </Button>
 
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cn("h-7 px-2 text-[11.5px]", traceOpen ? "text-foreground" : "text-muted")}
+            onClick={() => setTraceOpen(true)}
+            title="阶段 AI 调试：Prompt / Input / Output 与阶段前后对比"
+          >
+            <Bug size={13} />
+            AI 调试
+          </Button>
+
           {isRunning && (
             <Button
               size="sm"
@@ -475,6 +489,17 @@ export function RunDetailPage() {
         width="58rem"
       >
         <ContextDiagnosticsPanel run={run} />
+      </Drawer>
+
+      {/* AI 调试工作台：阶段详情 + Prompt/Input/Output 三视图 + 阶段前后对比 */}
+      <Drawer
+        open={traceOpen}
+        onClose={() => setTraceOpen(false)}
+        title="Run 全链路 AI 调试"
+        subtitle="回放历史调用的完整 Prompt、注入上下文、原始输出与阶段变化（不调用模型）"
+        width="68rem"
+      >
+        <RunTraceWorkbench run={run} />
       </Drawer>
 
       {/* 重新生成：全链路重跑，写回同一篇文章；模型取设置里的当前配置 */}

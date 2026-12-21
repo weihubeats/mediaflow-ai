@@ -1307,6 +1307,120 @@ export interface StageRunInfo {
   input_preview: string;
   started_at: string | null;
   finished_at: string | null;
+  // AI 调试可追溯字段（Task 3）：空值表示未记录，不得在 UI 中伪造
+  prompt_content?: string | null;
+  prompt_hash?: string;
+  prompt_meta?: Record<string, unknown>;
+  raw_output?: string | null;
+  raw_output_recorded?: boolean;
+  input_hash?: string;
+  output_hash?: string;
+  input_chars?: number | null;
+  output_chars?: number | null;
+  token_usage?: { input: number; output: number; total: number } | null;
+}
+
+export interface StageTraceCall {
+  attempt: number;
+  call_index: number;
+  item_key: string;
+  status: string;
+  template_key: string;
+  template_version: string;
+  prompt_hash: string;
+  prompt_source: string;
+  prompt_meta: Record<string, unknown>;
+  prompt_content: string | null;
+  prompt_truncated: boolean;
+  model: string;
+  provider_name: string;
+  model_params: Record<string, unknown>;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  token_usage: { input: number; output: number; total: number } | null;
+  duration_ms: number | null;
+  input_hash: string;
+  input_chars: number | null;
+  raw_output: string | null;
+  raw_output_recorded: boolean;
+  output_hash: string;
+  output_chars: number | null;
+  parsed_output: Record<string, unknown> | null;
+  context_audit: Record<string, unknown> | null;
+  section_audit: Record<string, unknown> | null;
+  error_code: string;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  local: boolean;
+  missing_fields: string[];
+  not_applicable: string[];
+}
+
+export interface StageTraceStage {
+  stage_key: string;
+  label: string;
+  order: number;
+  status: string;
+  local: boolean;
+  has_ai: boolean;
+  call_count: number;
+  template_key: string;
+  template_version: string;
+  prompt_hash: string;
+  prompt_source: string;
+  prompt_meta: Record<string, unknown>;
+  prompt_content: string | null;
+  prompt_truncated: boolean;
+  model: string;
+  provider_name: string;
+  model_params: Record<string, unknown>;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  token_usage: { input: number; output: number; total: number } | null;
+  duration_ms: number | null;
+  input_hash: string;
+  input_chars: number | null;
+  raw_output: string | null;
+  raw_output_recorded: boolean;
+  output_hash: string;
+  output_chars: number | null;
+  parsed_output: Record<string, unknown> | null;
+  stage_output: Record<string, unknown> | null;
+  article_content: string | null;
+  article_chars: number | null;
+  style_signals: Record<string, unknown>;
+  fact_signals: Record<string, unknown>;
+  next_stage: {
+    stage_key: string;
+    label: string;
+    local: boolean;
+    template_key: string;
+    prompt_content: string | null;
+    prompt_truncated: boolean;
+    input_hash: string;
+    input_chars: number | null;
+    context_audit: Record<string, unknown> | null;
+    recorded: boolean;
+  } | null;
+  calls: StageTraceCall[];
+  missing_fields: string[];
+  not_applicable: string[];
+}
+
+export interface StageTrace {
+  available: boolean;
+  generated_from: string;
+  stages: StageTraceStage[];
+  chain: string[];
+  summary: {
+    stage_count: number;
+    ai_stage_count: number;
+    call_count: number;
+    complete_ai_stage_count: number;
+    incomplete_stage_keys: string[];
+    legacy_stage_keys: string[];
+  };
 }
 
 export interface StageSummary {
@@ -1773,6 +1887,7 @@ export interface GenerationRunItem {
   sources?: RunSourceSummary[];
   manual_source?: { title: string; content: string } | null;
   context_diagnostics?: ContextDiagnostics;
+  stage_trace?: StageTrace;
 }
 
 export interface CreateRunRequest {
