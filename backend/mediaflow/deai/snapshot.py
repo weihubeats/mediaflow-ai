@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
+from mediaflow.quality.internal_fact_id import INTERNAL_FACT_ID_RE
+
 _NUMBER_RE = re.compile(
     r"(?<![\w.])(\d[\d,]*(?:\.\d+)?(?:%|万|亿|k|K|M|GB|MB|KB|ms|s|min|h|x|倍|元|美元)?)"
 )
@@ -77,7 +79,9 @@ def extract_snapshot(text: str) -> FactSnapshot:
     code_blocks, remaining = _split_code_blocks(text)
 
     numbers: list[str] = []
-    for match in _NUMBER_RE.finditer(remaining):
+    # 内部 fact ID（fact-13）里的数字不是事实数据，提取数字前先屏蔽，避免被当作硬数字保护。
+    numeric_text = INTERNAL_FACT_ID_RE.sub(" ", remaining)
+    for match in _NUMBER_RE.finditer(numeric_text):
         token = match.group(1)
         if token and token not in numbers and not re.fullmatch(r"\d", token):
             numbers.append(token)

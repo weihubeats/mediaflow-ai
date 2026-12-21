@@ -46,6 +46,7 @@ from mediaflow.pipeline.technical_fact_rules import (
     check_technical_evidence_requirements,
     classify_technical_claim,
 )
+from mediaflow.quality.internal_fact_id import INTERNAL_FACT_ID_RE
 
 CLAIM_TYPES = (
     "DIRECT_FACT",
@@ -378,7 +379,9 @@ def _as_list(value: Any) -> list[str]:
 
 
 def _numbers(text: str) -> set[str]:
-    return {m.group(0) for m in _NUM_TOKEN_RE.finditer(text or "")}
+    # 内部 fact ID（fact-13）的编号不是事实数字，提取前先屏蔽，避免事实守卫误判丢失/新增。
+    masked = INTERNAL_FACT_ID_RE.sub(" ", text or "")
+    return {m.group(0) for m in _NUM_TOKEN_RE.finditer(masked)}
 
 
 def _has_hedge(text: str) -> bool:
@@ -1540,7 +1543,11 @@ def claim_aware_snapshot_check(
     for warning in new_warnings:
         if not warning.startswith("新增数字（请人工确认）:"):
             continue
-        added = [t for t in warning.split(":", 1)[-1].split("、") if t.strip()]
+        added = [
+            t.strip()
+            for t in re.split(r"[、,，]\s*", warning.split(":", 1)[-1])
+            if t.strip()
+        ]
         unexpected = [t for t in added if t not in allowed_new]
         # 该条警告整体升级/降级
         new_warnings.remove(warning)

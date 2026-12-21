@@ -6,8 +6,55 @@ from fastapi import APIRouter, Query, Request
 
 from mediaflow.api.deps import get_container
 from mediaflow.core.errors import ValidationError
+from mediaflow.style.layered_config import (
+    SETTING_STYLE_CONFIG,
+    clean_style_config,
+    merge_style_config,
+    render_layered_style_guidance,
+    resolve_layered_style,
+)
 
 router = APIRouter(prefix="/style", tags=["style"])
+
+
+@router.get("/config")
+async def get_style_config(request: Request) -> dict:
+    """读取分层风格配置；未配置时返回内置默认值。"""
+    container = get_container(request)
+    raw = await container.settings_service.get(SETTING_STYLE_CONFIG)
+    return clean_style_config(raw if isinstance(raw, dict) else None)
+
+
+@router.put("/config")
+async def update_style_config(request: Request, body: dict) -> dict:
+    """更新分层风格配置（白名单清洗，部分更新基于默认配置）。"""
+    container = get_container(request)
+    current = await container.settings_service.get(SETTING_STYLE_CONFIG)
+    merged = merge_style_config(current if isinstance(current, dict) else None, body)
+    updated = await container.settings_service.update(SETTING_STYLE_CONFIG, merged)
+    return clean_style_config(updated if isinstance(updated, dict) else merged)
+
+
+@router.get("/config/resolve")
+async def resolve_style_config(
+    request: Request,
+    platform: str = "",
+    article_type: str = "",
+    mode: str = "creative",
+) -> dict:
+    """预览某平台/文章类型组合下分层风格如何生效。"""
+    container = get_container(request)
+    raw = await container.settings_service.get(SETTING_STYLE_CONFIG)
+    resolved = resolve_layered_style(
+        raw if isinstance(raw, dict) else None,
+        platform=platform,
+        article_type=article_type,
+        mode=mode,
+    )
+    return {
+        **resolved,
+        "rendered_guidance": render_layered_style_guidance(resolved),
+    }
 
 
 @router.get("/rules")

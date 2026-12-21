@@ -141,6 +141,20 @@ def _extract_sources(effective: dict | None) -> dict[str, str]:
     return sources if isinstance(sources, dict) else {}
 
 
+def _extract_emoji_max(effective: dict | None) -> int | None:
+    """读取分层配置里的整篇 Emoji 上限；仍受 emoji_level 自带上限约束。"""
+    if not isinstance(effective, dict):
+        return None
+    raw = effective.get("emoji_max")
+    if raw is None and isinstance(effective.get("layered_style"), dict):
+        raw = effective["layered_style"].get("emoji_max")
+    try:
+        value = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    return value if value is not None and value >= 0 else None
+
+
 def render_style_guidance(
     effective: dict | None,
     *,
@@ -287,6 +301,9 @@ def style_compliance_checks(
     emoji_level = values.get("emoji_level")
     if emoji_level:
         limit = _EMOJI_LIMITS.get(emoji_level, 0)
+        configured_max = _extract_emoji_max(effective)
+        if configured_max is not None and emoji_level != "none":
+            limit = min(limit, configured_max) if limit else configured_max
         if emoji_level == "none" and emoji_count > 0:
             issues.append(f"风格合规：emoji_level=none，但正文出现 {emoji_count} 个 Emoji")
         elif emoji_level != "none" and emoji_count > limit:
@@ -329,8 +346,16 @@ def style_compliance_checks(
     }
 
 
-def normalize_emoji(content: str, emoji_level: str | None) -> str:
-    """确定性 Emoji 归一：none 时剥离；超出上限时从后往前裁剪多余 Emoji。"""
+def normalize_emoji(
+    content: str,
+    emoji_level: str | None,
+    *,
+    emoji_max: int | None = None,
+) -> str:
+    """确定性 Emoji 归一：none 时剥离；超出上限时从后往前裁剪多余 Emoji。
+
+    `emoji_max` 来自分层配置，可进一步收紧 emoji_level 的整篇上限。
+    """
     level = normalize_style_value("emoji_level", emoji_level) if emoji_level else ""
     if not level:
         return content or ""
@@ -338,6 +363,8 @@ def normalize_emoji(content: str, emoji_level: str | None) -> str:
     if level == "none":
         return strip_emoji(text)
     limit = _EMOJI_LIMITS.get(level)
+    if emoji_max is not None and emoji_max >= 0:
+        limit = min(limit, emoji_max) if limit else emoji_max
     if not limit:
         return text
     matches = list(_EMOJI_RE.finditer(text))

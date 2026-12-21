@@ -245,7 +245,10 @@ _ARTICLE_TYPES: dict[str, dict[str, Any]] = {
         "technical_depth": "中等：解释读者决策需要理解的机制与接入前提，保留关键数字口径，避免堆砌内部实现细节。",
         "language_characteristics": "简洁、面向决策、克制；判断集中在取舍与边界处，不把推荐写成软文。",
         "ending_strategy": "给出谁适合/谁不适合的明确边界与采用前检查项，可保留一个待验证问题，不强行升华。",
-        "section_roles": ["opening", "problem", "capability_evidence", "tradeoff", "fit_boundary", "checklist"],
+        "section_roles": [
+            "opening", "problem", "positioning", "capability_evidence", "onboarding",
+            "mechanism", "tradeoff", "fit_boundary", "checklist",
+        ],
         "research_focus": [
             "项目定位与目标用户", "核心能力与输入输出", "关键数字及其口径",
             "部署/接入前提", "维护成本与限制", "竞品/替代方案差异",
@@ -624,6 +627,113 @@ _TEMPLATE_BY_TYPE: dict[str, str] = {
 }
 DEFAULT_WRITING_TEMPLATE = "article"
 
+# ---------------------------------------------------------------------------
+# 内容目标（content goal）：文章「主要讨论什么」的第一性分层
+# ---------------------------------------------------------------------------
+# 背景：OpenIDEA 案例中 article_type 已正确为 project_recommendation，但正文仍写成
+# 技术审计（口径/边界/风险）。根因是「内容目标」没有被显式建模：写作深度配置
+# （deep_analysis 的 source/technical 深度）与内容目标混在一起。这里把四种内容目标
+# 显式区分，并声明 article_type 决定内容目标、写作深度只决定解释颗粒度，两者正交。
+
+CONTENT_GOAL_PROJECT_RECOMMENDATION = "project_recommendation"
+CONTENT_GOAL_TECHNICAL_ANALYSIS = "technical_analysis"
+CONTENT_GOAL_TECHNICAL_AUDIT = "technical_audit"
+CONTENT_GOAL_PROJECT_REVIEW = "project_review"
+
+CONTENT_GOALS: tuple[str, ...] = (
+    CONTENT_GOAL_PROJECT_RECOMMENDATION,
+    CONTENT_GOAL_TECHNICAL_ANALYSIS,
+    CONTENT_GOAL_TECHNICAL_AUDIT,
+    CONTENT_GOAL_PROJECT_REVIEW,
+)
+
+# article_type → 内容目标。未列出的类型沿用其最接近的目标；未知/未指定返回空。
+_CONTENT_GOAL_BY_TYPE: dict[str, str] = {
+    PROJECT_RECOMMENDATION: CONTENT_GOAL_PROJECT_RECOMMENDATION,
+    DEEP_ANALYSIS: CONTENT_GOAL_TECHNICAL_ANALYSIS,
+    TUTORIAL: CONTENT_GOAL_TECHNICAL_ANALYSIS,
+    TECHNICAL_EXPLAINER: CONTENT_GOAL_TECHNICAL_ANALYSIS,
+    HOT_TAKE: CONTENT_GOAL_TECHNICAL_ANALYSIS,
+    OPINION_COMMENTARY: CONTENT_GOAL_TECHNICAL_ANALYSIS,
+    PRODUCT_EXPERIENCE: CONTENT_GOAL_PROJECT_REVIEW,
+    PRODUCT_COMPARISON: CONTENT_GOAL_PROJECT_REVIEW,
+}
+
+_CONTENT_GOAL_META: dict[str, dict[str, Any]] = {
+    CONTENT_GOAL_PROJECT_RECOMMENDATION: {
+        "label": "项目推荐",
+        "discusses": "项目价值、它解决的问题、核心亮点、上手方式、推荐理由与适用人群。",
+        "does_not_discuss": (
+            "不以证据边界、测量口径、风险清单、迁移建议作为全文主线；"
+            "这些只在必要时作为一句限定或放至适用边界处。"
+        ),
+        "evidence_policy": (
+            "性能/规模数据只在来源明确时作为亮点使用，且附一句口径限定；"
+            "禁止把 README 自述或项目宣传语写成独立验证结果，禁止无证据夸大。"
+        ),
+        "recommendation_strength_default": "positive",
+    },
+    CONTENT_GOAL_TECHNICAL_ANALYSIS: {
+        "label": "技术分析",
+        "discusses": "技术原理、关键设计、实现机制与设计取舍，结论尽量绑定源码/测试证据。",
+        "does_not_discuss": "不以读者采用决策或营销式推荐为主线。",
+        "evidence_policy": "区分源码事实、README 声称与推断；关键结论需可核对证据。",
+        "recommendation_strength_default": "neutral",
+    },
+    CONTENT_GOAL_TECHNICAL_AUDIT: {
+        "label": "技术审计",
+        "discusses": "证据强度、测量口径、适用边界、风险与尚未验证的部分。",
+        "does_not_discuss": "不以营销式推荐或上手体验为主线。",
+        "evidence_policy": "数据必须写明口径与可比条件，推断必须标注不确定性。",
+        "recommendation_strength_default": "cautious",
+    },
+    CONTENT_GOAL_PROJECT_REVIEW: {
+        "label": "项目评测",
+        "discusses": "实际使用场景、优缺点、体验细节与适用人群。",
+        "does_not_discuss": "不以源码实现审计或纯原理推演为主线。",
+        "evidence_policy": "体验必须基于素材事实，禁止虚构亲历；优缺点需带条件。",
+        "recommendation_strength_default": "balanced",
+    },
+}
+
+
+def content_goal_for_type(raw: str | None) -> str:
+    """把文章类型解析为内容目标；未知/未指定返回空字符串。"""
+    resolution = resolve_article_type(raw)
+    if not resolution.known:
+        return ""
+    return _CONTENT_GOAL_BY_TYPE.get(resolution.canonical_key, CONTENT_GOAL_TECHNICAL_ANALYSIS)
+
+
+def render_content_goal_guidance(raw: str | None) -> str:
+    """渲染内容目标指引：明确 article_type 决定内容目标，写作深度不改变它。
+
+    项目推荐类型返回强约束块（防止退化成审计/技术分析）；其他类型只返回简短说明，
+    不改变既有行为。
+    """
+    goal = content_goal_for_type(raw)
+    if not goal:
+        return ""
+    meta = _CONTENT_GOAL_META[goal]
+    lines = [
+        f"【内容目标】{meta['label']}（内容目标由文章类型唯一决定，写作深度/技术解释颗粒度不改变它）",
+        f"- 本文主要讨论：{meta['discusses']}",
+        f"- 本文不应把以下内容作为主线：{meta['does_not_discuss']}",
+        f"- 证据与推荐口径：{meta['evidence_policy']}",
+    ]
+    if goal == CONTENT_GOAL_PROJECT_RECOMMENDATION:
+        lines.extend([
+            "- 目标错位警告：不要把「测量口径差异 / 插件 API 预览 / 适用边界 / 迁移建议」"
+            "升级为全文核心论点或开篇主题；性能数据明显且有来源时应允许积极推荐判断。",
+            "- 阅读体验优先：正文不要出现内部事实编号（fact-x）、README 行号或源码路径清单。",
+        ])
+    return "\n".join(lines)
+
+
+def is_project_recommendation_content(raw: str | None) -> bool:
+    """内容目标是否为项目推荐（供 angle/brief/outline 分流，不只看 mode 字段）。"""
+    return content_goal_for_type(raw) == CONTENT_GOAL_PROJECT_RECOMMENDATION
+
 # Phase 2：类型 profile 扩展字段（目标读者/写作目的/开头结尾策略/语言特征/避免项/
 # 章节角色映射/定向研究维度/大纲建议/brief 扩展/写作模板）。与 Phase 1 已有字段合并，
 # 保持 15 项元数据字段全部存在。
@@ -662,7 +772,10 @@ _PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
         "section_role_labels": {
             "opening": "场景/痛点钩子",
             "problem": "要解决的烦恼",
+            "positioning": "项目定位（一句话讲清是什么）",
             "capability_evidence": "核心亮点与证据",
+            "onboarding": "快速上手（安装与体验）",
+            "mechanism": "技术拆解（为什么更快更轻）",
             "tradeoff": "上手门槛与限制",
             "fit_boundary": "适合谁试",
             "checklist": "明确判断与下一步",
@@ -670,7 +783,10 @@ _PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
         "role_to_legacy": {
             "opening": "background",
             "problem": "background",
+            "positioning": "background",
             "capability_evidence": "implementation",
+            "onboarding": "implementation",
+            "mechanism": "principle",
             "tradeoff": "evaluation",
             "fit_boundary": "evaluation",
             "checklist": "conclusion",
@@ -679,11 +795,12 @@ _PROFILE_EXTRAS: dict[str, dict[str, Any]] = {
             "positioning_features", "adoption_usage", "performance_tests", "maturity_limitations",
         ],
         "outline_guidance": (
-            "3-5 个短章节（全文建议 1200-1800 字，可按素材合并/删减）：钩子 → 项目亮相 → "
-            "2-3 个亮点 → 门槛与限制 → 明确推荐判断；每章 300-600 字，小标题口语化，"
-            "不写论文式摘要，不为凑章节数重复同一卖点。"
+            "建议六段读者价值流（全文建议 1200-1800 字，可按素材增删/合并/调序，内容少时 2-4 章即可）："
+            "痛点 → 定位 → 核心亮点 → 快速上手 → 技术拆解 → 推荐结论；每章 300-600 字，小标题口语化，"
+            "不写论文式摘要，不为凑章节数重复同一卖点；每章明确 reader_question / key_message / "
+            "evidence_required / reader_payoff。"
         ),
-        "brief_extensions": ["reader_hook", "highlight_points", "verdict"],
+        "brief_extensions": ["reader_hook", "highlight_points", "onboarding", "verdict"],
     },
     TUTORIAL: {
         "short_label": "技术教程",
@@ -1972,6 +2089,87 @@ DEFAULT_TARGET_WORDS_BY_TYPE: dict[str, int] = {
     PROJECT_RECOMMENDATION: PROJECT_RECOMMENDATION_TARGET_WORDS,
 }
 
+# ---------------------------------------------------------------------------
+# Angle 策略：项目推荐用「读者问题/卖点/证据/能不能上手」分流，深度分析沿用诊断式角度族
+# ---------------------------------------------------------------------------
+
+_PROJECT_ANGLE_STRATEGY: dict[str, Any] = {
+    "mode": "reader_value",
+    "article_type": PROJECT_RECOMMENDATION,
+    # 项目推荐优先识别的问题（顺序即优先级）。性能优势明显且来源明确时允许积极推荐角度。
+    "priority_questions": [
+        "项目解决了什么真实问题（读者正在为什么烦恼）",
+        "最有吸引力的核心卖点是什么（只选 1-2 个）",
+        "哪些数据能证明这个卖点（来自事实清单，附口径限定）",
+        "读者为什么应该关注（和读者正在做的决定有什么关系）",
+        "读者能否快速下载和体验（安装/上手是否可核对）",
+    ],
+    "recommendation_strength_default": "positive",
+    "angle_family": [
+        "项目为谁解决了什么麻烦",
+        "最值得试的 1-2 个亮点是什么",
+        "一个具体场景/反常识画面把读者带进来",
+        "读者现在能不能快速上手体验",
+    ],
+    # 以下角度族属于技术审计/技术分析，不作为项目推荐的主问题（可作 excluded_angles）
+    "deemphasized_angle_family": [
+        "性能数据是否可信（口径审计）",
+        "哪些能力还不成熟",
+        "项目未来面临什么挑战",
+        "架构设计有什么特别之处",
+    ],
+    "rules": [
+        "优先从读者问题、核心卖点、可核对数据与上手体验中选主问题；"
+        "性能优势明显且有来源时，angle 必须允许积极推荐判断，不要自动退写成「先别急着换」。",
+        "README/官方基准的口径说明只能作为必要限定附在卖点之后，不得升级为全文核心论点或开篇钩子。",
+        "hook 从具体场景/痛点/反常识切入，reader_payoff 写读者读完能做的判断或下一步；两者都必填且具体。",
+        "禁止无证据夸大性能、禁止把项目宣传语或 README 自述写成第三方独立验证结果。",
+        "不虚构个人使用体验；适用边界只保留一句自然限定，不在 angle 里堆砌风险清单。",
+    ],
+}
+
+
+def angle_strategy_for_type(raw: str | None) -> dict[str, Any]:
+    """Angle 的类型策略；项目推荐用读者价值角度族，其他类型沿用诊断式角度族。"""
+    resolution = resolve_article_type(raw)
+    if resolution.known and resolution.canonical_key == PROJECT_RECOMMENDATION:
+        return {
+            **_PROJECT_ANGLE_STRATEGY,
+            "priority_questions": list(_PROJECT_ANGLE_STRATEGY["priority_questions"]),
+            "angle_family": list(_PROJECT_ANGLE_STRATEGY["angle_family"]),
+            "deemphasized_angle_family": list(_PROJECT_ANGLE_STRATEGY["deemphasized_angle_family"]),
+            "rules": list(_PROJECT_ANGLE_STRATEGY["rules"]),
+        }
+    return {
+        "mode": "diagnostic",
+        "article_type": resolution.canonical_key if resolution.known else "",
+        "recommendation_strength_default": (
+            _CONTENT_GOAL_META[content_goal_for_type(raw)]["recommendation_strength_default"]
+            if content_goal_for_type(raw)
+            else "neutral"
+        ),
+        "priority_questions": [],
+        "angle_family": [],
+        "deemphasized_angle_family": [],
+        "rules": [],
+    }
+
+
+def render_angle_strategy_guidance(raw: str | None) -> str:
+    """Angle 类型策略的中文 Prompt 文本；项目推荐之外返回空。"""
+    strategy = angle_strategy_for_type(raw)
+    if strategy.get("mode") != "reader_value":
+        return ""
+    lines = ["【项目推荐选题策略（angle 必须遵守）】"]
+    lines.append("- 优先识别顺序：" + " → ".join(strategy["priority_questions"]))
+    lines.append("- 推荐角度族：" + "；".join(strategy["angle_family"]))
+    lines.append("- 不作为主问题（可列入 excluded_angles）：" + "；".join(strategy["deemphasized_angle_family"]))
+    lines.append(f"- 推荐强度默认：{strategy['recommendation_strength_default']}（性能优势明显且来源明确时可积极推荐）")
+    lines.append("【规则】")
+    lines.extend(f"- {rule}" for rule in strategy["rules"])
+    return "\n".join(lines)
+
+
 _PROJECT_BRIEF_STRATEGY: dict[str, Any] = {
     "mode": "reader_value",
     "role": "你是公众号项目推荐主编，擅长用 3 分钟让读者判断一个项目和自己有没有关系、值不值得试。",
@@ -1993,12 +2191,14 @@ _PROJECT_BRIEF_STRATEGY: dict[str, Any] = {
     "key_evidence": ["2-3 条能支撑亮点的关键事实（来自事实清单或素材，尽量带 fact_id）"],
     "article_angle": "面向读者的推荐角度（从哪个烦恼/场景切入、重点讲哪 2-3 个亮点）。",
     "excluded_topics": [
-        "不值得写给读者看的技术细节（源码模块、调用链、基准方法、采样数量、安装命令清单等；至少列 1 项）"
+        "不值得写给读者看的技术细节（源码模块、调用链、基准方法、采样数量、冗长的安装命令清单堆砌等；至少列 1 项）。"
+        "注意：简短、真实可验证的安装与上手步骤属于读者价值，不要排除；只排除整段命令清单式罗列。"
     ],
     "article_value": "读者读完能拿到的具体判断：适不适合自己、先试什么、上手前看哪一点（不要写「了解项目」）。",
     "extensions": {
         "reader_hook": "开头钩子：一个具体场景/烦恼或反常识画面（一句话）。",
         "highlight_points": "2-3 个核心亮点（每个一句话，尽量绑定事实）。",
+        "onboarding": "真实可验证的安装与上手步骤摘要（来自素材；素材没有就留空，不要编造）。",
         "verdict": "明确的推荐判断：谁值得试、谁先等等。",
     },
     "rules": [
@@ -2017,6 +2217,11 @@ _PROJECT_OUTLINE_STRATEGY: dict[str, Any] = {
     "research_fields_required": False,
     "required_section_fields": [
         "title",
+        "section_role",
+        "reader_question",
+        "key_message",
+        "evidence_required",
+        "reader_payoff",
         "section_purpose",
         "core_message",
         "necessary_facts",
@@ -2024,23 +2229,56 @@ _PROJECT_OUTLINE_STRATEGY: dict[str, Any] = {
         "estimated_length",
     ],
     "optional_research_fields": [
-        "section_role", "research_question", "main_question", "key_claims", "required_evidence",
+        "research_question", "main_question", "key_claims", "required_evidence",
         "must_study", "allowed_evidence", "new_information", "information_gain_target",
         "previous_section_dependency", "depends_on", "avoid_repeating", "author_analysis",
         "source_references",
+    ],
+    # 项目推荐建议的六段读者价值流（痛点→定位→亮点→上手→技术拆解→推荐结论）。
+    # 不是固定模板：可按素材增删、合并、调序，内容少时 2-4 章即可，禁止为凑章节数拆同一卖点。
+    "reader_section_blueprint": [
+        {
+            "role": "opening",
+            "reader_question": "这跟我有什么关系？我现在为什么难受？",
+            "focus": "读者痛点：用熟悉的场景/烦恼切入",
+        },
+        {
+            "role": "positioning",
+            "reader_question": "它到底是个什么东西、能帮我干什么？",
+            "focus": "项目定位：一句话讲清它是什么、解决什么问题",
+        },
+        {
+            "role": "capability_evidence",
+            "reader_question": "它凭什么值得我关注？",
+            "focus": "核心亮点：用最有冲击力的数据或功能说明价值（1-2 个事实支撑）",
+        },
+        {
+            "role": "onboarding",
+            "reader_question": "我现在能不能马上装来试？怎么试？",
+            "focus": "快速上手：真实可验证的安装和体验步骤（素材没有就不要编造）",
+        },
+        {
+            "role": "mechanism",
+            "reader_question": "它为什么可能更快/更轻？",
+            "focus": "技术拆解：通俗解释它为什么有这些优势，读者能理解即可，不堆源码路径",
+        },
+        {
+            "role": "fit_boundary",
+            "reader_question": "它适合我吗？值不值得试？",
+            "focus": "推荐结论：给出明确判断——适合谁、谁先等等、下一步验证什么",
+        },
     ],
     "target_reader_required": True,
     "max_facts_per_section": 2,
     "target_words_range": list(PROJECT_RECOMMENDATION_TARGET_RANGE),
     "default_target_words": PROJECT_RECOMMENDATION_TARGET_WORDS,
     "reader_flow": [
-        "读者正在遇到的麻烦/场景",
-        "项目是什么、解决什么问题",
-        "2-3 个亮点（每个亮点绑定 1-2 个事实）",
-        "与现有做法/产品的差别",
-        "安装/使用门槛",
-        "限制与不适合谁",
-        "现在值得试吗（明确判断）",
+        "读者痛点（熟悉场景/烦恼切入）",
+        "项目定位（一句话讲清它是什么、解决什么）",
+        "核心亮点（最有冲击力的数据/功能，1-2 个事实支撑）",
+        "快速上手（真实可验证的安装与体验步骤；素材缺失则不编造）",
+        "技术拆解（通俗解释为什么更快/更轻，不堆源码路径）",
+        "推荐结论（适合谁、谁先等等、下一步验证什么）",
     ],
     "expression_guidance": (
         "口语化、第二人称「你」、短段、场景化小标题；可少量 Emoji；"
@@ -2176,11 +2414,16 @@ def render_outline_strategy_guidance(raw: str | None) -> str:
         low, high = strategy["target_words_range"]
         lines = [
             "【项目推荐大纲策略】",
-            "- 组织顺序（可按素材增删/合并/调序，不是固定模板）：" + " → ".join(strategy["reader_flow"]),
+            "- 建议的六段读者价值流（可按素材增删/合并/调序，不是固定模板；内容少时 2-4 章即可）："
+            + " → ".join(strategy["reader_flow"]),
+            "- 六段职责参考：痛点(用熟悉场景切入) / 定位(一句话讲清是什么) / 亮点(最有冲击力的数据或功能) / "
+            "上手(真实可验证的安装与体验步骤，素材缺失则不编造) / 技术拆解(通俗解释为什么更快更轻，不堆源码) / "
+            "推荐结论(适合谁、谁先等等、下一步验证什么)。",
             "- 每章围绕一个读者问题/亮点/价值，允许一章只由 1-2 个事实支撑；不要把同一卖点拆成多章，也不要为了章节数注水。",
-            "- 每章必须填写：section_purpose（章节目的）、core_message（核心信息）、"
-            "necessary_facts（1-2 条必要事实，可写 fact_id 或短事实）、"
-            "recommended_expression（推荐表达方式）；全文顶层填写 target_reader。",
+            "- 每章必须明确五个读者字段：section_role（章节角色）、reader_question（本章回答的读者问题）、"
+            "key_message（读者要记住的核心信息）、evidence_required（本章必要事实/依据，可写 fact_id）、"
+            "reader_payoff（读者读完本章拿到什么）；同时保留 section_purpose/core_message/"
+            "necessary_facts/recommended_expression/estimated_length；全文顶层填写 target_reader。",
             "- 研究字段为可选字段，不必每章填写：" + "、".join(strategy["optional_research_fields"]),
             "- 允许合并相关内容，删除对读者无价值的技术细节；源码路径、调用链、基准方法、采样数量不要单独成章。",
             "- 禁止出现连续章节讲性能评测方法、缺失基准、源码采样数量、证据缺口等研究内容；"
@@ -2768,6 +3011,8 @@ __all__ = [
     "DOCUMENTATION_FIRST_DEFAULTS",
     "RESEARCH_PROFILES",
     "brief_extensions_for_type",
+    "angle_strategy_for_type",
+    "render_angle_strategy_guidance",
     "brief_strategy_for_type",
     "outline_strategy_for_type",
     "default_target_words_for_type",
@@ -2776,6 +3021,14 @@ __all__ = [
     "render_outline_strategy_guidance",
     "PROJECT_RECOMMENDATION_TARGET_WORDS",
     "PROJECT_RECOMMENDATION_TARGET_RANGE",
+    "CONTENT_GOALS",
+    "CONTENT_GOAL_PROJECT_RECOMMENDATION",
+    "CONTENT_GOAL_TECHNICAL_ANALYSIS",
+    "CONTENT_GOAL_TECHNICAL_AUDIT",
+    "CONTENT_GOAL_PROJECT_REVIEW",
+    "content_goal_for_type",
+    "render_content_goal_guidance",
+    "is_project_recommendation_content",
     "infer_article_type",
     "type_fit_warnings",
     "render_article_type_guidance",

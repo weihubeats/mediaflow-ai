@@ -242,13 +242,23 @@ class PipelineService:
         author_brand_snapshot: dict = {}
         writing_context_snapshot: dict = {}
         effective_style: dict = {}
+        style_config: dict = {}
         try:
             from mediaflow.branding.service import load_effective_brand
             from mediaflow.branding.style_inheritance import load_effective_style
             from mediaflow.branding.writing_context import build_writing_context
+            from mediaflow.style.layered_config import (
+                SETTING_STYLE_CONFIG,
+                clean_style_config,
+            )
 
+            settings_service = SettingsService(self._factory)
+            stored_style_config = await settings_service.get(SETTING_STYLE_CONFIG)
+            style_config = clean_style_config(
+                stored_style_config if isinstance(stored_style_config, dict) else None
+            )
             effective_brand = await load_effective_brand(
-                SettingsService(self._factory),
+                settings_service,
                 platform=platform,
                 article_type=resolved_article_type or narrative_type,
                 article_id=article_id,
@@ -262,11 +272,12 @@ class PipelineService:
                 narrative_type=narrative_type,
             ).to_dict()
             effective_style = await load_effective_style(
-                SettingsService(self._factory),
+                settings_service,
                 article_type=resolved_article_type,
                 platform=platform,
                 article_id=article_id,
                 mode=mode,
+                style_config=style_config,
             )
         except Exception as exc:  # noqa: BLE001 作者配置失败不阻断生成（沿用无作者上下文）
             logger.warning("作者写作上下文构建失败（继续无作者上下文生成）：%s", exc)
@@ -305,6 +316,7 @@ class PipelineService:
             "article_type_profile": article_type_profile,
             "article_type_plan": article_type_plan,
             "effective_style": effective_style,
+            "style_config": style_config,
             "narrative_type": narrative_type,
             "use_style": enable_style,
             "auto_deai": bool(auto_deai),
@@ -819,6 +831,10 @@ class PipelineService:
                 normalize_article_type,
             )
             from mediaflow.pipeline.narrative import resolve_narrative_type
+            from mediaflow.style.layered_config import (
+                SETTING_STYLE_CONFIG,
+                clean_style_config,
+            )
 
             # 兼容历史配置快照：旧 article_type（别名/中文）读取时自动归一化为 canonical
             article_type = normalize_article_type(article_type)
@@ -826,8 +842,13 @@ class PipelineService:
                 article_type=article_type or "",
                 mode=mode,
             )
+            settings_service = SettingsService(self._factory)
+            stored_style_config = await settings_service.get(SETTING_STYLE_CONFIG)
+            style_config = clean_style_config(
+                stored_style_config if isinstance(stored_style_config, dict) else None
+            )
             effective = await load_effective_brand(
-                SettingsService(self._factory),
+                settings_service,
                 platform=platform or None,
                 article_type=article_type or narrative_type or None,
                 article_id=article_id,
@@ -857,12 +878,14 @@ class PipelineService:
                 narrative_type=narrative_type,
             ).to_dict()
             updated["effective_style"] = await load_effective_style(
-                SettingsService(self._factory),
+                settings_service,
                 article_type=article_type,
                 platform=platform or "generic",
                 article_id=article_id,
                 mode=mode,
+                style_config=style_config,
             )
+            updated["style_config"] = style_config
             return updated
         except Exception as exc:  # noqa: BLE001 刷新失败沿用旧快照
             logger.warning("刷新作者品牌快照失败（沿用旧快照）：%s", exc)
@@ -1314,15 +1337,35 @@ class PipelineService:
 
         user_req = (instruction or run.instruction or "").strip() or "无特殊要求"
         from mediaflow.branding.style_profile import render_style_guidance
+        from mediaflow.branding.writing_context import WritingContext
         from mediaflow.pipeline.article_types import (
             normalize_article_type,
             render_article_type_guidance,
             review_checklist_for,
         )
+        from mediaflow.pipeline.author_style_context import build_author_style_text
+        from mediaflow.pipeline.context import GenerationContext
 
         title_article_type = normalize_article_type(str(snap.get("article_type") or ""))
         title_style_guidance = render_style_guidance(
             snap.get("effective_style") if isinstance(snap.get("effective_style"), dict) else {}
+        )
+        title_mode = str(snap.get("mode") or "creative")
+        title_ctx = GenerationContext(
+            run_id=run_id,
+            mode=title_mode,
+            instruction=str(snap.get("instruction") or ""),
+            style_rules=style_rules,
+            style_context=str(snap.get("style_context") or ""),
+            style_stable_habits=list(snap.get("style_stable_habits") or []),
+            style_recent_profiles=list(snap.get("style_recent_profiles") or []),
+            writing_context=WritingContext.from_dict(snap.get("writing_context")),
+            author_brand=dict(snap.get("author_brand_snapshot") or {}),
+            platform=str(snap.get("platform") or "generic"),
+            article_type=title_article_type,
+            effective_style=(
+                snap.get("effective_style") if isinstance(snap.get("effective_style"), dict) else {}
+            ),
         )
         prompt, version = await self._prompts.render(
             "titles",
@@ -1337,6 +1380,7 @@ class PipelineService:
                 if title_article_type
                 else "",
                 "author_style_guidance": title_style_guidance,
+                "author_style_context": build_author_style_text(title_ctx),
                 "review_checklist": "\n".join(
                     f"- {item}" for item in review_checklist_for(title_article_type)
                 ),

@@ -29,6 +29,11 @@ from mediaflow.pipeline.article_types import (
     normalize_article_type,
     resolve_article_type,
 )
+from mediaflow.style.layered_config import (
+    SETTING_STYLE_CONFIG,
+    clean_style_config,
+    resolve_layered_style,
+)
 
 __all__ = ["resolve_effective_style", "load_effective_style"]
 
@@ -51,6 +56,8 @@ def resolve_effective_style(
     article_id: str | None = None,
     article_override: dict | None = None,
     mode: str = "creative",
+    style_config: dict | None = None,
+    reference_profile: dict | None = None,
 ) -> dict[str, Any]:
     """解析一次文章生成/预览的结构化风格继承结果（不读数据库、无副作用）。
 
@@ -61,7 +68,9 @@ def resolve_effective_style(
     - article_override_style：单篇文章显式覆盖的结构化风格；
     - effective_style：最终生效风格（faithful 模式不含类型默认基线）；
     - mode：生成模式；
-    - sources：每个字段最终来源（article_override/author_explicit/type_default/unset）；
+    - sources：每个字段最终来源（article_override/author_explicit/各分层/unset）；
+    - layered_style：全局作者/平台/文章类型/组合/用户规则/范文学习的解析结果；
+    - emoji_max：分层配置里的整篇 Emoji 上限（仍受 emoji_level 上限约束）；
     - faithful / type_baseline_applied：模式与基线应用标记。
     """
     raw_config = config if isinstance(config, dict) else {}
@@ -74,6 +83,16 @@ def resolve_effective_style(
 
     # 类型默认基线（仅已知类型；未知类型为空，绝不映射成不相关类型基线）
     type_default_style = default_style_baseline(canonical_type) if canonical_type else {}
+
+    # 独立分层风格配置：全局作者 / 平台 / 文章类型 / 组合 / 用户规则 / 范文学习。
+    # 未传 style_config 时仍读取内置默认配置；旧调用方（无平台）行为与类型基线一致。
+    layered = resolve_layered_style(
+        style_config if style_config is not None else clean_style_config(None),
+        platform=platform,
+        article_type=canonical_type or normalized_type,
+        mode=normalized_mode,
+        reference_profile=reference_profile,
+    )
 
     # 作者层显式配置：全局 → 平台覆盖 → 文章类型覆盖（仅显式非空值）
     author_explicit: dict[str, str] = extract_explicit_style(raw_config)
@@ -92,25 +111,35 @@ def resolve_effective_style(
             _article_override_patch(raw_config, article_id)
         )
 
+    layered_fields = dict(layered.get("style_fields") or {})
     if faithful:
-        effective: dict[str, str] = {**author_explicit, **article_override_style}
+        effective: dict[str, str] = {**layered_fields, **author_explicit, **article_override_style}
         type_baseline_applied = False
     else:
         effective = {
-            **type_default_style,
+            **layered_fields,
             **author_explicit,
             **article_override_style,
         }
         type_baseline_applied = bool(type_default_style)
 
+    source_alias = {
+        "article_type": "type_default",
+        "platform": "platform_default",
+        "combination": "combination_default",
+        "global_author": "global_author",
+        "user_rules": "user_rule",
+        "learned_reference": "learned_reference",
+    }
+    layered_sources = layered.get("sources") or {}
     sources: dict[str, str] = {}
     for field in STYLE_FIELDS:
         if field in article_override_style:
             sources[field] = "article_override"
         elif field in author_explicit:
             sources[field] = "author_explicit"
-        elif not faithful and field in type_default_style:
-            sources[field] = "type_default"
+        elif field in layered_sources:
+            sources[field] = source_alias.get(layered_sources[field], layered_sources[field])
         else:
             sources[field] = "unset"
 
@@ -124,6 +153,8 @@ def resolve_effective_style(
         "faithful": faithful,
         "type_baseline_applied": type_baseline_applied,
         "sources": sources,
+        "layered_style": layered,
+        "emoji_max": layered.get("emoji_max"),
     }
 
 
@@ -135,10 +166,20 @@ async def load_effective_style(
     article_id: str | None = None,
     article_override: dict | None = None,
     mode: str = "creative",
+    style_config: dict | None = None,
+    reference_profile: dict | None = None,
 ) -> dict[str, Any]:
-    """从 settings.author_brand 读取原始配置并解析风格继承结果。"""
+    """从 settings.author_brand / settings.style_config 读取配置并解析风格继承结果。"""
     stored = await settings_service.get(SETTING_AUTHOR_BRAND)
     config = clean_author_brand(stored) if isinstance(stored, dict) else {}
+    resolved_style_config = style_config
+    if resolved_style_config is None:
+        stored_style_config = await settings_service.get(SETTING_STYLE_CONFIG)
+        resolved_style_config = (
+            clean_style_config(stored_style_config)
+            if isinstance(stored_style_config, dict)
+            else clean_style_config(None)
+        )
     return resolve_effective_style(
         config,
         article_type=article_type,
@@ -146,4 +187,6 @@ async def load_effective_style(
         article_id=article_id,
         article_override=article_override,
         mode=mode,
+        style_config=resolved_style_config,
+        reference_profile=reference_profile,
     )

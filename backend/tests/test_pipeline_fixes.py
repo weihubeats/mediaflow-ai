@@ -279,11 +279,13 @@ async def test_quality_revise_keeps_original_when_fact_guard_fails(
     assert run["status"] == "SUCCESS", run.get("error_message")
 
     revise = run["stage_outputs"]["quality_revise"]
-    assert revise["skipped"] is True
-    assert revise["reason"] == "fact_guard_failed"
+    # 事实保护不再整篇跳过：只回退改了数字的问题段落块，保留同一轮其它合格修订。
+    assert revise["skipped"] is False
+    assert revise.get("fact_guard_repairs"), "应记录段落级事实回退"
     assert "42%" in revise["content"]
-    assert "本节表达已精简" not in revise["content"]
-    assert any("质量修订未通过事实保护检查" in w for w in run["stage_outputs"].get("_warnings") or [])
+    assert "四十" not in revise["content"]
+    assert "本节表达已精简" in revise["content"]
+    assert any("事实保护" in w for w in run["stage_outputs"].get("_warnings") or [])
 
 
 async def test_quality_revise_skips_when_no_issues(client, scripted_provider):

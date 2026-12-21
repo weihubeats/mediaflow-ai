@@ -702,6 +702,21 @@ _register(
             "narrative_type": _spec("string", "叙述类型 key", "problem_solution"),
             "narrative_label": _spec("string", "叙述类型中文名", "问题-方案"),
             "narrative_guidance": _spec("string", "叙述指导文本", "【叙述指导】按问题-方案推进。"),
+            "content_goal_guidance": _spec(
+                "string",
+                "内容目标指导（render_content_goal_guidance；项目推荐强约束，其他类型简短）",
+                "【内容目标】项目推荐（由文章类型唯一决定，写作深度不改变它）",
+            ),
+            "angle_strategy": _spec(
+                "object",
+                "Angle 类型策略（angle_strategy_for_type）",
+                {"mode": "reader_value", "recommendation_strength_default": "positive"},
+            ),
+            "angle_strategy_guidance": _spec(
+                "string",
+                "Angle 类型策略指导文本（render_angle_strategy_guidance）",
+                "【项目推荐选题策略（angle 必须遵守）】",
+            ),
         },
         TYPE_STYLE_SPECS,
     ),
@@ -727,6 +742,9 @@ _register(
                 "narrative_type",
                 "narrative_label",
                 "narrative_guidance",
+                "content_goal_guidance",
+                "angle_strategy",
+                "angle_strategy_guidance",
                 *TYPE_STYLE_KEYS,
             ],
         )

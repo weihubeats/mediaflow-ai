@@ -4,7 +4,11 @@
 {{ author_style_context }}
 {% endif %}
 
+{% if angle_strategy and angle_strategy.mode == "reader_value" %}
+你是公众号项目推荐策划编辑。基于素材理解结果，为本文选定唯一一个「读者视角」的主要问题与写作角度：这个项目的价值、它解决了什么烦恼、值不值得读者试。
+{% else %}
 你是技术文章策划编辑。基于素材理解结果，为本次创作选定唯一的主要问题与写作角度。
+{% endif %}
 
 素材摘要：{{ summary }}
 关键点：{{ key_points | tojson }}
@@ -13,6 +17,12 @@
 素材已知局限：{{ limitations | default([]) | tojson }}
 可用关键事实（数字/结论只能来自这里）：{{ facts | default([]) | tojson }}
 生成模式：{{ mode }}（creative=二次创作 / faithful=忠实翻译 / technical=技术解析 / summary=摘要解读）
+{% if content_goal_guidance %}
+{{ content_goal_guidance }}
+{% endif %}
+{% if angle_strategy_guidance %}
+{{ angle_strategy_guidance }}
+{% endif %}
 {% if narrative_guidance %}
 【文章叙述类型与选题方式（决定本文从什么角度切入、关注什么技术细节、形成什么判断，不是套模板）】
 {{ narrative_guidance }}
@@ -43,6 +53,37 @@
 {{ research_findings }}
 {% endif %}
 
+{% if angle_strategy and angle_strategy.mode == "reader_value" %}
+可选角度族（每篇只选一个主要问题，优先从读者问题/卖点/证据/上手体验中选）：
+- 项目为谁解决了什么麻烦
+- 最值得试的 1-2 个亮点是什么
+- 一个具体场景/反常识画面把读者带进来
+- 读者现在能不能快速上手体验
+（以下属于技术审计/技术分析角度，本次不作为主问题，可列入 excluded_angles：性能数据是否可信、哪些能力还不成熟、项目未来挑战、架构设计特别之处。）
+
+请输出严格 JSON：
+{
+  "angle": "最终选定的读者视角角度（一句话，带明确的推荐判断方向；性能优势明显且来源明确时允许积极推荐，不要自动退写成「先别急着换」）",
+  "primary_question": "文章要回答的唯一读者问题（只包含一个问题/一个问号；从读者的烦恼/采用判断/上手体验出发，不要写成「某指标的口径/证据缺口是什么」）",
+  "rationale": "为什么这个角度最有价值、其他角度为何本次不选（150 字内）",
+  "hook": "文章开头的切入钩子设想（一句话，必须具体：读者熟悉的场景/痛点/反常识画面）",
+  "reader_payoff": "读者读完能拿走的具体收益：能做的判断、能用的方法或下一步行动（一句话，禁止写「了解项目」「全面认识」）",
+  "target_reader": "具体目标读者（正在被什么烦恼困扰、当前用什么做法、正在做什么决定）",
+  "recommendation_strength": "推荐强度：positive（性能/价值明显且来源明确，积极推荐）/ balanced（值得试但有明确边界）/ cautious（证据不足或限制明显，先等等）/ neutral；只填一个值",
+  "excluded_angles": ["本次不展开的其他角度及原因（口径审计、成熟度风险、架构细节等放这里）"]
+}
+
+要求：
+- 若用户要求与候选角度冲突，以用户要求为准
+- 只选一个主要问题；angle / primary_question / hook 不要出现「全面介绍」「一文读懂全部功能」这类 README 式定位
+- reader_payoff、hook、target_reader 必须填写且具体：hook 说明开头如何抓住读者，reader_payoff 说明读者读完能判断什么或做什么，target_reader 写清读者处境；三者不得空泛或互相重复
+- recommendation_strength 必须与证据一致：性能优势明显且来源明确时选 positive，不得因存在口径说明就自动降级为 cautious；来源不明或限制明显时才选 cautious/balanced
+- angle/rationale/hook/reader_payoff 中的数字、规模、百分比只能来自关键点或事实清单，禁止补充素材未提供的数字（例如代码行数、Star 数）
+- README/官方基准的口径说明只能作为必要限定附在卖点之后，不得升级为全文核心论点或开篇主题
+- 禁止无证据夸大性能，禁止把项目宣传语或 README 自述写成第三方独立验证结果
+- 不虚构个人使用体验；适用边界只保留一句自然限定，不在 angle 里堆砌风险清单
+- 若写作上下文给出作者风格决策/历史表达习惯，选题角度与 hook 必须能看出作者关注的问题和判断方式；但不得编造个人经历或素材外事实
+{% else %}
 可选角度族（每篇只选一个主要问题，禁止把所有角度混在一起）：
 - 项目解决了什么问题
 - 架构设计有什么特别之处
@@ -60,6 +101,8 @@
   "rationale": "为什么这个角度最有价值、其他角度为何本次不选（150 字内）",
   "hook": "文章开头的切入钩子设想（一句话，必须具体：场景/痛点/反常识/核心问题）",
   "reader_payoff": "读者读完能拿走的具体收益：能做的判断、能用的方法或下一步行动（一句话，禁止写「了解项目」「全面认识」）",
+  "target_reader": "具体目标读者（岗位/经验/正在做的决策）",
+  "recommendation_strength": "推荐强度：positive / balanced / cautious / neutral；只填一个值，非推荐类文章填 neutral",
   "excluded_angles": ["本次不展开的其他角度及原因"]
 }
 
@@ -71,3 +114,4 @@
 - 角度必须能支撑独立分析（取舍、边界、证据、判断），不能只是重新描述 README
 - 角度、核心问题与 hook 必须符合当前文章叙述类型的读者目标；不同叙述类型应产生不同的切入方式、技术关注点与判断方式，而不是只换措辞
 - 若写作上下文给出作者风格决策/历史表达习惯，选题角度与 hook 必须能看出作者关注的问题和判断方式；但不得编造个人经历或素材外事实
+{% endif %}

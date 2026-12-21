@@ -37,6 +37,7 @@ from mediaflow.branding.writing_context import (
 from mediaflow.pipeline.article_types import STYLE_FIELDS, normalize_style_value
 from mediaflow.pipeline.context import GenerationContext
 from mediaflow.style.expression_habits import render_stable_habits
+from mediaflow.style.layered_config import layered_guidance_map
 
 AUTHOR_STYLE_CONTEXT_MARKER = "【作者风格统一约束"
 
@@ -210,7 +211,10 @@ def _pick_preference(ctx: GenerationContext, keys: tuple[str, ...]) -> list[str]
 
 def build_author_style_context(ctx: GenerationContext) -> AuthorStyleContext:
     """从 ctx 已有数据构建统一作者风格上下文（纯函数，不改配置、不查库）。"""
-    values = _effective_values(effective_style_from_ctx(ctx))
+    resolved = effective_style_from_ctx(ctx)
+    values = _effective_values(resolved)
+    layered = resolved.get("layered_style") if isinstance(resolved, dict) else {}
+    layered_text = layered_guidance_map(layered)
 
     # 1) 结构化风格字段 → 统一字段（复用现有可执行指引文案）
     buckets: dict[str, list[str]] = {name: [] for name in UNIFIED_STYLE_FIELDS}
@@ -218,6 +222,38 @@ def build_author_style_context(ctx: GenerationContext) -> AuthorStyleContext:
         value = values.get(field_name)
         if value:
             buckets[unified_name].append(_guidance(field_name, value))
+
+    # 1b) 独立分层配置：把可配置的表达/结构要求合流到既有 9 个统一字段，
+    #     不新增字段、不改变各阶段 Prompt 契约。
+    def _layered(field_name: str, prefix: str = "") -> str:
+        value = str(layered_text.get(field_name) or "").strip()
+        if not value:
+            return ""
+        return f"{prefix}{value[:400]}" if prefix else value[:400]
+
+    for field_name, unified_name in (
+        ("title", "title_habit"),
+        ("subheading", "title_habit"),
+        ("opening", "opening_ending"),
+        ("ending", "opening_ending"),
+        ("tone", "expression_habits"),
+        ("paragraph", "paragraph_length"),
+        ("content_order", "expression_habits"),
+        ("onboarding", "technical_explanation"),
+    ):
+        text = _layered(field_name)
+        if text:
+            buckets[unified_name].append(text)
+    emoji_max = layered.get("emoji_max") if isinstance(layered, dict) else None
+    if emoji_max:
+        buckets["emoji_level"].append(f"整篇 Emoji 上限：{int(emoji_max)} 个")
+    for field_name in ("user_rules", "learned_rules"):
+        text = _layered(field_name, prefix="用户手动规则：" if field_name == "user_rules" else "范文学习规则：")
+        if text:
+            buckets["expression_habits"].append(text)
+    citation = _layered("citation", prefix="引用格式约束：")
+    if citation:
+        buckets["forbidden_expressions"].append(citation)
 
     # 2) 标题习惯：标题风格 + 小标题风格 + 作者标题偏好
     for field_name in ("title_style_preference", "heading_style"):

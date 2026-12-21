@@ -328,6 +328,13 @@ def validate_outline(
             "section_role_label": section["section_role_label"],
             "section_role_type": section.get("section_role_type", ""),
             "section_role_type_label": section.get("section_role_type_label", ""),
+            # 项目推荐读者字段（reader_question/key_message/reader_payoff/evidence_required）
+            "reader_question": section.get("reader_question", ""),
+            "key_message": section.get("key_message", ""),
+            "reader_payoff": section.get("reader_payoff", ""),
+            "evidence_required": _as_text_list(
+                raw.get("evidence_required") or section["required_evidence"], 6
+            ),
             "key_claims": section["key_claims"],
             "core_message": section["core_message"],
             "necessary_facts": section["necessary_facts"],

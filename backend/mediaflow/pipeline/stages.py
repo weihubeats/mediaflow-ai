@@ -32,21 +32,26 @@ from mediaflow.core.errors import ValidationError
 from mediaflow.models.pipeline import STAGE_CANCELLED, STAGE_FAILED, STAGE_SUCCESS
 from mediaflow.pipeline.article_types import (
     allowed_section_roles,
+    angle_strategy_for_type,
     article_type_catalog,
     article_type_content_checks,
     article_type_label,
     article_type_profile_snapshot,
     brief_strategy_for_type,
     build_article_type_plan,
+    content_goal_for_type,
     default_target_words_for_type,
     get_article_type,
     infer_article_type,
+    is_project_recommendation_content,
     narrative_type_for_article_type,
     outline_strategy_for_type,
     quality_claim_policy_for,
     quality_review_profile_for,
+    render_angle_strategy_guidance,
     render_article_type_guidance,
     render_brief_strategy_guidance,
+    render_content_goal_guidance,
     render_outline_strategy_guidance,
     render_project_editorial_guidance,
     render_quality_review_guidance,
@@ -212,11 +217,13 @@ from mediaflow.publishers.markdown_normalizer import (
     normalize_markdown,
     strip_reference_sections,
 )
+from mediaflow.quality.fact_guard_repair import repair_fact_guard_violations
 from mediaflow.quality.final_audit import (
     build_quality_report_sections,
     run_final_audit,
     summarize_quality_sections,
 )
+from mediaflow.quality.internal_fact_id import strip_internal_fact_ids
 from mediaflow.sources.material_view import ArticleMaterialView, build_material_view
 from mediaflow.style.expression_habits import render_stable_habits
 from mediaflow.style.template_reuse import (
@@ -3676,6 +3683,11 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
             "narrative_type": narrative_plan["narrative_type"],
             "narrative_label": narrative_plan["label"],
             "narrative_guidance": render_narrative_guidance(narrative_plan),
+            "content_goal_guidance": (
+                render_content_goal_guidance(ctx.article_type) if ctx.article_type else ""
+            ),
+            "angle_strategy": angle_strategy_for_type(ctx.article_type),
+            "angle_strategy_guidance": render_angle_strategy_guidance(ctx.article_type),
             **_type_style_vars(ctx),
         },
         style_rules=ctx.style_rules,
@@ -3693,12 +3705,33 @@ async def stage_angle_selection(ctx: GenerationContext, deps: StageDeps) -> dict
     excluded_angles = [
         str(item).strip() for item in (data.get("excluded_angles") or []) if str(item).strip()
     ][:6]
+    # 结构化读者字段：模型可能漏填，按内容目标做确定性兜底，保证下游 brief/outline 有锚点。
+    reader_value_mode = is_project_recommendation_content(ctx.article_type)
+    target_reader = str(data.get("target_reader") or "").strip()
+    if reader_value_mode and not target_reader:
+        target_reader = str(understanding.get("target_audience") or "").strip()
+    reader_payoff = str(data.get("reader_payoff") or "").strip()
+    raw_strength = str(data.get("recommendation_strength") or "").strip().lower()
+    strength_values = {"positive", "balanced", "cautious", "neutral"}
+    if raw_strength in strength_values:
+        recommendation_strength = raw_strength
+    elif reader_value_mode:
+        # 没有显式强度时，不凭空降级为 cautious；按内容目标默认积极推荐。
+        recommendation_strength = str(
+            angle_strategy_for_type(ctx.article_type).get("recommendation_strength_default")
+            or "balanced"
+        )
+    else:
+        recommendation_strength = "neutral"
     return {
         "angle": str(data.get("angle") or "技术解读"),
         "primary_question": str(data.get("primary_question") or ""),
         "rationale": str(data.get("rationale") or ""),
         "hook": str(data.get("hook") or ""),
-        "reader_payoff": str(data.get("reader_payoff") or ""),
+        "reader_payoff": reader_payoff,
+        "target_reader": target_reader,
+        "recommendation_strength": recommendation_strength,
+        "content_goal": content_goal_for_type(ctx.article_type),
         "excluded_angles": excluded_angles,
         "narrative_type": narrative_plan["narrative_type"],
         "narrative_label": narrative_plan["label"],
@@ -5600,11 +5633,26 @@ async def stage_style_polish(ctx: GenerationContext, deps: StageDeps) -> dict:
                 },
                 "tokens": {"input": tokens_in, "output": tokens_out},
             }
-    effective_values = _effective_style_for_ctx(ctx).get("effective_style") or {}
+    effective_result = _effective_style_for_ctx(ctx)
+    effective_values = effective_result.get("effective_style") or {}
     emoji_level = str(effective_values.get("emoji_level") or "")
+    emoji_max = effective_result.get("emoji_max")
+    if emoji_max is None and isinstance(effective_result.get("layered_style"), dict):
+        emoji_max = effective_result["layered_style"].get("emoji_max")
     before_emoji = count_emoji(base_content)
-    normalized_body = normalize_emoji(base_content, emoji_level) if emoji_level else base_content
+    normalized_body = (
+        normalize_emoji(base_content, emoji_level, emoji_max=emoji_max)
+        if emoji_level else base_content
+    )
     emoji_adjusted = max(0, before_emoji - count_emoji(normalized_body))
+    style_id_cleanup = strip_internal_fact_ids(normalized_body)
+    if style_id_cleanup["changed"]:
+        normalized_body = _normalize_ai_markdown(style_id_cleanup["content"])
+        _add_warning_once(
+            ctx,
+            "风格润色：确定性清理正文中的内部事实 ID："
+            + "、".join(style_id_cleanup["removed"][:6]),
+        )
     metrics = _style_polish_metrics(
         body,
         normalized_body,
@@ -6123,9 +6171,17 @@ async def stage_editorial_quality_review(ctx: GenerationContext, deps: StageDeps
 # 10b. quality_revise：按质量检查问题清单修订正文（事实保护，失败保留原文）
 # ---------------------------------------------------------------------------
 
-async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
-    """消费 quality_review 的问题清单做一轮修订；未通过事实保护则保留原文。"""
-    original = _normalize_ai_markdown(_assembled_content(ctx))
+async def _stage_quality_revise_impl(ctx: GenerationContext, deps: StageDeps) -> dict:
+    """消费 quality_review 的问题清单做一轮修订；未通过事实保护则回退问题段落再保留其余修订。"""
+    original_raw = _normalize_ai_markdown(_assembled_content(ctx))
+    internal_cleanup = strip_internal_fact_ids(original_raw)
+    original = internal_cleanup["content"]
+    if internal_cleanup["changed"]:
+        _add_warning_once(
+            ctx,
+            "质量修订：确定性清理正文中的内部事实 ID："
+            + "、".join(internal_cleanup["removed"][:6]),
+        )
     review = ctx.outputs.get("quality_review") or {}
     issues = [str(item).strip() for item in (review.get("issues") or []) if str(item).strip()]
     review_records = [
@@ -6340,6 +6396,14 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         }
 
     revised = _normalize_ai_markdown(str(data.get("revised_content") or "").strip())
+    revised_cleanup = strip_internal_fact_ids(revised)
+    if revised_cleanup["changed"]:
+        revised = revised_cleanup["content"]
+        _add_warning_once(
+            ctx,
+            "质量修订：确定性清理修订稿中的内部事实 ID："
+            + "、".join(revised_cleanup["removed"][:6]),
+        )
     tokens = {"input": input_tokens, "output": output_tokens}
     if not revised or len(revised) < len(original) * 0.5:
         ctx.warnings.append("质量修订输出为空或明显过短，保留原文")
@@ -6426,6 +6490,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
     if claim_recheck["blocked"] or introduced_critical or semantic_blocked:
         # 优先做句子/段落级回退：保留本阶段其它合格的修订，避免一个 Claim 出错丢掉整篇修订。
         repair_records: list[dict[str, Any]] = []
+        fact_guard_repairs: list[dict[str, Any]] = []
         repaired_candidate = ""
         if semantic_regressions:
             repair = repair_semantic_regressions(
@@ -6453,18 +6518,46 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                 ):
                     repaired_candidate = candidate
                     repair_records = repair["repairs"]
+        if not repaired_candidate and claim_recheck["fact_guard_failures"]:
+            # 事实保护失败只回退出问题的段落块，保留同一轮其它合格的表达/结构修订。
+            fact_repair = repair_fact_guard_violations(
+                original, revised, claim_recheck, stage="quality_revise"
+            )
+            candidate = _normalize_ai_markdown(fact_repair["content"])
+            if fact_repair["changed"] and candidate:
+                candidate_cleanup = strip_internal_fact_ids(candidate)
+                if candidate_cleanup["changed"]:
+                    candidate = _normalize_ai_markdown(candidate_cleanup["content"])
+                candidate_recheck = _revise_recheck(candidate)
+                candidate_semantic = detect_semantic_regressions(
+                    original,
+                    candidate,
+                    all_facts,
+                    claims=review.get("claims") or [],
+                    stage="quality_revise",
+                )
+                candidate_trace = _revise_trace(candidate)
+                candidate_critical = [
+                    item for item in candidate_trace["introduced_issues"]
+                    if item.get("code") in CRITICAL_ISSUE_CODES
+                ]
+                if (
+                    not candidate_recheck["blocked"]
+                    and not candidate_semantic["blocked"]
+                    and not candidate_critical
+                ):
+                    repaired_candidate = candidate
+                    fact_guard_repairs = fact_repair["repairs"]
         if repaired_candidate:
             if re.sub(r"\s+", "", repaired_candidate) == re.sub(r"\s+", "", original):
                 # 修正后等价于原文（例如只删掉新追加的坏句）：沿用既有 skipped 语义，
                 # 但保留语义审计与段落修复记录，供最终校验追踪。
-                if introduced_critical or semantic_blocked:
+                if claim_recheck["fact_guard_failures"]:
+                    reason = "fact_guard_failed"
+                elif introduced_critical or semantic_blocked:
                     reason = "quality_regression"
                 elif claim_recheck["blocked"]:
-                    reason = (
-                        "fact_guard_failed"
-                        if claim_recheck["fact_guard_failures"]
-                        else "claim_guard_failed"
-                    )
+                    reason = "claim_guard_failed"
                 else:
                     reason = "quality_regression"
                 detail = "；".join(
@@ -6489,6 +6582,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                         "quality_revise", semantic_regressions, repair_records
                     ),
                     "semantic_repairs": repair_records,
+                    "fact_guard_repairs": fact_guard_repairs,
                     "tokens": tokens,
                     "issues_forwarded": len(issues_payload),
                     "forwarded_issue_ids": [
@@ -6506,10 +6600,17 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                 }
             for item in claim_recheck.get("fact_guard_warnings", []):
                 ctx.warnings.append(f"质量修订：{item}")
-            ctx.warnings.append(
-                f"质量修订发现语义回归，已优先回退 {len(repair_records)} 个问题句/段落，"
-                "保留其余修订"
-            )
+            repaired_count = len(repair_records) + len(fact_guard_repairs)
+            if fact_guard_repairs and not repair_records:
+                ctx.warnings.append(
+                    f"质量修订触发事实保护，已定向回退 {repaired_count} 个问题段落块，"
+                    "保留其余修订"
+                )
+            else:
+                ctx.warnings.append(
+                    f"质量修订发现语义回归，已优先回退 {repaired_count} 个问题句/段落，"
+                    "保留其余修订"
+                )
             return {
                 "content": repaired_candidate,
                 "skipped": False,
@@ -6522,6 +6623,7 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
                     str(item.get("issue_id")) for item in issues_payload
                 ],
                 "fact_guard_warnings": claim_recheck["fact_guard_warnings"],
+                "fact_guard_repairs": fact_guard_repairs,
                 "claim_recheck": claim_recheck,
                 "semantic_guard": _semantic_stage_output(
                     "quality_revise", semantic_regressions, repair_records
@@ -6632,6 +6734,48 @@ async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
         "template_version": version,
         "tokens": tokens,
     }
+
+
+def _annotate_issue_statuses(result: dict) -> dict:
+    """为每个转发到修订阶段的问题标注修复状态：fixed / unfixed / unfixable。"""
+    forwarded_ids = [str(item) for item in (result.get("forwarded_issue_ids") or [])]
+    if not forwarded_ids:
+        return result
+    applied = {str(item) for item in (result.get("applied_issue_ids") or [])}
+    skipped = bool(result.get("skipped"))
+    reason = str(result.get("reason") or "")
+    guard_reasons = {"fact_guard_failed", "claim_guard_failed", "quality_regression"}
+    statuses: list[dict] = []
+    for issue_id in forwarded_ids:
+        if not skipped and issue_id in applied:
+            status, detail = "fixed", ""
+        elif skipped and reason in guard_reasons:
+            # 自动修订被事实/质量守卫拦截：本轮无法自动修复，需下一轮或人工处理
+            status, detail = "unfixable", reason
+        elif skipped and reason in {"provider_error", "invalid_output", "degraded_all_chunks"}:
+            status, detail = "unfixed", reason
+        elif skipped:
+            status, detail = "unfixed", reason or "not_revised"
+        else:
+            status, detail = "unfixed", "model_not_applied"
+        statuses.append({
+            "issue_id": issue_id,
+            "status": status,
+            "reason": detail,
+        })
+    result["issue_statuses"] = statuses
+    result["issue_status_summary"] = {
+        "total": len(statuses),
+        "fixed": sum(1 for item in statuses if item["status"] == "fixed"),
+        "unfixed": sum(1 for item in statuses if item["status"] == "unfixed"),
+        "unfixable": sum(1 for item in statuses if item["status"] == "unfixable"),
+    }
+    return result
+
+
+async def stage_quality_revise(ctx: GenerationContext, deps: StageDeps) -> dict:
+    result = await _stage_quality_revise_impl(ctx, deps)
+    return _annotate_issue_statuses(result)
 
 
 # ---------------------------------------------------------------------------
@@ -7235,6 +7379,16 @@ async def stage_deai(ctx: GenerationContext, deps: StageDeps) -> dict:
     for reg in final_claim_recheck["regressions"][:3]:
         if not guard_reverted:
             _add_warning_once(ctx, f"去 AI 味 Claim 重检：{reg}")
+
+    # 内部 fact ID 隔离：去 AI 味不得把内部证据标识带回正文，落稿前做确定性清理。
+    deai_id_cleanup = strip_internal_fact_ids(final_content)
+    if deai_id_cleanup["changed"]:
+        final_content = _normalize_ai_markdown(deai_id_cleanup["content"])
+        _add_warning_once(
+            ctx,
+            "去 AI 味：确定性清理正文中的内部事实 ID："
+            + "、".join(deai_id_cleanup["removed"][:6]),
+        )
 
     semantic_failures = list(dict.fromkeys(final_semantic_failures or attempted_failures))
     deai_claim = {
@@ -7966,6 +8120,12 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "stages": quality_regression["stages"],
         "prompt_provenance": quality_regression["prompt_provenance"],
     }
+    revise_issue_statuses = revise.get("issue_statuses") or []
+    report["issue_statuses"] = {
+        "stage": "quality_revise",
+        "summary": revise.get("issue_status_summary") or {},
+        "items": revise_issue_statuses,
+    }
     for item in quality_regression["open_issues"][:8]:
         _add_warning_once(
             ctx,
@@ -7986,6 +8146,7 @@ async def stage_final_validation(ctx: GenerationContext, deps: StageDeps) -> dic
         "final_audit": report["final_audit"],
         "quality_sections": report["quality_sections"],
         "quality_summary": report["quality_summary"],
+        "issue_statuses": report["issue_statuses"],
         "quality_review_score": review.get("score"),
         "quality_issues": review.get("issues", []),
         "warnings": list(ctx.warnings),

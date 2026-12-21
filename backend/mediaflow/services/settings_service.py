@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mediaflow.branding.config import AUTHOR_BRAND_DEFAULTS, SETTING_AUTHOR_BRAND
 from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.repositories.settings import SqlAlchemySettingRepository
+from mediaflow.style.layered_config import SETTING_STYLE_CONFIG, default_style_config
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ KNOWN_KEYS = (
     SETTING_PUBLISH,
     SETTING_PRICING,
     SETTING_AUTHOR_BRAND,
+    SETTING_STYLE_CONFIG,
     SETTING_THEMES,
 )
 
@@ -114,6 +116,8 @@ DEFAULT_SETTINGS: dict[str, dict] = {
     },
     # 作者品牌：老用户升级默认全部关闭，不自动改动任何旧文章
     SETTING_AUTHOR_BRAND: deepcopy(AUTHOR_BRAND_DEFAULTS),
+    # 分层风格配置：内置默认即可生效，用户可按全局/平台/类型/组合/用户规则/范文学习覆盖
+    SETTING_STYLE_CONFIG: default_style_config(),
     # 自定义排版主题（安全 JSON token，内置主题不在此存储、不可覆盖）
     SETTING_THEMES: {"themes": []},
 }

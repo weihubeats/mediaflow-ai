@@ -242,8 +242,12 @@ def brief_quality_checks(
     warnings: list[str] = []
     extensions = brief.get("type_extensions") if isinstance(brief.get("type_extensions"), dict) else {}
     extension_keys = brief_extensions_for_type(article_type)
+    # 依赖素材是否存在的扩展项（如上手步骤）允许为空，不因素材缺失而报「建议字段未填写」
+    optional_extensions = {"onboarding"}
     extension_missing = [
-        key for key in extension_keys if not str(extensions.get(key) or "").strip()
+        key
+        for key in extension_keys
+        if key not in optional_extensions and not str(extensions.get(key) or "").strip()
     ]
     if extension_missing:
         warnings.append(
@@ -620,6 +624,12 @@ def _normalize_outline_section(
     main_question = str(section.get("research_question") or section.get("main_question") or "").strip()
     if not main_question:
         main_question = str(section.get("main_question") or "").strip()
+    # reader_question 是读者视角字段，与 research_question 正交：项目推荐只填前者，
+    # 不把它塞进研究问题字段（否则 reader_value 模式会被误判为填了研究契约）。
+    reader_question = str(
+        section.get("reader_question") or section.get("core_question") or ""
+    ).strip()
+    reader_payoff = str(section.get("reader_payoff") or "").strip()
     role, role_inferred = _section_role(section, index, max(1, total), article_type)
     raw_role = str(
         section.get("section_role")
@@ -636,7 +646,9 @@ def _normalize_outline_section(
             type_role = raw_role.lower()
     elif raw_role in catalog and raw_role not in SECTION_ROLES:
         type_role = raw_role
-    required_evidence = _as_str_list(section.get("required_evidence"), limit=6)
+    required_evidence = _as_str_list(
+        section.get("required_evidence") or section.get("evidence_required"), limit=6
+    )
     must_study = _as_str_list(
         section.get("must_study") or section.get("required_material") or [], limit=6
     ) or list(required_evidence)
@@ -662,6 +674,7 @@ def _normalize_outline_section(
         or section.get("main_point")
         or ""
     ).strip()
+    key_message = str(section.get("key_message") or section.get("core_message") or "").strip()
     if not core_message:
         core_message = (
             (key_claims[0] if key_claims else "")
@@ -716,6 +729,10 @@ def _normalize_outline_section(
         "section_role_type": type_role,
         "section_role_type_label": catalog.get(type_role, "") if type_role else "",
         "section_role_inferred": role_inferred,
+        # 项目推荐读者字段（与旧字段同源，缺字段时按旧字段/推断兜底）
+        "reader_question": reader_question,
+        "key_message": key_message or core_message,
+        "reader_payoff": reader_payoff,
         "key_claims": key_claims,
         "core_message": core_message,
         "necessary_facts": necessary_facts,

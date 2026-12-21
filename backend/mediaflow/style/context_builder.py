@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from mediaflow.style.common import MIN_INJECT_CONFIDENCE, is_injectable, normalize_article_type
 from mediaflow.style.corpus_service import CorpusHit, CorpusService
 from mediaflow.style.expression_habits import render_stable_habits
+from mediaflow.style.models import SOURCE_IMPORTED, SOURCE_MANUAL
 from mediaflow.style.rule_service import RuleService
 from mediaflow.style.template_reuse import (
     extract_article_voice_profile,
@@ -35,6 +36,15 @@ EXAMPLE_SECTIONS: tuple[tuple[str, str], ...] = (
     ("ending", "结尾示例"),
     ("related", "主题相关示例"),
 )
+
+
+def _rule_layer(source: str) -> str:
+    """显式规则、范文学习规则、终稿沉淀规则分层展示，避免来源混淆。"""
+    if source == SOURCE_MANUAL:
+        return "用户显式规则"
+    if source == SOURCE_IMPORTED:
+        return "范文学习规则"
+    return "终稿沉淀规则"
 
 
 @dataclass
@@ -80,7 +90,8 @@ class StyleContext:
         parts = []
         if self.rules_text:
             parts.append(
-                "【作者规则（从历史终稿提炼，需遵守；事实与大纲优先级更高）】\n" + self.rules_text
+                "【作者规则（用户显式规则 / 范文学习 / 终稿沉淀分层注入，需遵守；事实与大纲优先级更高）】\n"
+                + self.rules_text
             )
         example_lines: list[str] = []
         for key, label in EXAMPLE_SECTIONS:
@@ -131,6 +142,11 @@ class StyleContextBuilder:
         if categories is not None:
             allowed = {str(item).strip().upper() for item in categories if str(item).strip()}
             rules = [rule for rule in rules if rule.category in allowed]
+        def _is_manual(rule) -> bool:
+            return str(getattr(rule, "source", "") or "") == SOURCE_MANUAL
+
+        # 低置信度规则不自动注入：显式规则默认 confidence=0.9，可独立生效；
+        # 低置信度规则（含手工创建后主动调低的规则）仍需手动批准/提升置信度。
         low_confidence = [
             rule for rule in rules if not is_injectable(enabled=rule.enabled, confidence=rule.confidence)
         ]
@@ -139,8 +155,11 @@ class StyleContextBuilder:
             if rule.confidence >= max(min_confidence, MIN_INJECT_CONFIDENCE)
         ]
 
-        # 3. 按权重 × 置信度排序，截断条数
-        rules.sort(key=lambda r: r.weight * r.confidence, reverse=True)
+        # 3. 同等置信度下显式规则优先，其次按权重 × 置信度排序，截断条数
+        rules.sort(
+            key=lambda r: (_is_manual(r), r.weight * r.confidence),
+            reverse=True,
+        )
         rules = rules[:max_rules]
 
         rules_lines: list[str] = []
@@ -148,7 +167,11 @@ class StyleContextBuilder:
         rule_ids: list[str] = []
         rule_snapshots: list[dict] = []
         for rule in rules:
-            line = f"- [{rule.category}] {rule.rule}（置信度 {rule.confidence:.2f}，证据 {rule.evidence_count} 篇）"
+            layer = _rule_layer(str(rule.source or ""))
+            line = (
+                f"- [{layer}/{rule.category}] {rule.rule}"
+                f"（置信度 {rule.confidence:.2f}，证据 {rule.evidence_count} 篇）"
+            )
             if rules_chars + len(line) > max_rule_chars:
                 break
             rules_lines.append(line)
@@ -164,6 +187,7 @@ class StyleContextBuilder:
                 "platform": rule.platform or "generic",
                 "article_type": normalize_article_type(rule.article_type),
                 "source": rule.source,
+                "layer": layer,
                 "enabled": rule.enabled,
                 "injectable": True,
             })

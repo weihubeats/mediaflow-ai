@@ -311,9 +311,22 @@ class MockProvider(AIProvider):
         }
         angle, question, hook, excluded = profiles[narrative]
         article_type = self._article_type(prompt)
+        reader_value = "【项目推荐选题策略（angle 必须遵守）】" in prompt
+        if reader_value:
+            # 项目推荐：读者视角角度 + 积极推荐判断，性能数据来自事实清单、口径只作限定
+            angle = f"{title} 值得关注：它解决的具体烦恼、最值得试的亮点和上手方式"
+            question = f"{title} 能帮你解决什么烦恼，值不值得现在试一试？"
+            hook = f"如果你正在为这类问题反复折腾，{title} 可能正好省下你不少时间"
+            reader_payoff_text = "读完能判断这个项目适不适合自己、先试哪个亮点、上手前核对哪一点"
+            target_reader_text = "正在被这类问题困扰、正在找更省事做法的开发者与团队负责人"
+            strength = "positive"
+            excluded = ["测量口径审计与证据缺口", "架构设计与未来挑战", "成熟度风险清单"]
+        else:
+            reader_payoff_text = "读完能判断项目的关键取舍与适用边界"
+            target_reader_text = "正在评估是否采用该项目的开发者"
+            strength = "neutral"
         type_focus = {
-            "project_recommendation": "（项目推荐：突出适用边界与采用代价）",
-            "product_experience": "（产品体验：突出真实场景与使用代价，不虚构亲历）",
+            "project_experience": "（产品体验：突出真实场景与使用代价，不虚构亲历）",
             "tutorial": "（技术教程：突出可执行步骤与验证方式）",
             "deep_analysis": "（深度分析：突出源码证据与设计代价）",
             "hot_take": "（热点解读：突出可验证信号与不确定性）",
@@ -321,13 +334,16 @@ class MockProvider(AIProvider):
             "technical_explainer": "（原理解释：突出机制步骤与失效条件）",
             "product_comparison": "（产品对比：突出统一维度与选择条件）",
         }
-        if article_type in type_focus:
+        if article_type in type_focus and not reader_value:
             angle = f"{angle}{type_focus[article_type]}"
         return json.dumps({
             "angle": angle,
             "primary_question": question,
             "rationale": f"按「{narrative}」叙述类型选择最能体现差异的切入方式，其他角度本次不展开",
             "hook": hook,
+            "reader_payoff": reader_payoff_text,
+            "target_reader": target_reader_text,
+            "recommendation_strength": strength,
             "excluded_angles": excluded,
         }, ensure_ascii=False)
 
@@ -441,29 +457,46 @@ class MockProvider(AIProvider):
                 if target_match
                 else "正在被具体问题困扰、正在选工具的技术读者"
             )
+            # 六段读者价值流：痛点→定位→亮点→上手→技术拆解→推荐结论
             project_items = [
                 ("你是否也在为这件事折腾", "opening",
+                 "这跟我有什么关系？我现在为什么难受？",
                  "用读者熟悉的场景/烦恼让读者对号入座",
                  "如果这件事也让你反复折腾，这篇推荐可以先看结论",
+                 "读者能立刻对号入座，愿意继续读",
                  "口语化场景开头+第二人称短句"),
-                (f"{title} 是什么", "problem",
+                (f"{title} 是什么", "positioning",
+                 "它到底是个什么东西、能帮我干什么？",
                  "用一句话说清项目是什么、解决什么问题",
                  f"{title} 是用来解决前面这个麻烦的工具，先看它和你的场景是否匹配",
+                 "读者一句话说清它是不是自己要找的东西",
                  "一句话定位+一个具体使用画面"),
                 ("这几个亮点值得看一眼", "capability_evidence",
+                 "它凭什么值得我关注？",
                  "用 2-3 个亮点和关键事实证明它为什么值得试",
                  "它的价值不在功能数量，而在几个关键亮点能否对上你的问题",
+                 "读者能记住 1-2 个最有冲击力的亮点",
                  "一个亮点+一个事实+适用条件"),
-                ("上手前先看这几道门槛", "tradeoff",
-                 "说明接入/使用门槛、限制与不适合谁",
-                 "先确认上手门槛和限制，再决定要不要花时间试",
-                 "直接列门槛+一句提醒"),
+                ("怎么装来试一试", "onboarding",
+                 "我现在能不能马上装来试？怎么试？",
+                 "给出真实可验证的安装与上手步骤（素材没有则说明需查文档）",
+                 "按素材给出的安装入口和启动方式走一遍，缺步骤时明确说明需查项目文档",
+                 "读者知道下一步怎么亲手试起来",
+                 "简短步骤+一句验证方式"),
+                ("它为什么更轻更快", "mechanism",
+                 "它为什么可能更快/更轻？",
+                 "通俗解释它的优势来源，不堆源码路径",
+                 "用一句人话解释它为什么能省时间或资源，读者能理解即可",
+                 "读者理解优势背后的原因，而不是只看宣传语",
+                 "类比+一个可核对数据"),
                 ("现在值得试吗", "fit_boundary",
+                 "它适合我吗？值不值得试？",
                  "给出谁适合试、谁先等等的明确判断",
                  "正在被这个问题困扰的人值得小范围试，只需要轻量方案的人先等等",
+                 "读者能判断自己该不该试、下一步验证什么",
                  "明确判断+下一步小行动"),
             ]
-            weights = [0.18, 0.16, 0.34, 0.18, 0.14]
+            weights = [0.14, 0.14, 0.24, 0.16, 0.16, 0.16]
             per_section = max(1, len(fact_ids) // len(project_items)) if fact_ids else 0
 
             def _project_facts(index: int) -> list[str]:
@@ -474,13 +507,19 @@ class MockProvider(AIProvider):
                 return chunk or [fact_ids[min(index, len(fact_ids) - 1)]]
 
             project_sections = []
-            for index, (section_title, role, purpose, core, expression) in enumerate(project_items):
+            for index, (
+                section_title, role, reader_question, purpose, core, reader_payoff, expression
+            ) in enumerate(project_items):
                 facts_for_section = _project_facts(index)
                 project_sections.append({
                     "section_id": f"section-{index + 1}",
                     "title": section_title,
                     "section_role": role,
                     "section_role_type": role,
+                    "reader_question": reader_question,
+                    "key_message": core,
+                    "evidence_required": facts_for_section or ["素材正文"],
+                    "reader_payoff": reader_payoff,
                     "section_purpose": purpose,
                     "core_message": core,
                     "necessary_facts": facts_for_section or ["素材正文"],

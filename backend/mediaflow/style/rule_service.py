@@ -26,6 +26,7 @@ from mediaflow.style.common import (
 )
 from mediaflow.style.models import (
     CATEGORIES,
+    SOURCE_IMPORTED,
     SOURCE_MANUAL,
     SOURCES,
     StyleRule,
@@ -495,6 +496,11 @@ class RuleService:
             ),
             "enabled": rule.enabled,
             "injectable": is_injectable(enabled=rule.enabled, confidence=rule.confidence),
+            "layer": (
+                "用户显式规则"
+                if rule.source == SOURCE_MANUAL
+                else ("范文学习规则" if rule.source == SOURCE_IMPORTED else "终稿沉淀规则")
+            ),
             "platform": rule.platform or "generic",
             "article_type": normalize_article_type(rule.article_type),
             "conflict_with": rule.conflict_with,

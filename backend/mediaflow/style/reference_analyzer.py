@@ -1323,6 +1323,11 @@ def aggregate_reference_profile(
         for bucket in grouped.values():
             occurrences = len(bucket["article_ids"])
             confidence = reference_confidence(occurrences)
+            auto_apply = (
+                occurrences >= 2
+                and confidence >= MIN_INJECT_CONFIDENCE
+                and bool(bucket["apply_eligible"])
+            )
             items.append({
                 "trait": bucket["trait"],
                 "dimension": dimension,
@@ -1332,6 +1337,9 @@ def aggregate_reference_profile(
                 "occurrences": occurrences,
                 "confidence": confidence,
                 "low_confidence": confidence < MIN_INJECT_CONFIDENCE,
+                "style_stability": "long_term" if occurrences >= 2 else "single_article",
+                "auto_apply": auto_apply,
+                "needs_manual_approval": not auto_apply,
                 "apply_eligible": bucket["apply_eligible"],
                 "article_ids": bucket["article_ids"],
                 "article_titles": bucket["article_titles"],
@@ -1381,6 +1389,11 @@ def aggregate_reference_profile(
         occurrences = len(bucket["article_ids"])
         confidence = reference_confidence(occurrences)
         proposal = proposals_map.get(fingerprint) or {}
+        auto_apply = (
+            occurrences >= 2
+            and confidence >= MIN_INJECT_CONFIDENCE
+            and bool(bucket["apply_eligible"])
+        )
         rules.append({
             "fingerprint": fingerprint,
             "rule": bucket["rule"],
@@ -1391,6 +1404,9 @@ def aggregate_reference_profile(
             "confidence": confidence,
             "low_confidence": confidence < MIN_INJECT_CONFIDENCE,
             "injectable": confidence >= MIN_INJECT_CONFIDENCE,
+            "style_stability": "long_term" if occurrences >= 2 else "single_article",
+            "auto_apply": auto_apply,
+            "needs_manual_approval": not auto_apply,
             "apply_eligible": bucket["apply_eligible"],
             "article_ids": bucket["article_ids"],
             "evidence": bucket["evidence"][:6],
@@ -1400,6 +1416,8 @@ def aggregate_reference_profile(
     rules.sort(key=lambda entry: (-entry["occurrences"], -entry["confidence"], entry["rule"]))
     low_confidence_rules = len([rule for rule in rules if rule["low_confidence"]])
     high_confidence_rules = len(rules) - low_confidence_rules
+    long_term_style = [rule for rule in rules if rule["style_stability"] == "long_term"]
+    single_article_traits = [rule for rule in rules if rule["style_stability"] == "single_article"]
 
     sample_groups: dict[str, list[dict]] = {key: [] for key in (
         "opening", "subheadings", "opinion", "ending", "formatting",
@@ -1460,6 +1478,8 @@ def aggregate_reference_profile(
         "total_rules": len(rules),
         "high_confidence_rules": high_confidence_rules,
         "low_confidence_rules": low_confidence_rules,
+        "long_term_style": long_term_style,
+        "single_article_traits": single_article_traits,
         "by_article_type": by_type,
         "by_platform": by_platform,
         "metrics": aggregate_metrics,
