@@ -22,6 +22,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from mediaflow.evidence.citations import build_citation_url
+
 
 class EvidenceType(StrEnum):
     OFFICIAL_CLAIM = "official_claim"
@@ -32,6 +34,8 @@ class EvidenceType(StrEnum):
     USER_OBSERVATION = "user_observation"
     INFERENCE = "inference"
     UNKNOWN = "unknown"
+    # 语义别名：作者推断与系统推断共用 inference，避免调用方再造一套枚举
+    AUTHOR_INFERENCE = "inference"
 
 
 class VerificationStatus(StrEnum):
@@ -92,6 +96,12 @@ class EvidenceItem(BaseModel):
     symbol: str = ""
     tags: tuple[str, ...] = ()
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # 研究证据元信息：不重复 source_url/file_path/line_range/claim/verification_status，
+    # 只补充公开引用、覆盖范围与更新时间所需字段。
+    citation_url: str = ""
+    coverage_scope: str = ""
+    updated_at: str = ""
+    public_citation_allowed: bool = True
 
     @field_validator("line_range", mode="before")
     @classmethod
@@ -121,12 +131,52 @@ class EvidenceItem(BaseModel):
             EvidenceType.TEST_EVIDENCE,
             EvidenceType.BENCHMARK_EVIDENCE,
         ):
-            if (
-                self.verification_status == VerificationStatus.VERIFIED
-                and not self.file_path
-            ):
-                raise ValueError("已验证的源码/测试/基准证据必须带 file_path")
+            # 源码/测试/基准证据无论完整还是部分采样，都必须绑定实际采样文件，
+            # 不能只凭项目目录或 README 推断某个模块已经实现。
+            if not self.file_path:
+                raise ValueError("源码/测试/基准证据必须绑定实际采样文件 file_path")
+        if not self.coverage_scope:
+            object.__setattr__(self, "coverage_scope", self._default_coverage_scope())
+        if not self.updated_at and self.collected_at:
+            object.__setattr__(self, "updated_at", self.collected_at)
+        if not self.citation_url:
+            object.__setattr__(
+                self,
+                "citation_url",
+                build_citation_url(
+                    source_url=self.source_url,
+                    source_type=self.source_type,
+                    file_path=self.file_path,
+                    line_range=self.line_range,
+                    commit_sha=self.commit_sha,
+                    branch=str(self.metadata.get("branch") or ""),
+                    metadata=self.metadata,
+                ),
+            )
+        if not (self.citation_url or self.source_url) or self.evidence_type in (
+            EvidenceType.INFERENCE,
+            EvidenceType.USER_OBSERVATION,
+            EvidenceType.UNKNOWN,
+        ):
+            object.__setattr__(self, "public_citation_allowed", False)
         return self
+
+    def _default_coverage_scope(self) -> str:
+        if self.evidence_type == EvidenceType.OFFICIAL_CLAIM:
+            return "official_document"
+        if self.evidence_type == EvidenceType.TEST_EVIDENCE:
+            return "test_file"
+        if self.evidence_type == EvidenceType.BENCHMARK_EVIDENCE:
+            return "benchmark_file"
+        if self.evidence_type == EvidenceType.SOURCE_IMPLEMENTATION:
+            return "source_symbol" if self.symbol else "source_file"
+        if self.evidence_type == EvidenceType.EXTERNAL_EVIDENCE:
+            return "external_source"
+        if self.evidence_type == EvidenceType.USER_OBSERVATION:
+            return "user_observation"
+        if self.evidence_type == EvidenceType.INFERENCE:
+            return "inference"
+        return "unknown"
 
     @property
     def line_start(self) -> int | None:
@@ -144,6 +194,19 @@ class EvidenceItem(BaseModel):
             return self.file_path
         start, end = self.line_range
         return f"{self.file_path}:{start}-{end}" if end != start else f"{self.file_path}:{start}"
+
+    # 兼容读取别名：不增加重复存储字段。
+    @property
+    def excerpt(self) -> str:
+        return self.content
+
+    @property
+    def claim_text(self) -> str:
+        return self.claim
+
+    @property
+    def source_updated_at(self) -> str:
+        return self.updated_at or self.collected_at
 
 
 class EvidenceCoverage(BaseModel):
@@ -169,6 +232,9 @@ class EvidenceCoverage(BaseModel):
     has_tests: bool = False
     has_benchmark: bool = False
     sampling: dict[str, Any] = Field(default_factory=dict)
+    # 实际进入证据集合的采样文件路径（用于校验源码路径确实存在且已采样）
+    sampled_file_paths: list[str] = Field(default_factory=list)
+    public_citation_count: int = 0
 
 
 class EvidenceStore(BaseModel):
@@ -186,6 +252,7 @@ class EvidenceStore(BaseModel):
         return [item for item in self.items if item.evidence_type == evidence_type]
 
     def source_evidence(self) -> list[EvidenceItem]:
+        sampled = set(self.coverage.sampled_file_paths or [])
         return [
             item
             for item in self.items
@@ -195,4 +262,30 @@ class EvidenceStore(BaseModel):
                 EvidenceType.TEST_EVIDENCE,
                 EvidenceType.BENCHMARK_EVIDENCE,
             )
+            and (
+                not sampled
+                or item.file_path.strip().lstrip("/") in sampled
+            )
+        ]
+
+    def sampled_paths(self) -> set[str]:
+        """实际被采样并进入素材层的文件路径；兼容旧 EvidenceStore 的只读推断。"""
+        paths = {str(path).strip().lstrip("/") for path in self.coverage.sampled_file_paths if path}
+        if paths:
+            return paths
+        return {
+            item.file_path.strip().lstrip("/")
+            for item in self.items
+            if item.file_path and item.evidence_type != EvidenceType.OFFICIAL_CLAIM
+        }
+
+    def has_sampled_path(self, path: str) -> bool:
+        candidate = str(path or "").strip().lstrip("/")
+        return bool(candidate and candidate in self.sampled_paths())
+
+    def citable_items(self) -> list[EvidenceItem]:
+        return [
+            item
+            for item in self.items
+            if item.public_citation_allowed and bool(item.citation_url or item.source_url)
         ]

@@ -18,17 +18,29 @@
 研究发现与需标注声称：
 {{ research_findings }}
 
+研究缺口与禁止写入项：
+{{ research_gaps_text }}
+
 证据摘要：
 {{ evidence_digest }}
 
+{{ planning_strategy_text }}
+
+{{ author_analysis_contract_text }}
+
 要求：
 1. 章节设置必须服务于本文章类型的推荐结构与必要章节；不同文章类型使用不同结构，不要把同一套模板套到所有文章。
-2. 每个章节必须包含：section_title、section_role（使用推荐结构中的角色 key）、reader_question（这一章替读者回答的具体问题）、key_message（本章核心信息）、evidence_ids（只能引用证据摘要里出现过的 ID）、writing_direction（写作方向：讲什么、不讲什么、如何服务读者）、estimated_words。
+2. 每个章节必须包含：section_title、section_role（使用推荐结构中的角色 key）、reader_question（这一章替读者回答的具体问题）、section_goal（本章唯一写作目的）、core_message/key_message（本章唯一核心观点）、reader_value（读者读完获得什么）、evidence_ids（只能引用证据摘要里出现过的 ID）、author_analysis（作者应提供的独立分析：推断/代价/取舍/反方/适用条件）、must_include（必须出现的内容）、must_avoid（不能重复的内容）、previous_section_dependency（与上一章节的递进关系）、expected_word_budget/estimated_words（字数预算）。
 3. 项目推荐（project_recommendation）默认遵循「痛点开场 → 项目定位 → 核心亮点 → 数据对比 → 上手步骤 → 技术解释 → 推荐结论」。全文从读者决策出发，不要把性能口径审计、证据缺口审查或风险清单做成主线；数据口径和局限放在对应章节内简短说明。
 4. 深度分析（deep_analysis）保持严谨技术结构：问题与范围 → 总体架构 → 核心机制与实现 → 数据与调用链验证 → 设计取舍与局限 → 结论与适用边界；结论必须有证据支撑。
 5. reader_question 必须是读者视角的问题（例如「它到底解决什么问题？」），不要写成编辑口径或审稿口径。
 6. estimated_words 为各章预估字数，总和接近目标篇幅。
 7. working_title 为文章工作标题，只用于规划与后续标题生成，不是最终发布标题。
+8. 研究缺口中的 unanswered_question / official_only / unverified_implementation / comparison_caliber / do_not_publish 必须反馈到大纲规划：不要为没有证据支撑的问题单独规划确定性结论章节；确需提及的限制合并到对应章节的 caveat 或局限中，不能把缺口内容写成已证实事实。
+9. 章节 evidence_ids 只能引用采样证据摘要中真实存在的 ID，且官方声明章节必须保留项目方说法限定；不存在的源码路径不能作为章节依据。
+10. 整篇检查章节递进：开篇提出真实读者问题；后续章节分别回答问题并承接上一章；不要有两个章节的 reader_question/core_message 高度相似，也不要重复介绍同一个功能；不要把最终结论提前到开头或中段；结尾必须给出新的综合判断/适用条件，不能复述开头。
+11. 每个章节必须有独立任务与独立读者价值；如果两个章节职责相似必须合并或重新规划，不能让不同章节只是换一种说法复述同一观点。
+12. author_analysis 必须基于证据、源码、数据或已知事实推导并标明推断性质；不得编造个人体验、未提供的使用经历或证据外事实。不同 article_type 按各自的章节规划策略组织，不要把项目推荐模板套给教程、深度分析、新闻评论或对比文章。
 
 只输出一个 JSON 对象：
 {
@@ -38,10 +50,17 @@
       "section_title": "小标题",
       "section_role": "pain_point",
       "reader_question": "这一章替读者回答什么问题",
-      "key_message": "本章核心信息",
+      "section_goal": "本章唯一写作目的",
+      "core_message": "本章唯一核心观点",
+      "reader_value": "读者读完获得什么",
       "evidence_ids": ["ev-0001"],
+      "author_analysis": "作者应提供的独立分析（标明推断，不编造体验）",
+      "must_include": ["必须出现的内容"],
+      "must_avoid": ["不能重复的前文内容"],
+      "previous_section_dependency": "承接上一章的哪个结论（首章写无并说明开篇问题）",
       "writing_direction": "写作方向与边界",
-      "estimated_words": 200
+      "estimated_words": 200,
+      "expected_word_budget": 200
     }
   ]
 }

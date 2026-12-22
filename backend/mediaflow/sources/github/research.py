@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
+from mediaflow.research.strategy import repository_research_inputs, strategy_for_article_type
+
 # 研究维度固定为 7 类；每篇文章都必须覆盖这些维度，但只深入与选题相关的模块。
 RESEARCH_AREAS: tuple[dict[str, str], ...] = (
     {
@@ -1479,6 +1481,8 @@ def _documentation_area_entry(
             "unknowns": unknowns,
         }
     status = _area_status(key, modules, claims, repo, [item[0] for item in doc_sources])
+    if status == "unknown" and (doc_evidence or claims):
+        status = "readme_only"
     files_for_area = {path: content for path, _etype, content in doc_sources}
     files_for_area.update({str(module.get("path") or ""): "" for module in modules})
     evidence = _area_evidence(key, modules, claims, files_for_area)
@@ -1535,10 +1539,22 @@ def build_repository_research(
     dimension_keys: list[str] | tuple[str, ...] | None = None,
     dimension_limit: int | None = None,
     evidence_per_task: int = 4,
-    module_limit: int = 5,
+    module_limit: int | None = None,
+    article_type: str = "",
 ) -> dict[str, Any]:
-    """从仓库采样源码构建确定性研究报告（默认 7 维；可按类型策略替换研究任务）。"""
+    """从仓库采样源码构建确定性研究报告（默认 7 维；可按文章类型策略替换研究任务与预算）。"""
     repo = dict(repo or {})
+    strategy = strategy_for_article_type(article_type) if article_type else None
+    if strategy is not None and not areas and not dimension_keys:
+        policy = repository_research_inputs(strategy.article_type)
+        areas = policy["areas"]
+        task_templates = {**policy["task_templates"], **(task_templates or {})}
+        dimension_keys = policy["dimension_keys"]
+    effective_module_limit = (
+        module_limit
+        if module_limit is not None
+        else (strategy.module_budget if strategy is not None else 5)
+    )
     if releases is not None:
         repo["releases"] = list(releases)
     if commits is not None:
@@ -1555,7 +1571,9 @@ def build_repository_research(
         claim.update(_match_claim_evidence(claim, modules, files_by_path))
     call_graph = _extract_call_graph(modules)
     design_signals = _extract_design_signals(modules)
-    selected_modules = select_research_modules(modules, topic_text, limit=max(1, int(module_limit or 5)))
+    selected_modules = select_research_modules(
+        modules, topic_text, limit=max(1, int(effective_module_limit or 5))
+    )
 
     requested_areas = list(areas) if areas else list(RESEARCH_AREAS)
     if dimension_keys:
@@ -1691,6 +1709,35 @@ def build_repository_research(
             "areas_unknown": sum(1 for area in area_entries if area["status"] == "unknown"),
         },
         "evidence_entries": evidence_entries,
+        "article_type": strategy.article_type if strategy is not None else "",
+        "research_strategy": (
+            {
+                "mode": strategy.mode,
+                "depth": strategy.depth,
+                "module_budget": strategy.module_budget,
+                "selected_modules": len(selected_modules),
+            }
+            if strategy is not None
+            else {}
+        ),
+        "gaps": [
+            {
+                "kind": (
+                    "unanswered_question"
+                    if area["status"] == "unknown"
+                    else "official_only"
+                    if area["status"] in ("readme_only", "partial_source_evidence")
+                    else "unverified_implementation"
+                ),
+                "area": area["key"],
+                "question": area.get("summary") or area.get("label") or area["key"],
+                "reason": "；".join(area.get("unknowns") or []) or "当前仓库采样证据不足",
+                "severity": "warning",
+                "should_not_publish": area["status"] == "unknown" or bool(area.get("unknowns")),
+            }
+            for area in area_entries
+            if area["status"] != "source_supported"
+        ],
         "notes": [
             "研究任务必须由证据回答；README 声称与源码实现分开标注。",
             "未在采样源码中找到证据的结论一律标记 unknown，不得编造实现细节。",

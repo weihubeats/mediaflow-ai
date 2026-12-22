@@ -50,6 +50,11 @@ def render_evidence_list(
         )
         lines.append(f"  陈述：{_clip(item.claim, 220)}")
         lines.append(f"  内容：{_clip(item.content, excerpt_chars)}")
+        citation_url = item.citation_url or item.source_url
+        if citation_url:
+            lines.append(f"  来源链接：{citation_url}")
+        if item.source_url and item.citation_url and item.source_url != item.citation_url:
+            lines.append(f"  原始来源：{item.source_url}")
     return "\n".join(lines)
 
 
@@ -85,6 +90,16 @@ def render_research_findings(report, *, include_claims: bool = True) -> str:
                     f"- 项目方声明「{_clip(claim.claim, 100)}」仅有官方声明证据（unverified），"
                     "引用时必须写明是项目方说法"
                 )
+    from mediaflow.research import render_research_gaps
+
+    gap_text = render_research_gaps(report)
+    if gap_text:
+        lines.append(gap_text)
+    citations = list(getattr(report, "citations", []) or [])
+    if citations:
+        lines.append("可公开引用来源（正文可自然引用，文末统一列参考来源，不得丢失 URL）：")
+        for citation in citations[:8]:
+            lines.append(f"- {citation.label}：{citation.url}")
     return "\n".join(lines) or "（没有已验证的源码发现，按证据清单与任务要求写作，不要编造实现细节）"
 
 

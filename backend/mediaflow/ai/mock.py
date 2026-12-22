@@ -14,7 +14,7 @@ from mediaflow.ai.base import AIProvider, GenerateRequest, GenerateResult
 
 _STAGE_RE = re.compile(r"\[mediaflow-stage:([a-zA-Z0-9_]+)\]")
 _EVIDENCE_RE = re.compile(r"^\[(ev-\d+)\] \(([a-z_]+)/([a-z_]+)\)", re.MULTILINE)
-_NUM_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?\s*(?:%|％|倍|秒|毫秒|ms|s|MB|GB|KB|万|亿))\b")
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?\s*(?:%|％|倍|秒|毫秒|ms|s|MB|GB|KB|万|亿))(?![A-Za-z0-9])")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _FENCE_RE = re.compile(r"```[\s\S]*?```")
 
@@ -748,8 +748,25 @@ class MockProvider(AIProvider):
                 token = match.group(0).strip()
                 if token not in numbers:
                     numbers.append(token)
+        section_role = _field_value(prompt, "章节角色", "")
+        reader_question = _field_value(prompt, "读者问题", "")
+        core_message = _field_value(prompt, "本章核心观点", "")
+        section_goal = _field_value(prompt, "本章写作目的", "")
+        reader_value = _field_value(prompt, "本章读者价值", "")
+        author_analysis = _field_value(prompt, "作者独立分析要求", "")
         content = self._mock_section_content(
-            title, index, target_chars, excerpt_lines, numbers, 1
+            title,
+            index,
+            target_chars,
+            excerpt_lines,
+            numbers,
+            1,
+            section_role=section_role,
+            reader_question=reader_question,
+            core_message=core_message,
+            section_goal=section_goal,
+            reader_value=reader_value,
+            author_analysis=author_analysis,
         )
         return json.dumps({"id": section_id, "content": content}, ensure_ascii=False)
 
@@ -761,44 +778,185 @@ class MockProvider(AIProvider):
         excerpt_lines: list[str],
         numbers: list[str],
         total_sections: int,
+        *,
+        section_role: str = "",
+        reader_question: str = "",
+        core_message: str = "",
+        section_goal: str = "",
+        reader_value: str = "",
+        author_analysis: str = "",
     ) -> str:
+        evidence_text = " ".join(excerpt_lines)
+
+        def _sanitize(value: str) -> str:
+            clean = re.sub(r"\s+", " ", value or "").strip()
+            clean = re.sub(r"[；;]", "，", clean)
+
+            def _replace_number(match: re.Match[str]) -> str:
+                token = match.group(0)
+                digits = re.findall(r"\d+(?:\.\d+)?", token)
+                if digits and all(digit in evidence_text for digit in digits):
+                    return token
+                return "若干"
+
+            clean = re.sub(
+                r"\d+(?:\.\d+)?(?:\s*[-~]\s*\d+(?:\.\d+)?)?\s*"
+                r"(?:%|％|倍|秒|毫秒|ms|MB|GB|KB|个|条|种|步|分钟|小时)",
+                _replace_number,
+                clean,
+            )
+            return clean
+
+        def _clip(value: str, limit: int = 90) -> str:
+            clean = _sanitize(value)
+            if not clean:
+                return ""
+            return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+        title_clean = _clip(title, 28) or "当前章节"
+        question = _clip(reader_question, 55).rstrip("？?") or "这一节要解决什么"
+        core = _clip(core_message, 70) or f"围绕「{title_clean}」给出清晰判断"
+        goal = _clip(section_goal, 55) or "说明本章的独立价值与边界"
+        value = _clip(reader_value, 70)
+        author = re.sub(r"^作者分析[：:]\s*", "", (author_analysis or "").strip())
+        author = re.sub(r"[；;]?必须标明推断性质.*$", "", author).strip("；;。 ")
+        author = _clip(author or f"围绕「{title_clean}」说明判断依据、代价与适用边界", 60)
         paragraphs: list[str] = []
-        lead_templates = [
-            "先看一个很具体的场景：你正准备开始手头的工作，却被一个看似不起眼的问题卡住。",
-            "把问题说清楚之后，判断就简单很多：关键是看它能不能稳定解决你每天都会遇到的情况。",
-            "真正值得关心的不是功能列表有多长，而是这些能力放在你的工作流里是否顺手。",
-            "最后回到选择本身：适不适合，不取决于宣传语，而取决于你的使用方式和成本承受力。",
+        if index == 1:
+            paragraphs.append(
+                "先看一个很具体的场景：你正准备开始手头的工作，却被一个看似不起眼的问题卡住。"
+            )
+        else:
+            lead_patterns = [
+                f"在「{title_clean}」这一节，先回答读者问题：{question}？",
+                f"进入「{title_clean}」后，需要先弄清楚：{question}？",
+                f"「{title_clean}」这一节的读者问题是：{question}？",
+                f"围绕「{title_clean}」，核心要回答：{question}？",
+                f"读「{title_clean}」之前，先带着这个问题：{question}？",
+                f"从「{title_clean}」切入，首先要明确：{question}？",
+                f"「{title_clean}」要解决的疑问是：{question}？",
+                f"这一节围绕「{title_clean}」回答：{question}？",
+                f"谈到「{title_clean}」，先看读者关心的问题：{question}？",
+                f"对「{title_clean}」，本节重点回答：{question}？",
+                f"在「{title_clean}」部分，读者需要知道：{question}？",
+                f"「{title_clean}」这一部分先解决：{question}？",
+            ]
+            paragraphs.append(lead_patterns[(index - 2) % len(lead_patterns)])
+        paragraphs.append(f"我的判断是：{core}，围绕「{title_clean}」的取舍在于{goal}。")
+        author_patterns = [
+            f"作者分析（{title_clean}）：{author}。",
+            f"结合「{title_clean}」的读者问题「{question}」，我的判断依据是：{author}。",
+            f"对「{title_clean}」来说，从取舍角度看，{author}。",
+            f"围绕「{title_clean}」，作者分析认为：{author}。",
+            f"「{title_clean}」这一节里，我更关注的代价与边界是：{author}。",
+            f"从「{title_clean}」的读者问题出发，作者分析是：{author}。",
+            f"作者对「{title_clean}」的判断依据在于：{author}。",
+            f"关于「{title_clean}」，作者分析给出的取舍是：{author}。",
+            f"就「{title_clean}」而言，作者分析强调的是：{author}。",
+            f"在「{title_clean}」的讨论中，作者分析指出：{author}。",
+            f"「{title_clean}」的作者分析可以概括为：{author}。",
+            f"从取舍与边界看「{title_clean}」：{author}。",
         ]
-        paragraphs.append(lead_templates[(index - 1) % len(lead_templates)])
-        excerpt = ""
-        if excerpt_lines:
-            excerpt = excerpt_lines[(index - 1) % len(excerpt_lines)]
+        paragraphs.append(author_patterns[(index - 1) % len(author_patterns)])
+        value_patterns = [
+            f"读完「{title_clean}」后，你可以据此判断自己的场景是否适用。",
+            f"「{title_clean}」这一节的结论，可以直接拿来对照你的实际流程。",
+            f"看完「{title_clean}」，你应该能给出自己的取舍答案。",
+            f"对「{title_clean}」读完后，可以把判断落到下一步行动里。",
+            f"把「{title_clean}」的判断带回自己的项目，先检查边界是否匹配。",
+            f"读「{title_clean}」这一节时，重点是把结论转成可验证的选择。",
+            f"「{title_clean}」看完之后，适合用一个小场景验证自己的判断。",
+            f"针对「{title_clean}」，读者最终需要带走的是清晰的取舍依据。",
+            f"理解「{title_clean}」之后，你可以把它与现有方案逐项对照。",
+            f"「{title_clean}」的价值不在结论本身，而在帮你确认适用条件。",
+            f"读完「{title_clean}」，你应当能说出采用或不采用的依据。",
+            f"把「{title_clean}」放回读者问题里，判断会落到具体行动上。",
+        ]
+        is_conclusion_section = section_role in {
+            "recommendation",
+            "summary",
+            "conclusion",
+            "verdict",
+        } or any(marker in title for marker in ("结论", "总结", "推荐"))
+        if index == 1 or is_conclusion_section:
+            paragraphs.append(value_patterns[(index - 1) % len(value_patterns)])
+        if index == 1 and excerpt_lines:
+            excerpt = excerpt_lines[0]
             for prefix in ("摘录：", "内容："):
                 if excerpt.startswith(prefix):
                     excerpt = excerpt[len(prefix):].strip()
                     break
-            if len(excerpt) > 160:
-                excerpt = excerpt[:160].rstrip() + "…"
-        if excerpt:
-            paragraphs.append(f"从素材能看到的具体线索是：{excerpt}")
+            if len(excerpt) > 100:
+                excerpt = excerpt[:100].rstrip() + "…"
+            if excerpt:
+                paragraphs.append(f"从素材能看到的具体线索是：{excerpt}")
         if numbers:
-            # 只在证据里出现过的数字进入 Mock 正文
             token = numbers[(index - 1) % len(numbers)]
-            paragraphs.append(f"素材中明确提到的数字是 {token}，理解它时要注意原始口径与适用场景。")
+            number_patterns = [
+                f"素材中明确提到的数字是 {token}，放到「{title_clean}」里要结合原始口径理解。",
+                f"「{title_clean}」这一节引用的证据数字是 {token}，不能脱离条件单独解读。",
+                f"回到证据，{token} 这个数字用于说明「{title_clean}」的关键判断。",
+                f"证据给出的 {token} 是理解「{title_clean}」的重要依据，但仍要注意适用条件。",
+                f"在「{title_clean}」这部分，素材数据 {token} 只能放在原始口径下理解。",
+                f"「{title_clean}」涉及的数字线索是 {token}，它来自素材而不是额外推断。",
+                f"把 {token} 与「{title_clean}」对照时，需要同时看清比较对象和测试条件。",
+                f"素材中的 {token} 为「{title_clean}」提供了量化线索，但不能写成普遍结论。",
+                f"围绕「{title_clean}」，可核验的数字是 {token}，其余判断仍需证据支持。",
+                f"「{title_clean}」引用的 {token} 应保留来源口径，避免脱离上下文比较。",
+                f"读到 {token} 时，可以把它当作「{title_clean}」的线索而不是绝对承诺。",
+                f"对「{title_clean}」而言，{token} 这个证据数字需要和条件一起理解。",
+            ]
+            paragraphs.append(number_patterns[(index - 1) % len(number_patterns)])
+        is_getting_started = section_role == "getting_started" or any(
+            marker in title for marker in ("上手", "安装", "快速开始", "使用步骤")
+        )
+        if is_getting_started:
+            evidence_commands = []
+            for line in excerpt_lines:
+                for match in re.finditer(
+                    r"(?:brew\s+install|npm\s+(?:install|i)|pnpm\s+(?:install|add)|"
+                    r"yarn\s+add|pip(?:3)?\s+install|cargo\s+install|go\s+install|"
+                    r"git\s+clone|openidea(?:-plugin)?\s+\S+)[^\n，。；;]*",
+                    line,
+                ):
+                    command = match.group(0).strip()
+                    if command and command not in evidence_commands:
+                        evidence_commands.append(command)
+            evidence_urls = re.findall(r"https?://[^\s)）>,，。；;]+", evidence_text)
+            if evidence_commands:
+                paragraphs.append(
+                    "素材中可核验的命令是：" + "；".join(f"`{cmd}`" for cmd in evidence_commands[:2]) + "。"
+                )
+            elif evidence_urls:
+                paragraphs.append(
+                    f"素材提供的官方入口是：{evidence_urls[0]}，可从该页面按步骤尝试。"
+                )
+            else:
+                paragraphs.append(
+                    "尝试路径分三步：先确认自己属于目标读者并准备好所需环境，"
+                    "再按素材说明完成首次体验，最后用自己的场景验证价值。"
+                )
+                paragraphs.append("素材没有提供可执行命令，因此这里不编造具体命令。")
+        _ = total_sections, value
         fillers = [
-            f"围绕「{title}」，读者最需要的是明确判断而不是堆砌信息，所以这里只保留能直接影响决策的要点。",
-            "如果一个说法无法落到具体使用场景，就先把它当作待验证的说法，而不是已经成立的结论。",
-            "把注意力放在可验证的细节上，比记住一堆抽象形容词更有用，也更容易迁移到自己的项目里。",
-            "当你知道该在什么条件下使用、什么条件下应该放弃，这个工具才真正变成你的选择而不是负担。",
-            "读到这里可以停下来对照自己的需求：你需要的究竟是省时间、降成本，还是减少维护上的不确定性。",
+            f"在「{title_clean}」这部分，我会先确认它能否解决前文提出的问题。",
+            f"对「{title_clean}」保持谨慎乐观，但仍要核对适用边界与回退方式。",
+            f"把「{title_clean}」放进现有工作流时，还要看迁移成本与维护负担。",
+            f"检查「{title_clean}」的结论时，也要留意反例和证据尚未覆盖的区域。",
+            f"「{title_clean}」是否成立，取决于输入条件、输出质量和失败后的处理。",
+            f"回到「{title_clean}」本身，我更关心长期维护成本而不是一时便利。",
         ]
         cursor = 0
         while sum(len(m) for m in _CJK_RE.findall("\n".join(paragraphs))) < target_chars:
-            paragraphs.append(fillers[cursor % len(fillers)])
+            if cursor < len(fillers):
+                paragraphs.append(fillers[cursor])
+            else:
+                paragraphs.append(
+                    f"围绕「{title_clean}」继续检查第 {cursor + 1} 个条件：输入、输出和失败边界是否匹配。"
+                )
             cursor += 1
             if cursor > 120:
                 break
-        _ = total_sections
         return "\n\n".join(paragraphs)
 
     @staticmethod

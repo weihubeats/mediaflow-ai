@@ -453,11 +453,15 @@ def _compare_block(
             }
         )
 
+    full_pairs = _number_pairs(full_revised)
+    full_numbers = {number for number, _ in full_pairs}
     original_pairs = _number_pairs(original)
     revised_pairs = _number_pairs(revised)
     original_numbers = [number for number, _ in original_pairs]
     revised_numbers = [number for number, _ in revised_pairs]
     missing_numbers = [number for number in original_numbers if number not in revised_numbers]
+    # 同一事实已在文章其他段落保留时，允许局部删去重复段落里的重复数字
+    missing_numbers = [number for number in missing_numbers if number not in full_numbers]
     extra_numbers = [number for number in revised_numbers if number not in original_numbers]
     if missing_numbers or extra_numbers:
         parts: list[str] = []
@@ -471,8 +475,11 @@ def _compare_block(
     for number, unit in original_pairs:
         if not unit:
             continue
-        if not any(r_num == number and r_unit == unit for r_num, r_unit in revised_pairs):
-            missing_units.append(f"{number} {unit}")
+        if any(r_num == number and r_unit == unit for r_num, r_unit in revised_pairs):
+            continue
+        if any(f_num == number and f_unit == unit for f_num, f_unit in full_pairs):
+            continue
+        missing_units.append(f"{number} {unit}")
     if missing_units:
         add("unit_changed", "单位或数字-单位搭配发生变化：" + "、".join(dict.fromkeys(missing_units)))
 
@@ -483,6 +490,7 @@ def _compare_block(
             item
             for item in original_comparisons
             if not any(item in revised_item or revised_item in item for revised_item in revised_comparisons)
+            and item not in full_revised
         ]
         if missing_comparisons:
             add(
@@ -495,7 +503,9 @@ def _compare_block(
     new_absolutes = revised_absolutes - original_absolutes
     original_hedges = set(_hedge_terms(original))
     revised_hedges = set(_hedge_terms(revised))
-    lost_hedges = original_hedges - revised_hedges
+    lost_hedges = {
+        hedge for hedge in (original_hedges - revised_hedges) if hedge not in full_revised
+    }
     if new_absolutes or lost_hedges:
         parts = []
         if new_absolutes:
@@ -506,10 +516,12 @@ def _compare_block(
 
     original_negations = set(_negation_terms(original))
     revised_negations = set(_negation_terms(revised))
-    if bool(original_negations) != bool(revised_negations):
+    lost_negations = original_negations - revised_negations
+    # 新增谨慎限定（如补充“尚未稳定”）不应被当作事实破坏；丢失原有否定语义必须拦截
+    if lost_negations:
         allow_duplicate_caveat_removal = False
-        if original_negations and not revised_negations:
-            # 重复 caveat 在其他段落已有保留时，删除本段重复 caveat 不应被当作否定语义改写；
+        if original_negations:
+            # 重复 caveat/否定在其他段落已有保留时，允许删除本段重复表达；
             # 原有事实数字/单位保持不变是前提。
             caveat_terms_in_original = [
                 term for term in _CAVEAT_NEGATIONS if term in (original or "")
@@ -517,11 +529,15 @@ def _compare_block(
             caveat_preserved = bool(caveat_terms_in_original) and all(
                 term in full_revised for term in caveat_terms_in_original
             )
-            allow_duplicate_caveat_removal = caveat_preserved and original_pairs == revised_pairs
+            lost_preserved = all(term in full_revised for term in lost_negations)
+            allow_duplicate_caveat_removal = (
+                (caveat_preserved or lost_preserved) and original_pairs == revised_pairs
+            )
         if not allow_duplicate_caveat_removal:
             add(
                 "negation_changed",
-                "否定语义发生变化：" + ("原文含否定，修订后丢失" if original_negations else "原文无否定，修订后新增否定"),
+                "否定语义发生变化：原文否定限定在修订后丢失："
+                + "、".join(sorted(lost_negations)),
             )
 
     original_qualifiers = _source_qualifiers(original)

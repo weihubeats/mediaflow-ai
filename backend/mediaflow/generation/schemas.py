@@ -11,7 +11,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mediaflow.evidence.models import EvidenceStore, ResearchStatus
 from mediaflow.materials.models import (
@@ -19,6 +19,7 @@ from mediaflow.materials.models import (
     MaterialCollection,
     MaterialSummary,
 )
+from mediaflow.research.models import ResearchCitation, ResearchGap, ResearchTask
 
 
 class Artifact(BaseModel):
@@ -247,6 +248,7 @@ class ReadmeClaimAssessment(Artifact):
     official_evidence_id: str = ""
     supporting_evidence_ids: list[str] = Field(default_factory=list)
     note: str = ""
+    has_metrics: bool = False
 
 
 class ResearchModule(Artifact):
@@ -275,6 +277,15 @@ class ResearchReport(Artifact):
     readme_claims: list[ReadmeClaimAssessment] = Field(default_factory=list)
     modules: list[ResearchModule] = Field(default_factory=list)
     unknowns: list[str] = Field(default_factory=list)
+    # Research Engine 升级：深度策略、研究任务、结构化缺口与可公开引用来源
+    strategy_mode: str = ""
+    research_depth: str = ""
+    module_budget: int = 0
+    selected_modules: list[str] = Field(default_factory=list)
+    tasks: list[ResearchTask] = Field(default_factory=list)
+    gaps: list[ResearchGap] = Field(default_factory=list)
+    citations: list[ResearchCitation] = Field(default_factory=list)
+    not_to_publish: list[str] = Field(default_factory=list)
 
 
 # ---- 阶段 5：选题角度 ----
@@ -331,21 +342,125 @@ class EditorialBrief(Artifact):
     claims_to_label: list[str] = Field(default_factory=list)
     must_avoid: list[str] = Field(default_factory=list)
     working_title: str = ""
+    # Editorial Planning 升级：显式区分已知事实 / 项目方观点 / 作者分析 / 作者结论
+    known_facts: list[str] = Field(default_factory=list)
+    project_claims: list[str] = Field(default_factory=list)
+    author_analysis: list[str] = Field(default_factory=list)
+    author_conclusion: str = ""
+    section_strategy: str = ""
 
 
 # ---- 阶段 7：文章大纲 ----
 
 
+class OutlineProgressionIssue(Artifact):
+    """整篇文章章节递进检查发现的问题。"""
+
+    issue_id: str = ""
+    # opening_missing_real_question / weak_section_progression / duplicate_section_task /
+    # duplicate_feature_intro / premature_conclusion / ending_repeats_opening /
+    # missing_author_analysis / missing_reader_value / missing_section_goal / invalid_evidence
+    code: str
+    severity: str = "warning"  # blocker / warning / suggestion
+    section_ids: list[str] = Field(default_factory=list)
+    message: str
+    suggestion: str = ""
+    action: str = ""
+
+
+class OutlineProgressionReport(Artifact):
+    """规划阶段的整篇章节递进报告：结构化 checks 供后续阶段与测试读取。"""
+
+    passed: bool = True
+    checks: dict[str, bool] = Field(default_factory=dict)
+    issues: list[OutlineProgressionIssue] = Field(default_factory=list)
+    merged_section_ids: list[str] = Field(default_factory=list)
+    replanned_section_ids: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
+class SectionRevisionTask(Artifact):
+    """章节写作后的局部修改任务：只重写目标章节，不要求整篇返工。"""
+
+    task_id: str
+    section_id: str
+    section_title: str = ""
+    task_type: str = "local_section_revision"
+    issue: str = ""
+    instruction: str = ""
+    must_include: list[str] = Field(default_factory=list)
+    must_avoid: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    author_analysis: str = ""
+    priority: str = "high"
+
+
+class SectionIncrementCheck(Artifact):
+    """单个章节相对于前文章节的内容增量检查结果。"""
+
+    section_id: str
+    section_title: str = ""
+    status: str = "sufficient"  # sufficient / low_increment / duplicate
+    has_increment: bool = True
+    new_facts: list[str] = Field(default_factory=list)
+    new_evidence_ids: list[str] = Field(default_factory=list)
+    new_viewpoints: list[str] = Field(default_factory=list)
+    new_explanations: list[str] = Field(default_factory=list)
+    new_reader_actions: list[str] = Field(default_factory=list)
+    repeated_of: list[str] = Field(default_factory=list)
+    semantic_similarity: float = 0.0
+    goal_alignment: float = 0.0
+    has_author_analysis: bool = False
+    reason: str = ""
+    local_revision_task: SectionRevisionTask | None = None
+
+
+class SectionIncrementReport(Artifact):
+    sections: list[SectionIncrementCheck] = Field(default_factory=list)
+    local_revision_tasks: list[SectionRevisionTask] = Field(default_factory=list)
+    has_low_increment_sections: bool = False
+    summary: str = ""
+
+
 class OutlineSection(Artifact):
-    id: str
+    id: str = ""
+    section_id: str = ""
     index: int
     section_title: str
     section_role: str
     reader_question: str
-    key_message: str
+    key_message: str = ""
+    core_message: str = ""
+    section_goal: str = ""
+    reader_value: str = ""
     evidence_ids: list[str] = Field(default_factory=list)
+    author_analysis: str = ""
+    must_include: list[str] = Field(default_factory=list)
+    must_avoid: list[str] = Field(default_factory=list)
+    previous_section_dependency: str = ""
     writing_direction: str = ""
     estimated_words: int = 300
+    expected_word_budget: int = 0
+
+    @model_validator(mode="after")
+    def _sync_section_editorial_plan(self) -> OutlineSection:
+        if not self.id and self.section_id:
+            object.__setattr__(self, "id", self.section_id)
+        if not self.section_id and self.id:
+            object.__setattr__(self, "section_id", self.id)
+        if not self.key_message and self.core_message:
+            object.__setattr__(self, "key_message", self.core_message)
+        if not self.core_message and self.key_message:
+            object.__setattr__(self, "core_message", self.key_message)
+        if not self.writing_direction and self.section_goal:
+            object.__setattr__(self, "writing_direction", self.section_goal)
+        if not self.section_goal and self.writing_direction:
+            object.__setattr__(self, "section_goal", self.writing_direction)
+        if not self.estimated_words and self.expected_word_budget:
+            object.__setattr__(self, "estimated_words", self.expected_word_budget)
+        if not self.expected_word_budget and self.estimated_words:
+            object.__setattr__(self, "expected_word_budget", self.estimated_words)
+        return self
 
 
 class ArticleOutline(Artifact):
@@ -356,6 +471,7 @@ class ArticleOutline(Artifact):
     title: str = ""
     sections: list[OutlineSection] = Field(default_factory=list)
     total_target_words: int = 1500
+    progression_report: OutlineProgressionReport | None = None
 
 
 # ---- 标题领域模型（title_planning / title_finalization 共用） ----
@@ -423,6 +539,7 @@ class ClaimAttributionRecord(Artifact):
     attribution_scope: str = ""
     source_ids: list[str] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
+    citation_urls: list[str] = Field(default_factory=list)
     source_names: list[str] = Field(default_factory=list)
     evidence_types: list[str] = Field(default_factory=list)
     recommended_expression: str = ""
@@ -453,7 +570,13 @@ class DraftSection(Artifact):
     writing_goal: str = ""
     target_reader: str = ""
     key_message: str = ""
+    core_message: str = ""
+    section_goal: str = ""
+    reader_value: str = ""
+    author_analysis: str = ""
+    previous_section_dependency: str = ""
     word_budget: int = 0
+    expected_word_budget: int = 0
     context: str = ""
     previous_section: str = ""
     next_section: str = ""
@@ -467,6 +590,11 @@ class DraftSections(Artifact):
     fact_ledger: list[FactLedgerEntry] = Field(default_factory=list)
     claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
     claim_attribution_report: ClaimAttributionReport | None = None
+    increment_report: SectionIncrementReport | None = None
+
+    @property
+    def local_revision_tasks(self) -> list[SectionRevisionTask]:
+        return list(self.increment_report.local_revision_tasks) if self.increment_report else []
 
 
 # ---- 阶段 9：编辑修订 ----
@@ -606,9 +734,65 @@ class RevisionReport(Artifact):
     duplicate_report: DuplicateViewpointReport | None = None
     duplicate_viewpoints: DuplicateViewpointReport | None = None
     expression_evaluation: ExpressionStyleEvaluation | None = None
+    increment_report: SectionIncrementReport | None = None
+
+    @property
+    def local_revision_tasks(self) -> list[SectionRevisionTask]:
+        return list(self.increment_report.local_revision_tasks) if self.increment_report else []
 
 
 # ---- 阶段 10-12：Article Quality Engine / Publishing Gate ----
+
+
+class EditorialQualityDimension(Artifact):
+    """统一编辑质量维度：分数只辅助判断，severity 与 gate 不由分数掩盖。"""
+
+    key: str
+    label: str = ""
+    score: float = 0.0
+    severity: str = "info"  # blocker / warning / info
+    finding: str = ""
+    location: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    suggested_action: str = ""
+    revision_required: bool = False
+
+
+class QualityRevisionAttempt(Artifact):
+    """一次质量问题自动/模型修订尝试的可追溯记录。"""
+
+    attempt_id: str = ""
+    issue_id: str = ""
+    task_id: str = ""
+    action: str = ""
+    dimension: str = ""
+    attempt: int = 1
+    max_attempts: int = 2
+    status: str = "failed"  # applied / failed / reverted / no_change / manual_required
+    changed: bool = False
+    before: str = ""
+    after: str = ""
+    diff: str = ""
+    verification_note: str = ""
+    result: str = ""
+    error: str = ""
+
+
+class QualityIssueOutcome(Artifact):
+    """最终质量报告中的问题处理结果：已修复 / 未修复 / 需人工处理。"""
+
+    issue_id: str
+    code: str
+    category: str = "editorial"
+    severity: str = "warning"
+    gate_level: str = "WARNING"
+    dimension: str = ""
+    location: str = ""
+    message: str = ""
+    status: str = "unresolved"  # fixed / unresolved / manual_required
+    attempts: int = 0
+    revision_task_id: str = ""
+    note: str = ""
 
 
 class QualityIssue(Artifact):
@@ -618,12 +802,18 @@ class QualityIssue(Artifact):
     category: str = "factual"  # factual / editorial / structural / platform
     code: str
     severity: str = "warning"  # blocker / warning / suggestion
+    gate_level: str = "WARNING"  # BLOCKER / WARNING / INFO
+    dimension: str = ""
     location: str = ""
     message: str
     fix_suggestion: str = ""
     revision_status: str = "open"  # open / task_created / fixed / manual_required / unresolved
     revision_task_id: str = ""
     excerpt: str = ""
+    revision_required: bool = True
+    attempts: int = 0
+    max_attempts: int = 2
+    revision_attempts: list[QualityRevisionAttempt] = Field(default_factory=list)
 
 
 class QualityClaim(Artifact):
@@ -656,6 +846,7 @@ class EditorialQualityReport(Artifact):
     passed: bool = True
     summary: str = ""
     content_hash: str = ""
+    dimensions: list[EditorialQualityDimension] = Field(default_factory=list)
     claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
     claim_attribution_report: ClaimAttributionReport | None = None
     duplicate_report: DuplicateViewpointReport | None = None
@@ -670,6 +861,35 @@ class PlatformQualityReport(Artifact):
     summary: str = ""
 
 
+class ActionItem(Artifact):
+    """正文中的一条操作内容：命令、链接、UI 路径、API 示例、结果或时间承诺。"""
+
+    action_id: str = ""
+    action_type: str = ""  # install_command / start_command / config_command / download_link /
+    # ui_path / api_example / expected_result / time_promise
+    description: str = ""
+    command: str = ""
+    url: str = ""
+    source_evidence_ids: list[str] = Field(default_factory=list)
+    prerequisite: str = ""
+    expected_result: str = ""
+    verification_status: str = "unverified"  # verified / unsupported / invalid / unverified / missing
+    verification_note: str = ""
+    location: str = ""
+
+
+class ActionabilityReport(Artifact):
+    items: list[ActionItem] = Field(default_factory=list)
+    issues: list[QualityIssue] = Field(default_factory=list)
+    passed: bool = True
+    checked_count: int = 0
+    verified_count: int = 0
+    unsupported_count: int = 0
+    article_type: str = ""
+    strategy: str = ""
+    summary: str = ""
+
+
 class QualityFixTask(Artifact):
     task_id: str
     category: str
@@ -680,6 +900,13 @@ class QualityFixTask(Artifact):
     changed: bool = False
     result: str = ""
     error: str = ""
+    attempts: int = 0
+    max_attempts: int = 2
+    target_locations: list[str] = Field(default_factory=list)
+    target_excerpts: list[str] = Field(default_factory=list)
+    before_content: str = ""
+    after_content: str = ""
+    diff: str = ""
 
 
 class QualityReport(Artifact):
@@ -708,6 +935,15 @@ class QualityReport(Artifact):
     summary: str = ""
     content_hash: str = ""
     layers: dict[str, str] = Field(default_factory=dict)
+    dimensions: list[EditorialQualityDimension] = Field(default_factory=list)
+    revision_attempts: list[QualityRevisionAttempt] = Field(default_factory=list)
+    outcomes: list[QualityIssueOutcome] = Field(default_factory=list)
+    fixed_issue_ids: list[str] = Field(default_factory=list)
+    unresolved_issue_ids: list[str] = Field(default_factory=list)
+    manual_required_issue_ids: list[str] = Field(default_factory=list)
+    revision_rounds: int = 0
+    termination_reason: str = ""
+    actionability: ActionabilityReport | None = None
     claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
     claim_attribution_report: ClaimAttributionReport | None = None
     duplicate_report: DuplicateViewpointReport | None = None

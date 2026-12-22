@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from mediaflow.evidence import EvidenceStore
@@ -34,6 +35,7 @@ from mediaflow.generation.schemas import (
     QualityFixTask,
     QualityIssue,
     QualityReport,
+    QualityRevisionAttempt,
     RevisionReport,
     StructuralQualityReport,
     TaskConfig,
@@ -46,9 +48,24 @@ from mediaflow.generation.text import (
 )
 from mediaflow.generation.titles import resolve_title_candidate
 from mediaflow.markdown.normalizer import normalize_markdown
+from mediaflow.quality.actionability import verify_actionability
 from mediaflow.quality.deterministic import (
     analyze_structure_quality,
     check_factual_rules,
+)
+from mediaflow.quality.editorial_gate import (
+    apply_duplicate_viewpoint_revision,
+    apply_local_content_fix,
+    apply_mechanical_expression_revision,
+    apply_source_expression_revision,
+    build_issue_outcomes,
+    detect_low_increment_sections,
+    detect_mechanical_language_issue,
+    detect_source_expression_issues,
+    evaluate_editorial_dimensions,
+    format_diff,
+    gate_level_for_severity,
+    normalize_gate_issue,
 )
 from mediaflow.quality.engine import (
     assign_issue_ids,
@@ -59,6 +76,7 @@ from mediaflow.quality.engine import (
     remove_internal_ids,
     summarize_status,
 )
+from mediaflow.research import attach_reference_section
 
 analyze_structure = analyze_structure_quality
 
@@ -297,7 +315,7 @@ def _merge_model_duplicates(
 
 
 class FinalQualityGateStage(Stage):
-    """模型编辑/平台审查 → 问题任务化 → 自动修复 → 四层汇总与独立门禁。"""
+    """模型编辑/平台审查 → 统一维度诊断 → 局部修订（每问题最多 2 次）→ 四层门禁。"""
 
     key = "final_quality_gate"
     label = "编辑/平台质量审查与发布门禁"
@@ -341,15 +359,25 @@ class FinalQualityGateStage(Stage):
         content = normalize_markdown(
             apply_fixed_brand(revision.content, author_profile)
         ).normalized
+        initial_content = content
+        article_type = config.article_type.value
+        target_audience = config.target_audience or brief.target_reader
+        increment_report = getattr(revision, "increment_report", None)
 
         initial_claim_report = build_claim_attribution_report(content, store)
         initial_duplicates = build_duplicate_viewpoint_report(content)
         initial_expression = evaluate_expression_style(
             content,
-            article_type=config.article_type.value,
+            article_type=article_type,
             platform=config.platform,
             author_profile=author_profile,
-            target_audience=config.target_audience or brief.target_reader,
+            target_audience=target_audience,
+        )
+        initial_actionability = verify_actionability(
+            content,
+            store,
+            article_type=article_type,
+            brief=brief,
         )
         base_vars: dict[str, Any] = {
             "article_title": title,
@@ -361,7 +389,7 @@ class FinalQualityGateStage(Stage):
                 if platform_profile is not None
                 else "（无特定平台规范）"
             ),
-            "target_audience": config.target_audience or brief.target_reader,
+            "target_audience": target_audience,
             "content_goal": config.content_goal or brief.desired_reader_action,
             "custom_instruction": config.custom_instruction or "（无额外要求）",
             "editorial_brief": brief.model_dump(mode="json"),
@@ -382,6 +410,8 @@ class FinalQualityGateStage(Stage):
             "expression_guidance": render_expression_guidance(
                 config.article_type.value, config.platform
             ),
+            "actionability_report": initial_actionability.model_dump(mode="json"),
+            "actionability_text": initial_actionability.summary,
         }
 
         editorial_payload: dict[str, Any] | None = None
@@ -430,25 +460,40 @@ class FinalQualityGateStage(Stage):
             initial_duplicates, editorial_payload
         )
 
-        all_issues = dedupe_issues(
-            [
-                _normalize_issue(issue)
-                for issue in (
-                    list(factual.issues)
-                    + editorial_issues
-                    + list(structural.issues)
-                    + platform_issues
-                    + review_errors
-                )
-            ]
+        initial_existing = list(factual.issues) + list(editorial_issues) + list(
+            structural.issues
+        ) + list(platform_issues) + list(review_errors) + list(
+            initial_actionability.issues
         )
+        initial_assessment = evaluate_editorial_dimensions(
+            content,
+            store,
+            article_type=article_type,
+            platform=config.platform,
+            author_profile=author_profile,
+            target_audience=target_audience,
+            existing_issues=initial_existing,
+            duplicate_report=initial_duplicates,
+            expression_evaluation=initial_expression,
+            increment_report=increment_report,
+            actionability=initial_actionability,
+            article_brief=brief,
+        )
+
+        normalized_initial = [
+            normalize_gate_issue(_normalize_issue(issue))
+            for issue in (*initial_existing, *initial_assessment.issues)
+        ]
+        all_issues = dedupe_issues(normalized_initial)
         all_issues = assign_issue_ids(all_issues)
         all_issues, fix_tasks = build_fix_tasks(all_issues)
+        revision_attempts: list[QualityRevisionAttempt] = []
 
         # 1）确定性修复：内部 ID 泄漏直接移除，随后重算确定性规则
         for task in list(fix_tasks):
             if task.action != "remove_internal_ids":
                 continue
+            before_id_clean = content
             cleaned = normalize_markdown(remove_internal_ids(content)).normalized
             changed = cleaned != content
             content = cleaned
@@ -466,116 +511,574 @@ class FinalQualityGateStage(Stage):
                 result="已删除正文中的内部 fact/evidence ID" if status == "applied" else "",
                 error="" if status == "applied" else "内部 ID 仍存在或未找到可安全删除的 ID",
             )
-
-        # 2）模型修复：事实口径、编辑质量、平台质量；结构破坏不让模型做正则检查，保留阻断
-        for task in list(fix_tasks):
-            if task.status != "pending":
-                continue
-            if task.action not in {
-                "fix_factual_claims",
-                "revise_editorial",
-                "revise_platform",
-            }:
-                continue
-            task_issues = [issue for issue in all_issues if issue.issue_id in task.issue_ids]
-            issue_payload = [
-                issue.model_dump(
-                    mode="json",
-                    include={
-                        "issue_id",
-                        "code",
-                        "severity",
-                        "location",
-                        "message",
-                        "fix_suggestion",
-                        "excerpt",
-                    },
+            fix_tasks = [
+                item.model_copy(
+                    update={
+                        "attempts": 1,
+                        "before_content": before_id_clean,
+                        "after_content": content,
+                        "diff": format_diff(before_id_clean, content),
+                    }
                 )
-                for issue in task_issues
+                if item.task_id == task.task_id
+                else item
+                for item in fix_tasks
             ]
-            variables = dict(base_vars)
-            variables.update(
-                {
-                    "article_content": content,
-                    "fix_category": task.category,
-                    "fix_category_label": {
-                        "factual": "事实质量",
-                        "editorial": "编辑质量",
-                        "platform": "平台质量",
-                        "structural": "结构质量",
-                    }.get(task.category, task.category),
-                    "quality_issues": issue_payload,
-                    "quality_issues_text": _issues_text(task_issues),
-                    "fact_ledger": [item.model_dump(mode="json") for item in revision.fact_ledger],
-                    "fact_ledger_text": _fact_ledger_text(revision),
+
+        # 2）确定性局部修订：来源表达重复与高置信重复观点；保留数字与事实
+        def refresh_diagnostics(current: str) -> dict[str, Any]:
+            duplicates = build_duplicate_viewpoint_report(current)
+            source_codes = {
+                item.code for item in detect_source_expression_issues(current, duplicates)[0]
+            }
+            low_sections = detect_low_increment_sections(
+                current,
+                increment_report=(
+                    increment_report
+                    if current.strip() == initial_content.strip()
+                    else None
+                ),
+            )
+            action_report = verify_actionability(
+                current, store, article_type=article_type, brief=brief
+            )
+            current_factual = check_factual_rules(
+                current, store, fact_ledger=revision.fact_ledger
+            )
+            current_structural = analyze_structure_quality(
+                current,
+                target_words=config.target_words,
+                platform_profile=platform_profile,
+            )
+            expression = evaluate_expression_style(
+                current,
+                article_type=article_type,
+                platform=config.platform,
+                author_profile=author_profile,
+                target_audience=target_audience,
+            )
+            return {
+                "content": current,
+                "duplicates": duplicates,
+                "source_codes": source_codes,
+                "low_sections": low_sections,
+                "actionability": action_report,
+                "expression_evaluation": expression,
+                "factual_codes": {item.code for item in current_factual.issues},
+                "structural_codes": {item.code for item in current_structural.issues},
+            }
+
+        def issue_present(issue: QualityIssue, diagnostics: dict[str, Any]) -> bool:
+            current = diagnostics["content"]
+            code = issue.code.lower()
+            if issue.category == "factual":
+                deterministic_factual_codes = {
+                    "unverified_number",
+                    "number_unit_mismatch",
+                    "internal_id_leak",
+                    "official_claim_as_measured",
+                    "official_claim_unattributed",
+                    "no_evidence",
                 }
-            )
-            try:
-                payload, _ = await runtime.complete_json("gen_quality_fix", variables)
-            except StageFailure as exc:
-                all_issues, fix_tasks = mark_task_result(
-                    all_issues,
-                    fix_tasks,
-                    task_id=task.task_id,
-                    status="failed",
-                    changed=False,
-                    error=f"质量修复调用失败：{exc.message}",
+                if issue.code in deterministic_factual_codes:
+                    if issue.code in diagnostics["factual_codes"]:
+                        return True
+                    if issue.excerpt:
+                        normalized_excerpt = re.sub(r"\s+", "", issue.excerpt).lower()
+                        normalized_current = re.sub(r"\s+", "", current).lower()
+                        if normalized_excerpt and normalized_excerpt not in normalized_current:
+                            return False
+                # 模型事实判断（unsupported_claim/冲突结论等）无法用确定性规则证明已消失：
+                # 必须保留为未修复/需人工，绝不能静默标记 fixed
+                return True
+            if issue.category == "structural":
+                return issue.code in diagnostics["structural_codes"]
+            if (
+                issue.dimension == "source_expression_naturalness"
+                or any(token in code for token in ("source_qualification", "repeated_disclaimer"))
+            ):
+                if issue.code.startswith("quality_"):
+                    return bool(
+                        issue.code in diagnostics["source_codes"]
+                        or diagnostics["source_codes"]
+                    )
+                if issue.excerpt:
+                    excerpt = re.sub(r"\s+", "", issue.excerpt).lower()
+                    return bool(excerpt and excerpt in re.sub(r"\s+", "", current).lower())
+                return True
+            deterministic_duplicate_codes = {
+                "quality_duplicate_viewpoint",
+                "quality_duplicate_conclusion",
+                "quality_duplicate_opening_ending",
+                "quality_paraphrased_paragraph",
+                "quality_repeated_caveat",
+            }
+            if issue.code in deterministic_duplicate_codes:
+                report: DuplicateViewpointReport = diagnostics["duplicates"]
+                if not report.findings:
+                    return False
+                if issue.code == "quality_duplicate_opening_ending":
+                    return any(item.kind == "opening_ending_repeat" for item in report.findings)
+                if issue.code == "quality_duplicate_conclusion":
+                    return any(item.kind == "repeated_conclusion" for item in report.findings)
+                if issue.code == "quality_repeated_caveat":
+                    return any(item.kind == "repeated_caveat" for item in report.findings)
+                if issue.code == "quality_paraphrased_paragraph":
+                    return any(item.kind == "paraphrased_paragraph" for item in report.findings)
+                return bool(report.findings)
+            if issue.dimension == "duplicate_viewpoints" or any(
+                token in code for token in ("duplicate", "repetition", "paraphrased", "repeated_caveat")
+            ):
+                if issue.excerpt:
+                    excerpt = re.sub(r"\s+", "", issue.excerpt).lower()
+                    return bool(excerpt and excerpt in re.sub(r"\s+", "", current).lower())
+                # 模型报告的泛化重复问题若没有可定位摘录，确定性检查无法证明已消除，不能静默修复
+                return True
+            if issue.code == "quality_conclusion_missing":
+                sections = re.split(r"(?m)^##\s+", current)
+                tail = sections[-1] if sections else current
+                paragraphs = [p for p in re.split(r"\n\s*\n+", tail) if p.strip()]
+                ending = "\n".join(paragraphs[-2:]) if paragraphs else tail[-300:]
+                return not bool(
+                    re.search(
+                        r"结论|判断|值得|推荐|建议|适合|不适合|优先|下一步|试用|选择|边界|取舍|我会",
+                        ending,
+                    )
                 )
-                continue
-            revised = str(payload.get("content") or payload.get("revised_content") or "").strip()
-            if not revised:
-                all_issues, fix_tasks = mark_task_result(
-                    all_issues,
-                    fix_tasks,
-                    task_id=task.task_id,
-                    status="failed",
-                    changed=False,
-                    error="质量修复未返回正文",
-                )
-                continue
-            protection = apply_fact_protected_revision(
-                content,
-                revised,
-                list(revision.fact_ledger),
-                task=task.action,
-            )
-            accepted_content = normalize_markdown(protection.content).normalized
-            fixed_ids = [
-                str(item)
-                for item in (payload.get("fixed_issue_ids") or [])
-                if str(item) in task.issue_ids
-            ]
-            changed = accepted_content.strip() != content.strip()
-            if not changed:
-                all_issues, fix_tasks = mark_task_result(
-                    all_issues,
-                    fix_tasks,
-                    task_id=task.task_id,
-                    status="failed",
-                    changed=False,
-                    error="模型未对正文做有效修改",
-                )
-                continue
-            if not fixed_ids:
-                fixed_ids = list(task.issue_ids)
-            content = accepted_content
-            note = (
-                f"已回退 {protection.reverted_count} 个破坏事实的段落"
-                if protection.reverted_count
-                else ""
-            )
-            all_issues, fix_tasks = mark_task_result(
-                all_issues,
-                fix_tasks,
-                task_id=task.task_id,
-                status="applied" if changed else "failed",
-                fixed_issue_ids=fixed_ids if changed else [],
-                changed=changed,
-                result=note or ("已按质量 Issue 修复" if changed else ""),
-                error="" if changed else "模型未返回有效修改",
-            )
+            if issue.dimension == "section_increment" or "section_low_increment" in code:
+                low = diagnostics["low_sections"]
+                if not low:
+                    return False
+                title_match = re.search(r"《([^》]+)》", issue.location or "")
+                if title_match:
+                    return any(item["section_title"] == title_match.group(1) for item in low)
+                return bool(low)
+            if issue.dimension == "practical_completeness" or code.startswith("actionability_"):
+                return any(item.code == issue.code for item in diagnostics["actionability"].issues)
+            if issue.code == "quality_language_mechanical":
+                expression = diagnostics.get("expression_evaluation")
+                if expression is not None and (
+                    expression.overall_score < 45
+                    or expression.over_conservative_count >= 3
+                    or expression.research_report_term_count >= 3
+                ):
+                    return True
+                return detect_mechanical_language_issue(current)
+            if issue.category == "editorial":
+                if code == "review_tone":
+                    return bool(re.search(r"审稿意见|修改建议|评审意见", current))
+                if issue.excerpt:
+                    excerpt = re.sub(r"\s+", "", issue.excerpt).lower()
+                    return bool(excerpt and excerpt in re.sub(r"\s+", "", current).lower())
+                return False
+            if issue.category == "platform":
+                if issue.excerpt:
+                    excerpt = re.sub(r"\s+", "", issue.excerpt).lower()
+                    return bool(excerpt and excerpt in re.sub(r"\s+", "", current).lower())
+                return False
+            return False
 
-        # 3）重算确定性事实/结构规则，并把状态映射回 Issue（修复后仍存在的问题不能算 fixed）
+        def register_attempts(
+            target_issues: list[QualityIssue],
+            *,
+            task_id: str,
+            action: str,
+            before: str,
+            after: str,
+            changed: bool,
+            still_present: set[str],
+            verification_note: str = "",
+            result: str = "",
+            error: str = "",
+        ) -> None:
+            nonlocal all_issues, revision_attempts
+            target_ids = {item.issue_id for item in target_issues}
+            updated: list[QualityIssue] = []
+            for issue in all_issues:
+                if issue.issue_id not in target_ids:
+                    updated.append(issue)
+                    continue
+                # 已修复或已达到每问题 2 次上限时不再追加尝试
+                if issue.revision_status == "fixed":
+                    updated.append(issue)
+                    continue
+                max_attempts = issue.max_attempts or 2
+                if issue.attempts >= max_attempts:
+                    updated.append(
+                        issue.model_copy(update={"revision_status": "manual_required"})
+                    )
+                    continue
+                attempt_no = issue.attempts + 1
+                issue_fixed = issue.issue_id not in still_present
+                attempt_status = (
+                    "applied"
+                    if changed and issue_fixed
+                    else ("no_change" if issue_fixed else ("applied" if changed else "failed"))
+                )
+                attempt = QualityRevisionAttempt(
+                    attempt_id=f"att-{len(revision_attempts) + 1:03d}",
+                    issue_id=issue.issue_id,
+                    task_id=task_id,
+                    action=action,
+                    dimension=issue.dimension,
+                    attempt=attempt_no,
+                    max_attempts=max_attempts,
+                    status=attempt_status,
+                    changed=changed,
+                    before=before,
+                    after=after,
+                    diff=format_diff(before, after),
+                    verification_note=(
+                        verification_note
+                        if issue.issue_id not in still_present
+                        else (verification_note or "修订后复检仍发现该问题").strip()
+                    ),
+                    result=result,
+                    error=error,
+                )
+                revision_attempts.append(attempt)
+                new_status = "fixed" if issue_fixed else "unresolved"
+                updated.append(
+                    issue.model_copy(
+                        update={
+                            "attempts": attempt_no,
+                            "revision_status": new_status,
+                            "revision_attempts": [*issue.revision_attempts, attempt],
+                        }
+                    )
+                )
+            all_issues = updated
+
+        current_diag = refresh_diagnostics(content)
+
+        # 2a）来源表达自然化（仅在检测到来源重复问题时执行）
+        source_targets = [
+            issue
+            for issue in all_issues
+            if issue.revision_status != "fixed"
+            and (
+                issue.dimension == "source_expression_naturalness"
+                or issue.code
+                in {"quality_source_qualification_repetition", "quality_repeated_disclaimer"}
+            )
+        ]
+        if source_targets:
+            before = content
+            fixed_content, changes = apply_source_expression_revision(
+                content, store, issues=source_targets
+            )
+            changed = fixed_content != before
+            if changed:
+                content = normalize_markdown(fixed_content).normalized
+                current_diag = refresh_diagnostics(content)
+            still = {
+                item.issue_id
+                for item in source_targets
+                if issue_present(item, current_diag)
+            }
+            task_id = source_targets[0].revision_task_id or "fix-source"
+            register_attempts(
+                source_targets,
+                task_id=task_id,
+                action="naturalize_source_expression",
+                before=before,
+                after=content,
+                changed=changed,
+                still_present=still,
+                verification_note="来源表达自然化后保留数字与事实归属",
+                result="已自然化来源表达" if changed else "",
+                error="" if changed else "未找到可安全删除的机械来源重复",
+            )
+            fix_tasks = [
+                task.model_copy(
+                    update={
+                        "changed": task.changed or changed,
+                        "before_content": task.before_content or before,
+                        "after_content": content if changed else task.after_content,
+                        "diff": task.diff or format_diff(before, content),
+                        "result": task.result or ("已自然化来源表达" if changed else task.result),
+                    }
+                )
+                if any(issue_id in task.issue_ids for issue_id in {i.issue_id for i in source_targets})
+                else task
+                for task in fix_tasks
+            ]
+
+        # 2b）重复观点/结论/免责声明局部修订
+        duplicate_targets = [
+            issue
+            for issue in all_issues
+            if issue.revision_status != "fixed"
+            and issue.code
+            in {
+                "quality_duplicate_opening_ending",
+                "quality_duplicate_conclusion",
+                "quality_repeated_caveat",
+                "quality_duplicate_viewpoint",
+                "quality_paraphrased_paragraph",
+            }
+        ]
+        if duplicate_targets:
+            before = content
+            duplicate_report = current_diag["duplicates"]
+            fixed_content, _changes = apply_duplicate_viewpoint_revision(
+                content,
+                duplicate_report,
+                author_conclusion=brief.author_conclusion or "",
+            )
+            changed = fixed_content != before
+            if changed:
+                content = normalize_markdown(fixed_content).normalized
+                current_diag = refresh_diagnostics(content)
+            still = {
+                item.issue_id
+                for item in duplicate_targets
+                if issue_present(item, current_diag)
+            }
+            task_id = duplicate_targets[0].revision_task_id or "fix-duplicate"
+            register_attempts(
+                duplicate_targets,
+                task_id=task_id,
+                action="dedupe_viewpoints",
+                before=before,
+                after=content,
+                changed=changed,
+                still_present=still,
+                verification_note="删除/改写重复表达后复检重复观点报告",
+                result="已局部处理重复观点" if changed else "",
+                error="" if changed else "重复表达包含数字或未达到安全置信度，保留原文等待进一步修订",
+            )
+            target_ids = {item.issue_id for item in duplicate_targets}
+            fix_tasks = [
+                task.model_copy(
+                    update={
+                        "changed": task.changed or changed,
+                        "before_content": task.before_content or before,
+                        "after_content": content if changed else task.after_content,
+                        "diff": task.diff or format_diff(before, content),
+                        "result": task.result or ("已局部处理重复观点" if changed else task.result),
+                    }
+                )
+                if any(issue_id in target_ids for issue_id in task.issue_ids)
+                else task
+                for task in fix_tasks
+            ]
+
+        # 2c）模板化套话/机械表达局部替换（保留数字、来源限定与事实）
+        language_targets = [
+            issue
+            for issue in all_issues
+            if issue.revision_status != "fixed"
+            and issue.code == "quality_language_mechanical"
+        ]
+        if language_targets:
+            before = content
+            fixed_content, _changes = apply_mechanical_expression_revision(content)
+            changed = fixed_content != before
+            if changed:
+                content = normalize_markdown(fixed_content).normalized
+                current_diag = refresh_diagnostics(content)
+            still = {
+                item.issue_id
+                for item in language_targets
+                if issue_present(item, current_diag)
+            }
+            task_id = language_targets[0].revision_task_id or "fix-language"
+            register_attempts(
+                language_targets,
+                task_id=task_id,
+                action="naturalize_language",
+                before=before,
+                after=content,
+                changed=changed,
+                still_present=still,
+                verification_note="替换模板化套话后复检语言自然度",
+                result="已替换模板化表述" if changed else "",
+                error="" if changed else "未找到可安全替换的模板化套话",
+            )
+            target_ids = {item.issue_id for item in language_targets}
+            fix_tasks = [
+                task.model_copy(
+                    update={
+                        "changed": task.changed or changed,
+                        "before_content": task.before_content or before,
+                        "after_content": content if changed else task.after_content,
+                        "diff": task.diff or format_diff(before, content),
+                        "result": task.result or ("已替换模板化表述" if changed else task.result),
+                    }
+                )
+                if any(issue_id in target_ids for issue_id in task.issue_ids)
+                else task
+                for task in fix_tasks
+            ]
+
+        # 3）模型局部修订循环：每个问题最多 2 次；只接受目标段落修改并保护事实
+        model_actions = {"fix_factual_claims", "revise_editorial", "revise_platform"}
+        fresh_issue_ids: set[str] = set()
+
+        def add_fresh_issue(issue: QualityIssue) -> None:
+            nonlocal all_issues
+            issue = normalize_gate_issue(_normalize_issue(issue))
+            key = (issue.category, issue.code, issue.location, issue.message, issue.excerpt)
+            existing = {
+                (item.category, item.code, item.location, item.message, item.excerpt)
+                for item in all_issues
+            }
+            if key in existing:
+                return
+            existing_ids = {item.issue_id for item in all_issues}
+            counter = len(existing_ids) + 1
+            issue_id = f"q-{counter:03d}"
+            while issue_id in existing_ids:
+                counter += 1
+                issue_id = f"q-{counter:03d}"
+            all_issues.append(issue.model_copy(update={"issue_id": issue_id}))
+            fresh_issue_ids.add(issue_id)
+
+        for task in list(fix_tasks):
+            if task.action not in model_actions:
+                continue
+            task_before = content
+            task_attempts_used = 0
+            for _round in range(task.max_attempts or 2):
+                task_issues = [
+                    issue
+                    for issue in all_issues
+                    if issue.issue_id in task.issue_ids
+                    and issue.revision_status != "fixed"
+                    and issue.attempts < (issue.max_attempts or 2)
+                ]
+                if not task_issues:
+                    break
+                task_attempts_used += 1
+                issue_payload = [
+                    issue.model_dump(
+                        mode="json",
+                        include={
+                            "issue_id",
+                            "code",
+                            "severity",
+                            "gate_level",
+                            "dimension",
+                            "location",
+                            "message",
+                            "fix_suggestion",
+                            "excerpt",
+                        },
+                    )
+                    for issue in task_issues
+                ]
+                variables = dict(base_vars)
+                variables.update(
+                    {
+                        "article_content": content,
+                        "fix_category": task.category,
+                        "fix_category_label": {
+                            "factual": "事实质量",
+                            "editorial": "编辑质量",
+                            "platform": "平台质量",
+                            "structural": "结构质量",
+                        }.get(task.category, task.category),
+                        "quality_issues": issue_payload,
+                        "quality_issues_text": _issues_text(task_issues),
+                        "fact_ledger": [
+                            item.model_dump(mode="json") for item in revision.fact_ledger
+                        ],
+                        "fact_ledger_text": _fact_ledger_text(revision),
+                        "actionability_report": current_diag["actionability"].model_dump(
+                            mode="json"
+                        ),
+                        "actionability_text": current_diag["actionability"].summary,
+                        "local_only_revision": True,
+                    }
+                )
+                try:
+                    payload, _ = await runtime.complete_json("gen_quality_fix", variables)
+                except StageFailure as exc:
+                    register_attempts(
+                        task_issues,
+                        task_id=task.task_id,
+                        action=task.action,
+                        before=content,
+                        after=content,
+                        changed=False,
+                        still_present={item.issue_id for item in task_issues},
+                        error=f"质量修复调用失败：{exc.message}",
+                    )
+                    continue
+                before = content
+                candidate, _diffs, local_changes = apply_local_content_fix(
+                    content,
+                    payload,
+                    issues=task_issues,
+                    task_key=task.action,
+                )
+                protection = apply_fact_protected_revision(
+                    content,
+                    candidate,
+                    list(revision.fact_ledger),
+                    task=task.action,
+                )
+                accepted_content = normalize_markdown(protection.content).normalized
+                changed = accepted_content.strip() != content.strip()
+                if changed:
+                    content = accepted_content
+                    current_diag = refresh_diagnostics(content)
+                    for fresh in current_diag["actionability"].issues:
+                        add_fresh_issue(fresh)
+                still = {
+                    item.issue_id
+                    for item in task_issues
+                    if issue_present(item, current_diag)
+                }
+                note = (
+                    f"已回退 {protection.reverted_count} 个破坏事实的段落"
+                    if protection.reverted_count
+                    else ("已按目标段落局部修订" if changed else "")
+                )
+                rejected = next(
+                    (
+                        item.get("reason", "")
+                        for item in local_changes
+                        if item.get("action") == "rejected_non_local_rewrite"
+                    ),
+                    "",
+                )
+                register_attempts(
+                    task_issues,
+                    task_id=task.task_id,
+                    action=task.action,
+                    before=before,
+                    after=content,
+                    changed=changed,
+                    still_present=still,
+                    verification_note=note or ("已复检事实/结构/重复/来源/实操问题" if changed else ""),
+                    result=note or ("已按质量 Issue 局部修订" if changed else ""),
+                    error=(
+                        "" if changed else
+                        rejected or "模型未对目标段落做有效修改，或修改未通过事实/局部修订约束"
+                    ),
+                )
+                fix_tasks = [
+                    item.model_copy(
+                        update={
+                            "attempts": max(item.attempts, _round + 1),
+                            "before_content": item.before_content or task_before,
+                            "after_content": content if changed else item.after_content,
+                            "diff": item.diff or format_diff(task_before, content),
+                            "changed": item.changed or changed,
+                            "result": note or item.result,
+                        }
+                    )
+                    if item.task_id == task.task_id
+                    else item
+                    for item in fix_tasks
+                ]
+                if not changed:
+                    # 不重复发送完全相同的失败请求，但记录本次尝试；后续最多 2 次
+                    continue
+            # 任务级状态在循环结束后统一更新
+
         content = normalize_markdown(content).normalized
         rechecked_factual = check_factual_rules(
             content, store, fact_ledger=revision.fact_ledger
@@ -589,52 +1092,194 @@ class FinalQualityGateStage(Stage):
             all_issues,
             [("factual", rechecked_factual.issues), ("structural", rechecked_structural.issues)],
         )
+        final_actionability_check = verify_actionability(
+            content, store, article_type=article_type, brief=brief
+        )
+        for fresh in final_actionability_check.issues:
+            add_fresh_issue(fresh)
 
-        # 没被自动任务覆盖的未解决问题（如结构破坏）明确标记为人工处理
-        existing_ids = {issue.issue_id for issue in all_issues}
+        # 4）参考来源：按大纲实际引用的证据追加真实可公开引用 URL
+        reference_ids: list[str] = []
+        if outline is not None and outline.sections:
+            for section in outline.sections:
+                for evidence_id in section.evidence_ids:
+                    if evidence_id not in reference_ids:
+                        reference_ids.append(evidence_id)
+        if reference_ids:
+            content_with_references = attach_reference_section(
+                content,
+                store,
+                evidence_ids=reference_ids,
+            )
+            if content_with_references != content:
+                content = normalize_markdown(content_with_references).normalized
+
+        # 5）任务与 Issue 终态：每问题最多 2 次；无法自动修复标记 manual_required，不静默忽略 BLOCKER
+        all_issues = [normalize_gate_issue(issue) for issue in all_issues]
+        final_issue_by_id = {issue.issue_id: issue for issue in all_issues}
+        final_actionability = verify_actionability(
+            content, store, article_type=article_type, brief=brief
+        )
+        normalized_tasks: list[QualityFixTask] = []
+        for task in fix_tasks:
+            task_issues = [
+                final_issue_by_id[issue_id]
+                for issue_id in task.issue_ids
+                if issue_id in final_issue_by_id
+            ]
+            if task.action == "remove_internal_ids":
+                normalized_tasks.append(task)
+                continue
+            unresolved_task_issues = [
+                issue
+                for issue in task_issues
+                if issue.revision_status not in {"fixed", "ignored", "confirmed"}
+            ]
+            if not unresolved_task_issues:
+                status = "applied" if (task.changed or task.attempts or task.status == "applied") else "skipped"
+                normalized_tasks.append(
+                    task.model_copy(
+                        update={
+                            "status": status,
+                            "changed": task.changed or status == "applied",
+                            "result": task.result or ("问题已通过修订复检" if status == "applied" else ""),
+                            "error": "",
+                            "target_locations": sorted(
+                                {issue.location for issue in task_issues if issue.location}
+                            ),
+                            "target_excerpts": sorted(
+                                {issue.excerpt for issue in task_issues if issue.excerpt}
+                            ),
+                            "max_attempts": 2,
+                        }
+                    )
+                )
+            elif task.action in model_actions or task.status != "manual_required":
+                exhausted = all(
+                    issue.attempts >= (issue.max_attempts or 2)
+                    for issue in unresolved_task_issues
+                )
+                status = "manual_required" if (exhausted or task.attempts == 0) else "failed"
+                normalized_tasks.append(
+                    task.model_copy(
+                        update={
+                            "status": status,
+                            "changed": task.changed,
+                            "result": task.result,
+                            "error": task.error
+                            or (
+                                "自动修订达到 2 次上限仍存在该问题，需人工确认"
+                                if exhausted
+                                else "自动修订未解决全部问题"
+                            ),
+                            "target_locations": sorted(
+                                {issue.location for issue in task_issues if issue.location}
+                            ),
+                            "target_excerpts": sorted(
+                                {issue.excerpt for issue in task_issues if issue.excerpt}
+                            ),
+                            "max_attempts": 2,
+                        }
+                    )
+                )
+            else:
+                normalized_tasks.append(task)
+        fix_tasks = normalized_tasks
+
+        # 未修复问题全部明确标记 manual_required，并确保有 task 引用（不静默忽略）
         existing_task_ids = {task.task_id for task in fix_tasks}
         counter = 1
         enriched: list[QualityIssue] = []
         for issue in all_issues:
-            if issue.revision_status in {"open"} or not issue.revision_task_id:
-                if issue.revision_status in {"fixed", "ignored", "confirmed"}:
-                    enriched.append(issue)
-                    continue
-                manual = issue.category in {"factual", "structural"} or issue in review_errors
+            issue = normalize_gate_issue(issue)
+            if issue.revision_status in {"fixed", "ignored", "confirmed"}:
+                issue = issue.model_copy(
+                    update={
+                        "gate_level": gate_level_for_severity(issue.severity)
+                        if issue.severity != "blocker"
+                        else "BLOCKER"
+                    }
+                )
+                enriched.append(issue)
+                continue
+            task_id = issue.revision_task_id
+            if not task_id:
                 task_id = f"fix-m{counter:03d}"
                 while task_id in existing_task_ids:
                     counter += 1
                     task_id = f"fix-m{counter:03d}"
                 counter += 1
                 existing_task_ids.add(task_id)
-                enriched.append(
-                    issue.model_copy(
-                        update={
-                            "revision_task_id": issue.revision_task_id or task_id,
-                            "revision_status": "manual_required" if manual else issue.revision_status,
-                        }
+                fix_tasks.append(
+                    QualityFixTask(
+                        task_id=task_id,
+                        category=issue.category,
+                        action="manual_review",
+                        issue_ids=[issue.issue_id],
+                        instruction=issue.fix_suggestion or "人工核实并修复该质量问题",
+                        status="manual_required",
+                        result="需人工确认",
+                        max_attempts=issue.max_attempts or 2,
                     )
                 )
-                if not issue.revision_task_id:
-                    fix_tasks.append(
-                        QualityFixTask(
-                            task_id=task_id,
-                            category=issue.category,
-                            action="manual_review",
-                            issue_ids=[issue.issue_id],
-                            instruction=issue.fix_suggestion or "人工核实并修复该质量问题",
-                            status="manual_required",
-                        )
-                    )
+            if issue.category in {"factual", "structural"}:
+                issue = issue.model_copy(
+                    update={"revision_status": "manual_required"}
+                )
+            elif issue.attempts >= (issue.max_attempts or 2):
+                issue = issue.model_copy(
+                    update={"revision_status": "manual_required"}
+                )
             else:
-                enriched.append(issue)
+                issue = issue.model_copy(
+                    update={"revision_status": "manual_required"}
+                )
+            issue = issue.model_copy(
+                update={
+                    "revision_task_id": task_id,
+                    "gate_level": (
+                        "BLOCKER" if issue.severity == "blocker" else gate_level_for_severity(issue.severity)
+                    ),
+                }
+            )
+            enriched.append(issue)
         all_issues = dedupe_issues(enriched)
-        _ = existing_ids
+        # 任务状态若仍 pending 且对应 issue 已标记 manual_required，改为 manual_required
+        issue_by_id = {issue.issue_id: issue for issue in all_issues}
+        fix_tasks = [
+            task.model_copy(
+                update={
+                    "status": "manual_required",
+                    "result": task.result or "需人工确认",
+                    "target_locations": task.target_locations
+                    or sorted(
+                        {
+                            issue_by_id[iid].location
+                            for iid in task.issue_ids
+                            if iid in issue_by_id and issue_by_id[iid].location
+                        }
+                    ),
+                    "target_excerpts": task.target_excerpts
+                    or sorted(
+                        {
+                            issue_by_id[iid].excerpt
+                            for iid in task.issue_ids
+                            if iid in issue_by_id and issue_by_id[iid].excerpt
+                        }
+                    ),
+                }
+            )
+            if task.status == "pending"
+            and any(
+                iid in issue_by_id
+                and issue_by_id[iid].revision_status == "manual_required"
+                for iid in task.issue_ids
+            )
+            else task
+            for task in fix_tasks
+        ]
 
         status, blockers, warnings, suggestions = summarize_status(all_issues)
-        if not status == "PASSED" and review_errors:
-            # review_errors 已作为 warning 纳入 issues；保持状态由统一汇总决定
-            status, blockers, warnings, suggestions = summarize_status(all_issues)
         factual_issues = [item for item in all_issues if item.category == "factual"]
         editorial_issues_final = [item for item in all_issues if item.category == "editorial"]
         structural_issues = [item for item in all_issues if item.category == "structural"]
@@ -670,7 +1315,6 @@ class FinalQualityGateStage(Stage):
         )
         final_claim_report = build_claim_attribution_report(content, store)
         final_duplicates = build_duplicate_viewpoint_report(content)
-        # 合并模型审查中额外发现的重复观点，保留确定性检测结果
         final_duplicates = _merge_model_duplicates(
             final_duplicates,
             {
@@ -682,11 +1326,26 @@ class FinalQualityGateStage(Stage):
         )
         final_expression = evaluate_expression_style(
             content,
-            article_type=config.article_type.value,
+            article_type=article_type,
             platform=config.platform,
             author_profile=author_profile,
-            target_audience=config.target_audience or brief.target_reader,
+            target_audience=target_audience,
         )
+        final_assessment = evaluate_editorial_dimensions(
+            content,
+            store,
+            article_type=article_type,
+            platform=config.platform,
+            author_profile=author_profile,
+            target_audience=target_audience,
+            existing_issues=all_issues,
+            duplicate_report=final_duplicates,
+            expression_evaluation=final_expression,
+            increment_report=increment_report,
+            actionability=final_actionability,
+            article_brief=brief,
+        )
+        final_dimensions = final_assessment.dimensions
         editorial_report = EditorialQualityReport(
             issues=editorial_issues_final,
             passed=not any(
@@ -696,6 +1355,7 @@ class FinalQualityGateStage(Stage):
             ),
             summary=editorial_summary,
             content_hash=content_hash(content),
+            dimensions=final_dimensions,
             claim_attributions=final_claim_report.claims,
             claim_attribution_report=final_claim_report,
             duplicate_report=final_duplicates,
@@ -718,9 +1378,35 @@ class FinalQualityGateStage(Stage):
             "structural": _layer_status(structural_issues),
             "platform": _layer_status(platform_issues_final),
         }
+        fixed_issue_ids = [
+            item.issue_id
+            for item in all_issues
+            if item.revision_status in {"fixed", "ignored", "confirmed"}
+        ]
+        manual_required_issue_ids = [
+            item.issue_id
+            for item in all_issues
+            if item.revision_status == "manual_required"
+        ]
+        unresolved_issue_ids = [
+            item.issue_id
+            for item in all_issues
+            if item.revision_status not in {"fixed", "ignored", "confirmed"}
+        ]
+        revision_rounds = max((item.attempts for item in all_issues), default=0)
+        if not all_issues:
+            termination_reason = "no_issues"
+        elif not unresolved_issue_ids:
+            termination_reason = "all_issues_fixed"
+        elif manual_required_issue_ids:
+            termination_reason = "manual_required_remaining"
+        else:
+            termination_reason = "attempt_limit_reached"
         summary = (
             f"质量状态 {status}；阻断 {len(blockers)} 项、需确认 {len(warnings)} 项、"
-            f"建议 {len(suggestions)} 项；事实/编辑/结构/平台="
+            f"建议 {len(suggestions)} 项；已修复 {len(fixed_issue_ids)} 项、"
+            f"未修复 {len(unresolved_issue_ids)} 项、需人工 {len(manual_required_issue_ids)} 项；"
+            f"事实/编辑/结构/平台="
             f"{layers['factual']}/{layers['editorial']}/"
             f"{layers['structural']}/{layers['platform']}"
         )
@@ -742,13 +1428,21 @@ class FinalQualityGateStage(Stage):
             summary=summary,
             content_hash=content_hash(content),
             layers=layers,
+            dimensions=final_dimensions,
+            revision_attempts=revision_attempts,
+            outcomes=build_issue_outcomes(all_issues),
+            fixed_issue_ids=fixed_issue_ids,
+            unresolved_issue_ids=unresolved_issue_ids,
+            manual_required_issue_ids=manual_required_issue_ids,
+            revision_rounds=revision_rounds,
+            termination_reason=termination_reason,
+            actionability=final_actionability,
             claim_attributions=final_claim_report.claims,
             claim_attribution_report=final_claim_report,
             duplicate_report=final_duplicates,
             duplicate_viewpoints=final_duplicates,
             expression_evaluation=final_expression,
         )
-
 
 def _fact_ledger_text(revision: RevisionReport) -> str:
     lines = [

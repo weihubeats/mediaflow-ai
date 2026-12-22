@@ -34,6 +34,12 @@ from mediaflow.generation.fact_ledger import (
     apply_fact_protected_revision,
     build_fact_ledger,
 )
+from mediaflow.generation.planning_engine import (
+    build_section_increment_report,
+    render_author_analysis_contract,
+    render_local_revision_tasks,
+    render_section_increment_report,
+)
 from mediaflow.generation.profiles import (
     render_author_profile_text,
     render_platform_profile_text,
@@ -166,8 +172,24 @@ def _section_context(
         f"文章核心信息：{brief.core_message}",
         f"文章角度：{brief.article_angle}",
         f"本章读者问题：{section.reader_question}",
+        f"本章核心观点：{section.core_message or section.key_message}",
+        f"本章写作目的：{section.section_goal or section.writing_direction or '完成本章独立任务'}",
+        f"本章读者价值：{section.reader_value or brief.reader_payoff}",
+        f"本章作者分析：{section.author_analysis or '结合证据给出独立判断，并标明推断性质'}",
         f"本章写作方向：{section.writing_direction or '围绕核心信息完成该章节'}",
     ]
+    if section.must_include:
+        lines.append("本章必须包含：" + "；".join(section.must_include))
+    if section.must_avoid:
+        lines.append("本章必须避免：" + "；".join(section.must_avoid))
+    if section.previous_section_dependency:
+        lines.append(f"前文依赖：{section.previous_section_dependency}")
+    if brief.known_facts:
+        lines.append("已知事实：" + "；".join(brief.known_facts[:4]))
+    if brief.project_claims:
+        lines.append("项目方观点（不得升级为事实）：" + "；".join(brief.project_claims[:4]))
+    if brief.author_conclusion:
+        lines.append(f"作者结论（全文收束方向）：{brief.author_conclusion}")
     if brief.desired_reader_action:
         lines.append(f"读完后希望读者：{brief.desired_reader_action}")
     if brief.must_avoid:
@@ -249,6 +271,9 @@ class ArticleDraftingStage(Stage):
                     "forbidden_content_text": "；".join(
                         definition_for(config.article_type).forbidden_content
                     ),
+                    "epistemic_contract_text": render_author_analysis_contract(
+                        config.article_type
+                    ),
                     "author_profile_text": render_author_profile_text(inputs.author_profile),
                     "platform_profile_text": render_platform_profile_text(
                         inputs.platform_profile
@@ -269,6 +294,14 @@ class ArticleDraftingStage(Stage):
                     "section_target_reader": brief.target_reader
                     or config.target_audience,
                     "key_message": outline_section.key_message,
+                    "core_message": outline_section.core_message or outline_section.key_message,
+                    "section_goal": outline_section.section_goal or writing_goal,
+                    "reader_value": outline_section.reader_value or brief.reader_payoff,
+                    "author_analysis": outline_section.author_analysis,
+                    "must_include_text": "；".join(outline_section.must_include) or "（无）",
+                    "must_avoid_text": "；".join(outline_section.must_avoid) or "（无）",
+                    "previous_section_dependency": outline_section.previous_section_dependency,
+                    "expected_word_budget": outline_section.expected_word_budget or word_budget,
                     "reader_question": outline_section.reader_question,
                     "evidence_ids": section_evidence_ids,
                     "evidence_ids_text": "、".join(section_evidence_ids) or "（无可用证据 ID）",
@@ -313,7 +346,15 @@ class ArticleDraftingStage(Stage):
                     writing_goal=writing_goal,
                     target_reader=brief.target_reader or config.target_audience,
                     key_message=outline_section.key_message,
+                    core_message=outline_section.core_message or outline_section.key_message,
+                    section_goal=outline_section.section_goal or writing_goal,
+                    reader_value=outline_section.reader_value or brief.reader_payoff,
+                    author_analysis=outline_section.author_analysis,
+                    previous_section_dependency=outline_section.previous_section_dependency,
                     word_budget=word_budget,
+                    expected_word_budget=(
+                        outline_section.expected_word_budget or word_budget
+                    ),
                     context=_section_context(brief, outline_section),
                     previous_section=_section_relation(previous_section, "前一"),
                     next_section=_section_relation(next_section, "后一"),
@@ -335,6 +376,7 @@ class ArticleDraftingStage(Stage):
             )
         ).normalized
         claim_report = build_claim_attribution_report(assembled, store, sections=sections)
+        increment_report = build_section_increment_report(sections, outline, ledger=ledger)
         return DraftSections(
             sections=sections,
             content=assembled,
@@ -342,6 +384,7 @@ class ArticleDraftingStage(Stage):
             fact_ledger=ledger,
             claim_attributions=claim_report.claims,
             claim_attribution_report=claim_report,
+            increment_report=increment_report,
         )
 
 
@@ -457,6 +500,10 @@ class EditorialRevisionStage(Stage):
             excerpt_chars=320,
         )
         fact_ledger_json = [entry.model_dump(mode="json") for entry in ledger]
+        increment_report = getattr(draft, "increment_report", None)
+        increment_text = render_section_increment_report(increment_report)
+        local_tasks = list(increment_report.local_revision_tasks) if increment_report else []
+        local_tasks_text = render_local_revision_tasks(local_tasks)
 
         for index, task in enumerate(EDITORIAL_TASKS, start=1):
             before_content = current_content
@@ -505,6 +552,12 @@ class EditorialRevisionStage(Stage):
                 "source_qualification_policy": SOURCE_QUALIFICATION_POLICY,
                 "duplicate_viewpoints": task_duplicates.model_dump(mode="json"),
                 "duplicate_viewpoints_text": _duplicate_viewpoints_text(task_duplicates),
+                "section_increment_report": (
+                    increment_report.model_dump(mode="json") if increment_report else None
+                ),
+                "section_increment_text": increment_text,
+                "local_revision_tasks": [task.model_dump(mode="json") for task in local_tasks],
+                "local_revision_tasks_text": local_tasks_text,
                 "expression_evaluation": task_expression.model_dump(mode="json"),
                 "expression_guidance": render_expression_guidance(
                     config.article_type.value, config.platform
@@ -872,6 +925,7 @@ class EditorialRevisionStage(Stage):
             duplicate_report=final_duplicates,
             duplicate_viewpoints=final_duplicates,
             expression_evaluation=final_expression,
+            increment_report=increment_report,
         )
 
 

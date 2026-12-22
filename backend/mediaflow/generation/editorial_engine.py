@@ -629,6 +629,13 @@ def _claims_for_units(
                 attribution_scope=attribution.attribution_scope,
                 source_ids=sorted({item.source_id for item in matched if item.source_id}),
                 source_urls=sorted({item.source_url for item in matched if item.source_url}),
+                citation_urls=sorted(
+                    {
+                        item.citation_url or item.source_url
+                        for item in matched
+                        if item.citation_url or item.source_url
+                    }
+                ),
                 source_names=sorted(
                     {
                         item.source_id or item.source_url or item.file_path
@@ -667,6 +674,11 @@ def claims_from_evidence(
                 attribution_scope=attribution.attribution_scope,
                 source_ids=[item.source_id] if item.source_id else [],
                 source_urls=[item.source_url] if item.source_url else [],
+                citation_urls=(
+                    [item.citation_url or item.source_url]
+                    if item.citation_url or item.source_url
+                    else []
+                ),
                 source_names=[
                     item.source_id or item.source_url or item.file_path or item.evidence_id
                 ],

@@ -152,6 +152,7 @@ class EvidenceEngine:
         collected_at: str,
         file_path: str = "README.md",
         prefix: str = "项目方声称",
+        branch: str = "",
     ) -> None:
         if isinstance(claims, ReadmeExtraction):
             claims = claims.claims
@@ -180,6 +181,7 @@ class EvidenceEngine:
                     "section": claim.section,
                     "claim_kind": claim.kind,
                     "has_metrics": claim.has_metrics,
+                    "branch": branch,
                     **claim.metadata,
                 },
             )
@@ -234,6 +236,7 @@ class EvidenceEngine:
                             "section": claim.section,
                             "module": file.module,
                             "has_metrics": claim.has_metrics,
+                            "branch": bundle.branch,
                             **claim.metadata,
                         },
                     )
@@ -295,6 +298,8 @@ class EvidenceEngine:
                             "calls": list(symbol.get("calls") or [])[:12],
                             "signature": symbol.get("signature") or "",
                             "sampling_strategy": file.truncation_strategy,
+                            "sampled_file": True,
+                            "branch": bundle.branch,
                         },
                     )
             else:
@@ -325,6 +330,8 @@ class EvidenceEngine:
                         "kept_chars": file.kept_chars,
                         "truncation_strategy": file.truncation_strategy,
                         "line_count": line_count,
+                        "sampled_file": True,
+                        "branch": bundle.branch,
                     },
                 )
 
@@ -382,6 +389,7 @@ class EvidenceEngine:
                     commit_sha=bundle.commit_sha,
                     collected_at=collected_at,
                     file_path="README.md",
+                    branch=bundle.branch,
                 )
             return
 
@@ -400,6 +408,7 @@ class EvidenceEngine:
                     collected_at=collected_at,
                     file_path="RELEASE.md",
                     prefix="项目发布说明声称",
+                    branch=bundle.branch,
                 )
             elif target_kind in ("issue", "pull"):
                 self.add_text_evidence(
@@ -426,6 +435,7 @@ class EvidenceEngine:
                     collected_at=collected_at,
                     file_path="README.md",
                     prefix="项目方声称",
+                    branch=bundle.branch,
                 )
             return
 
@@ -552,6 +562,19 @@ class EvidenceEngine:
         }
         code_file_paths = source_file_paths | test_file_paths | bench_file_paths
 
+        sampled_file_paths: set[str] = set()
+        for bundle in collection.bundles:
+            for file in bundle.files:
+                if file.usable and file.path:
+                    sampled_file_paths.add(file.path.strip().lstrip("/"))
+            readme_text = bundle.markdown_content or bundle.content
+            if readme_text.strip():
+                sampled_file_paths.add("README.md")
+        public_citation_count = sum(
+            1
+            for item in items
+            if item.public_citation_allowed and bool(item.citation_url or item.source_url)
+        )
         aggregate = {
             "planned_files": 0,
             "attempted_files": 0,
@@ -632,6 +655,8 @@ class EvidenceEngine:
             has_benchmark=bool(bench_file_paths)
             or by_type.get(EvidenceType.BENCHMARK_EVIDENCE.value, 0) > 0,
             sampling=aggregate,
+            sampled_file_paths=sorted(sampled_file_paths),
+            public_citation_count=public_citation_count,
         )
 
 

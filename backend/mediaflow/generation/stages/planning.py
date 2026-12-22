@@ -27,6 +27,12 @@ from mediaflow.generation.article_types import (
 )
 from mediaflow.generation.context import StageInputView
 from mediaflow.generation.contracts import Stage, StageFailure
+from mediaflow.generation.planning_engine import (
+    enrich_editorial_brief,
+    plan_outline_progressively,
+    render_author_analysis_contract,
+    render_planning_strategy,
+)
 from mediaflow.generation.profiles import (
     render_author_profile_text,
     render_platform_profile_text,
@@ -62,6 +68,17 @@ from mediaflow.generation.titles import (
     TitleSetError,
     build_title_set,
 )
+from mediaflow.research import (
+    ARTICLE_TYPE_RESEARCH_AREAS,
+    build_research_citations,
+    build_research_gaps,
+    build_research_tasks,
+    render_research_gaps,
+    render_research_tasks,
+    select_research_modules,
+    strategy_for_article_type,
+    undeclared_source_paths,
+)
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _EN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{2,}")
@@ -84,73 +101,6 @@ _FINDING_KINDS = (
     "limitation",
     "inference",
 )
-
-# 按文章类型定义研究维度：(key, 中文标签, 该维度要回答的问题)
-ARTICLE_TYPE_RESEARCH_AREAS: dict[str, list[tuple[str, str, str]]] = {
-    "project_recommendation": [
-        ("positioning", "项目定位", "项目是什么、面向谁、与同类方案的区别；官方定位必须标注为项目方说法"),
-        ("pain_points", "解决痛点", "解决什么真实问题；区分源码/测试证据与官方声称"),
-        ("core_highlights", "核心亮点", "有证据支持的核心功能、技术亮点与读者价值"),
-        (
-            "comparison_data",
-            "对比与性能数据",
-            "与现有方案的对比数据或性能亮点；官方 benchmark 标为项目方声称，基准代码属基准证据",
-        ),
-        ("getting_started", "安装与上手", "如何安装、启动、快速体验；官方步骤需标注为项目方说明"),
-        ("limitations", "限制与边界", "证据中明确写出的限制、预览状态或未完成项，不要臆测"),
-    ],
-    "project_introduction": [
-        ("overview", "项目概览", "项目一句话定位、面向人群与核心用途"),
-        ("background", "背景与定位", "项目出现的背景、目标用户与同类差异"),
-        ("core_capabilities", "核心能力", "主要功能、能力边界与典型能力组合"),
-        ("architecture", "架构与工作原理", "模块划分、关键组件与运行机制（基于源码/结构证据）"),
-        ("usage", "使用场景与示例", "典型使用流程、示例与工作流"),
-        ("maturity", "成熟度与生态", "当前状态、社区、生态与维护情况"),
-        ("limitations", "局限与边界", "证据中明确写出的限制或未完成项"),
-    ],
-    "technical_tutorial": [
-        ("prerequisites", "前置条件", "完成教程需要的前置环境、版本与知识"),
-        ("install_setup", "环境与安装", "安装、环境与配置方式（官方步骤需标注为项目方说明）"),
-        ("workflow_steps", "核心操作步骤", "关键操作流程、命令与代码；源码/文档能验证的部分"),
-        ("examples", "示例", "官方或源码中真实存在的示例"),
-        ("verification", "验证方法", "如何验证步骤成功，以及预期结果"),
-        ("pitfalls", "常见问题", "证据中明确提到的注意事项、失败点或限制"),
-    ],
-    "deep_analysis": [
-        ("architecture", "架构设计", "模块划分、分层与关键组件（必须基于采样源码/结构证据）"),
-        ("implementation", "核心实现", "关键类/函数/机制及其源码位置"),
-        ("call_chains", "关键调用链", "入口到核心模块的调用关系（仅限采样范围内真实出现的符号调用）"),
-        ("tests", "测试覆盖", "测试文件/用例能证明什么；没有测试证据就写未知"),
-        ("performance", "性能数据", "基准/性能证据必须可追溯；README 自述性能只能标为项目方声称"),
-        ("limitations", "技术局限", "证据中明确写出的限制/预览/未完成项，不要臆测"),
-    ],
-    "news_commentary": [
-        ("facts", "事件事实", "发布/更新/事件的可核验事实"),
-        ("timeline", "时间线", "事件的先后顺序、前因与进展"),
-        ("background", "背景", "相关项目或技术背景"),
-        ("impact", "影响", "对读者或生态的影响，只基于证据"),
-        ("reactions", "各方反应", "项目方、社区或第三方的公开表态与反应"),
-        ("follow_up", "后续关注", "接下来值得关注的信号、版本或问题"),
-    ],
-    "comparison": [
-        ("selection_context", "选型背景", "为什么需要比较、比较对象与前提条件"),
-        ("dimensions", "对比维度与口径", "用于比较的维度、指标定义与数据口径"),
-        ("capabilities", "核心能力", "各方案的功能、能力边界与限制"),
-        ("performance_cost", "性能与成本", "性能、资源消耗、价格或维护成本数据及来源"),
-        ("ecosystem", "生态与成熟度", "社区、文档、集成生态与维护状态"),
-        ("scenario_fit", "适用场景", "各方案分别适合什么场景与团队"),
-    ],
-    "summary": [
-        ("key_facts", "关键事实", "素材中明确给出的核心事实与数据"),
-        ("key_points", "核心要点", "可以提炼出的主要结论与要点"),
-        ("changes", "变化与影响", "相比此前的变化、差异或影响"),
-        ("open_questions", "待确认问题", "仍未确认、存在分歧或缺少来源的信息"),
-        ("sources", "参考来源", "素材与证据来源索引"),
-    ],
-}
-
-# 兼容旧导出名：研究维度跟随文章类型（key 已更新为 7 种文章类型）。
-GOAL_RESEARCH_AREAS = ARTICLE_TYPE_RESEARCH_AREAS
 
 # 研究维度命中的确定性关键词（用于给出维度覆盖状态与候选证据）
 AREA_SIGNALS: dict[str, tuple[str, ...]] = {
@@ -267,10 +217,13 @@ def _claim_tokens(text: str) -> set[str]:
 
 
 def _source_items(store: EvidenceStore) -> list:
+    sampled = set(store.coverage.sampled_file_paths or [])
     return [
         item
         for item in store.items
-        if item.evidence_type in _SOURCE_TYPES and item.file_path
+        if item.evidence_type in _SOURCE_TYPES
+        and item.file_path
+        and (not sampled or item.file_path.strip().lstrip("/") in sampled)
     ]
 
 
@@ -328,6 +281,7 @@ def assess_readme_claims(
                 official_evidence_id=item.evidence_id,
                 supporting_evidence_ids=supporting,
                 note=note,
+                has_metrics=bool(item.metadata.get("has_metrics")),
             )
         )
         if len(out) >= limit:
@@ -363,9 +317,26 @@ def build_modules(store: EvidenceStore) -> list[ResearchModule]:
 
 def _area_specs(article_type: Any) -> list[tuple[str, str, str]]:
     key = getattr(article_type, "value", str(article_type))
-    return ARTICLE_TYPE_RESEARCH_AREAS.get(
-        key, ARTICLE_TYPE_RESEARCH_AREAS["project_recommendation"]
+    return list(
+        ARTICLE_TYPE_RESEARCH_AREAS.get(
+            key, ARTICLE_TYPE_RESEARCH_AREAS["project_recommendation"]
+        )
     )
+
+
+def _known_evidence_ids(store: EvidenceStore) -> set[str]:
+    """有效证据 ID：源码/测试/基准证据必须指向实际采样文件。"""
+    sampled = set(store.coverage.sampled_file_paths or [])
+    known: set[str] = set()
+    for item in store.items:
+        if (
+            item.evidence_type in _SOURCE_TYPES
+            and sampled
+            and item.file_path.strip().lstrip("/") not in sampled
+        ):
+            continue
+        known.add(item.evidence_id)
+    return known
 
 
 def _hits(item, keywords: tuple[str, ...]) -> bool:
@@ -540,9 +511,13 @@ def _normalize_finding(
     *,
     by_id: dict,
     allowed_area_keys: set[str],
+    store: EvidenceStore | None = None,
 ) -> ResearchFinding | None:
-    """严格校验模型发现：过滤伪造证据 ID，按证据类型强制纠正 kind。"""
+    """严格校验模型发现：过滤伪造证据 ID/未采样路径，按证据类型强制纠正 kind。"""
     if not isinstance(raw, dict):
+        return None
+    if store is not None and undeclared_source_paths(raw, store):
+        # 模型显式声明了不存在的源码路径，不能把它当成已验证事实
         return None
     claim = str(raw.get("claim") or "").strip()
     if not claim:
@@ -555,7 +530,24 @@ def _normalize_finding(
     if not ids:
         return None
     referenced = [by_id[item_id] for item_id in ids]
-    source_refs = [i for i in referenced if i.evidence_type in _SOURCE_TYPES and i.file_path]
+
+    def _valid_source_ref(item: Any) -> bool:
+        if item.evidence_type not in _SOURCE_TYPES or not item.file_path:
+            return False
+        if store is not None and store.coverage.sampled_file_paths:
+            return store.has_sampled_path(item.file_path)
+        return True
+
+    if store is not None:
+        referenced = [
+            item
+            for item in referenced
+            if item.evidence_type not in _SOURCE_TYPES or _valid_source_ref(item)
+        ]
+        ids = [item.evidence_id for item in referenced]
+        if not ids:
+            return None
+    source_refs = [i for i in referenced if _valid_source_ref(i)]
     official_refs = [i for i in referenced if i.evidence_type == EvidenceType.OFFICIAL_CLAIM]
     claimed_kind = str(raw.get("kind") or "").strip().lower()
     if claimed_kind not in _FINDING_KINDS:
@@ -661,18 +653,61 @@ class ResearchAnalysisStage(Stage):
         modules = build_modules(store)
         claims = assess_readme_claims(store)
 
+        strategy = strategy_for_article_type(config.article_type.value)
+        topic_text = " ".join(
+            part
+            for part in (
+                config.content_goal,
+                config.target_audience,
+                config.custom_instruction,
+                definition.label,
+            )
+            if part
+        )
+        selected_modules = select_research_modules(
+            store, strategy, topic_text=topic_text
+        )
+        tasks = build_research_tasks(
+            store,
+            strategy,
+            topic_text=topic_text,
+            selected_modules=selected_modules,
+        )
+        citations = build_research_citations(store)
+        strategy_fields: dict[str, Any] = {
+            "strategy_mode": strategy.mode,
+            "research_depth": strategy.depth,
+            "module_budget": strategy.module_budget,
+            "selected_modules": selected_modules,
+            "tasks": tasks,
+            "citations": citations,
+        }
+
         if status == ResearchStatus.FAILED:
-            unknowns = list(status_reasons)
+            areas = assess_research_areas(store, config.article_type, [])
+            gaps, not_to_publish = build_research_gaps(
+                article_type=config.article_type.value,
+                store=store,
+                areas=areas,
+                findings=[],
+                readme_claims=claims,
+                status=status,
+                status_reasons=status_reasons,
+            )
+            unknowns = list(status_reasons) + [gap.question for gap in gaps[:6]]
             return ResearchReport(
                 status=status,
                 status_reasons=status_reasons,
                 article_type=config.article_type.value,
                 required_areas=required_areas,
-                areas=assess_research_areas(store, config.article_type, []),
+                areas=areas,
                 findings=[],
                 readme_claims=claims,
                 modules=modules,
-                unknowns=unknowns,
+                unknowns=list(dict.fromkeys(unknowns))[:12],
+                gaps=gaps,
+                not_to_publish=not_to_publish,
+                **strategy_fields,
             )
 
         if status == ResearchStatus.DEGRADED:
@@ -689,6 +724,17 @@ class ResearchAnalysisStage(Stage):
                     unknowns.append(
                         f"研究维度「{area.label}」缺少可追溯证据：{area.note}"
                     )
+            gaps, not_to_publish = build_research_gaps(
+                article_type=config.article_type.value,
+                store=store,
+                areas=areas,
+                findings=[],
+                readme_claims=claims,
+                status=status,
+                status_reasons=status_reasons,
+            )
+            for gap in gaps[:6]:
+                unknowns.append(f"研究缺口：{gap.question}")
             return ResearchReport(
                 status=status,
                 status_reasons=status_reasons,
@@ -699,8 +745,26 @@ class ResearchAnalysisStage(Stage):
                 readme_claims=claims,
                 modules=modules,
                 unknowns=list(dict.fromkeys(unknowns))[:12],
+                gaps=gaps,
+                not_to_publish=not_to_publish,
+                **strategy_fields,
             )
 
+        # 模型调用前先给出基于证据覆盖的确定性缺口，避免模型把无证据内容写成发现
+        provisional_areas = assess_research_areas(store, config.article_type, [])
+        provisional_gaps, provisional_not_publish = build_research_gaps(
+            article_type=config.article_type.value,
+            store=store,
+            areas=provisional_areas,
+            findings=[],
+            readme_claims=claims,
+            status=status,
+            status_reasons=status_reasons,
+        )
+        provisional_report = ResearchReport(
+            gaps=provisional_gaps,
+            not_to_publish=provisional_not_publish,
+        )
         payload, _ = await runtime.complete_json(
             "gen_research_analysis",
             {
@@ -712,6 +776,13 @@ class ResearchAnalysisStage(Stage):
                 "research_status": status.value,
                 "status_reasons_text": "；".join(status_reasons) or "无",
                 "required_areas_text": _required_areas_text(config.article_type),
+                "research_strategy_text": (
+                    f"研究模式：{strategy.mode}；研究深度：{strategy.depth}；"
+                    f"源码模块预算上限：{strategy.module_budget} 个模块（只是上限，"
+                    "不要求每种文章类型采集相同数量，也不要求采满）"
+                ),
+                "research_tasks_text": render_research_tasks(tasks),
+                "research_gaps_text": render_research_gaps(provisional_report),
                 "coverage_text": (
                     f"来源 {store.coverage.source_count} 个；证据 {store.coverage.evidence_count} 条；"
                     f"源码文件 {store.coverage.code_file_count} 个；模块 {store.coverage.module_count} 个；"
@@ -744,7 +815,10 @@ class ResearchAnalysisStage(Stage):
         seen: set[str] = set()
         for raw in raw_findings:
             normalized = _normalize_finding(
-                raw, by_id=by_id, allowed_area_keys=allowed_areas
+                raw,
+                by_id=by_id,
+                allowed_area_keys=allowed_areas,
+                store=store,
             )
             if normalized is None:
                 continue
@@ -759,6 +833,15 @@ class ResearchAnalysisStage(Stage):
                 break
 
         areas = assess_research_areas(store, config.article_type, findings)
+        gaps, not_to_publish = build_research_gaps(
+            article_type=config.article_type.value,
+            store=store,
+            areas=areas,
+            findings=findings,
+            readme_claims=claims,
+            status=status,
+            status_reasons=status_reasons,
+        )
         unknowns_raw = payload.get("unknowns")
         unknowns: list[str] = []
         if isinstance(unknowns_raw, list):
@@ -778,6 +861,8 @@ class ResearchAnalysisStage(Stage):
             )
         if claims and any(c.status == "official_only" for c in claims):
             unknowns.append("部分官方声明未在采样源码中找到对应实现线索，只能标注为项目方说法")
+        for gap in gaps[:6]:
+            unknowns.append(f"研究缺口：{gap.question}")
         return ResearchReport(
             status=status,
             status_reasons=status_reasons,
@@ -787,7 +872,10 @@ class ResearchAnalysisStage(Stage):
             findings=findings,
             readme_claims=claims,
             modules=modules,
-            unknowns=list(dict.fromkeys(unknowns))[:12],
+            unknowns=list(dict.fromkeys(unknowns))[:16],
+            gaps=gaps,
+            not_to_publish=not_to_publish,
+            **strategy_fields,
         )
 
 
@@ -882,7 +970,7 @@ class AnglePlanningStage(Stage):
             raise StageFailure(
                 "invalid_angle_plan", "选题角度输出缺少 angle/thesis/target_reader"
             )
-        known_ids = {item.evidence_id for item in store.items}
+        known_ids = _known_evidence_ids(store)
         evidence_ids = _valid_ids(payload.get("key_evidence_ids"), known_ids, limit=6)
         if not evidence_ids:
             candidates = _finding_ids(report) or [item.evidence_id for item in store.items[:4]]
@@ -953,11 +1041,15 @@ class EditorialBriefStage(Stage):
                 "target_words": config.target_words,
                 "platform": config.platform,
                 "angle_plan": angle.model_dump(mode="json"),
+                "planning_strategy_text": render_planning_strategy(config.article_type),
+                "author_analysis_contract_text": render_author_analysis_contract(
+                    config.article_type
+                ),
                 "research_findings": render_research_findings(report),
                 "evidence_digest": render_evidence_digest(store, limit=28, chars=200),
             },
         )
-        known_ids = {item.evidence_id for item in store.items}
+        known_ids = _known_evidence_ids(store)
         raw_mapping = payload.get("evidence_mapping")
         mapping_ids: dict[str, list[str]] = {}
         if isinstance(raw_mapping, dict):
@@ -1052,7 +1144,7 @@ class EditorialBriefStage(Stage):
         if not must_avoid:
             must_avoid = list(definition.forbidden_content)
 
-        return EditorialBrief(
+        brief = EditorialBrief(
             target_reader=str(
                 payload.get("target_reader") or config.target_audience or angle.target_reader
             ).strip()[:200],
@@ -1074,6 +1166,13 @@ class EditorialBriefStage(Stage):
             claims_to_label=claims[:6],
             must_avoid=must_avoid[:8],
             working_title=working_title,
+        )
+        return enrich_editorial_brief(
+            brief,
+            article_type=config.article_type,
+            angle=angle,
+            report=report,
+            payload=payload,
         )
 
 
@@ -1206,7 +1305,12 @@ class OutlineGenerationStage(Stage):
                 "target_words": config.target_words,
                 "platform": config.platform,
                 "editorial_brief": brief.model_dump(mode="json"),
+                "planning_strategy_text": render_planning_strategy(config.article_type),
+                "author_analysis_contract_text": render_author_analysis_contract(
+                    config.article_type
+                ),
                 "research_findings": render_research_findings(report),
+                "research_gaps_text": render_research_gaps(report),
                 "evidence_digest": render_evidence_digest(store, limit=32, chars=180),
             },
         )
@@ -1214,7 +1318,7 @@ class OutlineGenerationStage(Stage):
         if not isinstance(raw_sections, list):
             raise StageFailure("invalid_outline", "大纲输出缺少 sections 数组")
         cleaned: list[dict[str, Any]] = []
-        known_ids = {item.evidence_id for item in store.items}
+        known_ids = _known_evidence_ids(store)
         for raw in raw_sections[:9]:
             if not isinstance(raw, dict):
                 continue
@@ -1242,15 +1346,30 @@ class OutlineGenerationStage(Stage):
             if not reader_question:
                 reader_question = f"关于「{section_title}」，读者最想知道什么？"
             evidence_ids = _valid_ids(raw.get("evidence_ids"), known_ids, limit=6)
+            must_include = _clean_text_list(raw.get("must_include"), limit=6, max_len=200)
+            must_avoid = _clean_text_list(raw.get("must_avoid"), limit=8, max_len=200)
             cleaned.append(
                 {
                     "section_title": section_title[:80],
                     "section_role": section_role,
                     "reader_question": reader_question[:200],
                     "key_message": key_message[:300],
+                    "core_message": key_message[:300],
+                    "section_goal": str(raw.get("section_goal") or writing_direction)[:300],
+                    "reader_value": str(raw.get("reader_value") or "")[:300],
                     "evidence_ids": evidence_ids,
+                    "author_analysis": str(raw.get("author_analysis") or "")[:500],
+                    "must_include": must_include,
+                    "must_avoid": must_avoid,
+                    "previous_section_dependency": str(
+                        raw.get("previous_section_dependency") or ""
+                    )[:300],
                     "writing_direction": writing_direction[:300],
                     "estimated_words": raw.get("estimated_words", raw.get("target_words")),
+                    "expected_word_budget": raw.get(
+                        "expected_word_budget",
+                        raw.get("estimated_words", raw.get("target_words")),
+                    ),
                 }
             )
         if len(cleaned) < 2:
@@ -1261,14 +1380,23 @@ class OutlineGenerationStage(Stage):
         sections = [
             OutlineSection(
                 id=f"sec-{idx}",
+                section_id=f"sec-{idx}",
                 index=idx,
                 section_title=item["section_title"],
                 section_role=item["section_role"],
                 reader_question=item["reader_question"],
                 key_message=item["key_message"],
+                core_message=item["core_message"],
+                section_goal=item["section_goal"],
+                reader_value=item["reader_value"],
                 evidence_ids=item["evidence_ids"],
+                author_analysis=item["author_analysis"],
+                must_include=item["must_include"],
+                must_avoid=item["must_avoid"],
+                previous_section_dependency=item["previous_section_dependency"],
                 writing_direction=item["writing_direction"],
                 estimated_words=targets[idx - 1],
+                expected_word_budget=targets[idx - 1],
             )
             for idx, item in enumerate(cleaned, start=1)
         ]
@@ -1281,6 +1409,12 @@ class OutlineGenerationStage(Stage):
             title=title[:120],
             sections=sections,
             total_target_words=sum(section.estimated_words for section in sections),
+        )
+        outline = plan_outline_progressively(
+            outline,
+            brief,
+            config.article_type,
+            known_evidence_ids=known_ids,
         )
         validate_outline_structure(outline, config.article_type)
         return outline

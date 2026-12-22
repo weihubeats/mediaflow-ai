@@ -18,6 +18,10 @@
 证据摘要：
 {{ evidence_digest }}
 
+{{ planning_strategy_text }}
+
+{{ author_analysis_contract_text }}
+
 要求：
 - key_points 是文章要讲清的 3-6 个核心观点；每个核心观点必须绑定至少一个真实存在的 Evidence ID（evidence_ids 不得为空，不得编造 ID）；
 - evidence_mapping 明确列出每个核心观点与证据 ID 的对应关系；
@@ -27,6 +31,10 @@
 - core_message 是全文中心信息；article_angle 与选题角度一致；hook 是开头钩子；
 - working_title 给出暂定标题；
 - must_avoid 列出跑题、夸大、违反文章类型禁止项的内容。
+- known_facts 写出有证据支撑的已知事实；project_claims 写出只能标注为项目方说法的观点；
+- author_analysis 写出本文必须提供的作者独立分析维度（基于证据推导并标明推断性质，不编造体验）；
+- author_conclusion 写出全文要收束到的作者结论/适用条件，不能只是复述 core_message；
+- section_strategy 按本文章类型的章节规划策略写明如何从问题递进到结论，不同文章类型不得套同一结构。
 
 只输出一个 JSON 对象：
 {
@@ -46,5 +54,10 @@
   "caveats": ["需要说明的局限或适用条件"],
   "desired_reader_action": "读者读完后的行动",
   "claims_to_label": ["需要标注为项目方声称的内容"],
-  "must_avoid": ["不写/避免的内容"]
+  "must_avoid": ["不写/避免的内容"],
+  "known_facts": ["有证据支撑的已知事实"],
+  "project_claims": ["只能写成项目方说法的观点"],
+  "author_analysis": ["作者独立分析维度（标明推断，不编造体验）"],
+  "author_conclusion": "作者综合判断与适用条件",
+  "section_strategy": "按文章类型制定的章节递进策略"
 }
