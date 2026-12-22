@@ -13,7 +13,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from mediaflow.publishers.markdown_normalizer import (
+from mediaflow.markdown.ast import parse_markdown_ast
+from mediaflow.markdown.normalizer import (
     REFERENCE_HEADINGS,
     normalize_markdown,
 )
@@ -132,18 +133,18 @@ def _merge_parsed(
 
 
 def parse_markdown(markdown: str) -> ParsedMarkdown:
-    """确定性解析 Markdown 为块级结构，同时收集图片、链接与降级告警。
+    """通过统一 Markdown Parser/AST 解析为块级结构，同时收集图片、链接与降级告警。
 
     解析前先做确定性规范化（修复错误转义/多余空行/重复参考来源；代码块、行内代码、
     数学公式与合法 Markdown 原样保留），因此所有平台渲染、导出与发布看到的是同一份
-    规范化结果。
+    规范化结果。扩展块与嵌套结构统一由 ``mediaflow.markdown.ast`` 解析。
     """
     normalized = normalize_markdown(markdown or "").normalized
     return _parse_markdown_normalized(normalized)
 
 
 def _parse_markdown_normalized(markdown: str) -> ParsedMarkdown:
-    lines = (markdown or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    ast = parse_markdown_ast(markdown or "")
     blocks: list[Block] = []
     images: list[dict[str, str]] = []
     links: list[dict[str, str]] = []
@@ -151,196 +152,122 @@ def _parse_markdown_normalized(markdown: str) -> ParsedMarkdown:
     seen_images: set[str] = set()
     seen_links: set[str] = set()
 
-    def add_images_links(text: str) -> None:
-        for match in _IMAGE_INLINE_RE.finditer(text or ""):
-            alt, url = match.group(1).strip(), match.group(2).strip()
-            if url not in seen_images:
+    for issue in ast.issues:
+        code = issue.code
+        if code == "unclosed_directive":
+            message = "未闭合的扩展块已按普通内容降级（缺少结束行 :::）"
+            if message not in warnings:
+                warnings.append(message)
+        elif code == "unsupported_directive":
+            message = "不支持的扩展块已降级为普通内容"
+            if message not in warnings:
+                warnings.append(message)
+        elif code == "stray_directive_close":
+            message = "出现没有对应起始行的 ::: 关闭行，已忽略该标记"
+            if message not in warnings:
+                warnings.append(message)
+
+    for node in ast.walk():
+        if node.type == "image":
+            url = str(node.attrs.get("src") or "")
+            alt = str(node.attrs.get("alt") or node.text or "")
+            if url and url not in seen_images:
                 seen_images.add(url)
                 images.append({"alt": alt, "url": url})
-        for match in _LINK_INLINE_RE.finditer(text or ""):
-            label, url = match.group(1).strip(), match.group(2).strip()
-            if url not in seen_links:
+        elif node.type == "link":
+            url = str(node.attrs.get("href") or "")
+            label = node.text or ""
+            if url and url not in seen_links:
                 seen_links.add(url)
                 links.append({"text": label, "url": url})
 
-    index = 0
-    total = len(lines)
-    while index < total:
-        line = lines[index]
-        stripped = line.strip()
-        if not stripped:
-            index += 1
-            continue
-
-        # 代码块
-        fence = _FENCE_RE.match(line)
-        if fence:
-            lang = fence.group(1) or ""
-            index += 1
-            code_lines: list[str] = []
-            while index < total and not lines[index].lstrip().startswith("```"):
-                code_lines.append(lines[index])
-                index += 1
-            if index < total:
-                index += 1
-            blocks.append(Block(kind="code", lang=lang, text="\n".join(code_lines)))
-            continue
-
-        # 结构化扩展块：:::callout type="important" / :::opinion / :::info / :::warning / :::takeaway
-        if stripped.startswith(":::") or line.lstrip(" ").startswith(":::"):
-            opening = _directive_opening(line)
-            if opening is not None:
-                name, attrs = opening
-                # 向下寻找配对关闭围栏：跳过代码围栏内的 :::，并支持嵌套块计数
-                depth = 1
-                cursor = index + 1
-                in_fence = False
-                fence_char = ""
-                while cursor < total:
-                    raw = lines[cursor]
-                    row_stripped = raw.strip()
-                    if in_fence:
-                        if (
-                            row_stripped.startswith(fence_char * 3)
-                            and set(row_stripped) == {fence_char}
-                        ):
-                            in_fence = False
-                        cursor += 1
-                        continue
-                    if row_stripped.startswith("```") or row_stripped.startswith("~~~"):
-                        in_fence = True
-                        fence_char = row_stripped[0]
-                        cursor += 1
-                        continue
-                    if _DIRECTIVE_CLOSE_RE.match(raw):
-                        depth -= 1
-                        if depth == 0:
-                            break
-                        cursor += 1
-                        continue
-                    if _directive_opening(raw) is not None:
-                        depth += 1
-                    cursor += 1
-                if cursor >= total:
-                    warnings.append(f"未闭合的扩展块 :::{name} 已按普通文本降级")
-                    blocks.append(Block(kind="paragraph", text=stripped))
-                    index += 1
-                    continue
-                inner_text = "\n".join(lines[index + 1 : cursor])
-                inner = _parse_markdown_normalized(inner_text)
-                _merge_parsed(images, links, seen_images, seen_links, inner)
-                warnings.extend(inner.warnings)
-                variant = _resolve_block_variant(name, attrs)
-                if variant is None:
-                    warnings.append(f"不支持的扩展块 :::{name} 已降级为普通内容")
-                    blocks.extend(inner.blocks)
+    def convert(nodes: list) -> list[Block]:
+        result: list[Block] = []
+        for node in nodes:
+            if node.type == "heading":
+                result.append(
+                    Block(
+                        kind="heading",
+                        level=int(node.level or 0),
+                        text=str(node.attrs.get("raw") or node.text or "").strip(),
+                    )
+                )
+            elif node.type == "paragraph":
+                raw = (node.text or "").strip()
+                image_only = _IMAGE_ONLY_RE.match(raw)
+                if image_only:
+                    result.append(
+                        Block(
+                            kind="image",
+                            alt=(image_only.group(1) or "").strip(),
+                            url=(image_only.group(2) or "").strip(),
+                            text=(image_only.group(1) or "").strip(),
+                        )
+                    )
                 else:
-                    blocks.append(
+                    result.append(Block(kind="paragraph", text=node.text or ""))
+            elif node.type == "code_block":
+                text = node.text or ""
+                if text.endswith("\n"):
+                    text = text[:-1]
+                result.append(
+                    Block(
+                        kind="code",
+                        lang=str(node.attrs.get("lang") or ""),
+                        text=text,
+                    )
+                )
+            elif node.type == "list":
+                result.append(
+                    Block(
+                        kind="list",
+                        items=[str(item) for item in node.attrs.get("items") or []],
+                        ordered=bool(node.attrs.get("ordered")),
+                    )
+                )
+            elif node.type == "table":
+                rows = [
+                    [str(cell) for cell in row]
+                    for row in node.attrs.get("rows") or []
+                ]
+                result.append(Block(kind="table", rows=rows))
+            elif node.type == "blockquote":
+                inner_blocks = convert(node.children)
+                inner = ParsedMarkdown(
+                    blocks=inner_blocks,
+                    images=[],
+                    links=[],
+                    warnings=[],
+                )
+                result.append(
+                    Block(
+                        kind="quote",
+                        text=node.text or "",
+                        items=[inner],  # type: ignore[list-item]
+                    )
+                )
+            elif node.type == "extension_block":
+                variant = str(node.attrs.get("variant") or "")
+                supported = bool(node.attrs.get("supported"))
+                closed = bool(node.attrs.get("closed"))
+                if supported and closed:
+                    inner_blocks = convert(node.children)
+                    result.append(
                         Block(
                             kind="block",
                             variant=variant,
-                            text=inner_text,
-                            children=inner.blocks,
+                            text=str(node.attrs.get("raw_inner") or ""),
+                            children=inner_blocks,
                         )
                     )
-                index = cursor + 1
-                continue
+                else:
+                    # 未闭合/不支持的扩展块按普通内容降级，绝不输出原始 ::: 语法
+                    result.extend(convert(node.children))
+            elif node.type == "hr":
+                result.append(Block(kind="hr"))
+        return result
 
-        # 单独一行图片 → image 块
-        image_only = _IMAGE_ONLY_RE.match(line)
-        if image_only:
-            alt, url = image_only.group(1).strip(), image_only.group(2).strip()
-            add_images_links(line)
-            blocks.append(Block(kind="image", alt=alt, url=url, text=alt))
-            index += 1
-            continue
-
-        heading = _HEADING_RE.match(stripped)
-        if heading:
-            add_images_links(heading.group(2))
-            blocks.append(Block(kind="heading", level=len(heading.group(1)), text=heading.group(2).strip()))
-            index += 1
-            continue
-
-        if _HR_RE.match(stripped):
-            blocks.append(Block(kind="hr"))
-            index += 1
-            continue
-
-        # 引用：连续 > 行，内部递归解析（支持引用里的代码/段落）
-        if stripped.startswith(">"):
-            quote_lines: list[str] = []
-            while index < total and lines[index].strip().startswith(">"):
-                quote_lines.append(re.sub(r"^\s*>\s?", "", lines[index]))
-                index += 1
-            inner = _parse_markdown_normalized("\n".join(quote_lines))
-            blocks.append(Block(kind="quote", text="\n".join(quote_lines), rows=[]))
-            # quote 内部块暂存为 items 的渲染文本（用 html/text 渲染器递归处理）
-            blocks[-1].items = [inner]
-            _merge_parsed(images, links, seen_images, seen_links, inner)
-            warnings.extend(inner.warnings)
-            continue
-
-        # 无序列表
-        if _UL_RE.match(line):
-            items: list[str] = []
-            while index < total and lines[index].strip() and _UL_RE.match(lines[index]):
-                item_text = _UL_RE.match(lines[index]).group(1)  # type: ignore[union-attr]
-                add_images_links(item_text)
-                items.append(item_text.strip())
-                index += 1
-            blocks.append(Block(kind="list", items=items, ordered=False))
-            continue
-
-        # 有序列表
-        if _OL_RE.match(line):
-            items = []
-            while index < total and lines[index].strip() and _OL_RE.match(lines[index]):
-                item_text = _OL_RE.match(lines[index]).group(2)  # type: ignore[union-attr]
-                add_images_links(item_text)
-                items.append(item_text.strip())
-                index += 1
-            blocks.append(Block(kind="list", items=items, ordered=True))
-            continue
-
-        # 表格：header 行 + 分隔行
-        if "|" in stripped and index + 1 < total and _is_table_separator(lines[index + 1]):
-            header = _split_table_row(stripped)
-            rows = [header]
-            index += 2
-            while index < total and "|" in lines[index] and lines[index].strip():
-                rows.append(_split_table_row(lines[index]))
-                add_images_links(lines[index])
-                index += 1
-            blocks.append(Block(kind="table", rows=rows))
-            continue
-
-        # 段落：连续非空且不是新块起始
-        para_lines = [stripped]
-        add_images_links(stripped)
-        index += 1
-        while index < total:
-            nxt = lines[index]
-            nxt_stripped = nxt.strip()
-            if not nxt_stripped:
-                break
-            if (
-                _FENCE_RE.match(nxt)
-                or _HEADING_RE.match(nxt_stripped)
-                or _HR_RE.match(nxt_stripped)
-                or nxt_stripped.startswith(">")
-                or nxt_stripped.startswith(":::")
-                or _UL_RE.match(nxt)
-                or _OL_RE.match(nxt)
-                or _IMAGE_ONLY_RE.match(nxt)
-                or ("|" in nxt_stripped and index + 1 < total and _is_table_separator(lines[index + 1]))
-            ):
-                break
-            para_lines.append(nxt_stripped)
-            add_images_links(nxt_stripped)
-            index += 1
-        blocks.append(Block(kind="paragraph", text="\n".join(para_lines)))
-
+    blocks = convert(ast.nodes)
     return ParsedMarkdown(blocks=blocks, images=images, links=links, warnings=warnings)
 
 
@@ -1211,7 +1138,9 @@ def format_for_platform(
     theme_key = theme_obj.key
     warnings: list[str] = []
     errors: list[str] = []
-    analysis = analysis or analyze_markdown(markdown or "", image_context=image_context)
+    analysis = analysis or analyze_markdown(
+        markdown or "", image_context=image_context, title=title
+    )
     normalized_markdown = str(analysis["normalized_markdown"])
     render_markdown = str(analysis["render_markdown"])
     parsed = parse_markdown(render_markdown)

@@ -375,12 +375,10 @@ export const api = {
   restoreVersion: (id: string, versionNo: number) =>
     post<import("./types").ArticleDetail>(`/api/v1/articles/${id}/versions/${versionNo}/restore`),
   generateArticleTitles: (id: string, instruction?: string) =>
-    post<{
-      titles: import("./types").TitleCandidate[];
-      template_version: string;
-      model: string;
-      provider: string;
-    }>(`/api/v1/articles/${id}/titles`, instruction ? { instruction } : {}),
+    post<import("./types").TitleSet>(
+      `/api/v1/articles/${id}/titles`,
+      instruction ? { instruction } : {},
+    ),
 
   // assets
   listAssets: (params: { article_id?: string; source_id?: string; limit?: number } = {}) => {
@@ -551,7 +549,7 @@ export const api = {
     ),
   deleteSource: (id: string) => del(`/api/v1/sources/${id}`),
 
-  // 生成中心（新 13 阶段 Pipeline）
+  // 生成中心（新 15 阶段 Pipeline）
   articleTypeCatalog: () =>
     get<import("./types").ArticleTypeCatalog>("/api/v1/article-types"),
   generationCatalog: () =>
@@ -578,6 +576,25 @@ export const api = {
     get<import("./types").GenerationJobDetail>(
       `/api/v1/generation/jobs/${encodeURIComponent(id)}`,
     ),
+  getGenerationJobTitles: (id: string) =>
+    get<{
+      job_id: string;
+      title_set: import("./types").TitleSet | null;
+      title_plan_set: import("./types").TitleSet | null;
+    }>(`/api/v1/generation/jobs/${encodeURIComponent(id)}/titles`),
+  regenerateGenerationJobTitles: (id: string, body: { instruction?: string } = {}) =>
+    post<{
+      job: import("./types").GenerationJobDetail;
+      title_set: import("./types").TitleSet;
+    }>(`/api/v1/generation/jobs/${encodeURIComponent(id)}/titles/regenerate`, body),
+  selectGenerationJobTitle: (
+    id: string,
+    body: { candidate_id?: string; title?: string },
+  ) =>
+    post<{
+      job: import("./types").GenerationJobDetail;
+      title_set: import("./types").TitleSet;
+    }>(`/api/v1/generation/jobs/${encodeURIComponent(id)}/titles/select`, body),
   cancelGenerationJob: (id: string) =>
     post<{ job: import("./types").GenerationJob }>(
       `/api/v1/generation/jobs/${encodeURIComponent(id)}/cancel`,
@@ -589,20 +606,41 @@ export const api = {
     ),
   regenerateGenerationJob: (
     id: string,
-    body: {
-      custom_instruction?: string;
-      target_words?: number;
-      article_type?: string;
-      platform?: string;
-      target_audience?: string;
-      content_goal?: string;
-      tone?: string;
-      interrupt?: boolean;
-    } = {},
+    body: import("./types").RegenerationPayload = { mode: "inherit" },
   ) =>
-    post<{ job: import("./types").GenerationJob; task_id: string }>(
-      `/api/v1/generation/jobs/${encodeURIComponent(id)}/regenerate`,
+    post<{
+      job: import("./types").GenerationJobDetail;
+      task_id: string;
+      mode?: string;
+      diff?: import("./types").RegenerationDiff;
+      preflight?: import("./types").RegenerationPreflight;
+      config_snapshot?: import("./types").RegenerationConfigSnapshot;
+    }>(`/api/v1/generation/jobs/${encodeURIComponent(id)}/regenerate`, body),
+  previewGenerationJobRegeneration: (
+    id: string,
+    body: import("./types").RegenerationPayload = { mode: "inherit" },
+    options: { signal?: AbortSignal } = {},
+  ) =>
+    post<import("./types").RegenerationPreviewResponse>(
+      `/api/v1/generation/jobs/${encodeURIComponent(id)}/regenerate/preview`,
       body,
+      options,
+    ),
+  listCreationTemplates: () =>
+    get<import("./types").CreationTemplateList>("/api/v1/generation/templates"),
+  saveCreationTemplate: (body: {
+    id?: string;
+    name: string;
+    description?: string;
+    config: Record<string, unknown>;
+  }) =>
+    post<{ template: import("./types").CreationTemplate }>(
+      "/api/v1/generation/templates",
+      body,
+    ),
+  deleteCreationTemplate: (id: string) =>
+    del<{ deleted: string }>(
+      `/api/v1/generation/templates/${encodeURIComponent(id)}`,
     ),
   getGenerationTrace: (id: string) =>
     get<import("./types").GenerationTrace>(

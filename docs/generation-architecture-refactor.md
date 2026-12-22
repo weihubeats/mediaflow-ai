@@ -481,3 +481,34 @@ markdown_rules/length_rule/forbidden）。
   - 前端 `ExperimentsPage`（`/studio/experiments`）提供固定配置、唯一变量与 A/B 取值表单，实验记录可一键进入两个 Run Trace 或直接进行 Run 对比。
 - **验收定位**：`diagnostics` 汇总阶段失败（含重试次数与错误）、修订任务引入的 Markdown 结构问题（`EditTaskResult.before_hash/after_hash/introduced_structural_issues`）、质量门禁问题及关联 Prompt 调用、源码证据丢失阶段；Run 详情页新增「执行时间线」「证据追踪」标签，校验页保留四层质量与阻断原因。
 - **测试**：`tests/test_observability_compare_experiments.py` 覆盖 Stage Trace 全字段与重试、证据追踪与人工确认/源码验证、丢失源码定位、修订破坏 Markdown 诊断、10 项 Run 对比指标与逐段 Diff、A/B 固定 Base/参数/模型/Prompt 版本变量与校验；前端 `tests/observabilityCompare.test.tsx` 覆盖 Run 详情 Trace/证据 UI、Run 对比与 A/B 实验界面。后端 `432 passed`，前端 `93 passed`，`tsc`/`build` 通过。
+
+
+## 12. 标题生成引擎（TitleSet / 两阶段标题生成）
+
+标题不再依附于 `ArticleOutline.title` 或 `FinalArticle.title` 单值字段，而是独立的领域产物：
+
+- `TitleCandidate`：id、title、category、formula、explanation、score、score_breakdown（7 维模型辅助评分）、target_audience、evidence_ids、risk_flags、source_stage；
+- `TitleSet`：candidates、recommended_candidate_id、selected_candidate_id、generation_model、prompt_version、generation_status、instruction；
+- 支持的标题类型：`number_contrast` / `pain_point` / `strong_opinion` / `curiosity` / `project_value` / `experience` / `comparison`；
+- 评分为模型辅助判断，界面明确声明不代表真实点击率预测。
+
+生成 Pipeline 新增两个独立 Stage（共 15 阶段，均有独立 `stage_runs` 与 Stage Trace）：
+
+1. `title_planning`（`gen_title_planning.j2`）：在 Outline 后基于 AnglePlan、EditorialBrief、ArticleOutline、EvidenceStore 生成 6-8 个不同方向标题候选，只存 `title_plan_set`，不预选最终标题；`ArticleOutline` 保留 `working_title`。
+2. `title_finalization`（`gen_title_finalization.j2`）：在正文与质量检查完成后，对照最终正文逐个校验：删除正文不一致、无证据数字、内部 ID、未验证实测声明或严重夸大/重复候选；补充候选并重新推荐排序，最终以 `title_set` 独立存储。`FinalArticle` 保存选定标题与 `title_candidate_id`，`PublicationPackage` 保存发布标题。
+
+领域引擎 `generation/titles.py` 负责确定性校验：数字必须同时出现在最终正文与关联 Evidence 中（模型漏填时按证据内容确定性补齐，无证据则删除）；标题间相似度去重与差异度重算；7 维评分归一化；风险标记包括 `unsupported_number`、`body_mismatch`、`unverified_claim`、`marketing_hype`、`overclaim` 等。
+
+API：
+
+- `GET /api/v1/generation/titles/meta`：标题类型与评分维度元数据；
+- `GET /api/v1/generation/jobs/{job_id}/titles`：返回 `title_set` 与 `title_plan_set`；
+- `POST /api/v1/generation/jobs/{job_id}/titles/regenerate`：以当前终稿为基准重新生成标题，追加独立 `title_finalization` 阶段记录与 Trace；
+- `POST /api/v1/generation/jobs/{job_id}/titles/select`（别名 `select-title`）：选择或编辑候选标题，校验后同步 `TitleSet`、`FinalArticle`、`PublicationPackage`、文章标题与新版本（`source=title`）；
+- `POST /api/v1/articles/{article_id}/titles`：编辑器内重新生成，统一返回 `TitleSet` 并走同一标题引擎。
+
+前端：
+
+- `RunDetailPage` 终稿区直接展示 `TitleCandidatesPanel`，Run 完成后无需再次调用独立接口即可查看 6-8 个候选；
+- `TitleCandidatesPanel` 复用统一 `TitleSet` 领域模型，展示标题类型、推荐理由、7 维评分、Evidence ID、风险标记、当前标题对比；支持输入偏好重新生成、编辑标题、选择最终标题；
+- 编辑器内标题候选面板仍可用，但调用统一标题引擎并写入文章版本。

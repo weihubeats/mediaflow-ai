@@ -64,7 +64,7 @@ def _row_attempt(row: Any) -> dict[str, Any]:
 
 
 def build_stage_trace(rows: list[Any], *, stage_catalog_items: list[dict[str, Any]]) -> dict[str, Any]:
-    """把 stage_runs 按 13 阶段顺序聚合成完整执行时间线（含每次重试）。"""
+    """把 stage_runs 按 15 阶段顺序聚合成完整执行时间线（含每次重试）。"""
     by_stage: dict[str, list[Any]] = {}
     for row in rows:
         by_stage.setdefault(row.stage_key, []).append(row)

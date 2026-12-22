@@ -6,17 +6,23 @@ from fastapi import APIRouter, Query, Request
 
 from mediaflow.api.deps import get_container
 from mediaflow.core.errors import ValidationError
+from mediaflow.generation.creation import CreationTemplateService
 from mediaflow.generation.experiments import (
     ExperimentService,
     experiment_variable_catalog,
 )
 from mediaflow.generation.service import GenerationService
+from mediaflow.generation.titles import title_catalog
 
 router = APIRouter(prefix="/generation", tags=["generation"])
 
 
 def _service(request: Request) -> GenerationService:
     return get_container(request).generation_service
+
+
+def _templates(request: Request) -> CreationTemplateService:
+    return CreationTemplateService(get_container(request).session_factory)
 
 
 def _experiments(request: Request) -> ExperimentService:
@@ -36,8 +42,46 @@ def _experiments(request: Request) -> ExperimentService:
 
 @router.get("/stages")
 async def stage_catalog() -> dict:
-    """13 阶段目录（key/label/reads/writes/output_schema）与文章类型目录。"""
+    """15 阶段目录（key/label/reads/writes/output_schema）与文章类型目录。"""
     return GenerationService.catalog()
+
+
+@router.get("/templates")
+@router.get("/creation-templates")
+async def list_creation_templates(request: Request) -> dict:
+    return await _templates(request).list_templates()
+
+
+@router.post("/templates")
+@router.post("/creation-templates")
+async def save_creation_template(request: Request, body: dict) -> dict:
+    payload = body if isinstance(body, dict) else {}
+    template = await _templates(request).save_template(payload)
+    return {**template, "template": template}
+
+
+@router.get("/templates/{template_id}")
+@router.get("/creation-templates/{template_id}")
+async def get_creation_template(template_id: str, request: Request) -> dict:
+    template = await _templates(request).get_template(template_id)
+    return {**template, "template": template}
+
+
+@router.put("/templates/{template_id}")
+@router.put("/creation-templates/{template_id}")
+async def update_creation_template(
+    template_id: str, request: Request, body: dict | None = None
+) -> dict:
+    payload = dict(body or {})
+    payload.setdefault("id", template_id)
+    template = await _templates(request).save_template(payload)
+    return {**template, "template": template}
+
+
+@router.delete("/templates/{template_id}")
+@router.delete("/creation-templates/{template_id}")
+async def delete_creation_template(template_id: str, request: Request) -> dict:
+    return await _templates(request).delete_template(template_id)
 
 
 @router.post("/jobs")
@@ -76,6 +120,36 @@ async def compare_jobs_alias(
     return await _service(request).compare_jobs(left_key, right_key)
 
 
+@router.get("/titles/meta")
+async def title_meta() -> dict:
+    return title_catalog()
+
+
+@router.get("/jobs/{job_id}/titles")
+async def get_job_titles(job_id: str, request: Request) -> dict:
+    job = await _service(request).get_job(job_id)
+    return {
+        "job_id": job_id,
+        "title_set": job.get("title_set"),
+        "title_plan_set": job.get("title_plan_set"),
+    }
+
+
+@router.post("/jobs/{job_id}/titles/regenerate")
+async def regenerate_job_titles(
+    job_id: str, request: Request, body: dict | None = None
+) -> dict:
+    return await _service(request).regenerate_job_titles(job_id, body or {})
+
+
+@router.post("/jobs/{job_id}/titles/select")
+@router.post("/jobs/{job_id}/titles/select-title")
+async def select_job_title(
+    job_id: str, request: Request, body: dict | None = None
+) -> dict:
+    return await _service(request).select_job_title(job_id, body or {})
+
+
 @router.get("/jobs/{job_id}/trace")
 async def get_job_trace(job_id: str, request: Request) -> dict:
     return await _service(request).get_trace(job_id)
@@ -106,6 +180,14 @@ async def retry_job(job_id: str, request: Request, body: dict | None = None) -> 
     if from_stage is not None and not isinstance(from_stage, str):
         raise ValidationError("from_stage 必须是字符串")
     return await _service(request).retry_job(job_id, from_stage=from_stage)
+
+
+@router.post("/jobs/{job_id}/regenerate/preview")
+@router.post("/jobs/{job_id}/regenerate/preflight")
+async def preview_regenerate_job(
+    job_id: str, request: Request, body: dict | None = None
+) -> dict:
+    return await _service(request).preview_regeneration(job_id, body or {})
 
 
 @router.post("/jobs/{job_id}/regenerate")

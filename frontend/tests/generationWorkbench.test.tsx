@@ -305,7 +305,7 @@ function makeJobDetail(overrides: Partial<GenerationJobDetail> = {}): Generation
 }
 
 describe("创作中心：新建生成任务", () => {
-  it("选择已采集素材并填写要求后创建 13 阶段生成任务并跳转详情", async () => {
+  it("选择已采集素材并填写要求后创建 15 阶段生成任务并跳转详情", async () => {
     const calls = stubFetch((url, init) => {
       const method = (init?.method ?? "GET").toUpperCase();
       if (url.pathname === "/api/v1/generation/stages") return jsonResponse(CATALOG);
@@ -411,7 +411,7 @@ describe("生成任务详情", () => {
       "/studio/runs/job-1",
     );
 
-    expect(await screen.findByText("13 阶段执行进度")).toBeInTheDocument();
+    expect(await screen.findByText("15 阶段执行进度")).toBeInTheDocument();
     expect(screen.getAllByText("事实核查").length).toBeGreaterThan(0);
 
     // 阶段详情默认展示公开调用追踪

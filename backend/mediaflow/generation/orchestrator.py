@@ -45,11 +45,14 @@ from mediaflow.generation.schemas import (
     QualityReport,
     RevisionReport,
     TaskConfig,
+    TitleSet,
 )
 from mediaflow.generation.sources import load_material_collection
 from mediaflow.generation.stages import build_stages
 from mediaflow.generation.style_resolver import resolve_style
 from mediaflow.generation.text import content_hash, count_words
+from mediaflow.generation.titles import resolve_title_candidate
+from mediaflow.markdown.normalizer import normalize_markdown
 from mediaflow.services.settings_service import SETTING_AI, SettingsService
 from mediaflow.tasks.context import TaskCancelledError
 
@@ -133,7 +136,7 @@ class GenerationOrchestrator:
                 if outcome == STAGE_CANCELLED:
                     return JOB_CANCELLED
                 current_job = await self._load_job(job_id) or current_job
-                if stage.key == "final_quality_gate":
+                if stage.key == "title_finalization":
                     await self._derive_final_article(job_id, state)
                     current_job = await self._load_job(job_id) or current_job
                 if progress is not None:
@@ -276,19 +279,27 @@ class GenerationOrchestrator:
         report: QualityReport = state.validation_report
         revision: RevisionReport = state.revision_report
         outline: ArticleOutline | None = state.article_outline
-        title = (
-            (revision.title or "").strip()
-            or (outline.title if outline is not None else "未命名文章")
+        title_set: TitleSet | None = state.title_set
+        fallback_title = (
+            (outline.working_title or outline.title)
+            if outline is not None
+            else revision.title
         )
+        selected_title, candidate_id = resolve_title_candidate(
+            title_set, fallback_title or revision.title or "未命名文章"
+        )
+        title = selected_title or "未命名文章"
         evidence_ids: list[str] = []
         if outline is not None:
             for section in outline.sections:
                 for evidence_id in section.evidence_ids:
                     if evidence_id not in evidence_ids:
                         evidence_ids.append(evidence_id)
-        content = self._apply_fixed_brand(
-            report.revised_content or revision.content, state
-        )
+        content = normalize_markdown(
+            self._apply_fixed_brand(
+                report.revised_content or revision.content, state
+            )
+        ).normalized
         article = FinalArticle(
             title=title,
             content=content,
@@ -296,6 +307,7 @@ class GenerationOrchestrator:
             gate_status=report.status,
             evidence_used=evidence_ids,
             content_hash=content_hash(content),
+            title_candidate_id=candidate_id,
         )
         state.final_article = article
         artifacts = state.model_dump_for_storage()
@@ -346,7 +358,7 @@ class GenerationOrchestrator:
     def _clear_stage_artifact(self, state: PipelineState, stage_key: str) -> None:
         field = PipelineState.field_for_stage(stage_key)
         setattr(state, field, None)
-        if stage_key in ("final_quality_gate", "publishing"):
+        if stage_key in ("final_quality_gate", "title_finalization", "publishing"):
             state.final_article = None
 
     def _has_stage_output(self, state: PipelineState, stage: Stage) -> bool:

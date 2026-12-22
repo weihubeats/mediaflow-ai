@@ -366,7 +366,14 @@ async def test_title_optimization_updates_final_title_with_range_and_reason(
     assert job["status"] == "SUCCEEDED", job.get("error_message")
     revision = job["artifacts"]["editorial_revision"]
     assert revision["title"] == "开源项目推荐：这个工具值得你试一次吗"
-    assert job["final_article"]["title"] == revision["title"]
+    # 最终发布标题以 TitleSet 标题引擎的选定候选为准；修订器改题仍保留在 revision 产物中。
+    title_set = job["artifacts"]["title_set"]
+    selected = next(
+        item for item in title_set["candidates"]
+        if item["id"] == title_set["selected_candidate_id"]
+    )
+    assert job["final_article"]["title"] == selected["title"]
+    assert job["final_article"]["title_candidate_id"] == selected["id"]
     title_task = next(
         item for item in revision["task_results"] if item["task"] == "title_optimization"
     )

@@ -200,7 +200,7 @@ def _outline_inputs(target_words: int = 1000) -> StageInputView:
 
 
 def test_stage_sequence_catalog_and_schema_binding():
-    assert len(STAGE_SEQUENCE) == 13
+    assert len(STAGE_SEQUENCE) == 15
     assert STAGE_SEQUENCE[0] == "task_config"
     assert STAGE_SEQUENCE[-1] == "publishing"
     assert set(STAGE_SEQUENCE) == set(STAGE_OUTPUT_MODELS)
@@ -999,9 +999,11 @@ async def test_prompt_store_catalog_render_and_versioning(app):
         "gen_angle_planning",
         "gen_editorial_brief",
         "gen_outline_generation",
+        "gen_title_planning",
         "gen_article_drafting",
         "gen_editorial_revision",
         "gen_factual_validation",
+        "gen_title_finalization",
         "gen_editorial_quality",
         "gen_platform_quality",
         "gen_quality_fix",

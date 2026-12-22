@@ -1,4 +1,4 @@
-"""13 阶段实现注册表（顺序固定，Schema 显式绑定）。"""
+"""15 阶段实现注册表（顺序固定，Schema 显式绑定）。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from mediaflow.generation.stages.planning import (
     EditorialBriefStage,
     OutlineGenerationStage,
     ResearchAnalysisStage,
+    TitleFinalizationStage,
+    TitlePlanningStage,
 )
 from mediaflow.generation.stages.validation import (
     FactualValidationStage,
@@ -33,11 +35,13 @@ STAGE_CLASSES: tuple[type[Stage], ...] = (
     AnglePlanningStage,
     EditorialBriefStage,
     OutlineGenerationStage,
+    TitlePlanningStage,
     ArticleDraftingStage,
     EditorialRevisionStage,
     FactualValidationStage,
     StructuralValidationStage,
     FinalQualityGateStage,
+    TitleFinalizationStage,
     PublishingStage,
 )
 

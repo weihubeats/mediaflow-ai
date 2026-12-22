@@ -484,6 +484,8 @@ class MockProvider(AIProvider):
             "gen_angle_planning": self._angle,
             "gen_editorial_brief": self._brief,
             "gen_outline_generation": self._outline,
+            "gen_title_planning": self._title_planning,
+            "gen_title_finalization": self._title_finalization,
             "gen_article_drafting": self._draft,
             "gen_editorial_revision": self._revision,
             "gen_factual_validation": self._factual,
@@ -714,8 +716,9 @@ class MockProvider(AIProvider):
                 }
             )
         label = _MOCK_OUTLINE_TITLES.get(article_type, "文章")
+        working_title = f"{label}：一篇文章讲清核心价值与边界"
         return json.dumps(
-            {"title": f"{label}：一篇文章讲清核心价值与边界", "sections": sections},
+            {"working_title": working_title, "title": working_title, "sections": sections},
             ensure_ascii=False,
         )
 
@@ -1194,26 +1197,226 @@ class MockProvider(AIProvider):
             ensure_ascii=False,
         )
 
-    def _titles(self, prompt: str) -> str:
-        title = _line_value(prompt, "文章标题", "文章")
-        count = _int_value(prompt, "title_count", 6)
-        base = title or "文章"
-        templates = [
-            f"{base}：一篇讲清核心价值与边界",
-            f"关于{base}，先弄清这三个问题",
-            f"试过{base}之后，我总结了这些判断标准",
-            f"{base} 适合谁？一文说清适用场景",
-            f"从实际场景出发，重新理解{base}",
-            f"{base}：能力、代价与上手路径",
-        ]
-        titles = [
-            {
-                "title": item[:40],
-                "type": "tech_value" if idx % 2 == 0 else "question_hook",
-                "formula": "价值+边界",
-                "explanation": "Mock 生成候选，配置真实模型后质量更佳",
-                "score": 8.0 - idx * 0.1,
+    @staticmethod
+    def _title_evidence_map(prompt: str) -> dict[str, list[str]]:
+        """从标题 Prompt 的证据摘要/清单中提取每个证据行出现的数字 token。"""
+        result: dict[str, list[str]] = {}
+        current: str | None = None
+        for line in prompt.splitlines():
+            match = re.search(r"\[(ev-\d+)\]", line)
+            if match:
+                current = match.group(1)
+                result.setdefault(current, [])
+            if current is None:
+                continue
+            for token in _NUM_RE.findall(line):
+                token = token.strip()
+                if token and token not in result[current]:
+                    result[current].append(token)
+        return result
+
+    @staticmethod
+    def _title_subject(prompt: str) -> str:
+        content_start = prompt.find("【最终正文】")
+        candidate = prompt
+        if content_start >= 0:
+            rest = prompt[content_start + len("【最终正文】") :]
+            end = rest.find("【")
+            candidate = rest[:end] if end >= 0 else rest
+        tokens = re.findall(r"\b[A-Z][A-Za-z0-9]{2,}\b", candidate)
+        ignored = {"The", "This", "And", "For", "With", "IDEA", "IDE", "API", "README", "Rust"}
+        for token in tokens:
+            if token not in ignored:
+                return token
+        if tokens:
+            return tokens[0]
+        working = _line_value(prompt, "工作标题", "") or _field_value(prompt, "当前标题", "")
+        return working.split("：")[0].strip() if working else "这篇文章"
+
+    @staticmethod
+    def _title_evidence_ids(prompt: str) -> list[str]:
+        ids: list[str] = []
+        for item in re.findall(r"\b(ev-\d+)\b", prompt):
+            if item not in ids:
+                ids.append(item)
+        return ids
+
+    @staticmethod
+    def _title_breakdown(value: float, index: int) -> dict[str, float]:
+        return {
+            "attractiveness": round(max(0.0, min(10.0, value + 0.3 - (index % 3) * 0.2)), 1),
+            "specificity": round(max(0.0, min(10.0, value - 0.2 + (index % 2) * 0.2)), 1),
+            "pain_point_match": round(max(0.0, min(10.0, value - 0.5 + (index % 3) * 0.3)), 1),
+            "core_point_match": round(max(0.0, min(10.0, value + 0.1)), 1),
+            "factual_accuracy": 9.0,
+            "length_fit": 9.0,
+            "differentiation": round(max(1.0, 8.5 - (index % 3) * 0.5), 1),
+        }
+
+    def _title_candidates(self, prompt: str, *, source_stage: str) -> list[dict]:
+        subject = self._title_subject(prompt)
+        evidence_map = self._title_evidence_map(prompt)
+        evidence_ids = self._title_evidence_ids(prompt)
+        # 选取有单位数字的证据行，生成数字对比标题；没有则退化为无数字价值标题。
+        numeric_ids = [eid for eid, nums in evidence_map.items() if nums]
+        number_ev = numeric_ids[0] if numeric_ids else ""
+        numbers = evidence_map.get(number_ev, []) if number_ev else []
+        time_num = next(
+            (token for token in numbers if any(unit in token for unit in ("秒", "毫秒", "ms", " s"))),
+            "",
+        )
+        memory_num = next(
+            (token for token in numbers if any(unit in token for unit in ("MB", "GB", "KB"))),
+            "",
+        )
+        if not time_num and numbers:
+            time_num = numbers[0]
+        if not memory_num:
+            memory_num = next(
+                (token for token in numbers if token != time_num and ("%" in token or "％" in token)),
+                "",
+            )
+        audience = _line_value(prompt, "目标读者", "") or "目标读者"
+        detail_ids = [number_ev] if number_ev else (evidence_ids[:1] if evidence_ids else [])
+
+        def candidate(
+            idx: int,
+            category: str,
+            title: str,
+            formula: str,
+            explanation: str,
+            score: float,
+            ev_ids: list[str] | None = None,
+        ) -> dict:
+            return {
+                "id": f"title-{idx:03d}",
+                "title": title[:60],
+                "category": category,
+                "formula": formula,
+                "explanation": explanation,
+                "score": score,
+                "score_breakdown": self._title_breakdown(score, idx),
+                "target_audience": audience,
+                "evidence_ids": ev_ids if ev_ids is not None else detail_ids,
+                "risk_flags": [],
+                "source_stage": source_stage,
             }
-            for idx, item in enumerate(templates[: max(1, min(count, len(templates)))])
-        ]
-        return json.dumps({"titles": titles}, ensure_ascii=False)
+
+        items: list[dict] = []
+        if time_num:
+            if memory_num:
+                number_title = f"启动 {time_num}、内存 {memory_num}：{subject} 的取舍"
+            else:
+                number_title = f"{time_num}：{subject} 的关键数据"
+            items.append(
+                candidate(
+                    1,
+                    "number_contrast",
+                    number_title,
+                    "数字差距 + 对比对象",
+                    "用素材中的真实数字建立对比，读者能快速感知差异",
+                    8.8,
+                    ev_ids=[number_ev],
+                )
+            )
+        if not items:
+            items.append(
+                candidate(
+                    1,
+                    "project_value",
+                    f"{subject}：项目定位、核心价值与适用边界",
+                    "项目价值 + 适用边界",
+                    "直接说明项目价值与适用边界，适合作为稳妥候选",
+                    8.6,
+                )
+            )
+        items.extend(
+            [
+                candidate(
+                    2,
+                    "project_value",
+                    f"{subject}：项目定位、核心价值与适用边界",
+                    "项目价值 + 适用边界",
+                    "直接说明项目价值与适用边界，适合作为稳妥候选",
+                    8.6,
+                ),
+                candidate(
+                    3,
+                    "pain_point",
+                    f"不想重学工作流？{subject} 的切入点",
+                    "痛点场景 + 解决方案",
+                    "从读者已有工作流切入，降低理解门槛",
+                    8.4,
+                ),
+                candidate(
+                    4,
+                    "strong_opinion",
+                    f"{subject} 值得关注，但要先看清适用边界",
+                    "明确判断 + 风险边界",
+                    "给出清晰判断，同时保留适用边界，不夸大结论",
+                    8.5,
+                ),
+                candidate(
+                    5,
+                    "curiosity",
+                    f"{subject} 到底解决什么问题",
+                    "问题 + 悬念",
+                    "用读者会追问的问题制造合理阅读预期",
+                    8.2,
+                ),
+                candidate(
+                    6,
+                    "experience",
+                    f"上手 {subject} 前需要知道的事",
+                    "体验建议 + 决策信息",
+                    "面向准备尝试的读者，强调上手前的判断信息",
+                    8.3,
+                ),
+                candidate(
+                    7,
+                    "comparison",
+                    f"{subject} 与其他方案怎么选",
+                    "方案对比 + 选择建议",
+                    "帮助读者在多个方案之间做选择",
+                    8.1,
+                ),
+                candidate(
+                    8,
+                    "project_value",
+                    f"给开发者的 {subject} 选型参考",
+                    "目标读者 + 选型价值",
+                    "面向开发者给出选型视角",
+                    8.0,
+                ),
+            ]
+        )
+        # 同一批必须覆盖明显不同的标题类型：若数字候选缺失，仍保留其他 7 个不同候选。
+        seen: set[str] = set()
+        unique: list[dict] = []
+        for item in items:
+            key = item["title"].strip().lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
+        for idx, item in enumerate(unique[:8], start=1):
+            item["id"] = f"title-{idx:03d}"
+        return unique[:8]
+
+    def _title_planning(self, prompt: str) -> str:
+        return json.dumps(
+            {"candidates": self._title_candidates(prompt, source_stage="title_planning")},
+            ensure_ascii=False,
+        )
+
+    def _title_finalization(self, prompt: str) -> str:
+        return json.dumps(
+            {"candidates": self._title_candidates(prompt, source_stage="title_finalization")},
+            ensure_ascii=False,
+        )
+
+    def _titles(self, prompt: str) -> str:
+        return json.dumps(
+            {"candidates": self._title_candidates(prompt, source_stage="editor_regeneration")},
+            ensure_ascii=False,
+        )

@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from mediaflow.publishers.markdown_normalizer import (
+from mediaflow.markdown.ast import validate_markdown_ast
+from mediaflow.markdown.normalizer import (
     NormalizationResult,
     heading_info,
     is_fence_close,
@@ -852,9 +853,12 @@ def validate_markdown_references(markdown: str) -> dict[str, Any]:
 
 
 def validate_markdown_structure(
-    markdown: str, *, normalization: NormalizationResult | None = None
+    markdown: str,
+    *,
+    normalization: NormalizationResult | None = None,
+    main_title: str = "",
 ) -> dict[str, Any]:
-    """结构校验：标题/代码围栏/::: 块/图片链接语法/表格/参考来源/开头结尾。"""
+    """结构校验：基于 Markdown Parser AST，叠加围栏/链接/表格与参考来源规则。"""
     norm = normalization or normalize_markdown(markdown)
     text = norm.normalized
     issues: list[dict[str, Any]] = [dict(item) for item in norm.issues]
@@ -1134,6 +1138,27 @@ def validate_markdown_structure(
                     )
                 )
 
+    # 统一 Markdown Parser AST 校验：标题规则、表格真实列数、扩展块、内部标识泄漏等
+    ast_report = validate_markdown_ast(text, main_title=main_title)
+    existing_by_key = {
+        (str(item.get("code")), int(item.get("line") or 0)): item for item in issues
+    }
+    for ast_issue in ast_report.get("issues") or []:
+        code = str(ast_issue.get("code") or "")
+        line = int(ast_issue.get("line") or 0)
+        key = (code, line)
+        if key in existing_by_key:
+            existing = existing_by_key[key]
+            if ast_issue.get("severity") == "error":
+                existing["severity"] = "error"
+                if existing.get("level") == "WARNING":
+                    existing["level"] = "BLOCKER"
+            continue
+        converted = dict(ast_issue)
+        converted.setdefault("category", "structure")
+        issues.append(converted)
+        existing_by_key[key] = converted
+
     # 去重（规范化问题与结构扫描可能命中同一行）
     unique: list[dict[str, Any]] = []
     seen_issue_keys: set[tuple[str, int, str]] = set()
@@ -1148,8 +1173,19 @@ def validate_markdown_structure(
         "ok": not has_error,
         "issues": unique,
         "headings": headings,
+        "ast": ast_report.get("ast") or {},
+        "ast_validation": {
+            "ok": ast_report.get("ok"),
+            "errors": ast_report.get("errors") or [],
+            "warnings": ast_report.get("warnings") or [],
+        },
         "counts": {
             "headings": len(headings),
+            "h2": sum(
+                1
+                for item in ast_report.get("ast", {}).get("headings") or []
+                if int(item.get("level") or 0) == 2
+            ),
             "images": image_count,
             "links": link_count,
             "tables": table_count,
@@ -1163,10 +1199,13 @@ def analyze_markdown(
     markdown: str,
     *,
     image_context: ImageValidationContext | None = None,
+    title: str = "",
 ) -> dict[str, Any]:
-    """规范化 → 结构校验 → 图片校验 → 生成渲染副本，并汇总 errors/warnings。"""
+    """规范化 → AST 结构校验 → 图片校验 → 生成渲染副本，并汇总 errors/warnings。"""
     norm = normalize_markdown(markdown or "")
-    structure = validate_markdown_structure(norm.normalized, normalization=norm)
+    structure = validate_markdown_structure(
+        norm.normalized, normalization=norm, main_title=title
+    )
     images = validate_markdown_images(norm.normalized, context=image_context)
     references = validate_markdown_references(norm.normalized)
     render_markdown = strip_invalid_images(norm.normalized, images)
@@ -1199,6 +1238,7 @@ def analyze_markdown(
         "render_markdown": render_markdown,
         "normalization": norm.to_dict(),
         "structure": structure,
+        "ast": structure.get("ast") or {},
         "image_report": images,
         "reference_report": references,
         "errors": errors,

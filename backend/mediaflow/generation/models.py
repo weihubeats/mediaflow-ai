@@ -45,6 +45,8 @@ class GenerationJob(Base, UUIDPkMixin, TimestampMixin):
 
     source_ids: Mapped[list] = mapped_column(JSON, default=list)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
+    # 最终有效创作配置快照：提交值/模板来源/默认值/用户覆盖/生效值/冲突诊断/模型参数
+    config_snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
     artifacts: Mapped[dict] = mapped_column(JSON, default=dict)
     custom_instruction: Mapped[str] = mapped_column(Text, default="")
 
@@ -155,3 +157,13 @@ class GenerationExperiment(Base, UUIDPkMixin, TimestampMixin):
     arms: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(16), default=EXPERIMENT_PENDING, index=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class CreationTemplate(Base, UUIDPkMixin, TimestampMixin):
+    """用户保存的创作配置模板（内置模板在代码中定义，不落库）。"""
+
+    __tablename__ = "creation_templates"
+
+    name: Mapped[str] = mapped_column(String(120), default="")
+    description: Mapped[str] = mapped_column(String(500), default="")
+    config: Mapped[dict] = mapped_column(JSON, default=dict)

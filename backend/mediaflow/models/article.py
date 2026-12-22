@@ -109,6 +109,7 @@ VERSION_SOURCE_AI = "ai"
 VERSION_SOURCE_RESTORE = "restore"
 VERSION_SOURCE_DEAI = "deai"
 VERSION_SOURCE_QUALITY = "quality"
+VERSION_SOURCE_TITLE = "title"
 
 
 class ArticleCategory(Base, UUIDPkMixin, TimestampMixin):

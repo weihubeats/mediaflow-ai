@@ -1,10 +1,52 @@
 [mediaflow-stage:gen_titles]
-请根据下面的文章信息生成 {{ title_count }} 个中文标题候选，输出 JSON：
-{"titles": [{"title": "...", "type": "tech_value|scene_pain|number_hook|question", "formula": "...", "explanation": "...", "score": 8.0}]}
+你是文章标题编辑。请基于当前文章正文生成 6-8 个标题候选，供作者重新选择或编辑微调。
 
-文章标题：{{ article_title }}
-正文摘录：
-{{ content_excerpt }}
+当前标题：{{ article_title }}
+目标平台：{{ platform }}
+目标读者：{{ target_audience }}
+候选数量：{{ title_count }}
+可用标题类型：{{ title_categories_text }}
 
-用户要求：{{ instruction }}
-只输出 JSON 对象，不要多余解释。
+用户偏好：{{ custom_instruction }}
+
+【文章正文】
+{{ article_content }}
+
+【证据清单（如有，只能引用其中出现的 evidence_id）】
+{{ evidence_list }}
+
+要求：
+1. 候选必须与正文一致；标题中的数字必须出现在正文中并关联对应 evidence_id，不得编造数字、结论或体验。
+2. 同一批候选覆盖不同的表达方向，不能只换词；至少覆盖 5 种标题类型。
+3. 类型只能使用：number_contrast / pain_point / strong_opinion / curiosity / project_value / experience / comparison。
+4. 不要使用「震惊」「吊打」「颠覆」「碾压」「秒杀」「史上最强」等营销词，不夸大结论。
+5. 每个候选包含 id、title、category、formula、explanation、score、score_breakdown（7 个维度：attractiveness、specificity、pain_point_match、core_point_match、factual_accuracy、length_fit、differentiation）、target_audience、evidence_ids、risk_flags、source_stage。评分仅为模型辅助判断，不是真实点击率预测。
+6. 标题长度优先 10-32 个中文字符，最多不超过 48 个字符。
+
+只输出一个 JSON 对象：
+{
+  "candidates": [
+    {
+      "id": "title-001",
+      "title": "候选标题",
+      "category": "project_value",
+      "formula": "价值 + 边界",
+      "explanation": "推荐理由",
+      "score": 8.5,
+      "score_breakdown": {
+        "attractiveness": 8.5,
+        "specificity": 9.0,
+        "pain_point_match": 8.0,
+        "core_point_match": 9.0,
+        "factual_accuracy": 9.0,
+        "length_fit": 8.5,
+        "differentiation": 8.0
+      },
+      "target_audience": "目标读者",
+      "evidence_ids": [],
+      "risk_flags": [],
+      "source_stage": "editor_regeneration"
+    }
+  ],
+  "recommended_candidate_id": "title-001"
+}

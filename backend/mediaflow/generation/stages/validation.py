@@ -7,6 +7,13 @@ from typing import Any
 from mediaflow.evidence import EvidenceStore
 from mediaflow.generation.context import StageInputView
 from mediaflow.generation.contracts import Stage, StageFailure
+from mediaflow.generation.editorial_engine import (
+    build_claim_attribution_report,
+    build_duplicate_viewpoint_report,
+    evaluate_expression_style,
+    render_claim_attributions_text,
+    render_expression_guidance,
+)
 from mediaflow.generation.fact_ledger import apply_fact_protected_revision
 from mediaflow.generation.profiles import (
     render_article_type_guidance,
@@ -14,6 +21,8 @@ from mediaflow.generation.profiles import (
 )
 from mediaflow.generation.schemas import (
     AuthorProfile,
+    DuplicateViewpointFinding,
+    DuplicateViewpointReport,
     EditorialBrief,
     EditorialQualityReport,
     FactualQualityReport,
@@ -28,12 +37,15 @@ from mediaflow.generation.schemas import (
     RevisionReport,
     StructuralQualityReport,
     TaskConfig,
+    TitleSet,
 )
 from mediaflow.generation.text import (
     apply_fixed_brand,
     content_hash,
     render_evidence_list,
 )
+from mediaflow.generation.titles import resolve_title_candidate
+from mediaflow.markdown.normalizer import normalize_markdown
 from mediaflow.quality.deterministic import (
     analyze_structure_quality,
     check_factual_rules,
@@ -216,6 +228,74 @@ def _extra_issue_id(prefix: str, existing: set[str], index: int) -> str:
     return candidate
 
 
+def _duplicates_text(report: DuplicateViewpointReport) -> str:
+    lines = [report.summary] if report.summary else []
+    for item in report.findings[:12]:
+        lines.append(
+            f"- {item.kind}（相似度 {item.similarity}）："
+            f"{item.first_location} ↔ {item.second_location}；建议：{item.suggestion}"
+        )
+    return "\n".join(lines) or "未发现重复观点"
+
+
+def _merge_model_duplicates(
+    report: DuplicateViewpointReport, payload: dict[str, Any] | None
+) -> DuplicateViewpointReport:
+    if not isinstance(payload, dict):
+        return report
+    raw = payload.get("duplicate_viewpoints") or payload.get("duplicate_findings")
+    if not isinstance(raw, list):
+        return report
+    findings = list(report.findings)
+    existing = {
+        (item.kind, item.first_location, item.second_location) for item in findings
+    }
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "same_viewpoint").strip()
+        first_location = str(
+            item.get("first_location") or item.get("location") or "正文"
+        ).strip()
+        second_location = str(item.get("second_location") or "").strip()
+        key = (kind, first_location, second_location)
+        if key in existing:
+            continue
+        existing.add(key)
+        try:
+            similarity = float(item.get("similarity") or 0)
+        except (TypeError, ValueError):
+            similarity = 0.0
+        findings.append(
+            DuplicateViewpointFinding(
+                finding_id=f"dup-model-{index:03d}",
+                kind=kind,
+                similarity=similarity,
+                first_location=first_location,
+                second_location=second_location,
+                first_excerpt=str(item.get("first_excerpt") or "")[:160],
+                second_excerpt=str(item.get("second_excerpt") or "")[:160],
+                message=str(item.get("message") or "编辑质量模型报告了重复观点")[:300],
+                suggestion=str(item.get("suggestion") or "合并或删除重复表达")[:300],
+                recommended_action="merge_or_delete_duplicate",
+            )
+        )
+    counts: dict[str, int] = {}
+    for finding in findings:
+        counts[finding.kind] = counts.get(finding.kind, 0) + 1
+    return DuplicateViewpointReport(
+        findings=findings,
+        has_duplicates=bool(findings),
+        counts_by_kind=counts,
+        summary=(
+            f"发现 {len(findings)} 处重复观点/结论/caveat/复述："
+            + "、".join(f"{key}={value}" for key, value in counts.items())
+            if findings
+            else "未发现需要处理的重复观点、结论、caveat 或换词复述"
+        ),
+    )
+
+
 class FinalQualityGateStage(Stage):
     """模型编辑/平台审查 → 问题任务化 → 自动修复 → 四层汇总与独立门禁。"""
 
@@ -227,6 +307,7 @@ class FinalQualityGateStage(Stage):
         "platform_profile",
         "editorial_brief",
         "article_outline",
+        "title_plan_set",
         "evidence_store",
         "revision_report",
         "factual_validation",
@@ -245,9 +326,31 @@ class FinalQualityGateStage(Stage):
         author_profile: AuthorProfile | None = inputs.author_profile
         platform_profile: PlatformProfile | None = inputs.platform_profile
         outline = inputs.article_outline
-        title = revision.title or (getattr(outline, "title", "") if outline is not None else "")
-        content = apply_fixed_brand(revision.content, author_profile)
+        planned_titles: TitleSet | None = inputs.get("title_plan_set")
+        fallback_title = (
+            (outline.working_title or outline.title)
+            if outline is not None
+            else revision.title
+        )
+        if planned_titles is not None:
+            title, _ = resolve_title_candidate(
+                planned_titles, fallback_title or revision.title
+            )
+        else:
+            title = fallback_title or revision.title
+        content = normalize_markdown(
+            apply_fixed_brand(revision.content, author_profile)
+        ).normalized
 
+        initial_claim_report = build_claim_attribution_report(content, store)
+        initial_duplicates = build_duplicate_viewpoint_report(content)
+        initial_expression = evaluate_expression_style(
+            content,
+            article_type=config.article_type.value,
+            platform=config.platform,
+            author_profile=author_profile,
+            target_audience=config.target_audience or brief.target_reader,
+        )
         base_vars: dict[str, Any] = {
             "article_title": title,
             "article_content": content,
@@ -267,6 +370,18 @@ class FinalQualityGateStage(Stage):
             "evidence_digest": render_evidence_list(store, limit=30, excerpt_chars=180),
             "fact_ledger": [item.model_dump(mode="json") for item in revision.fact_ledger],
             "fact_ledger_text": _fact_ledger_text(revision),
+            "claim_attributions": [
+                item.model_dump(mode="json") for item in initial_claim_report.claims
+            ],
+            "claim_attribution_text": render_claim_attributions_text(
+                initial_claim_report.claims
+            ),
+            "duplicate_viewpoints": initial_duplicates.model_dump(mode="json"),
+            "duplicate_viewpoints_text": _duplicates_text(initial_duplicates),
+            "expression_evaluation": initial_expression.model_dump(mode="json"),
+            "expression_guidance": render_expression_guidance(
+                config.article_type.value, config.platform
+            ),
         }
 
         editorial_payload: dict[str, Any] | None = None
@@ -311,6 +426,9 @@ class FinalQualityGateStage(Stage):
         platform_issues, platform_summary = _model_review_payload(
             platform_payload, "platform", default_code="platform_issue"
         )
+        editorial_duplicates = _merge_model_duplicates(
+            initial_duplicates, editorial_payload
+        )
 
         all_issues = dedupe_issues(
             [
@@ -331,7 +449,7 @@ class FinalQualityGateStage(Stage):
         for task in list(fix_tasks):
             if task.action != "remove_internal_ids":
                 continue
-            cleaned = remove_internal_ids(content)
+            cleaned = normalize_markdown(remove_internal_ids(content)).normalized
             changed = cleaned != content
             content = cleaned
             still_leaking = "internal_id_leak" in {
@@ -421,7 +539,7 @@ class FinalQualityGateStage(Stage):
                 list(revision.fact_ledger),
                 task=task.action,
             )
-            accepted_content = protection.content
+            accepted_content = normalize_markdown(protection.content).normalized
             fixed_ids = [
                 str(item)
                 for item in (payload.get("fixed_issue_ids") or [])
@@ -458,6 +576,7 @@ class FinalQualityGateStage(Stage):
             )
 
         # 3）重算确定性事实/结构规则，并把状态映射回 Issue（修复后仍存在的问题不能算 fixed）
+        content = normalize_markdown(content).normalized
         rechecked_factual = check_factual_rules(
             content, store, fact_ledger=revision.fact_ledger
         )
@@ -549,6 +668,25 @@ class FinalQualityGateStage(Stage):
             image_count=rechecked_structural.image_count,
             checks=rechecked_structural.checks,
         )
+        final_claim_report = build_claim_attribution_report(content, store)
+        final_duplicates = build_duplicate_viewpoint_report(content)
+        # 合并模型审查中额外发现的重复观点，保留确定性检测结果
+        final_duplicates = _merge_model_duplicates(
+            final_duplicates,
+            {
+                "duplicate_viewpoints": [
+                    item.model_dump(mode="json")
+                    for item in editorial_duplicates.findings
+                ]
+            },
+        )
+        final_expression = evaluate_expression_style(
+            content,
+            article_type=config.article_type.value,
+            platform=config.platform,
+            author_profile=author_profile,
+            target_audience=config.target_audience or brief.target_reader,
+        )
         editorial_report = EditorialQualityReport(
             issues=editorial_issues_final,
             passed=not any(
@@ -558,6 +696,11 @@ class FinalQualityGateStage(Stage):
             ),
             summary=editorial_summary,
             content_hash=content_hash(content),
+            claim_attributions=final_claim_report.claims,
+            claim_attribution_report=final_claim_report,
+            duplicate_report=final_duplicates,
+            duplicate_viewpoints=final_duplicates,
+            expression_evaluation=final_expression,
         )
         platform_report = PlatformQualityReport(
             issues=platform_issues_final,
@@ -599,6 +742,11 @@ class FinalQualityGateStage(Stage):
             summary=summary,
             content_hash=content_hash(content),
             layers=layers,
+            claim_attributions=final_claim_report.claims,
+            claim_attribution_report=final_claim_report,
+            duplicate_report=final_duplicates,
+            duplicate_viewpoints=final_duplicates,
+            expression_evaluation=final_expression,
         )
 
 
@@ -700,4 +848,5 @@ class PublishingStage(Stage):
             ready_to_publish=report.publishable,
             requires_confirmation=report.requires_confirmation,
             summary=report.summary,
+            title_candidate_id=article.title_candidate_id,
         )

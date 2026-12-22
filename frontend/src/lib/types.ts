@@ -729,11 +729,34 @@ export interface MarkdownHeading {
   line: number;
 }
 
+export interface MarkdownAstNode {
+  type: string;
+  start_line: number;
+  end_line: number;
+  level: number;
+  text: string;
+  attrs: Record<string, unknown>;
+  children: MarkdownAstNode[];
+}
+
 export interface MarkdownStructureReport {
   ok: boolean;
   issues: MarkdownIssue[];
   headings: MarkdownHeading[];
   counts: Record<string, number>;
+  /** 后端 Markdown Parser（markdown-it-py）生成的统一 AST */
+  ast?: {
+    nodes: MarkdownAstNode[];
+    issues: MarkdownIssue[];
+    counts: Record<string, number>;
+    headings: MarkdownHeading[];
+    parse_error: string | null;
+  };
+  ast_validation?: {
+    ok: boolean;
+    errors: MarkdownIssue[];
+    warnings: MarkdownIssue[];
+  };
 }
 
 export interface MarkdownImageFinding {
@@ -1494,12 +1517,39 @@ export interface PricingSettings {
   models: Record<string, Record<string, ModelPrice>>;
 }
 
+export interface TitleScoreBreakdown {
+  attractiveness?: number;
+  specificity?: number;
+  pain_point_match?: number;
+  core_point_match?: number;
+  factual_accuracy?: number;
+  length_fit?: number;
+  differentiation?: number;
+  [key: string]: number | undefined;
+}
+
 export interface TitleCandidate {
+  id: string;
   title: string;
-  type: string;
+  category: string;
   formula: string;
   explanation: string;
   score: number;
+  score_breakdown: TitleScoreBreakdown;
+  target_audience: string;
+  evidence_ids: string[];
+  risk_flags: string[];
+  source_stage: string;
+}
+
+export interface TitleSet {
+  candidates: TitleCandidate[];
+  recommended_candidate_id: string;
+  selected_candidate_id: string;
+  generation_model: string;
+  prompt_version: string;
+  generation_status: string;
+  instruction: string;
 }
 
 export interface OutlineSection {
@@ -3401,7 +3451,7 @@ export interface StyleCompareFeedbackPayload {
   add_to_learning?: boolean;
 }
 
-// ---- 新生成架构（13 阶段 Pipeline：generation_jobs / generation_stage_runs） ----
+// ---- 新生成架构（15 阶段 Pipeline：generation_jobs / generation_stage_runs） ----
 
 export interface ArticleStructureBlueprint {
   role: string;
@@ -3458,6 +3508,7 @@ export interface GenerationJob {
   tone: string;
   source_ids: string[];
   config: Record<string, unknown>;
+  config_snapshot?: RegenerationConfigSnapshot;
   custom_instruction: string;
   model: string;
   provider_name: string;
@@ -3537,6 +3588,7 @@ export interface FinalArticleData {
   gate_status: string;
   evidence_used: string[];
   content_hash: string;
+  title_candidate_id?: string;
 }
 
 export interface StyleConflict {
@@ -3845,6 +3897,8 @@ export interface GenerationJobDetail extends GenerationJob {
   stages: GenerationStageInfo[];
   validation: ValidationReportData | null;
   final_article: FinalArticleData | null;
+  title_set?: TitleSet | null;
+  title_plan_set?: TitleSet | null;
   style?: StyleResolutionSnapshot;
   trace?: GenerationTrace | null;
   evidence_trace?: EvidenceTrace | null;
@@ -3983,6 +4037,167 @@ export interface GenerationCreatePayload {
   tone?: string;
   author_profile?: { enabled?: boolean } | boolean | Record<string, unknown>;
   custom_instruction?: string;
+  model?: string;
+  model_parameters?: {
+    max_tokens?: number;
+    temperature?: number;
+    disable_thinking?: boolean;
+  };
+  template_id?: string;
+}
+
+export interface RegenerationModelParameters {
+  max_tokens?: number;
+  temperature?: number;
+  disable_thinking?: boolean;
+  [key: string]: unknown;
+}
+
+export interface RegenerationConfigSnapshot {
+  version?: number;
+  mode?: "create" | "inherit" | "reconfigure" | string;
+  source_job_id?: string | null;
+  submitted?: Record<string, unknown>;
+  submitted_config?: Record<string, unknown>;
+  template?: {
+    id?: string;
+    name?: string;
+    builtin?: boolean;
+    description?: string;
+  } | null;
+  template_source?: RegenerationConfigSnapshot["template"];
+  template_values?: Record<string, unknown> | null;
+  defaults?: Record<string, unknown>;
+  user_overrides?: Record<string, unknown>;
+  effective?: Record<string, unknown>;
+  effective_config?: Record<string, unknown>;
+  conflict_diagnostics?: Array<Record<string, unknown>>;
+  model?: {
+    provider?: string;
+    model?: string;
+    configured_model?: string;
+    parameters?: RegenerationModelParameters;
+    available?: boolean;
+  };
+  model_parameters?: RegenerationModelParameters;
+  preflight?: RegenerationPreflight | Record<string, unknown>;
+  diff?: RegenerationDiff | null;
+  created_at?: string;
+  template_id?: string | null;
+  interrupt?: boolean;
+}
+
+export interface RegenerationDiffField {
+  key: string;
+  label: string;
+  group?: string;
+  old: unknown;
+  new: unknown;
+  old_summary: string;
+  new_summary: string;
+}
+
+export interface RegenerationDiff {
+  changed_fields: RegenerationDiffField[];
+  changed_keys: string[];
+  structure_changed: boolean;
+  style_changed: boolean;
+  material_changed?: boolean;
+  model_changed?: boolean;
+  is_simple_polish: boolean;
+  impact_level: "low" | "medium" | "high" | string;
+  summary: string;
+  message: string;
+}
+
+export interface RegenerationPreflightCheck {
+  key: string;
+  label: string;
+  status: "pass" | "warning" | "error" | string;
+  message: string;
+  suggestion?: string;
+}
+
+export interface RegenerationPreflightWarning {
+  key: string;
+  label?: string;
+  severity?: string;
+  message: string;
+  suggestion?: string;
+}
+
+export interface RegenerationPreflight {
+  ok: boolean;
+  checks: RegenerationPreflightCheck[];
+  warnings: RegenerationPreflightWarning[];
+  suggestions: string[];
+  conflicts: Array<Record<string, unknown>>;
+  model?: {
+    provider?: string;
+    model?: string;
+    configured_model?: string;
+    parameters?: RegenerationModelParameters;
+    available?: boolean;
+  };
+  evidence?: { count?: number; previous_job_id?: string | null };
+  prompts?: {
+    required?: string[];
+    missing?: string[];
+    available?: string[];
+    checked?: number;
+  };
+  template?: { id?: string; name?: string; builtin?: boolean } | null;
+}
+
+export interface RegenerationPreviewResponse {
+  job_id: string;
+  source_job_id: string;
+  mode: "inherit" | "reconfigure" | string;
+  old_config: Record<string, unknown>;
+  new_config: Record<string, unknown>;
+  effective_config: Record<string, unknown>;
+  diff: RegenerationDiff;
+  preflight: RegenerationPreflight;
+  template: CreationTemplate | null;
+  config_snapshot: RegenerationConfigSnapshot;
+}
+
+export interface CreationTemplate {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  config: GenerationCreatePayload & Record<string, unknown>;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CreationTemplateList {
+  items: CreationTemplate[];
+  templates: CreationTemplate[];
+  builtin: CreationTemplate[];
+  custom: CreationTemplate[];
+  total: number;
+}
+
+export interface RegenerationPayload {
+  mode: "inherit" | "reconfigure";
+  template_id?: string;
+  custom_instruction?: string;
+  article_type?: string;
+  platform?: string;
+  target_audience?: string;
+  content_goal?: string;
+  target_words?: number;
+  tone?: string;
+  author_profile?: { enabled?: boolean } | boolean | Record<string, unknown>;
+  model?: string;
+  model_parameters?: RegenerationModelParameters;
+  source_ids?: string[];
+  manual_text?: string;
+  manual_title?: string;
+  interrupt?: boolean;
+  [key: string]: unknown;
 }
 
 export interface PromptVariableDefinition {

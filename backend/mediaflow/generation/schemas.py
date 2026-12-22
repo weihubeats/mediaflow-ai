@@ -47,11 +47,13 @@ class PipelineStage(StrEnum):
     ANGLE_PLANNING = "angle_planning"
     EDITORIAL_BRIEF = "editorial_brief"
     OUTLINE_GENERATION = "outline_generation"
+    TITLE_PLANNING = "title_planning"
     ARTICLE_DRAFTING = "article_drafting"
     EDITORIAL_REVISION = "editorial_revision"
     FACTUAL_VALIDATION = "factual_validation"
     STRUCTURAL_VALIDATION = "structural_validation"
     FINAL_QUALITY_GATE = "final_quality_gate"
+    TITLE_FINALIZATION = "title_finalization"
     PUBLISHING = "publishing"
 
 
@@ -65,11 +67,13 @@ STAGE_LABELS: dict[str, str] = {
     "angle_planning": "选题角度",
     "editorial_brief": "编辑 Brief",
     "outline_generation": "文章大纲",
+    "title_planning": "标题规划（多方向候选）",
     "article_drafting": "文章写作",
     "editorial_revision": "编辑修订",
     "factual_validation": "事实质量检查",
     "structural_validation": "结构质量检查",
     "final_quality_gate": "编辑/平台质量审查与发布门禁",
+    "title_finalization": "标题定稿（对照终稿校验）",
     "publishing": "发布打包",
 }
 
@@ -345,9 +349,42 @@ class OutlineSection(Artifact):
 
 
 class ArticleOutline(Artifact):
-    title: str
+    """文章大纲：working_title 是规划阶段工作标题，不直接作为最终发布标题。"""
+
+    working_title: str = ""
+    # 保留 title 字段供旧产物/局部调用读取；新阶段统一写 working_title 并同步该字段。
+    title: str = ""
     sections: list[OutlineSection] = Field(default_factory=list)
     total_target_words: int = 1500
+
+
+# ---- 标题领域模型（title_planning / title_finalization 共用） ----
+
+
+class TitleCandidate(Artifact):
+    """一个标题候选：评分是模型辅助判断，不是真实点击率预测。"""
+
+    id: str = ""
+    title: str
+    category: str = "project_value"
+    formula: str = ""
+    explanation: str = ""
+    score: float = 0.0
+    score_breakdown: dict[str, float] = Field(default_factory=dict)
+    target_audience: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
+    risk_flags: list[str] = Field(default_factory=list)
+    source_stage: str = ""
+
+
+class TitleSet(Artifact):
+    candidates: list[TitleCandidate] = Field(default_factory=list)
+    recommended_candidate_id: str = ""
+    selected_candidate_id: str = ""
+    generation_model: str = ""
+    prompt_version: str = ""
+    generation_status: str = "SUCCESS"  # SUCCESS / PARTIAL / FAILED
+    instruction: str = ""
 
 
 # ---- 阶段 8：文章写作 ----
@@ -370,6 +407,39 @@ class FactLedgerEntry(Artifact):
     negation_terms: list[str] = Field(default_factory=list)
     conclusion_terms: list[str] = Field(default_factory=list)
     hedges: list[str] = Field(default_factory=list)
+
+
+class ClaimAttributionRecord(Artifact):
+    """Claim Attribution Engine 的结构化记录：证据归属与正文表达分离。"""
+
+    claim_id: str
+    claim_text: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
+    # official_statement / source_verified / third_party_verified / user_experience / inference / unknown
+    attribution_type: str = "unknown"
+    verification_status: str = "unverified"
+    required_qualifier: str = ""
+    # 归属作用域：official_document / single_file / module / third_party_source / user_experience / inference
+    attribution_scope: str = ""
+    source_ids: list[str] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+    source_names: list[str] = Field(default_factory=list)
+    evidence_types: list[str] = Field(default_factory=list)
+    recommended_expression: str = ""
+    scope_limit: str = ""
+    location: str = ""
+
+
+ClaimAttribution = ClaimAttributionRecord
+ClaimRecord = ClaimAttributionRecord
+
+
+class ClaimAttributionReport(Artifact):
+    claims: list[ClaimAttributionRecord] = Field(default_factory=list)
+    by_type: dict[str, int] = Field(default_factory=dict)
+    table_attributions: list[dict[str, str]] = Field(default_factory=list)
+    unqualified_claims: list[str] = Field(default_factory=list)
+    summary: str = ""
 
 
 class DraftSection(Artifact):
@@ -395,6 +465,8 @@ class DraftSections(Artifact):
     content: str = ""
     word_count: int = 0
     fact_ledger: list[FactLedgerEntry] = Field(default_factory=list)
+    claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
+    claim_attribution_report: ClaimAttributionReport | None = None
 
 
 # ---- 阶段 9：编辑修订 ----
@@ -407,6 +479,27 @@ class RevisionChange(Artifact):
     description: str
     reason: str = ""
     accepted: bool = True
+    paragraph_index: int = 0
+    before: str = ""
+    after: str = ""
+    diff: str = ""
+
+
+class RevisionDiff(Artifact):
+    """一次段落/标题修改前后的 Diff 记录。"""
+
+    diff_id: str = ""
+    task: str = ""
+    location: str = ""
+    paragraph_index: int = 0
+    # rewrite / merge / split / delete / insert / reorder / rewrite_heading / rewrite_intro / rewrite_ending
+    action: str = "replace"
+    before: str = ""
+    after: str = ""
+    changed: bool = True
+    accepted: bool = True
+    reason: str = ""
+    unified_diff: str = ""
 
 
 class RevisionFactViolation(Artifact):
@@ -427,11 +520,74 @@ class EditTaskResult(Artifact):
     changes: list[RevisionChange] = Field(default_factory=list)
     failed_changes: list[RevisionChange] = Field(default_factory=list)
     violations: list[RevisionFactViolation] = Field(default_factory=list)
+    diffs: list[RevisionDiff] = Field(default_factory=list)
+    failed_diffs: list[RevisionDiff] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     # 可观测：每个修订任务前后的内容指纹与引入的 Markdown 结构问题
     before_hash: str = ""
     after_hash: str = ""
     introduced_structural_issues: list[dict[str, str]] = Field(default_factory=list)
+
+
+class DuplicateViewpointFinding(Artifact):
+    finding_id: str = ""
+    # same_viewpoint / repeated_conclusion / repeated_caveat / opening_ending_repeat / paraphrased_paragraph
+    kind: str = "same_viewpoint"
+    similarity: float = 0.0
+    first_location: str = ""
+    first_excerpt: str = ""
+    second_location: str = ""
+    second_excerpt: str = ""
+    message: str = ""
+    suggestion: str = ""
+    recommended_action: str = ""
+
+
+class DuplicateViewpointReport(Artifact):
+    findings: list[DuplicateViewpointFinding] = Field(default_factory=list)
+    has_duplicates: bool = False
+    counts_by_kind: dict[str, int] = Field(default_factory=dict)
+    summary: str = ""
+
+
+class ExpressionStyleDimension(Artifact):
+    key: str
+    label: str
+    score: float = 0.0
+    status: str = "adequate"  # strong / adequate / weak
+    evidence: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+
+
+class ExpressionStyleEvaluation(Artifact):
+    article_type: str = ""
+    platform: str = ""
+    target_profile: str = ""
+    overall_score: float = 0.0
+    dimensions: list[ExpressionStyleDimension] = Field(default_factory=list)
+    scores: dict[str, float] = Field(default_factory=dict)
+    strengths: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    over_conservative_count: int = 0
+    over_conservative_phrases: list[str] = Field(default_factory=list)
+    research_report_term_count: int = 0
+    research_report_terms: list[str] = Field(default_factory=list)
+    personal_voice_markers: list[str] = Field(default_factory=list)
+    emoji_count: int = 0
+    colloquial_marker_count: int = 0
+    based_on_emoji_or_colloquial: bool = False
+    method_note: str = ""
+    summary: str = ""
+
+
+ExpressionStyleReport = ExpressionStyleEvaluation
+ExpressionDimension = ExpressionStyleDimension
+ExpressionEvaluation = ExpressionStyleEvaluation
+
+
+DuplicateFinding = DuplicateViewpointFinding
+DuplicateReport = DuplicateViewpointReport
 
 
 class RevisionReport(Artifact):
@@ -443,6 +599,13 @@ class RevisionReport(Artifact):
     fact_ledger: list[FactLedgerEntry] = Field(default_factory=list)
     task_results: list[EditTaskResult] = Field(default_factory=list)
     failed_changes: list[RevisionFactViolation] = Field(default_factory=list)
+    revision_diffs: list[RevisionDiff] = Field(default_factory=list)
+    diffs: list[RevisionDiff] = Field(default_factory=list)
+    claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
+    claim_attribution_report: ClaimAttributionReport | None = None
+    duplicate_report: DuplicateViewpointReport | None = None
+    duplicate_viewpoints: DuplicateViewpointReport | None = None
+    expression_evaluation: ExpressionStyleEvaluation | None = None
 
 
 # ---- 阶段 10-12：Article Quality Engine / Publishing Gate ----
@@ -493,6 +656,11 @@ class EditorialQualityReport(Artifact):
     passed: bool = True
     summary: str = ""
     content_hash: str = ""
+    claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
+    claim_attribution_report: ClaimAttributionReport | None = None
+    duplicate_report: DuplicateViewpointReport | None = None
+    duplicate_viewpoints: DuplicateViewpointReport | None = None
+    expression_evaluation: ExpressionStyleEvaluation | None = None
 
 
 class PlatformQualityReport(Artifact):
@@ -540,6 +708,11 @@ class QualityReport(Artifact):
     summary: str = ""
     content_hash: str = ""
     layers: dict[str, str] = Field(default_factory=dict)
+    claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
+    claim_attribution_report: ClaimAttributionReport | None = None
+    duplicate_report: DuplicateViewpointReport | None = None
+    duplicate_viewpoints: DuplicateViewpointReport | None = None
+    expression_evaluation: ExpressionStyleEvaluation | None = None
 
 
 class FinalArticle(Artifact):
@@ -549,6 +722,7 @@ class FinalArticle(Artifact):
     gate_status: str
     evidence_used: list[str] = Field(default_factory=list)
     content_hash: str = ""
+    title_candidate_id: str = ""
 
 
 # ---- 阶段 13：发布打包 ----
@@ -564,6 +738,7 @@ class PublicationPackage(Artifact):
     ready_to_publish: bool
     requires_confirmation: bool = False
     summary: str = ""
+    title_candidate_id: str = ""
 
 
 class StageOutputMap:
@@ -578,10 +753,12 @@ STAGE_OUTPUT_MODELS: dict[str, type[Artifact]] = {
     "angle_planning": AnglePlan,
     "editorial_brief": EditorialBrief,
     "outline_generation": ArticleOutline,
+    "title_planning": TitleSet,
     "article_drafting": DraftSections,
     "editorial_revision": RevisionReport,
     "factual_validation": FactualQualityReport,
     "structural_validation": StructuralQualityReport,
     "final_quality_gate": QualityReport,
+    "title_finalization": TitleSet,
     "publishing": PublicationPackage,
 }

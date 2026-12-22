@@ -396,7 +396,7 @@ describe("Run 详情可观测性界面", () => {
       </Routes>,
       "/studio/runs/job-a",
     );
-    await waitFor(() => expect(screen.getByText("13 阶段执行进度")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("15 阶段执行进度")).toBeTruthy());
     fireEvent.click(screen.getByText("执行时间线"));
     await waitFor(() => expect(screen.getByText("阶段执行时间线")).toBeTruthy());
     expect(screen.getByText("问题定位（1）")).toBeTruthy();

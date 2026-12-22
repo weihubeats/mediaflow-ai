@@ -133,7 +133,7 @@ async def test_generation_pipeline_end_to_end(client, scripted_provider):
     assert job["status"] == "SUCCEEDED", job.get("error_message")
     assert job["current_stage"] == "publishing"
     assert job["retry_count"] == 0
-    assert len(job["stages"]) == 13
+    assert len(job["stages"]) == 15
     assert [stage["key"] for stage in job["stages"]] == list(STAGE_SEQUENCE)
     assert all(stage["status"] == "SUCCESS" for stage in job["stages"])
     assert job["article_id"]
@@ -172,6 +172,7 @@ async def test_generation_pipeline_end_to_end(client, scripted_provider):
             "gen_angle_planning",
             "gen_editorial_brief",
             "gen_outline_generation",
+            "gen_title_planning",
         ]
         + ["gen_article_drafting"] * len(outline_sections)
         + ["gen_editorial_revision"] * 7
@@ -179,6 +180,7 @@ async def test_generation_pipeline_end_to_end(client, scripted_provider):
             "gen_factual_validation",
             "gen_editorial_quality",
             "gen_platform_quality",
+            "gen_title_finalization",
         ]
     )
     assert runs["research_analysis"]["trace"] == {"calls": []}
@@ -206,7 +208,15 @@ async def test_generation_pipeline_end_to_end(client, scripted_provider):
     assert report["publishable"] is True
     assert report["content_hash"]
     assert job["validation"]["status"] == report["status"]
-    assert job["final_article"]["title"] == artifacts["outline_generation"]["title"]
+    title_set = artifacts["title_set"]
+    assert len(title_set["candidates"]) >= 6
+    selected_title = next(
+        item["title"]
+        for item in title_set["candidates"]
+        if item["id"] == title_set["selected_candidate_id"]
+    )
+    assert job["final_article"]["title"] == selected_title
+    assert job["final_article"]["title_candidate_id"] == title_set["selected_candidate_id"]
     assert job["final_article"]["content"] == artifacts["editorial_revision"]["content"]
     assert job["final_article"]["gate_status"] == report["status"]
     assert job["final_article"]["word_count"] > 0
@@ -371,6 +381,7 @@ async def test_stage_failure_keeps_artifacts_and_retry_from_stage(client, script
         "gen_factual_validation",
         "gen_editorial_quality",
         "gen_platform_quality",
+        "gen_title_finalization",
     ]  # 仅重跑失败阶段及其后续检查阶段
     assert job_done["artifacts"]["final_quality_gate"]["status"] in ("PASSED", "WARNING")
     factual_runs = [
@@ -540,7 +551,7 @@ async def test_list_jobs_filters_and_prompt_api(client, scripted_provider):
     # Prompt 管理 API：只允许 gen_*，保存后版本提升
     prompt_list = (await client.get("/api/v1/prompts")).json()
     keys = {item["key"] for item in prompt_list["items"]}
-    assert len(keys) == 13 and all(key.startswith("gen_") for key in keys)
+    assert len(keys) == 15 and all(key.startswith("gen_") for key in keys)
     detail = (await client.get("/api/v1/prompts/gen_titles")).json()
     assert detail["key"] == "gen_titles" and detail["content"]
     saved = await client.put(

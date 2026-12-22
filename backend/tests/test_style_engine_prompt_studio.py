@@ -228,7 +228,7 @@ async def test_style_reference_lifecycle_and_style_api(client):
 
 async def test_prompt_studio_catalog_versions_diff_publish_rollback_and_render(client):
     catalog = (await client.get("/api/v1/prompts")).json()
-    assert len(catalog["items"]) == 13
+    assert len(catalog["items"]) == 15
     first = catalog["items"][0]
     for field in (
         "key",

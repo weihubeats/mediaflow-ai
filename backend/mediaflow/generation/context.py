@@ -27,12 +27,14 @@ class PipelineState(BaseModel):
     angle_plan: Any | None = None
     editorial_brief: Any | None = None
     article_outline: Any | None = None
+    title_plan_set: Any | None = None
     draft_sections: Any | None = None
     revision_report: Any | None = None
     factual_validation: Any | None = None
     structural_validation: Any | None = None
     validation_report: Any | None = None
     final_article: Any | None = None
+    title_set: Any | None = None
     publication_package: Any | None = None
 
     # 兼容 stage key -> artifact field
@@ -46,11 +48,13 @@ class PipelineState(BaseModel):
             "angle_planning": "angle_plan",
             "editorial_brief": "editorial_brief",
             "outline_generation": "article_outline",
+            "title_planning": "title_plan_set",
             "article_drafting": "draft_sections",
             "editorial_revision": "revision_report",
             "factual_validation": "factual_validation",
             "structural_validation": "structural_validation",
             "final_quality_gate": "validation_report",
+            "title_finalization": "title_set",
             "publishing": "publication_package",
         }
         return mapping[stage_key]
@@ -78,6 +82,11 @@ class PipelineState(BaseModel):
                     result[stage] = value.model_dump(mode="json")
                 else:
                     result[stage] = value
+        # TitleSet 独立可读取：同时保留阶段键与领域键，便于 API/审计直接定位。
+        if self.title_plan_set is not None and hasattr(self.title_plan_set, "model_dump"):
+            result["title_plan_set"] = self.title_plan_set.model_dump(mode="json")
+        if self.title_set is not None and hasattr(self.title_set, "model_dump"):
+            result["title_set"] = self.title_set.model_dump(mode="json")
         return result
 
     @classmethod

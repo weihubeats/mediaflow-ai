@@ -13,6 +13,8 @@ from datetime import date
 from xml.sax.saxutils import escape as xml_escape
 
 from mediaflow.core.errors import ValidationError
+from mediaflow.markdown.ast import validate_markdown_ast
+from mediaflow.markdown.normalizer import normalize_markdown
 from mediaflow.publishers.base import PublishResult
 from mediaflow.publishers.formatting import (
     Block,
@@ -20,7 +22,6 @@ from mediaflow.publishers.formatting import (
     render_plain_text,
     render_standalone_html,
 )
-from mediaflow.publishers.markdown_normalizer import normalize_markdown
 from mediaflow.publishers.themes import DEFAULT_THEME, Theme
 from mediaflow.storage.base import StorageProvider
 
@@ -593,6 +594,28 @@ async def export_article(
         raise ValidationError("导出文章标题不能为空")
     # 导出与预览/发布共用同一份规范化 Markdown（修复错误转义/空行/重复参考来源，代码与公式原样保留）
     content_markdown = normalize_markdown(content_markdown or "").normalized
+    ast_validation = validate_markdown_ast(content_markdown, main_title=title)
+    # 导出同样不允许无法解析的 Markdown、未闭合/不支持的扩展块与内部标识泄漏；
+    # 标题层级问题由预览/发布门禁负责（旧文章导出保持可用，但在发布前会被阻断）。
+    export_blocking_codes = {
+        "unclosed_code_fence",
+        "unclosed_directive",
+        "stray_directive_close",
+        "unsupported_directive",
+        "markdown_parse_error",
+        "malformed_table",
+        "table_column_mismatch",
+        "malformed_image",
+        "malformed_link",
+        "internal_id_leak",
+    }
+    export_errors = [
+        issue["message"]
+        for issue in ast_validation["errors"]
+        if issue.get("code") in export_blocking_codes
+    ]
+    if export_errors:
+        raise ValidationError("导出前 Markdown 校验未通过：" + "；".join(export_errors))
 
     base = export_base(article_id, title)
     rewritten, files, mapping = await collect_images(content_markdown or "", storage)

@@ -312,51 +312,97 @@ class AIService:
     async def generate_titles_for_article(
         self, article_id: str, *, instruction: str = ""
     ) -> dict:
-        """为文章独立生成标题候选（不改写文章标题/正文，AI 期间零事务）。"""
+        """编辑器内重新生成标题：统一走 TitleSet 标题引擎（不覆盖正文）。"""
+        from sqlalchemy import select
+
+        from mediaflow.evidence import EvidenceStore
+        from mediaflow.generation.models import GenerationJob
         from mediaflow.generation.prompt_store import PromptStore
         from mediaflow.generation.runtime import extract_json_object
+        from mediaflow.generation.text import render_evidence_list
+        from mediaflow.generation.titles import (
+            TITLE_CATEGORIES,
+            TITLE_CATEGORY_LABELS,
+            TitleSetError,
+            build_title_set,
+        )
 
         article = await ArticleService(self._factory).get(article_id)
         body_text = (article.content or "").strip()
         if not body_text and not (article.title or "").strip():
             raise ValidationError("文章标题与正文均为空，无法生成标题候选")
 
+        platform = "wechat"
+        target_audience = ""
+        evidence_store = EvidenceStore()
+        async with self._factory() as session:
+            job = (
+                await session.execute(
+                    select(GenerationJob)
+                    .where(GenerationJob.article_id == article_id)
+                    .order_by(GenerationJob.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if job is not None:
+            platform = job.platform or platform
+            config = job.config if isinstance(job.config, dict) else {}
+            target_audience = str(config.get("target_audience") or "").strip()
+            artifacts = job.artifacts if isinstance(job.artifacts, dict) else {}
+            raw_store = artifacts.get("evidence_extraction")
+            if isinstance(raw_store, dict):
+                try:
+                    evidence_store = EvidenceStore.model_validate(raw_store)
+                except Exception:  # noqa: BLE001 历史数据不阻断标题生成
+                    evidence_store = EvidenceStore()
+
+        categories_text = "、".join(
+            f"{key}（{TITLE_CATEGORY_LABELS[key]}）" for key in TITLE_CATEGORIES
+        )
         rendered = await PromptStore(self._factory).render(
             "gen_titles",
             {
-                "title_count": 6,
                 "article_title": article.title or "",
-                "content_excerpt": body_text[:1600],
-                "instruction": (instruction or "").strip() or "无特殊要求",
+                "platform": platform,
+                "target_audience": target_audience or "文章目标读者",
+                "title_count": 8,
+                "title_categories_text": categories_text,
+                "custom_instruction": (instruction or "").strip() or "（无额外要求）",
+                "article_content": body_text[:12000],
+                "evidence_list": render_evidence_list(
+                    evidence_store, limit=40, excerpt_chars=240
+                ),
             },
         )
         ai_config = await self._settings.get(SETTING_AI)
         provider = self.build_provider(ai_config)
         result = await provider.generate(
-            GenerateRequest(prompt=rendered.text, max_tokens=2048, temperature=0.65)
+            GenerateRequest(
+                prompt=rendered.text,
+                max_tokens=4096,
+                temperature=0.6,
+                json_mode=True,
+            )
         )
         data = extract_json_object(result.text)
-        titles = []
-        for item in (data.get("titles") or [])[:8]:
-            if not isinstance(item, dict) or not str(item.get("title") or "").strip():
-                continue
-            titles.append(
-                {
-                    "title": str(item["title"]).strip(),
-                    "type": str(item.get("type") or "tech_value"),
-                    "formula": str(item.get("formula") or ""),
-                    "explanation": str(item.get("explanation") or ""),
-                    "score": float(item.get("score") or 7.0),
-                }
+        try:
+            title_set = build_title_set(
+                data,
+                source_stage="editor_regeneration",
+                target_audience=target_audience,
+                evidence_store=evidence_store,
+                final_content=body_text,
+                strict_body=True,
+                fallback_titles=[article.title or ""],
+                instruction=(instruction or "").strip(),
+                model=result.model,
+                prompt_version=rendered.version,
+                min_candidates=6,
+                max_candidates=8,
             )
-        if not titles:
-            raise ExternalServiceError("模型未返回有效标题候选")
-        return {
-            "titles": titles,
-            "template_version": rendered.version,
-            "model": result.model,
-            "provider": result.provider,
-        }
+        except TitleSetError as exc:
+            raise ExternalServiceError(f"模型未返回有效标题候选：{exc}") from exc
+        return title_set.model_dump(mode="json")
 
 
 # ---- handler：AI 生成任务 ----

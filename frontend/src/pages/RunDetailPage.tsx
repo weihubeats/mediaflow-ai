@@ -13,10 +13,22 @@ import {
   Square,
   XCircle,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { MarkdownPreview } from "@/components/markdown/MarkdownPreview";
+import { TitleCandidatesPanel } from "@/components/editor/TitleCandidatesPanel";
+import { ArticleBodyEditorTab } from "@/components/generation/ArticleBodyEditorTab";
+import { MaterialEvidenceTab } from "@/components/generation/MaterialEvidenceTab";
+import { QualityDiagnosisTab } from "@/components/generation/QualityDiagnosisTab";
+import { RegenerateRunDialog } from "@/components/generation/RegenerateRunDialog";
+import { RunOverviewTab } from "@/components/generation/RunOverviewTab";
+import { StageTraceAudit } from "@/components/generation/StageTraceAudit";
+import type {
+  EditorIssueFocus,
+  RunWorkbenchTab,
+  WorkbenchEditOperation,
+} from "@/components/generation/workbenchTypes";
 import { Button } from "@/components/ui/Button";
 import {
   Badge,
@@ -28,9 +40,10 @@ import {
   Spinner,
 } from "@/components/ui/Card";
 import { Dialog } from "@/components/ui/Dialog";
-import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
+import { Select } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
 import type {
+  ArticleDetail,
   AuthorProfileData,
   EvidenceTrace,
   EvidenceTraceEvidence,
@@ -45,6 +58,7 @@ import type {
   PlatformProfileData,
   StyleResolution,
   ValidationIssueItem,
+  ValidationReportData,
 } from "@/lib/types";
 import { cn, formatDuration, formatTime } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
@@ -115,28 +129,98 @@ type DetailTab =
   | "validation"
   | "final";
 
-/** 单条生成任务详情：13 阶段状态、stage_runs 调用追踪、产物、校验报告与终稿。 */
+const WORKBENCH_TABS: Array<{ key: RunWorkbenchTab; label: string }> = [
+  { key: "overview", label: "创作概览" },
+  { key: "titles", label: "标题管理" },
+  { key: "editor", label: "正文编辑与预览" },
+  { key: "quality", label: "质量诊断" },
+  { key: "trace", label: "阶段 Trace" },
+  { key: "materials", label: "素材与证据" },
+];
+
+function resolveValidation(job: GenerationJobDetail): ValidationReportData | null {
+  if (job.validation) return job.validation;
+  const artifacts = job.artifacts ?? {};
+  for (const key of ["final_quality_gate", "validation_report"]) {
+    const value = artifacts[key];
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return value as ValidationReportData;
+    }
+  }
+  return null;
+}
+
+function resolveQualityIssues(validation: ValidationReportData | null): ValidationIssueItem[] {
+  if (!validation) return [];
+  if (validation.issues?.length) return validation.issues;
+  const result: ValidationIssueItem[] = [];
+  const seen = new Set<string>();
+  for (const issue of [
+    ...(validation.blockers ?? []),
+    ...(validation.warnings ?? []),
+    ...(validation.suggestions ?? []),
+  ]) {
+    const key = issue.issue_id || `${issue.code || ""}:${issue.message || ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(issue);
+  }
+  return result;
+}
+
+/** 单条生成任务详情：创作工作台（概览 / 标题 / 正文 / 质量 / Trace / 证据）。 */
 export function RunDetailPage() {
   const { runId = "" } = useParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const setLastActiveRunId = useUiStore((s) => s.setLastActiveRunId);
   const pushToast = useUiStore((s) => s.pushToast);
+  const autoSaveEnabled = useUiStore((s) => s.autoSaveEnabled);
+  const setAutoSaveEnabled = useUiStore((s) => s.setAutoSaveEnabled);
 
   const [activeStage, setActiveStage] = useState("");
   const [activeAttemptId, setActiveAttemptId] = useState("");
+  const [workbenchTab, setWorkbenchTab] = useState<RunWorkbenchTab | null>("overview");
   const [tab, setTab] = useState<DetailTab>("stage");
   const [retryOpen, setRetryOpen] = useState(false);
   const [retryFromStage, setRetryFromStage] = useState("");
   const [regenOpen, setRegenOpen] = useState(false);
-  const [regenInstruction, setRegenInstruction] = useState("");
-  const [regenWords, setRegenWords] = useState(3000);
-  const [regenArticleType, setRegenArticleType] = useState("");
-  const [regenInterrupt, setRegenInterrupt] = useState(false);
+
+  const [editorContent, setEditorContent] = useState("");
+  const [editorBaseline, setEditorBaseline] = useState("");
+  const [editorTitle, setEditorTitle] = useState("");
+  const [editorVersionNo, setEditorVersionNo] = useState<number | null>(null);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [editorSaveState, setEditorSaveState] = useState("已同步");
+  const [editorInitializedKey, setEditorInitializedKey] = useState<string | null>(null);
+  const [editorFocusIssue, setEditorFocusIssue] = useState<EditorIssueFocus | null>(null);
+  const [editOperations, setEditOperations] = useState<WorkbenchEditOperation[]>([]);
+  const editorDirtyRef = useRef(false);
+  const editorContentRef = useRef("");
+  const editorUpdatedAtRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (runId) setLastActiveRunId(runId);
   }, [runId, setLastActiveRunId]);
+
+  useEffect(() => {
+    setWorkbenchTab("overview");
+    setTab("stage");
+    setActiveStage("");
+    setActiveAttemptId("");
+    setEditorContent("");
+    setEditorBaseline("");
+    setEditorTitle("");
+    setEditorVersionNo(null);
+    setEditorDirty(false);
+    setEditorSaveState("已同步");
+    setEditorInitializedKey(null);
+    setEditorFocusIssue(null);
+    setEditOperations([]);
+    editorDirtyRef.current = false;
+    editorContentRef.current = "";
+    editorUpdatedAtRef.current = null;
+  }, [runId]);
 
   const jobQuery = useQuery({
     queryKey: ["generation-job", runId],
@@ -147,6 +231,14 @@ export function RunDetailPage() {
       if (!data) return 1500;
       return isTerminal(data.status) ? false : 1500;
     },
+  });
+
+  const articleQuery = useQuery({
+    queryKey: ["article", jobQuery.data?.article_id],
+    queryFn: () => api.getArticle(jobQuery.data!.article_id as string),
+    enabled:
+      Boolean(jobQuery.data?.article_id) &&
+      (workbenchTab === "overview" || workbenchTab === "editor"),
   });
 
   const recentJobs = useQuery({
@@ -191,32 +283,6 @@ export function RunDetailPage() {
       pushToast({ tone: "danger", title: "重试失败", description: (err as ApiError).message }),
   });
 
-  const regenMutation = useMutation({
-    mutationFn: () =>
-      api.regenerateGenerationJob(runId, {
-        custom_instruction: regenInstruction.trim() || undefined,
-        target_words: regenWords,
-        article_type: regenArticleType || undefined,
-        interrupt: regenInterrupt || undefined,
-      }),
-    onSuccess: (res) => {
-      setRegenOpen(false);
-      queryClient.invalidateQueries({ queryKey: ["generation-jobs"] });
-      pushToast({
-        tone: "success",
-        title: "已创建新生成任务",
-        description: "完成后将写回同一篇文章的新版本，历史版本可对比/回退",
-      });
-      if (res?.job?.id) navigate(`/studio/runs/${res.job.id}`);
-    },
-    onError: (err) =>
-      pushToast({
-        tone: "danger",
-        title: "重新生产失败",
-        description: (err as ApiError).message,
-      }),
-  });
-
   const job = jobQuery.data;
 
   const stageRunsByStage = useMemo(() => {
@@ -254,13 +320,187 @@ export function RunDetailPage() {
     setActiveAttemptId("");
   }, [activeStage]);
 
-  // 打开重新生产弹窗时带入当前配置
+  // 正文编辑器初始化：优先文章当前版本，文章不可用时回退终稿内容（只读预览语义由保存按钮状态兜底）
   useEffect(() => {
-    if (!regenOpen || !job) return;
-    setRegenInstruction(job.custom_instruction || "");
-    setRegenWords(job.target_words || 3000);
-    setRegenArticleType(job.article_type || "");
-  }, [regenOpen, job]);
+    const data = articleQuery.data;
+    if (!data) return;
+    if (editorInitializedKey === data.id && editorDirtyRef.current) return;
+    if (
+      editorInitializedKey === data.id &&
+      editorUpdatedAtRef.current === data.updated_at &&
+      editorContentRef.current === data.content
+    ) {
+      return;
+    }
+    setEditorContent(data.content);
+    setEditorBaseline(data.content);
+    editorContentRef.current = data.content;
+    setEditorTitle(data.title);
+    editorUpdatedAtRef.current = data.updated_at ?? null;
+    setEditorVersionNo(data.current_version_no);
+    setEditorInitializedKey(data.id);
+    setEditorDirty(false);
+    editorDirtyRef.current = false;
+    setEditorSaveState(`已同步 v${data.current_version_no}`);
+  }, [articleQuery.data, editorInitializedKey]);
+
+  useEffect(() => {
+    if (articleQuery.data) return;
+    if (!job || workbenchTab !== "editor") return;
+    if (job.article_id && !articleQuery.isError) return;
+    const final = job.final_article;
+    if (!final) return;
+    const key = `fallback:${job.id}`;
+    if (editorInitializedKey === key) return;
+    setEditorContent(final.content);
+    setEditorBaseline(final.content);
+    editorContentRef.current = final.content;
+    setEditorTitle(final.title);
+    editorUpdatedAtRef.current = null;
+    setEditorVersionNo(null);
+    setEditorInitializedKey(key);
+    setEditorDirty(false);
+    editorDirtyRef.current = false;
+    setEditorSaveState(
+      job.article_id ? "文章接口暂不可用，已加载终稿内容" : "未关联文章，仅本地编辑",
+    );
+  }, [articleQuery.data, articleQuery.isError, workbenchTab, job, editorInitializedKey]);
+
+  const saveEditorMutation = useMutation({
+    mutationFn: async ({
+      content,
+    }: {
+      content: string;
+      silent?: boolean;
+    }): Promise<ArticleDetail> => {
+      const articleId = jobQuery.data?.article_id;
+      if (!articleId) throw new Error("当前 Run 尚未关联可保存文章");
+      return api.updateArticle(articleId, {
+        content,
+        ...(editorUpdatedAtRef.current
+          ? { expected_updated_at: editorUpdatedAtRef.current }
+          : {}),
+      });
+    },
+    onSuccess: (updated, variables) => {
+      const now = formatTime(new Date().toISOString()).split(" ").slice(-1)[0] ?? "";
+      const before = editorBaseline;
+      setEditorBaseline(updated.content);
+      setEditorTitle(updated.title);
+      editorUpdatedAtRef.current = updated.updated_at ?? null;
+      setEditorVersionNo(updated.current_version_no);
+      if (editorContentRef.current === variables.content) {
+        setEditorContent(updated.content);
+        editorContentRef.current = updated.content;
+        setEditorDirty(false);
+        editorDirtyRef.current = false;
+      } else {
+        const stillDirty = editorContentRef.current !== updated.content;
+        setEditorDirty(stillDirty);
+        editorDirtyRef.current = stillDirty;
+      }
+      setEditorSaveState(
+        variables.silent ? `已自动保存 ${now}` : `已保存 ${now}`,
+      );
+      const articleId = jobQuery.data?.article_id;
+      if (articleId) {
+        queryClient.setQueryData(["article", articleId], updated);
+        queryClient.invalidateQueries({ queryKey: ["articles"] });
+      }
+      if (before !== updated.content) {
+        setEditOperations((prev) =>
+          [
+            {
+              id: `body-${Date.now()}-${prev.length}`,
+              time: now,
+              kind: "body",
+              summary: "保存正文修改",
+              before,
+              after: updated.content,
+            },
+            ...prev,
+          ].slice(0, 60),
+        );
+      }
+      if (!variables.silent) {
+        pushToast({ tone: "success", title: "正文已保存", description: "标题未在本操作中变更" });
+      }
+    },
+    onError: (err, variables) => {
+      const message = (err as ApiError).message || "保存正文失败";
+      setEditorSaveState(`保存失败：${message}`);
+      if (!variables?.silent) {
+        pushToast({ tone: "danger", title: "保存正文失败", description: message });
+      }
+    },
+  });
+
+  const saveVersionMutation = useMutation({
+    mutationFn: async () => {
+      const articleId = jobQuery.data?.article_id;
+      if (!articleId) throw new Error("当前 Run 尚未关联文章");
+      if (editorDirtyRef.current) {
+        const updated = await api.updateArticle(articleId, {
+          content: editorContentRef.current,
+          ...(editorUpdatedAtRef.current
+            ? { expected_updated_at: editorUpdatedAtRef.current }
+            : {}),
+        });
+        queryClient.setQueryData(["article", articleId], updated);
+        setEditorContent(updated.content);
+        setEditorBaseline(updated.content);
+        editorContentRef.current = updated.content;
+        setEditorTitle(updated.title);
+        editorUpdatedAtRef.current = updated.updated_at ?? null;
+        setEditorVersionNo(updated.current_version_no);
+        setEditorDirty(false);
+        editorDirtyRef.current = false;
+      }
+      return api.saveVersion(articleId, "RunDetailPage 手动保存版本", "manual");
+    },
+    onSuccess: (version) => {
+      const articleId = jobQuery.data?.article_id;
+      if (articleId) {
+        queryClient.invalidateQueries({ queryKey: ["article", articleId] });
+        queryClient.invalidateQueries({ queryKey: ["versions", articleId] });
+      }
+      setEditorVersionNo(version.version_no);
+      setEditorSaveState(`已同步 v${version.version_no}`);
+      setEditOperations((prev) =>
+        [
+          {
+            id: `version-${version.version_no}-${Date.now()}`,
+            time: formatTime(new Date().toISOString()).split(" ").slice(-1)[0] ?? "",
+            kind: "version",
+            summary: `保存文章版本 v${version.version_no}`,
+            after: version.title,
+          },
+          ...prev,
+        ].slice(0, 60),
+      );
+      pushToast({
+        tone: "success",
+        title: `已保存版本 v${version.version_no}`,
+        description: "正文修改已落库，可在 Trace 中追溯本次操作",
+      });
+    },
+    onError: (err) =>
+      pushToast({
+        tone: "danger",
+        title: "保存版本失败",
+        description: (err as ApiError).message,
+      }),
+  });
+
+  // 自动保存：仅保存正文，不触碰标题；保存中不重复触发
+  useEffect(() => {
+    if (!autoSaveEnabled || !jobQuery.data?.article_id || !editorDirty) return;
+    if (saveEditorMutation.isPending) return;
+    const timer = window.setTimeout(() => {
+      saveEditorMutation.mutate({ content: editorContentRef.current, silent: true });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [autoSaveEnabled, editorContent, editorDirty, jobQuery.data?.article_id, saveEditorMutation.isPending]);
 
   if (jobQuery.isPending) {
     return (
@@ -283,25 +523,157 @@ export function RunDetailPage() {
   const running = job.status === "PENDING" || job.status === "RUNNING";
   const canRetry = job.status === "FAILED" || job.status === "CANCELLED";
   const activeStageInfo = job.stages.find((s) => s.key === activeStage);
-  const validation = job.validation;
+  const validation = resolveValidation(job);
   const finalArticle = job.final_article;
   const artifacts = job.artifacts ?? {};
   const artifactKeys = Object.keys(artifacts);
+  const editorQualityIssues = resolveQualityIssues(validation);
+  const currentTitle = finalArticle?.title || editorTitle || "";
+  const selectedTitleCandidate = job.title_set?.candidates?.find(
+    (candidate) => candidate.id === job.title_set?.selected_candidate_id,
+  );
+  const recommendedTitleCandidate = job.title_set?.candidates?.find(
+    (candidate) => candidate.id === job.title_set?.recommended_candidate_id,
+  );
+
+  const handleSelectTitle = (title: string, candidateId?: string) => {
+    setEditorTitle(title);
+    invalidate();
+    setEditOperations((prev) =>
+      [
+        {
+          id: `title-${Date.now()}-${prev.length}`,
+          time: formatTime(new Date().toISOString()).split(" ").slice(-1)[0] ?? "",
+          kind: "title",
+          summary: `选择标题：${title}`,
+          after: title,
+          candidateId,
+        },
+        ...prev,
+      ].slice(0, 60),
+    );
+    // 标题选择会同步文章标题并刷新 updated_at；刷新正文编辑器的并发基线，避免随后保存正文误报冲突。
+    const articleId = job.article_id;
+    if (articleId) {
+      void api
+        .getArticle(articleId)
+        .then((fresh) => {
+          queryClient.setQueryData(["article", articleId], fresh);
+          editorUpdatedAtRef.current = fresh.updated_at ?? null;
+          setEditorVersionNo(fresh.current_version_no);
+          setEditorTitle(fresh.title);
+          if (!editorDirtyRef.current) {
+            setEditorContent(fresh.content);
+            setEditorBaseline(fresh.content);
+            editorContentRef.current = fresh.content;
+            setEditorDirty(false);
+            setEditorSaveState(`已同步 v${fresh.current_version_no}`);
+          }
+        })
+        .catch(() => {
+          // 标题选择本身已完成；文章元数据刷新失败时保留原编辑态，后续保存由后端并发校验兜底。
+        });
+    }
+  };
+
+  const handleEditorContentChange = (nextContent: string) => {
+    setEditorContent(nextContent);
+    editorContentRef.current = nextContent;
+    const isDirty = nextContent !== editorBaseline;
+    setEditorDirty(isDirty);
+    editorDirtyRef.current = isDirty;
+    setEditorSaveState(isDirty ? "有未保存修改" : "已同步");
+  };
+
+  const handleSaveEditor = () => {
+    if (!job.article_id) {
+      setEditorSaveState("未关联文章，无法保存");
+      return;
+    }
+    setEditorSaveState("保存中…");
+    saveEditorMutation.mutate({ content: editorContentRef.current, silent: false });
+  };
+
+  const handleSaveVersion = () => {
+    if (!job.article_id) return;
+    saveVersionMutation.mutate();
+  };
+
+  const handleLocateIssue = (issue: ValidationIssueItem) => {
+    setEditorFocusIssue((prev) => ({ nonce: (prev?.nonce ?? 0) + 1, issue }));
+    setWorkbenchTab("editor");
+  };
 
   const tabButton = (key: DetailTab, label: string) => (
     <button
       key={key}
       type="button"
-      onClick={() => setTab(key)}
+      onClick={() => {
+        setTab(key);
+        setWorkbenchTab(null);
+      }}
       className={cn(
-        "cursor-pointer border-b-2 px-3 py-2 text-xs font-medium transition-colors",
-        tab === key
+        "cursor-pointer border-b-2 px-2.5 py-1.5 text-[11px] font-medium transition-colors",
+        workbenchTab === null && tab === key
           ? "border-primary text-primary"
           : "border-transparent text-muted hover:text-foreground",
       )}
     >
       {label}
     </button>
+  );
+
+  const workbenchTabButton = (key: RunWorkbenchTab, label: string) => (
+    <div
+      key={key}
+      role="tab"
+      aria-selected={workbenchTab === key}
+      onClick={() => setWorkbenchTab(key)}
+      className={cn(
+        "cursor-pointer border-b-2 transition-colors",
+        workbenchTab === key
+          ? "border-primary"
+          : "border-transparent hover:border-border",
+      )}
+    >
+      <button
+        type="button"
+        className={cn(
+          "cursor-pointer px-3 py-2 text-xs font-semibold transition-colors",
+          workbenchTab === key ? "text-primary" : "text-muted hover:text-foreground",
+        )}
+      >
+        {label}
+      </button>
+    </div>
+  );
+
+  const overviewStageDetail = (
+    <Card>
+      <CardHeader className="py-2.5">
+        <CardTitle className="flex flex-wrap items-center gap-2 text-xs">
+          <span>当前阶段执行详情</span>
+          <span className="font-mono text-[10.5px] font-normal text-muted">
+            {activeStage || "—"}
+          </span>
+          {activeStageInfo ? (
+            <Badge tone={STAGE_STATUS_TONE[activeStageInfo.status ?? "PENDING"] ?? "muted"}>
+              {STAGE_STATUS_LABEL[activeStageInfo.status ?? "PENDING"] ??
+                activeStageInfo.status}
+            </Badge>
+          ) : null}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="p-3">
+        {attempts.length > 0 && currentRun ? (
+          <StageRunDetail run={currentRun} />
+        ) : (
+          <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted">
+            该阶段尚未执行（无 stage_run 记录）
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 
   return (
@@ -423,6 +795,72 @@ export function RunDetailPage() {
             </div>
           </div>
 
+          {/* 创作配置快照（与 Run 绑定）：配置模式 / 模板来源 / 配置差异 / 冲突诊断 */}
+          {job.config_snapshot?.mode ? (
+            <div className="rounded-lg border border-border bg-muted-bg/20 p-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-foreground">创作配置快照</span>
+                <Badge tone="info">
+                  {job.config_snapshot.mode === "inherit"
+                    ? "按原配置"
+                    : job.config_snapshot.mode === "reconfigure"
+                      ? "重新配置"
+                      : "首次创建"}
+                </Badge>
+                {job.config_snapshot.template?.name ? (
+                  <Badge tone="muted">
+                    模板：{job.config_snapshot.template.name}
+                    {job.config_snapshot.template.builtin ? "（内置）" : ""}
+                  </Badge>
+                ) : null}
+                {job.config_snapshot.source_job_id ? (
+                  <Link
+                    className="text-primary hover:underline"
+                    to={`/studio/runs/${job.config_snapshot.source_job_id}`}
+                  >
+                    来源 Run：{job.config_snapshot.source_job_id}
+                  </Link>
+                ) : null}
+                <span className="text-[11px] text-muted">
+                  模型：{job.config_snapshot.model?.model || job.model || "默认"} / 参数：
+                  {JSON.stringify(
+                    job.config_snapshot.model?.parameters ??
+                      job.config_snapshot.model_parameters ??
+                      {},
+                  )}
+                </span>
+              </div>
+              {job.config_snapshot.diff?.message ? (
+                <p className="mt-1.5 text-[11px] text-foreground">
+                  {job.config_snapshot.diff.message}
+                </p>
+              ) : null}
+              {job.config_snapshot.diff?.changed_fields?.length ? (
+                <div className="mt-2 space-y-1">
+                  {job.config_snapshot.diff.changed_fields.map((field) => (
+                    <div
+                      key={field.key}
+                      className="grid grid-cols-1 gap-1 rounded border border-border bg-white px-2 py-1 text-[11px] md:grid-cols-[6rem_1fr_1fr]"
+                    >
+                      <span className="font-medium">{field.label}</span>
+                      <span className="text-danger">
+                        {field.old_summary}
+                      </span>
+                      <span className="text-success">
+                        {field.new_summary}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {job.config_snapshot.conflict_diagnostics?.length ? (
+                <div className="mt-1.5 text-[11px] text-warning">
+                  冲突诊断：{job.config_snapshot.conflict_diagnostics.length} 项（已按优先级显式裁决）
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {/* 失败/取消提示 */}
           {job.error_message ? (
             <div className="flex items-start gap-2 rounded-lg border border-danger/30 bg-danger-bg/40 p-3 text-xs text-danger">
@@ -438,11 +876,14 @@ export function RunDetailPage() {
           ) : null}
 
           {/* 阶段进度条 */}
+          {(workbenchTab === "overview" ||
+            workbenchTab === "trace" ||
+            workbenchTab === null) && (
           <Card>
             <CardHeader className="flex items-center justify-between">
-              <CardTitle>13 阶段执行进度</CardTitle>
+              <CardTitle>15 阶段执行进度</CardTitle>
               <span className="text-[11px] text-muted">
-                {job.stages.filter((s) => s.status === "SUCCESS").length}/13 成功
+                {job.stages.filter((s) => s.status === "SUCCESS").length}/15 成功
                 {job.total_duration_ms > 0
                   ? ` · 累计 ${formatDuration(job.total_duration_ms)}`
                   : ""}
@@ -462,7 +903,7 @@ export function RunDetailPage() {
                       type="button"
                       onClick={() => {
                         setActiveStage(stage.key);
-                        setTab("stage");
+                        setWorkbenchTab("trace");
                       }}
                       className={cn(
                         "flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-left text-[11.5px] transition-colors",
@@ -509,11 +950,20 @@ export function RunDetailPage() {
               </div>
             </CardContent>
           </Card>
+          )}
 
-          {/* 详情标签 */}
+          {/* 工作台主导航 */}
           <Card>
             <CardHeader className="p-0">
-              <div className="flex flex-wrap items-center px-2">
+              <div
+                role="tablist"
+                aria-label="文章创作工作台"
+                className="flex flex-wrap items-center px-2"
+              >
+                {WORKBENCH_TABS.map((item) => workbenchTabButton(item.key, item.label))}
+              </div>
+              <div className="flex flex-wrap items-center gap-0.5 border-t border-border bg-muted-bg/20 px-2">
+                <span className="px-1.5 py-1.5 text-[10.5px] text-muted">快捷视图：</span>
                 {tabButton("stage", "阶段详情")}
                 {tabButton("trace", "执行时间线")}
                 {tabButton("evidence", "证据追踪")}
@@ -523,8 +973,167 @@ export function RunDetailPage() {
                 {tabButton("final", "终稿")}
               </div>
             </CardHeader>
-            <CardContent>
-              {tab === "stage" ? (
+          </Card>
+
+          {workbenchTab !== null ? (
+            <Card>
+              <CardContent>
+                {workbenchTab === "overview" ? (
+                  <RunOverviewTab
+                    job={job}
+                    validation={validation}
+                    articleDetail={articleQuery.data ?? null}
+                    onOpenTab={setWorkbenchTab}
+                    stageProgress={null}
+                    stageDetail={overviewStageDetail}
+                  />
+                ) : null}
+
+                {workbenchTab === "titles" ? (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="text-sm font-semibold text-foreground">标题候选工作区</div>
+                      <Badge tone="info">
+                        候选 {job.title_set?.candidates?.length ?? 0} 个
+                      </Badge>
+                      <span className="text-xs text-muted">
+                        推荐标题：{recommendedTitleCandidate?.title || "—"}
+                      </span>
+                      <span className="text-xs text-muted">
+                        当前标题：{currentTitle || "—"}
+                      </span>
+                    </div>
+                    <div className="grid gap-2 md:grid-cols-3">
+                      <div className="rounded-md border border-border bg-muted-bg/20 p-2.5 text-[11.5px]">
+                        <div className="text-[10.5px] text-muted">推荐标题</div>
+                        <div className="mt-1 font-medium text-foreground">
+                          {recommendedTitleCandidate?.title || "暂无推荐候选"}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-border bg-muted-bg/20 p-2.5 text-[11.5px]">
+                        <div className="text-[10.5px] text-muted">已选候选</div>
+                        <div className="mt-1 font-medium text-foreground">
+                          {selectedTitleCandidate?.title || currentTitle || "尚未选择"}
+                        </div>
+                      </div>
+                      <div className="rounded-md border border-border bg-muted-bg/20 p-2.5 text-[11.5px]">
+                        <div className="text-[10.5px] text-muted">类型标签 / 评分细节 / 事实风险</div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          <Badge tone="info">类型标签</Badge>
+                          <Badge tone="muted">评分细节</Badge>
+                          <Badge tone="warning">事实风险</Badge>
+                        </div>
+                        <div className="mt-1 text-muted">
+                          候选卡片直接展示类型、评分维度与风险标记，可编辑、选择或重新生成。
+                        </div>
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-border bg-white p-3">
+                      <div className="mb-2 text-xs font-semibold text-foreground">
+                        候选标题（{job.title_set?.candidates?.length ?? 0} 个）
+                      </div>
+                      <TitleCandidatesPanel
+                        jobId={job.id}
+                        titleSet={job.title_set}
+                        currentTitle={currentTitle}
+                        onSelectTitle={handleSelectTitle}
+                        onTitleSetChange={(nextSet) => {
+                          queryClient.setQueryData<GenerationJobDetail>(
+                            ["generation-job", runId],
+                            (old) => (old ? { ...old, title_set: nextSet } : old),
+                          );
+                        }}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+
+                {workbenchTab === "editor" ? (
+                  <ArticleBodyEditorTab
+                    articleId={job.article_id}
+                    title={currentTitle}
+                    content={editorContent}
+                    baseline={editorBaseline}
+                    dirty={editorDirty}
+                    saveState={editorSaveState}
+                    saving={saveEditorMutation.isPending}
+                    savingVersion={saveVersionMutation.isPending}
+                    autoSaveEnabled={autoSaveEnabled}
+                    onToggleAutoSave={setAutoSaveEnabled}
+                    onChangeContent={handleEditorContentChange}
+                    onSave={handleSaveEditor}
+                    onSaveVersion={job.article_id ? handleSaveVersion : undefined}
+                    onOpenTitles={() => setWorkbenchTab("titles")}
+                    onOpenQuality={() => setWorkbenchTab("quality")}
+                    qualityIssues={editorQualityIssues}
+                    focusIssue={editorFocusIssue}
+                    onLocateIssue={handleLocateIssue}
+                    versionNo={editorVersionNo}
+                    loading={articleQuery.isPending && !editorContent}
+                  />
+                ) : null}
+
+                {workbenchTab === "quality" ? (
+                  <QualityDiagnosisTab
+                    validation={validation}
+                    artifacts={artifacts}
+                    onLocateIssue={handleLocateIssue}
+                  />
+                ) : null}
+
+                {workbenchTab === "trace" ? (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="text-sm font-semibold text-foreground">阶段执行与审计记录</div>
+                      <span className="text-[11px] text-muted">
+                        保留阶段执行详情、调用时间线、模型调用追踪与问题定位，并补充标题、规范化、编辑操作与发布指纹审计。
+                      </span>
+                    </div>
+                    {overviewStageDetail}
+                    <TraceTab
+                      job={job}
+                      trace={job.trace ?? null}
+                      diagnostics={job.diagnostics ?? []}
+                      onOpenStage={(stageKey) => setActiveStage(stageKey)}
+                    />
+                    <StageTraceAudit job={job} editOperations={editOperations} />
+                    {artifactKeys.length > 0 ? (
+                      <details className="rounded-lg border border-border bg-white p-3">
+                        <summary className="cursor-pointer text-xs font-semibold text-foreground">
+                          原始产物（{artifactKeys.length}）
+                        </summary>
+                        <div className="mt-2 space-y-2">
+                          {artifactKeys.map((key) => (
+                            <details
+                              key={key}
+                              className="rounded-md border border-border bg-muted-bg/20 p-2"
+                            >
+                              <summary className="cursor-pointer text-xs font-medium text-foreground">
+                                <span className="font-mono">{key}</span>
+                              </summary>
+                              <pre className="mt-2 max-h-72 overflow-auto rounded bg-white p-2 text-[11px] leading-relaxed text-muted">
+                                {pretty(artifacts[key])}
+                              </pre>
+                            </details>
+                          ))}
+                        </div>
+                      </details>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {workbenchTab === "materials" ? (
+                  <MaterialEvidenceTab
+                    job={job}
+                    evidenceContent={<EvidenceTab trace={job.evidence_trace ?? null} />}
+                  />
+                ) : null}
+              </CardContent>
+            </Card>
+          ) : (
+            <Card>
+              <CardContent>
+                {tab === "stage" ? (
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="font-semibold text-foreground">
@@ -748,6 +1357,25 @@ export function RunDetailPage() {
                         ))}
                       </div>
                     ) : null}
+                    {job.title_set ? (
+                      <div className="rounded-lg border border-border bg-white p-3">
+                        <div className="mb-2 text-xs font-semibold text-foreground">
+                          标题候选（{job.title_set.candidates.length} 个，选择后同步终稿与文章版本）
+                        </div>
+                        <TitleCandidatesPanel
+                          jobId={job.id}
+                          titleSet={job.title_set}
+                          currentTitle={finalArticle.title}
+                          onSelectTitle={handleSelectTitle}
+                          onTitleSetChange={(nextSet) => {
+                            queryClient.setQueryData<GenerationJobDetail>(
+                              ["generation-job", runId],
+                              (old) => (old ? { ...old, title_set: nextSet } : old),
+                            );
+                          }}
+                        />
+                      </div>
+                    ) : null}
                     <div className="rounded-lg border border-border bg-white p-4">
                       <MarkdownPreview content={finalArticle.content} />
                     </div>
@@ -757,7 +1385,8 @@ export function RunDetailPage() {
                 )
               ) : null}
             </CardContent>
-          </Card>
+            </Card>
+          )}
         </div>
       </div>
 
@@ -803,74 +1432,20 @@ export function RunDetailPage() {
       </Dialog>
 
       {/* 重新生产弹窗 */}
-      <Dialog
-        open={regenOpen}
-        onClose={() => setRegenOpen(false)}
-        title="重新生产（写回同一篇文章新版本）"
-        width="32rem"
-      >
-        <div className="space-y-3 text-xs">
-          <div>
-            <label className="mb-1 block font-medium text-muted">文章类型</label>
-            <Select
-              value={regenArticleType}
-              onChange={(e) => setRegenArticleType(e.target.value)}
-              aria-label="重新生产文章类型"
-            >
-              {(catalog.data?.article_types ?? []).map((item) => (
-                <option key={item.key} value={item.key}>
-                  {item.label}
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div>
-            <label className="mb-1 block font-medium text-muted">目标字数</label>
-            <Input
-              type="number"
-              min={300}
-              max={20000}
-              value={regenWords}
-              onChange={(e) => setRegenWords(Number(e.target.value) || 0)}
-              aria-label="重新生产目标字数"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block font-medium text-muted">创作要求</label>
-            <Textarea
-              className="min-h-20"
-              value={regenInstruction}
-              onChange={(e) => setRegenInstruction(e.target.value)}
-              aria-label="重新生产创作要求"
-            />
-          </div>
-          <label className="flex cursor-pointer items-start gap-2 rounded-md border border-border p-2">
-            <Checkbox
-              className="mt-0.5"
-              checked={regenInterrupt}
-              onChange={(e) => setRegenInterrupt(e.target.checked)}
-            />
-            <span>
-              <span className="block font-medium text-foreground">
-                若当前任务仍在运行则先中断
-              </span>
-              <span className="text-[11px] text-muted">不勾选时，任务进行中会拒绝重新生产</span>
-            </span>
-          </label>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="outline" size="sm" onClick={() => setRegenOpen(false)}>
-              取消
-            </Button>
-            <Button
-              size="sm"
-              disabled={regenMutation.isPending}
-              onClick={() => regenMutation.mutate()}
-            >
-              {regenMutation.isPending ? "提交中…" : "开始重新生产"}
-            </Button>
-          </div>
-        </div>
-      </Dialog>
+      {job ? (
+        <RegenerateRunDialog
+          open={regenOpen}
+          onClose={() => setRegenOpen(false)}
+          job={job}
+          articleTypes={catalog.data?.article_types ?? []}
+          onCreated={(newJobId) => {
+            setRegenOpen(false);
+            queryClient.invalidateQueries({ queryKey: ["generation-job", runId] });
+            queryClient.invalidateQueries({ queryKey: ["generation-jobs"] });
+            navigate(`/studio/runs/${newJobId}`);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

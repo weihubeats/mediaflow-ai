@@ -22,6 +22,7 @@ from mediaflow.db.base import utcnow
 from mediaflow.db.fts import remove_article_fts, search_article_ids, sync_article_fts
 from mediaflow.generation.models import GenerationJob
 from mediaflow.generation.profiles import normalize_article_type_label as normalize_article_type
+from mediaflow.markdown.normalizer import normalize_markdown
 from mediaflow.models.article import (
     ARTICLE_STATUS_ARCHIVED,
     ARTICLE_STATUS_DRAFT,
@@ -481,7 +482,7 @@ class ArticleService:
                     raise ValidationError("文章标题不能为空")
                 article.title = title[:MAX_TITLE_LEN]
             if content is not None:
-                article.content = content
+                article.content = normalize_markdown(content).normalized
             if status is not None:
                 if status not in ARTICLE_STATUSES:
                     raise ValidationError(f"未知文章状态: {status}")
@@ -1379,7 +1380,7 @@ class ArticleService:
         from mediaflow.models.topic import TrendingTopic
 
         clean_title = (title or "").strip()[:MAX_TITLE_LEN] or "未命名生成"
-        body = content or ""
+        body = normalize_markdown(content or "").normalized
         article_type_value = normalize_article_type(article_type) if article_type else None
         async with self._factory() as session:
             repo, version_repo = self._repos(session)

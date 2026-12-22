@@ -18,31 +18,51 @@
 {{ article_content }}
 <<<END_ARTICLE>>>
 
+【Claim Attribution（事实来源归属）】
+{{ claim_attribution_text }}
+
+【确定性重复观点检测（位置与建议）】
+{{ duplicate_viewpoints_text }}
+
+【确定性表达风格评价】
+{{ expression_evaluation | tojson(2) }}
+
+【表达优化指引】
+{{ expression_guidance }}
+
 审查维度（只输出真正影响读者的问题，宁缺毋滥）：
-1. 文章目标是否明确；
-2. 选题角度是否前后一致；
-3. 读者价值是否明确；
-4. 核心观点是否清晰；
-5. 是否存在无意义重复（同一结论反复解释、重复段落）；
+1. 文章目标是否明确；选题角度是否前后一致；读者价值是否明确；核心观点是否清晰；
+2. 是否存在重复观点、重复结论、重复 caveat/口径说明、开头结尾重复或换词复述（参考确定性检测结果，但只把真正影响阅读的写入 issues，其余留在 duplicate_viewpoints）；
+3. 来源表达是否自然：是否反复出现机械的“项目方声称/据项目方称/未经独立验证”，是否把官方声明写成独立实测，是否把一个源码文件的实现扩大为整个项目能力；官方数据表格前是否有统一来源说明；
+4. 过度保守措辞是否削弱推荐判断；是否充斥“证据链/口径审查/可验证性”等研究报告术语；
+5. 微信公众号项目推荐表达：场景痛点、鲜明观点、读者收益、实操步骤、可读性、个人表达；不要以 Emoji 或口语词数量判定“更像公众号”；
 6. 是否存在审稿报告/质检报告口吻污染推荐文（如“审稿意见”“修改建议”“待补充说明”“本文存在以下问题”）。
 
 严格边界：
 - 不要检查数字/事实是否准确、证据 ID、Markdown 表格、标题层级、代码围栏或扩展块闭合——这些由确定性规则引擎负责；
 - 不要因为个人文风偏好报 blocker；一般风格问题用 warning 或 suggestion；
 - 每条问题必须给出定位、严重程度、修复建议和证据摘录；
-- 没有问题就返回空 issues。
+- 没有问题就返回空 issues；表达风格与重复观点可以作为参考字段返回，不必包装成 issues。
 
 只输出 JSON：
 {
   "summary": "编辑质量结论",
   "issues": [
     {
-      "code": "unclear_goal / angle_drift / unclear_reader_value / unclear_opinion / repetition / review_tone",
+      "code": "unclear_goal / angle_drift / unclear_reader_value / unclear_opinion / repetition / duplicate_viewpoint / repeated_caveat / mechanical_attribution / over_conservative / research_jargon / review_tone",
       "severity": "warning",
       "location": "章节标题或段落",
       "message": "具体问题",
       "fix_suggestion": "可直接执行的修复建议",
       "excerpt": "原文摘录"
     }
-  ]
+  ],
+  "duplicate_viewpoints": [
+    {"kind": "same_viewpoint / repeated_conclusion / repeated_caveat / opening_ending_repeat / paraphrased_paragraph", "first_location": "位置", "second_location": "位置", "suggestion": "处理建议"}
+  ],
+  "expression_evaluation": {
+    "scores": {"scene_pain_point": 0, "distinct_opinion": 0, "reader_benefit": 0, "actionable_steps": 0, "readability": 0, "over_conservative_wording": 0, "research_report_terminology": 0, "personal_voice": 0},
+    "risks": ["需关注维度"],
+    "suggestions": ["表达改进建议"]
+  }
 }

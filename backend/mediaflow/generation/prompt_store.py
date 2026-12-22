@@ -49,6 +49,16 @@ PROMPT_TEMPLATE_META: dict[str, dict[str, Any]] = {
         "name": "文章大纲",
         "description": "按文章类型必要章节生成读者问题驱动的大纲。",
     },
+    "gen_title_planning": {
+        "stage_key": "title_planning",
+        "name": "标题规划",
+        "description": "在创作规划阶段基于 Angle/Brief/Outline/Evidence 生成多方向标题候选。",
+    },
+    "gen_title_finalization": {
+        "stage_key": "title_finalization",
+        "name": "标题定稿",
+        "description": "正文完成后对照终稿删除不一致标题、补充候选并重新推荐排序。",
+    },
     "gen_article_drafting": {
         "stage_key": "article_drafting",
         "name": "文章写作",
@@ -91,8 +101,8 @@ PROMPT_TEMPLATE_META: dict[str, dict[str, Any]] = {
     "gen_titles": {
         "stage_key": "assist",
         "stage_label": "写作辅助",
-        "name": "标题候选",
-        "description": "根据文章内容生成标题候选。",
+        "name": "标题重新生成",
+        "description": "编辑器内基于最终正文重新生成统一领域模型的标题候选。",
     },
     "gen_trending_analyze": {
         "stage_key": "assist",

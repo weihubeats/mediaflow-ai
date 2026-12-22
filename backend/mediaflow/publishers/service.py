@@ -793,7 +793,9 @@ class PublishService:
             article_type=getattr(article, "article_type", "") or "",
         )
         await apply_local_image_checks(article.content, image_ctx, self._storage)
-        return analyze_markdown(article.content, image_context=image_ctx)
+        return analyze_markdown(
+            article.content, image_context=image_ctx, title=article.title
+        )
 
     async def _pre_publish_errors(self, article) -> list[str]:  # noqa: ANN001
         """BLOCKER 级问题（含参考来源伪来源/无效 URL/文件路径/行号）不得发出。"""

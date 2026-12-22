@@ -292,7 +292,7 @@ async def test_render_preview_and_publish_preview_share_normalized_markdown(clie
 
 
 async def test_api_preview_reports_blocked_image_and_does_not_render_it(client):
-    markdown = "## 图片检查\n\n![可疑图片](javascript:alert(1))\n"
+    markdown = "## 图片检查正文\n\n![可疑图片](javascript:alert(1))\n"
     response = await client.post(
         "/api/v1/render/preview",
         json={"markdown": markdown, "title": "图片检查", "platform": "wechat"},

@@ -99,7 +99,7 @@ def render_evidence_digest(store: EvidenceStore, limit: int = 12, chars: int = 1
 
 
 def render_outline_text(outline) -> str:
-    lines = [f"标题：{outline.title}"]
+    lines = [f"标题：{getattr(outline, 'working_title', '') or outline.title}"]
     for section in outline.sections:
         lines.append(
             f"{section.index}. {section.section_title}（{section.section_role}，约 {section.estimated_words} 字）\n"

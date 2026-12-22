@@ -31,18 +31,37 @@ _SOURCE_QUALIFIERS = (
     "项目方自述",
     "项目方数据",
     "项目方提供",
+    "项目方公开",
     "官方声称",
     "官方宣称",
     "官方公布",
     "官方介绍",
     "官方文档",
+    "项目文档",
+    "项目 README",
     "README",
+    "项目发布说明",
+    "项目公开资料",
+    "公开材料",
+    "Benchmark 公布",
     "未独立验证",
     "未验证",
     "待验证",
+    "尚未独立实测",
+    "尚未经过独立实测",
+    "未经独立实测",
     "据官方",
     "据项目方",
+    "据第三方来源",
+    "第三方来源",
+    "源码显示",
+    "采样源码",
+    "测试结果显示",
+    "基准测试结果显示",
+    "根据实际体验",
+    "实际体验",
 )
+_CAVEAT_NEGATIONS = ("尚未", "未经", "未经过", "未独立", "未验证", "待验证", "不能保证", "不保证")
 _NEGATION_TERMS = (
     "不是",
     "并非",
@@ -488,10 +507,22 @@ def _compare_block(
     original_negations = set(_negation_terms(original))
     revised_negations = set(_negation_terms(revised))
     if bool(original_negations) != bool(revised_negations):
-        add(
-            "negation_changed",
-            "否定语义发生变化：" + ("原文含否定，修订后丢失" if original_negations else "原文无否定，修订后新增否定"),
-        )
+        allow_duplicate_caveat_removal = False
+        if original_negations and not revised_negations:
+            # 重复 caveat 在其他段落已有保留时，删除本段重复 caveat 不应被当作否定语义改写；
+            # 原有事实数字/单位保持不变是前提。
+            caveat_terms_in_original = [
+                term for term in _CAVEAT_NEGATIONS if term in (original or "")
+            ]
+            caveat_preserved = bool(caveat_terms_in_original) and all(
+                term in full_revised for term in caveat_terms_in_original
+            )
+            allow_duplicate_caveat_removal = caveat_preserved and original_pairs == revised_pairs
+        if not allow_duplicate_caveat_removal:
+            add(
+                "negation_changed",
+                "否定语义发生变化：" + ("原文含否定，修订后丢失" if original_negations else "原文无否定，修订后新增否定"),
+            )
 
     original_qualifiers = _source_qualifiers(original)
     if original_qualifiers and not _source_qualifiers(full_revised):

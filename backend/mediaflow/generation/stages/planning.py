@@ -27,6 +27,10 @@ from mediaflow.generation.article_types import (
 )
 from mediaflow.generation.context import StageInputView
 from mediaflow.generation.contracts import Stage, StageFailure
+from mediaflow.generation.profiles import (
+    render_author_profile_text,
+    render_platform_profile_text,
+)
 from mediaflow.generation.schemas import (
     AnglePlan,
     ArticleOutline,
@@ -34,18 +38,29 @@ from mediaflow.generation.schemas import (
     BriefKeyPoint,
     EditorialBrief,
     EvidenceMapping,
+    FactualQualityReport,
     OutlineSection,
+    QualityReport,
     ReadmeClaimAssessment,
     ResearchArea,
     ResearchFinding,
     ResearchModule,
     ResearchReport,
+    RevisionReport,
+    StructuralQualityReport,
     TaskConfig,
+    TitleSet,
 )
 from mediaflow.generation.text import (
     render_evidence_digest,
     render_evidence_list,
     render_research_findings,
+)
+from mediaflow.generation.titles import (
+    TITLE_CATEGORIES,
+    TITLE_CATEGORY_LABELS,
+    TitleSetError,
+    build_title_set,
 )
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -1257,11 +1272,182 @@ class OutlineGenerationStage(Stage):
             )
             for idx, item in enumerate(cleaned, start=1)
         ]
-        title = str(payload.get("title") or brief.working_title).strip() or brief.working_title
+        title = (
+            str(payload.get("working_title") or payload.get("title") or brief.working_title).strip()
+            or brief.working_title
+        )
         outline = ArticleOutline(
+            working_title=title[:120],
             title=title[:120],
             sections=sections,
             total_target_words=sum(section.estimated_words for section in sections),
         )
         validate_outline_structure(outline, config.article_type)
         return outline
+
+
+# ---- 标题规划 / 标题定稿（独立 Stage，独立 Stage Trace） ----
+
+
+def _title_categories_text() -> str:
+    return "、".join(
+        f"{key}（{TITLE_CATEGORY_LABELS[key]}）" for key in TITLE_CATEGORIES
+    )
+
+
+def _outline_working_title(outline: ArticleOutline | None, fallback: str = "") -> str:
+    if outline is None:
+        return fallback
+    return (outline.working_title or outline.title or fallback).strip()
+
+
+class TitlePlanningStage(Stage):
+    """创作规划阶段：基于 Angle/Brief/Outline/Evidence 生成 6-8 个不同方向标题。"""
+
+    key = "title_planning"
+    label = "标题规划（多方向候选）"
+    reads = (
+        "task_config",
+        "angle_plan",
+        "editorial_brief",
+        "article_outline",
+        "evidence_store",
+        "author_profile",
+        "platform_profile",
+    )
+    writes = "title_plan_set"
+    output_model = TitleSet
+
+    async def run(self, inputs: StageInputView, runtime: Any) -> TitleSet:
+        config: TaskConfig = inputs.task_config
+        angle: AnglePlan = inputs.angle_plan
+        brief: EditorialBrief = inputs.editorial_brief
+        outline: ArticleOutline = inputs.article_outline
+        store: EvidenceStore = inputs.evidence_store
+        working_title = _outline_working_title(outline, brief.working_title)
+        payload, record = await runtime.complete_json(
+            "gen_title_planning",
+            {
+                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_key": config.article_type.value,
+                "target_audience": config.target_audience or brief.target_reader,
+                "content_goal": config.content_goal or brief.desired_reader_action,
+                "platform": config.platform,
+                "custom_instruction": config.custom_instruction or "（无额外要求）",
+                "working_title": working_title,
+                "angle_plan": angle.model_dump(mode="json"),
+                "editorial_brief": brief.model_dump(mode="json"),
+                "article_outline": outline.model_dump(mode="json"),
+                "evidence_digest": render_evidence_digest(store, limit=32, chars=220),
+                "author_profile_text": render_author_profile_text(inputs.author_profile),
+                "platform_profile_text": render_platform_profile_text(inputs.platform_profile),
+                "title_count": 8,
+                "title_categories_text": _title_categories_text(),
+            },
+        )
+        try:
+            title_set = build_title_set(
+                payload,
+                source_stage="title_planning",
+                target_audience=config.target_audience or brief.target_reader,
+                evidence_store=store,
+                fallback_titles=[working_title],
+                model=record.model,
+                prompt_version=record.prompt_version,
+                min_candidates=6,
+                max_candidates=8,
+            )
+        except TitleSetError as exc:
+            raise StageFailure("invalid_title_set", f"标题规划输出不合法：{exc}") from exc
+        # 规划阶段只产出候选，不替用户预选最终标题。
+        title_set = title_set.model_copy(update={"selected_candidate_id": ""})
+        return title_set
+
+
+class TitleFinalizationStage(Stage):
+    """正文完成后：对照终稿删改候选、补充候选并重新计算推荐顺序。"""
+
+    key = "title_finalization"
+    label = "标题定稿（对照终稿校验）"
+    reads = (
+        "task_config",
+        "author_profile",
+        "platform_profile",
+        "editorial_brief",
+        "article_outline",
+        "angle_plan",
+        "evidence_store",
+        "title_plan_set",
+        "revision_report",
+        "factual_validation",
+        "structural_validation",
+        "validation_report",
+    )
+    writes = "title_set"
+    output_model = TitleSet
+
+    async def run(self, inputs: StageInputView, runtime: Any) -> TitleSet:
+        config: TaskConfig = inputs.task_config
+        brief: EditorialBrief = inputs.editorial_brief
+        outline: ArticleOutline = inputs.article_outline
+        store: EvidenceStore = inputs.evidence_store
+        planning: TitleSet = inputs.title_plan_set
+        revision: RevisionReport = inputs.revision_report
+        factual: FactualQualityReport = inputs.factual_validation
+        structural: StructuralQualityReport = inputs.structural_validation
+        report: QualityReport = inputs.validation_report
+        content = (report.revised_content or revision.content or "").strip()
+        working_title = _outline_working_title(outline, brief.working_title)
+        planned_payload = planning.model_dump(mode="json")
+        payload, record = await runtime.complete_json(
+            "gen_title_finalization",
+            {
+                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_key": config.article_type.value,
+                "target_audience": config.target_audience or brief.target_reader,
+                "content_goal": config.content_goal or brief.desired_reader_action,
+                "platform": config.platform,
+                "custom_instruction": config.custom_instruction or "（无额外要求）",
+                "working_title": working_title,
+                "article_content": content,
+                "planned_title_set": planned_payload,
+                "evidence_list": render_evidence_list(store, limit=60, excerpt_chars=320),
+                "factual_validation": factual.model_dump(mode="json"),
+                "structural_validation": structural.model_dump(mode="json"),
+                "editorial_brief": brief.model_dump(mode="json"),
+                "angle_plan": inputs.angle_plan.model_dump(mode="json"),
+                "article_outline": outline.model_dump(mode="json"),
+                "author_profile_text": render_author_profile_text(inputs.author_profile),
+                "platform_profile_text": render_platform_profile_text(inputs.platform_profile),
+                "title_count": 8,
+                "title_categories_text": _title_categories_text(),
+            },
+        )
+        # 先把模型新候选与规划候选放在同一批中，由领域引擎统一校验。
+        raw_new = list((payload or {}).get("candidates") or (payload or {}).get("titles") or [])
+        raw_plan = [
+            item.model_dump(mode="json")
+            for item in planning.candidates
+        ]
+        merged_payload = dict(payload or {})
+        merged_payload["candidates"] = raw_new + raw_plan
+        try:
+            title_set = build_title_set(
+                merged_payload,
+                source_stage="title_finalization",
+                target_audience=config.target_audience or brief.target_reader,
+                evidence_store=store,
+                final_content=content,
+                strict_body=True,
+                fallback_titles=[working_title, brief.working_title],
+                model=record.model,
+                prompt_version=record.prompt_version,
+                min_candidates=6,
+                max_candidates=8,
+            )
+        except TitleSetError as exc:
+            raise StageFailure("invalid_title_set", f"标题定稿输出不合法：{exc}") from exc
+        # 保留规划阶段已选主标题为默认选择；若新标题更高分则由推荐项兜底。
+        if not title_set.selected_candidate_id:
+            title_set.selected_candidate_id = title_set.recommended_candidate_id
+        return title_set

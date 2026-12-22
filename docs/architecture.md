@@ -77,12 +77,12 @@ api/  ──>  services/  ──>  repositories/  ──>  SQLAlchemy 2 (async, 
 （`publishers/base.py`）。未来接 PostgreSQL/对象存储/新发布平台时新增实现类即可，
 Service 与 API 层不动；不提前引入任何 V1.0 用不到的基础设施。
 
-## 生成管线（generation/，13 阶段新架构）
+## 生成管线（generation/，15 阶段新架构）
 
 旧 20 阶段 `pipeline/`、`branding/`、`deai/` 已全部删除，统一由 `generation/` 承载：
 - `GenerationService` 负责任务 CRUD（`/api/v1/generation/jobs`）与重试/重新生产；
   数据表为 `generation_jobs` + `generation_stage_runs`（迁移 `0025`）；
-- `GenerationOrchestrator` 按 `STAGE_SEQUENCE` 执行 13 个阶段：
+- `GenerationOrchestrator` 按 `STAGE_SEQUENCE` 执行 15 个阶段：
   `task_config → source_collection → evidence_extraction → research_analysis →
   angle_planning → editorial_brief → outline_generation → article_drafting →
   editorial_revision → factual_validation → structural_validation →

@@ -79,6 +79,11 @@ export function StudioPage() {
     queryFn: () => api.listGenerationJobs({ limit: 20 }),
     refetchInterval: 4000,
   });
+  const templates = useQuery({
+    queryKey: ["creation-templates"],
+    queryFn: api.listCreationTemplates,
+    staleTime: 60_000,
+  });
 
   const [articleType, setArticleType] = useState("");
   const [platform, setPlatform] = useState("wechat");
@@ -92,6 +97,7 @@ export function StudioPage() {
   const [manualTitle, setManualTitle] = useState("");
   const [manualText, setManualText] = useState("");
   const [authorEnabled, setAuthorEnabled] = useState(true);
+  const [templateId, setTemplateId] = useState("");
 
   // 目录就绪后确定默认文章类型与默认字数（用户已手动改过则不覆盖）
   useEffect(() => {
@@ -130,6 +136,30 @@ export function StudioPage() {
   const hasManual = manualText.trim().length >= 15;
   const canStart = selectedSourceIds.length > 0 || hasManual;
 
+  const applyTemplate = (nextId: string) => {
+    setTemplateId(nextId);
+    if (!nextId) return;
+    const template = (templates.data?.items ?? []).find((item) => item.id === nextId);
+    if (!template) return;
+    const cfg = template.config as Record<string, unknown>;
+    if (typeof cfg.article_type === "string") setArticleType(cfg.article_type);
+    if (typeof cfg.platform === "string") setPlatform(cfg.platform);
+    if (cfg.target_words !== undefined) {
+      setTargetWordsTouched(true);
+      setTargetWords(Number(cfg.target_words) || 1500);
+    }
+    if (typeof cfg.target_audience === "string") setTargetAudience(cfg.target_audience);
+    if (typeof cfg.content_goal === "string") setContentGoal(cfg.content_goal);
+    if (typeof cfg.tone === "string") setTone(cfg.tone);
+    if (typeof cfg.custom_instruction === "string") {
+      setCustomInstruction(cfg.custom_instruction);
+    }
+    const profile = cfg.author_profile as Record<string, unknown> | undefined;
+    if (profile && profile.enabled !== undefined) {
+      setAuthorEnabled(Boolean(profile.enabled));
+    }
+  };
+
   const createJob = useMutation({
     mutationFn: () =>
       api.createGenerationJob({
@@ -144,6 +174,7 @@ export function StudioPage() {
         source_ids: selectedSourceIds,
         manual_title: hasManual ? manualTitle.trim() || undefined : undefined,
         manual_text: hasManual ? manualText.trim() : undefined,
+        template_id: templateId || undefined,
       }),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["generation-jobs"] });
@@ -151,7 +182,7 @@ export function StudioPage() {
       pushToast({
         tone: "success",
         title: "生成任务已创建",
-        description: "进入任务详情页实时查看 13 个阶段的状态与产物",
+        description: "进入任务详情页实时查看 15 个阶段的状态与产物",
       });
       navigate(`/studio/runs/${res.job.id}`);
     },
@@ -212,6 +243,44 @@ export function StudioPage() {
           <CardTitle>新建生成任务</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
+          <div className="max-w-sm">
+            <label className="mb-1 block text-xs font-medium text-muted">创作模板</label>
+            <Select
+              value={templateId}
+              onChange={(e) => applyTemplate(e.target.value)}
+              aria-label="创作模板"
+            >
+              <option value="">不使用模板（手动配置）</option>
+              {(templates.data?.items ?? []).filter((item) => item.builtin).length ? (
+                <optgroup label="内置模板">
+                  {(templates.data?.items ?? [])
+                    .filter((item) => item.builtin)
+                    .map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name}
+                      </option>
+                    ))}
+                </optgroup>
+              ) : null}
+              {(templates.data?.items ?? []).filter((item) => !item.builtin).length ? (
+                <optgroup label="我的模板">
+                  {(templates.data?.items ?? [])
+                    .filter((item) => !item.builtin)
+                    .map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name}
+                      </option>
+                    ))}
+                </optgroup>
+              ) : null}
+            </Select>
+            {templateId ? (
+              <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                {(templates.data?.items ?? []).find((item) => item.id === templateId)?.description}
+              </p>
+            ) : null}
+          </div>
+
           {/* 创作配置：文章类型 / 平台 / 字数 / 读者 / 发布目的 / 语气 */}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
             <div>
@@ -547,10 +616,10 @@ export function StudioPage() {
         </CardContent>
       </Card>
 
-      {/* 13 阶段说明 */}
+      {/* 15 阶段说明 */}
       <Card>
         <CardHeader>
-          <CardTitle>13 阶段生成管线</CardTitle>
+          <CardTitle>15 阶段生成管线</CardTitle>
         </CardHeader>
         <CardContent>
           {catalog.isLoading ? (
