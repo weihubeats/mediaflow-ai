@@ -1,0 +1,61 @@
+{
+  "title": "OpenIDEA 值不值得试？先看启动、内存与插件边界",
+  "platform": "wechat",
+  "article_type": "project_recommendation",
+  "target_words": 300,
+  "content": "## 先给结论\n\nOpenIDEA 是一个用 Rust 编写的开源 IDE，兼容 IntelliJ IDEA 的快捷键、工具窗口与工作流，支持 60 多种语言。\n\n它更适合希望尝试新 IDE、又不想重新学习操作习惯的开发者。\n\n## 项目方公布的数据\n\n根据项目方 Benchmark 公布的数据，打开项目时 OpenIDEA 为 0.9 秒，IntelliJ IDEA 为 3.1 秒。\n\n内存占用方面，OpenIDEA 为 169 MB，IntelliJ IDEA 为 2011 MB。这些数字来自项目方公开材料，尚未经过独立实测。\n\n| 指标 | OpenIDEA | IntelliJ IDEA |\n| --- | --- | --- |\n| 打开项目 | 0.9 秒 | 3.1 秒 |\n| 内存占用 | 169 MB | 2011 MB |\n\n## 上手路径\n\n安装方式为 `brew install --cask l0ng-ai/tap/openidea`，官网 https://openidea.sh 提供下载。\n\n插件开发 CLI 为 `openidea-plugin new`。当前插件 API 仍标记为预览，扩展能力需要按预览阶段评估。\n\n## 适用边界\n\n如果你重视熟悉的 IDEA 工作流，又想尝试更轻量的启动与内存占用，OpenIDEA 值得试用。\n\n如果依赖稳定的插件生态，建议先在独立环境验证，再决定是否长期使用。\n",
+  "evidence": [
+    {
+      "evidence_id": "ev-0001",
+      "source_id": "src-openidea",
+      "source_type": "github",
+      "source_url": "https://github.com/l0ng-ai/openidea",
+      "file_path": "README.md",
+      "content": "OpenIDEA brings the IntelliJ IDEA way of working, its keymap, tool windows and workflow, in a native app built with Rust and Tauri. It supports 60+ languages.",
+      "claim": "项目方声称：OpenIDEA 兼容 IDEA 快捷键、工具窗口与工作流，支持 60 多种语言",
+      "evidence_type": "official_claim",
+      "verification_status": "unverified",
+      "confidence": 0.7,
+      "collected_at": "2026-12-22T00:00:00Z"
+    },
+    {
+      "evidence_id": "ev-0002",
+      "source_id": "src-openidea",
+      "source_type": "github",
+      "source_url": "https://github.com/l0ng-ai/openidea",
+      "file_path": "README.md",
+      "content": "| Window with the project | OpenIDEA 0.9 s | IntelliJ IDEA 3.1 s |\n| Memory | 169 MB | 2011 MB |",
+      "claim": "项目方声称：Benchmark 打开项目 OpenIDEA 0.9 秒、IntelliJ IDEA 3.1 秒；内存 169 MB vs 2011 MB",
+      "evidence_type": "official_claim",
+      "verification_status": "unverified",
+      "confidence": 0.7,
+      "collected_at": "2026-12-22T00:00:00Z"
+    },
+    {
+      "evidence_id": "ev-0003",
+      "source_id": "src-openidea",
+      "source_type": "github",
+      "source_url": "https://github.com/l0ng-ai/openidea",
+      "file_path": "README.md",
+      "content": "brew install --cask l0ng-ai/tap/openidea\nDownload from https://openidea.sh\nopenidea-plugin new",
+      "claim": "项目方声称：安装方式为 brew install --cask l0ng-ai/tap/openidea，插件开发 CLI 为 openidea-plugin new",
+      "evidence_type": "official_claim",
+      "verification_status": "unverified",
+      "confidence": 0.7,
+      "collected_at": "2026-12-22T00:00:00Z"
+    },
+    {
+      "evidence_id": "ev-0004",
+      "source_id": "src-openidea",
+      "source_type": "github",
+      "source_url": "https://github.com/l0ng-ai/openidea",
+      "file_path": "README.md",
+      "content": "The plugin API is currently a preview; some extension points are not yet stable.",
+      "claim": "项目方声称：插件 API 仍处于预览阶段，部分扩展点尚未稳定",
+      "evidence_type": "official_claim",
+      "verification_status": "unverified",
+      "confidence": 0.7,
+      "collected_at": "2026-12-22T00:00:00Z"
+    }
+  ]
+}

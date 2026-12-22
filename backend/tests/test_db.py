@@ -123,76 +123,18 @@ def test_migration_adds_trending_intel_columns(tmp_path):
         assert name in columns, f"缺列: {name}"
 
 
-def test_migration_0011_pipeline_reliability_roundtrip(tmp_path):
-    """Prompt 03 迁移：upgrade 新增列，downgrade 可逆，再 upgrade 回到 head。"""
+def test_migration_0025_generation_architecture_roundtrip(tmp_path):
+    """新架构迁移：建 generation_jobs/generation_stage_runs，删旧表；0024<->0025 可逆。"""
     import sqlite3
 
     from alembic import command
     from alembic.config import Config
     from sqlalchemy import create_engine
 
-    from mediaflow.db.engine import MIGRATIONS_DIR
+    from mediaflow.db.engine import MIGRATIONS_DIR, run_migrations
 
-    db = tmp_path / "reliability.db"
+    db = tmp_path / "generation.db"
     run_migrations(db)
-
-    def _columns(table: str) -> set[str]:
-        con = sqlite3.connect(db)
-        cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
-        con.close()
-        return cols
-
-    stage_cols = _columns("pipeline_stage_runs")
-    for name in (
-        "provider_name",
-        "call_index",
-        "item_key",
-        "duration_ms",
-        "estimated_cost",
-        "currency",
-        "error_code",
-    ):
-        assert name in stage_cols, f"缺列: {name}"
-    run_cols = _columns("generation_runs")
-    for name in ("estimated_cost", "currency", "total_duration_ms", "retry_count"):
-        assert name in run_cols, f"缺列: {name}"
-
-    def _config() -> Config:
-        cfg = Config()
-        cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
-        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
-        cfg.attributes["engine"] = create_engine(f"sqlite:///{db}")
-        return cfg
-
-    command.downgrade(_config(), "0010_quality_evaluation")
-    assert "error_code" not in _columns("pipeline_stage_runs")
-    assert "estimated_cost" not in _columns("generation_runs")
-    assert "retry_count" not in _columns("generation_runs")
-
-    command.upgrade(_config(), "head")
-    assert "error_code" in _columns("pipeline_stage_runs")
-    assert "estimated_cost" in _columns("generation_runs")
-    assert "retry_count" in _columns("generation_runs")
-
-
-def test_migration_0012_style_quality_roundtrip(tmp_path):
-    """Prompt 04 迁移：规则证据字段 + A/B 试写表，downgrade 可逆。"""
-    import sqlite3
-
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import create_engine
-
-    from mediaflow.db.engine import MIGRATIONS_DIR
-
-    db = tmp_path / "style_quality.db"
-    run_migrations(db)
-
-    def _columns(table: str) -> set[str]:
-        con = sqlite3.connect(db)
-        cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
-        con.close()
-        return cols
 
     def _tables() -> set[str]:
         con = sqlite3.connect(db)
@@ -200,13 +142,28 @@ def test_migration_0012_style_quality_roundtrip(tmp_path):
         con.close()
         return names
 
-    rule_cols = _columns("style_rules")
-    for name in ("last_confirmed_at", "supporting_examples", "contradicting_examples"):
-        assert name in rule_cols, f"缺列: {name}"
-    assert "style_ab_tests" in _tables()
-    ab_cols = _columns("style_ab_tests")
-    for name in ("topic", "plain_text", "styled_text", "comparison", "chosen"):
-        assert name in ab_cols, f"缺列: {name}"
+    def _columns(table: str) -> set[str]:
+        con = sqlite3.connect(db)
+        cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+        con.close()
+        return cols
+
+    tables = _tables()
+    assert {"generation_jobs", "generation_stage_runs", "prompt_templates"} <= tables
+    for legacy in ("generation_runs", "pipeline_stage_runs", "quality_reports", "deai_passes", "style_rules"):
+        assert legacy not in tables, f"旧表未清理: {legacy}"
+    assert {
+        "article_type",
+        "custom_instruction",
+        "config",
+        "artifacts",
+        "error_code",
+        "retry_count",
+    } <= _columns("generation_jobs")
+    assert {
+        "job_id", "stage_key", "attempt", "input_snapshot", "output", "trace",
+        "prompt_key", "prompt_version", "prompt_hash", "error_code",
+    } <= _columns("generation_stage_runs")
 
     def _config() -> Config:
         cfg = Config()
@@ -215,10 +172,76 @@ def test_migration_0012_style_quality_roundtrip(tmp_path):
         cfg.attributes["engine"] = create_engine(f"sqlite:///{db}")
         return cfg
 
-    command.downgrade(_config(), "0011_pipeline_reliability")
-    assert "supporting_examples" not in _columns("style_rules")
-    assert "style_ab_tests" not in _tables()
+    command.downgrade(_config(), "0024_stage_traceability")
+    assert "generation_jobs" not in _tables()
+    command.upgrade(_config(), "head")
+    assert {"generation_jobs", "generation_stage_runs"} <= _tables()
+
+
+def test_migration_0026_editorial_refactor_maps_goals_and_clears_gen_prompts(tmp_path):
+    """0026：goal->article_type 映射、instruction->custom_instruction、旧 gen_* 覆盖清理。"""
+    import sqlite3
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    from mediaflow.db.engine import MIGRATIONS_DIR, run_migrations
+
+    db = tmp_path / "editorial_refactor.db"
+    run_migrations(db)
+
+    def _config() -> Config:
+        cfg = Config()
+        cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
+        cfg.attributes["engine"] = create_engine(f"sqlite:///{db}")
+        return cfg
+
+    command.downgrade(_config(), "0025_generation_architecture")
+    now = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ")
+    con = sqlite3.connect(db)
+    for job_id, goal in (
+        ("job-1", "technical_deep_dive"),
+        ("job-2", "tutorial"),
+        ("job-3", "opinion"),
+        ("job-4", "project_recommendation"),
+    ):
+        con.execute(
+            "INSERT INTO generation_jobs (id, goal, platform, target_words, source_ids, "
+            "config, artifacts, instruction, created_at, updated_at) "
+            "VALUES (?, ?, 'wechat', 1500, '[]', '{}', '{}', ?, ?, ?)",
+            (job_id, goal, f"要求-{job_id}", now, now),
+        )
+    con.execute(
+        "INSERT INTO prompt_templates (key, content, created_at, updated_at) "
+        "VALUES ('gen_angle_planning', '旧模板', ?, ?)",
+        (now, now),
+    )
+    con.execute(
+        "INSERT INTO prompt_templates (key, content, created_at, updated_at) "
+        "VALUES ('legacy_gen_other', '保留', ?, ?)",
+        (now, now),
+    )
+    con.commit()
+    con.close()
 
     command.upgrade(_config(), "head")
-    assert "supporting_examples" in _columns("style_rules")
-    assert "style_ab_tests" in _tables()
+    con = sqlite3.connect(db)
+    cols = {row[1] for row in con.execute("PRAGMA table_info(generation_jobs)")}
+    assert "article_type" in cols and "custom_instruction" in cols
+    assert "goal" not in cols and "instruction" not in cols
+    rows = dict(con.execute("SELECT id, article_type FROM generation_jobs"))
+    assert rows == {
+        "job-1": "deep_analysis",
+        "job-2": "technical_tutorial",
+        "job-3": "news_commentary",
+        "job-4": "project_recommendation",
+    }
+    instructions = dict(con.execute("SELECT id, custom_instruction FROM generation_jobs"))
+    assert instructions["job-1"] == "要求-job-1"
+    prompts = {row[0] for row in con.execute("SELECT key FROM prompt_templates")}
+    assert "gen_angle_planning" not in prompts
+    assert "legacy_gen_other" in prompts
+    con.close()

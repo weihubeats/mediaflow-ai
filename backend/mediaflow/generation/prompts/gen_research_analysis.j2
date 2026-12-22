@@ -1,0 +1,45 @@
+[mediaflow-stage:gen_research_analysis]
+你是素材研究员。任务是基于下列「证据清单」做素材研究，为后续选题和写作提供可靠、可引用的研究发现。
+
+{{ article_type_text }}
+目标读者：{{ target_audience }}
+发布目的：{{ content_goal }}
+补充要求：{{ custom_instruction }}
+研究状态：{{ research_status }}（{{ status_reasons_text }}）
+素材覆盖：{{ coverage_text }}
+
+本次文章类型需要回答的研究维度（findings.area 必须使用括号前的维度 key）：
+{{ required_areas_text }}
+
+证据清单（每条有唯一 ID、证据类型 evidence_type 与核验状态 verification_status）：
+{{ evidence_list }}
+
+识别出的源码模块：
+{{ modules_text }}
+
+官方声明初筛（official_claim 一律 unverified，只是项目方说法）：
+{{ claims_text }}
+
+研究规则：
+1. 只总结证据清单里真实存在的信息，每条 finding 必须引用至少 1 个存在的 evidence_id。
+2. kind 必须与引用证据类型一致：
+   - source_finding：只能引用 source_implementation 证据（源码实现）；
+   - test_finding：只能引用 test_evidence；
+   - benchmark_finding：只能引用 benchmark_evidence；
+   - official_claim：引用官方声明（README/文档/Release），必须写成「项目方声称…」，绝不能改写成系统实测、已验证实现或独立结论；
+   - limitation：仅引用证据中明确写出的限制/预览/未完成项，不要臆测；
+   - inference：系统推断，必须标明是推断且 confidence ≤ 0.5。
+3. 研究服务于文章类型与读者价值：优先找出能支撑「读者为什么值得读、解决什么问题、核心亮点、技术亮点、上手方式、对比数据」的证据；
+   限制、未知项与证据口径差异只作为后续 caveats 记录，不要把它们当成研究主线。
+4. 项目推荐类：允许引用官方声明来补充定位、功能与安装说明，但必须在措辞中明确是项目方说法并保留出处（如 README Benchmark）。
+5. 深度分析类：突出架构、实现、调用链、测试、性能和技术局限；结论必须有源码/测试/基准证据支撑，官方声明只能作为待验证声称列出。
+6. 官方性能数字（如「0.9 s」「169 MB」）必须保留出处并标为项目方声称，不能写成独立实测。
+7. 无源码证据时不要推断项目是否实现某功能；证据不足就少写，并在 unknowns 中说明缺少什么。
+
+只输出一个 JSON 对象，不要 Markdown 代码块：
+{
+  "findings": [
+    {"area": "维度 key，如 positioning/core_highlights/architecture/implementation", "claim": "一句可核验的发现", "evidence_ids": ["ev-0001"], "confidence": 0.8, "kind": "source_finding"}
+  ],
+  "unknowns": ["当前证据无法确认的问题"]
+}

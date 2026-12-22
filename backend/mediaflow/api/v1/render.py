@@ -6,7 +6,6 @@ from fastapi import APIRouter, Request
 from starlette.concurrency import run_in_threadpool
 
 from mediaflow.api.deps import get_container
-from mediaflow.branding.service import load_effective_brand
 from mediaflow.core.errors import ValidationError
 from mediaflow.publishers.image_context import (
     apply_local_image_checks,
@@ -87,15 +86,7 @@ async def preview(request: Request, body: dict) -> dict:
     if author_brand_input is not None and not isinstance(author_brand_input, dict):
         raise ValidationError("author_brand 必须是配置对象")
 
-    effective_brand = await load_effective_brand(
-        container.settings_service,
-        platform=renderer.platform,
-        article_type=article_type or None,
-        article_id=article_id or None,
-    )
-    merged_brand = dict(effective_brand)
-    if isinstance(author_brand_input, dict):
-        merged_brand.update(author_brand_input)
+    merged_brand = dict(author_brand_input) if isinstance(author_brand_input, dict) else {}
 
     snapshot_theme = None
     if body.get("theme_snapshot") is not None:
@@ -155,13 +146,7 @@ async def preview(request: Request, body: dict) -> dict:
     )
     payload["theme_source"] = theme_source
     payload["author_brand"] = {
-        key: merged_brand.get(key)
-        for key in (
-            "author_name",
-            "author_signature",
-            "default_platform",
-            "default_theme",
-        )
+        key: merged_brand.get(key) for key in ("default_theme",)
     }
     return payload
 

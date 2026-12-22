@@ -1,15 +1,25 @@
-"""文章类型目录 API：前端类型选择器与文档共用同一份注册表数据。"""
+"""文章类型目录 API：创作中心选择器与文档共用同一注册表。"""
 
 from __future__ import annotations
 
 from fastapi import APIRouter
 
-from mediaflow.pipeline.article_types import article_type_catalog
+from mediaflow.generation.article_types import (
+    DEFAULT_ARTICLE_TYPE,
+    article_type_catalog,
+)
 
 router = APIRouter(tags=["article-types"])
 
 
 @router.get("/article-types")
+@router.get("/goals")
 async def list_article_types() -> dict:
-    """返回全部已知文章类型（主类型在前、扩展类型在后）与默认类型。"""
-    return article_type_catalog()
+    """返回 7 种文章类型的完整定义（写作目标/读者/核心内容/结构/必要章节/禁止项/字数/质量标准）。"""
+    types = article_type_catalog()
+    return {
+        "types": types,
+        "article_types": types,
+        "default_type": DEFAULT_ARTICLE_TYPE.value,
+        "default_article_type": DEFAULT_ARTICLE_TYPE.value,
+    }

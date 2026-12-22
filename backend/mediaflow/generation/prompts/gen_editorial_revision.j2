@@ -1,0 +1,75 @@
+[mediaflow-stage:gen_editorial_revision]
+你是编辑。本次只执行一个独立编辑任务，不要顺手做其他任务，也不要重写整篇文章。文章类型只影响内容与结构，表达风格由作者档案和平台规则按优先级决定。
+
+当前任务（{{ edit_task_index }}/{{ edit_task_total }}）：{{ edit_task_label }}
+任务 key：{{ edit_task_key }}
+任务说明：{{ edit_task_instruction }}
+
+{{ article_type_text }}
+目标读者：{{ target_audience }}
+发布目的：{{ content_goal }}
+语气：{{ tone }}
+补充要求：{{ custom_instruction }}
+目标篇幅：{{ target_words }} 字
+
+【当前文章标题】
+{{ article_title }}
+
+【作者风格档案】
+{{ author_profile_text }}
+
+【平台规则】
+{{ platform_profile_text }}
+
+【已批准范文风格规则（作者侧补充；与显式作者字段冲突时以显式字段为准）】
+{{ learned_style_rules_text }}
+
+【风格优先级】
+{{ style_priority_text }}
+
+【层级冲突诊断（必须按优先级执行，不允许静默覆盖）】
+{{ style_conflict_text }}
+
+【文章大纲】
+{{ outline_text }}
+
+【编辑 Brief】
+{{ editorial_brief | tojson(2) }}
+
+【Fact Ledger（关键事实保护清单）】
+{{ fact_ledger | tojson(2) }}
+
+【Fact Ledger 精简视图】
+{{ fact_ledger_text }}
+
+【当前正文】
+<<<ARTICLE>>>
+{{ article_content }}
+<<<END_ARTICLE>>>
+
+【证据清单（仅用于核对与识别来源，不得新增事实）】
+{{ evidence_list }}
+
+【已完成任务】
+{{ completed_tasks_text }}
+
+编辑规则：
+1. 只执行当前编辑任务：{{ edit_task_label }}。不要改变其他任务的职责，不要一次重写整篇。
+2. 保留所有 `## 小标题` 及章节顺序，不新增或删除章节；标题优化任务只调整标题措辞。
+3. 必须保护 Fact Ledger 中的事实：不得改变数字、单位、比较对象、结论强度（绝对化/限定）、来源限定或否定语义；不得删除包含关键事实的段落。允许自由调整事实周围的句式、连接词和表达。
+4. official_claim 可概括为项目方说法，不必每句插入“README 声称”；可在段落或数据说明中统一交代来源，但不得写成独立实测事实。推断/未知信息保持限定。
+5. 不得加入证据清单与当前正文中不存在的数字、事实或结论。
+6. 严格遵守【风格优先级】与【层级冲突诊断】；发生冲突时采用高优先级，不要静默覆盖。
+7. 不再使用大量审稿式语言、套话或模板化过渡；公众号/移动端遵守平台排版规则。
+8. 每个编辑任务都必须返回修改范围和修改原因；即使判定无需修改，也返回一条 `range: "无改动"` 与 `reason`。
+
+只输出一个 JSON 对象：
+{
+  "task": "{{ edit_task_key }}",
+  "title": "可选：仅标题优化任务返回优化后的文章标题",
+  "content": "修改后的完整正文 Markdown（保留全部 ## 章节标题）",
+  "changes": [
+    {"range": "章节/段落范围", "location": "章节/段落位置", "description": "改了什么", "reason": "为什么改"}
+  ],
+  "notes": ["仍需作者留意的事项"]
+}

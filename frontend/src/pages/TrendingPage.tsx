@@ -164,7 +164,7 @@ export function TrendingPage() {
       const finished = await api.waitTask(task.id, { timeoutMs: 180_000, intervalMs: 1200 });
       refresh();
       if (finished.status === "SUCCESS") {
-        const runId = String(finished.result?.run_id ?? "");
+        const runId = String(finished.result?.job_id ?? finished.result?.run_id ?? "");
         pushToast({ tone: "success", title: "文章已生成" });
         if (runId) navigate(`/studio/runs/${runId}`);
       } else {

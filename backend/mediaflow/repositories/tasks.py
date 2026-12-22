@@ -177,45 +177,6 @@ class SqlAlchemyTaskRepository(TaskRepository):
                         last_error="服务重启时任务中断（重试次数已用尽）",
                     )
                 )
-                # 任务重试已用尽：同步收尾关联的管线 run / 阶段行，避免页面永久停在 RUNNING
-                if row.type == "pipeline_generate":
-                    run_id = str((row.payload or {}).get("run_id") or "")
-                    if run_id:
-                        from mediaflow.models.pipeline import (
-                            RUN_FAILED,
-                            RUN_RUNNING,
-                            STAGE_FAILED,
-                            STAGE_RUNNING,
-                            GenerationRun,
-                            StageRun,
-                        )
-
-                        error_text = "服务重启时任务中断（重试次数已用尽）"
-                        await self.session.execute(
-                            update(GenerationRun)
-                            .where(
-                                GenerationRun.id == run_id,
-                                GenerationRun.status == RUN_RUNNING,
-                            )
-                            .values(
-                                status=RUN_FAILED,
-                                error_message=error_text,
-                                updated_at=now,
-                            )
-                        )
-                        await self.session.execute(
-                            update(StageRun)
-                            .where(
-                                StageRun.run_id == run_id,
-                                StageRun.status == STAGE_RUNNING,
-                            )
-                            .values(
-                                status=STAGE_FAILED,
-                                error_code="interrupted",
-                                error_message=error_text,
-                                finished_at=now,
-                            )
-                        )
             else:
                 await self.session.execute(
                     update(TaskRecord)

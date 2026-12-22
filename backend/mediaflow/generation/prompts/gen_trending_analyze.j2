@@ -1,0 +1,16 @@
+[mediaflow-stage:gen_trending_analyze]
+请分析下面的热点素材，只输出 JSON 对象，不要多余解释：
+{"summary_zh": "120-200 字中文摘要，说明是什么、为什么值得关注、适合什么读者",
+ "background": "背景（明确区分推断）",
+ "core_event": "核心事实/事件",
+ "technical_value": "技术价值",
+ "potential_impact": "潜在影响",
+ "article_angles": [{"name": "可写的文章角度", "reason": "理由"}],
+ "titles": ["候选标题1", "候选标题2", "候选标题3"],
+ "relevance_score": 0.0}
+
+不要编造素材中没有的细节；推断性内容必须让读者可区分。
+
+素材标题：{{ title }}
+素材内容：
+{{ content }}

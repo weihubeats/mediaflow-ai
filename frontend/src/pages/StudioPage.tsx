@@ -1,12 +1,18 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Clock, ExternalLink, Play, Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import {
+  ArrowRight,
+  CheckCircle2,
+  Clock,
+  FlaskConical,
+  FolderKanban,
+  GitCompare,
+  Play,
+  RefreshCw,
+  Sparkles,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
-import {
-  MultiSourceInput,
-  type QueuedSourceEntry,
-} from "@/components/studio/MultiSourceInput";
 import { Button } from "@/components/ui/Button";
 import {
   Badge,
@@ -19,60 +25,20 @@ import {
 } from "@/components/ui/Card";
 import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
-import type { ArticleTypeKey, GenerationMode, PlatformKey } from "@/lib/types";
-import { formatTime } from "@/lib/utils";
+import type { GenerationJob } from "@/lib/types";
+import { cn, formatTime, truncate } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
-const MODE_OPTIONS: Array<{ value: GenerationMode; label: string; desc: string }> = [
-  {
-    value: "creative",
-    label: "深度创作",
-    desc: "基于多源事实二次创作，观点鲜明不编造数据",
-  },
-  {
-    value: "technical",
-    label: "技术解析",
-    desc: "架构拆解、源码采样证据链与工程实践深挖",
-  },
-  {
-    value: "faithful",
-    label: "忠实编译",
-    desc: "严格保留原文结构、术语、代码与基准数字",
-  },
-  {
-    value: "summary",
-    label: "精华解读",
-    desc: "提炼核心信息点与可落地判断，高信息密度",
-  },
-];
-
-const ARTICLE_TYPE_OPTIONS: Array<{ value: ArticleTypeKey; label: string }> = [
-  { value: "project_recommendation", label: "技术项目推荐" },
-  { value: "tutorial", label: "技术教程" },
-  { value: "deep_analysis", label: "技术深度分析" },
-  { value: "hot_take", label: "行业热点解读" },
-  { value: "opinion_commentary", label: "个人观点评论" },
-  { value: "product_experience", label: "产品体验分享" },
-  { value: "technical_explainer", label: "技术原理解释" },
-  { value: "product_comparison", label: "产品/竞品对比" },
-  { value: "", label: "自动判断类型" },
-];
-
-const PLATFORM_OPTIONS: Array<{ value: PlatformKey; label: string }> = [
+const PLATFORM_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "wechat", label: "微信公众号" },
-  { value: "blog", label: "个人技术博客" },
-  { value: "juejin", label: "掘金社区" },
   { value: "zhihu", label: "知乎专栏" },
   { value: "x", label: "X / Twitter（推文串）" },
+  { value: "markdown_blog", label: "Markdown 博客" },
   { value: "generic", label: "通用 Markdown" },
+  { value: "local_markdown", label: "本地 Markdown" },
 ];
 
 const WORD_PRESETS = [1500, 3000, 5000, 8000];
-const DEFAULT_TARGET_WORDS_BY_TYPE: Record<string, number> = {
-  project_recommendation: 1500,
-};
-const defaultTargetWords = (articleType: string) =>
-  DEFAULT_TARGET_WORDS_BY_TYPE[articleType] ?? 3000;
 
 const REQUIREMENT_CHIPS = [
   "面向一线后端工程师，开头直接给结论",
@@ -81,6 +47,14 @@ const REQUIREMENT_CHIPS = [
   "客观克制，指出适用边界与局限性",
 ];
 
+const JOB_TONE: Record<string, "success" | "danger" | "warning" | "muted" | "info"> = {
+  SUCCEEDED: "success",
+  FAILED: "danger",
+  RUNNING: "warning",
+  PENDING: "info",
+  CANCELLED: "muted",
+};
+
 export function StudioPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -88,112 +62,112 @@ export function StudioPage() {
   const pushToast = useUiStore((s) => s.pushToast);
   const setLastActiveRunId = useUiStore((s) => s.setLastActiveRunId);
 
-  // 如果 URL 带了 ?run_id=xxx，直接跳转到独立三栏任务详情页（兼容旧深链）
-  const legacyRunId = searchParams.get("run_id");
-  useEffect(() => {
-    if (legacyRunId) {
-      navigate(`/studio/runs/${legacyRunId}`, { replace: true });
-    }
-  }, [legacyRunId, navigate]);
-
-  const [entries, setEntries] = useState<QueuedSourceEntry[]>([]);
-  const [manualTitle, setManualTitle] = useState("");
-  const [manualText, setManualText] = useState("");
-
-  // 支持从素材中心 ?source_id=xxx 一键带入已抓取素材
   const initialSourceId = searchParams.get("source_id");
-  useEffect(() => {
-    if (!initialSourceId) return;
-    api
-      .getSource(initialSourceId)
-      .then((src) => {
-        setEntries((prev) => {
-          if (prev.some((p) => p.sourceId === src.id)) return prev;
-          return [
-            ...prev,
-            {
-              key: `init-${src.id}`,
-              url: src.url,
-              detectedType: src.source_type,
-              sourceId: src.id,
-              taskId: null,
-              title: src.title || src.url || "已选素材",
-              status: src.fetch_status as QueuedSourceEntry["status"],
-              progress: src.fetch_status === "FETCHED" ? 100 : 20,
-              message: "从素材中心带入",
-            },
-          ];
-        });
-      })
-      .catch(() => {
-        // ignore invalid source_id
-      });
-  }, [initialSourceId]);
 
-  // 创作配置项（Prompt 05 第二节全部 8 项）
-  const [mode, setMode] = useState<GenerationMode>("creative");
-  const [articleType, setArticleType] = useState<ArticleTypeKey>("project_recommendation");
-  const [platform, setPlatform] = useState<PlatformKey>("wechat");
-  const [instruction, setInstruction] = useState("");
-  const [targetWords, setTargetWords] = useState(1500);
-  const [targetWordsTouched, setTargetWordsTouched] = useState(false);
-  const [useStyle, setUseStyle] = useState(true);
-  const [autoDeai, setAutoDeai] = useState(true);
-  const [autoTitle, setAutoTitle] = useState(true);
-
-  const styleProfile = useQuery({
-    queryKey: ["style", "profile"],
-    queryFn: api.styleProfile,
+  const catalog = useQuery({
+    queryKey: ["generation", "catalog"],
+    queryFn: api.generationCatalog,
+    staleTime: 60_000,
   });
-
-  const runs = useQuery({
-    queryKey: ["pipeline-runs"],
-    queryFn: () => api.listRuns({ limit: 15 }),
+  const sources = useQuery({
+    queryKey: ["sources", { studio: true, limit: 100 }],
+    queryFn: () => api.listSources({ limit: 100 }),
     refetchInterval: 5000,
   });
+  const jobs = useQuery({
+    queryKey: ["generation-jobs", { studio: true }],
+    queryFn: () => api.listGenerationJobs({ limit: 20 }),
+    refetchInterval: 4000,
+  });
 
-  const readySourceIds = entries
-    .filter((e) => e.status === "FETCHED" && e.sourceId)
-    .map((e) => e.sourceId as string);
-  const busySourcesCount = entries.filter(
-    (e) => e.status === "QUEUING" || e.status === "PENDING" || e.status === "RUNNING",
-  ).length;
+  const [articleType, setArticleType] = useState("");
+  const [platform, setPlatform] = useState("wechat");
+  const [targetWords, setTargetWords] = useState(1500);
+  const [targetWordsTouched, setTargetWordsTouched] = useState(false);
+  const [targetAudience, setTargetAudience] = useState("");
+  const [contentGoal, setContentGoal] = useState("");
+  const [tone, setTone] = useState("");
+  const [customInstruction, setCustomInstruction] = useState("");
+  const [selectedSourceIds, setSelectedSourceIds] = useState<string[]>([]);
+  const [manualTitle, setManualTitle] = useState("");
+  const [manualText, setManualText] = useState("");
+  const [authorEnabled, setAuthorEnabled] = useState(true);
+
+  // 目录就绪后确定默认文章类型与默认字数（用户已手动改过则不覆盖）
+  useEffect(() => {
+    const data = catalog.data;
+    if (!data) return;
+    const types = data.article_types ?? [];
+    setArticleType((prev) => {
+      if (prev) return prev;
+      return data.default_article_type || types[0]?.key || "";
+    });
+    if (!targetWordsTouched) {
+      const def = types.find((item) => item.key === (articleType || data.default_article_type));
+      if (def) setTargetWords(def.recommended_words);
+    }
+  }, [catalog.data, articleType, targetWordsTouched]);
+
+  // 从素材中心 ?source_id= 一键带入
+  useEffect(() => {
+    if (!initialSourceId) return;
+    setSelectedSourceIds((prev) =>
+      prev.includes(initialSourceId) ? prev : [...prev, initialSourceId],
+    );
+  }, [initialSourceId]);
+
+  const fetchedSources = useMemo(
+    () =>
+      (sources.data?.items ?? []).filter(
+        (s) => s.fetch_status === "FETCHED" || s.fetch_status === "MANUAL_REQUIRED",
+      ),
+    [sources.data],
+  );
+
+  const currentArticleType = (catalog.data?.article_types ?? []).find(
+    (item) => item.key === articleType,
+  );
   const hasManual = manualText.trim().length >= 15;
-  const canStart = (readySourceIds.length > 0 || hasManual) && busySourcesCount === 0;
+  const canStart = selectedSourceIds.length > 0 || hasManual;
 
-  const startRun = useMutation({
+  const createJob = useMutation({
     mutationFn: () =>
-      api.createRun({
-        mode,
-        source_ids: readySourceIds.length > 0 ? readySourceIds : undefined,
-        source_id: readySourceIds[0],
-        manual_text: hasManual ? manualText.trim() : undefined,
-        manual_title: hasManual ? manualTitle.trim() : undefined,
-        instruction: instruction.trim(),
-        target_words: targetWordsTouched ? targetWords : undefined,
+      api.createGenerationJob({
+        article_type: articleType || undefined,
         platform,
-        article_type: articleType,
-        use_style: useStyle,
-        auto_deai: mode === "faithful" ? false : autoDeai,
-        auto_title: autoTitle,
+        target_audience: targetAudience.trim() || undefined,
+        content_goal: contentGoal.trim() || undefined,
+        target_words: targetWords,
+        tone: tone.trim() || undefined,
+        author_profile: { enabled: authorEnabled },
+        custom_instruction: customInstruction.trim() || undefined,
+        source_ids: selectedSourceIds,
+        manual_title: hasManual ? manualTitle.trim() || undefined : undefined,
+        manual_text: hasManual ? manualText.trim() : undefined,
       }),
     onSuccess: (res) => {
-      queryClient.invalidateQueries({ queryKey: ["pipeline-runs"] });
-      setLastActiveRunId(res.run.id);
+      queryClient.invalidateQueries({ queryKey: ["generation-jobs"] });
+      setLastActiveRunId(res.job.id);
       pushToast({
         tone: "success",
-        title: "创作管线已启动",
-        description: "已进入三栏创作任务详情页，实时追踪每个阶段",
+        title: "生成任务已创建",
+        description: "进入任务详情页实时查看 13 个阶段的状态与产物",
       });
-      navigate(`/studio/runs/${res.run.id}`);
+      navigate(`/studio/runs/${res.job.id}`);
     },
     onError: (err) =>
       pushToast({
         tone: "danger",
-        title: "启动创作任务失败",
+        title: "创建生成任务失败",
         description: (err as ApiError).message,
       }),
   });
+
+  const toggleSource = (id: string) => {
+    setSelectedSourceIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
 
   return (
     <div className="mx-auto max-w-6xl space-y-5 p-6">
@@ -201,94 +175,77 @@ export function StudioPage() {
         <div>
           <h1 className="text-xl font-bold text-foreground">创作中心</h1>
           <p className="mt-0.5 text-xs text-muted">
-            多来源事实采集 → 20 阶段可恢复生成管线 → 分屏精修与去 AI 味 → 终稿沉淀个人风格
+            文章类型决定写什么与结构 · 语气与作者档案决定表达 · 平台规则决定排版 ·
+            证据决定哪些能当事实 · 质量门禁决定能否发布
           </p>
         </div>
         <div className="flex items-center gap-2">
-          {runs.data?.items[0] && (
+          {jobs.data?.items[0] && (
             <Button
               variant="outline"
               size="sm"
-              onClick={() => navigate(`/studio/runs/${runs.data!.items[0].id}`)}
+              onClick={() => navigate(`/studio/runs/${jobs.data!.items[0].id}`)}
             >
-              <ExternalLink size={13} /> 打开最近生成任务
+              <ArrowRight size={13} /> 打开最近生成任务
             </Button>
           )}
+          <Link to="/studio/compare">
+            <Button variant="outline" size="sm">
+              <GitCompare size={13} /> Run 对比
+            </Button>
+          </Link>
+          <Link to="/studio/experiments">
+            <Button variant="outline" size="sm">
+              <FlaskConical size={13} /> A/B 实验
+            </Button>
+          </Link>
+          <Link to="/sources">
+            <Button variant="outline" size="sm">
+              <FolderKanban size={13} /> 素材中心
+            </Button>
+          </Link>
         </div>
       </div>
 
-      {/* 一、多来源输入队列 */}
-      <MultiSourceInput
-        entries={entries}
-        setEntries={setEntries}
-        manualTitle={manualTitle}
-        setManualTitle={setManualTitle}
-        manualText={manualText}
-        setManualText={setManualText}
-      />
-
-      {/* 二、创作配置卡片 */}
       <Card>
         <CardHeader>
-          <CardTitle>二、创作配置与质量控制开关</CardTitle>
+          <CardTitle>新建生成任务</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          {/* 生成模式卡片单选 */}
-          <div>
-            <div className="mb-1.5 text-xs font-medium text-muted">生成模式</div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              {MODE_OPTIONS.map((opt) => {
-                const active = mode === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setMode(opt.value)}
-                    className={`cursor-pointer rounded-lg border p-3 text-left transition-all ${
-                      active
-                        ? "border-primary bg-primary/[0.04] shadow-2xs"
-                        : "border-border bg-white hover:border-primary/40"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-[13px] font-semibold text-foreground">
-                        {opt.label}
-                      </span>
-                      {active && <Badge tone="primary">当前</Badge>}
-                    </div>
-                    <div className="mt-1 text-[11px] leading-relaxed text-muted">{opt.desc}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 文章类型 / 目标平台 / 目标字数 */}
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {/* 创作配置：文章类型 / 平台 / 字数 / 读者 / 发布目的 / 语气 */}
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
             <div>
               <label className="mb-1 block text-xs font-medium text-muted">文章类型</label>
               <Select
                 value={articleType}
                 onChange={(e) => {
-                  const next = e.target.value as ArticleTypeKey;
+                  const next = e.target.value;
                   setArticleType(next);
-                  if (!targetWordsTouched) setTargetWords(defaultTargetWords(next));
+                  if (!targetWordsTouched) {
+                    const def = catalog.data?.article_types.find((item) => item.key === next);
+                    if (def) setTargetWords(def.recommended_words);
+                  }
                 }}
                 aria-label="文章类型"
               >
-                {ARTICLE_TYPE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
+                {(catalog.data?.article_types ?? []).map((item) => (
+                  <option key={item.key} value={item.key}>
+                    {item.label}
                   </option>
                 ))}
               </Select>
+              {currentArticleType ? (
+                <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                  {currentArticleType.writing_goal}
+                </p>
+              ) : null}
             </div>
 
             <div>
               <label className="mb-1 block text-xs font-medium text-muted">目标平台</label>
               <Select
                 value={platform}
-                onChange={(e) => setPlatform(e.target.value as PlatformKey)}
+                onChange={(e) => setPlatform(e.target.value)}
                 aria-label="目标平台"
               >
                 {PLATFORM_OPTIONS.map((opt) => (
@@ -299,8 +256,7 @@ export function StudioPage() {
               </Select>
               {platform === "x" ? (
                 <p className="mt-1 text-[11px] leading-relaxed text-muted">
-                  X / Twitter 目标用于生成适合拆分为推文串的文章；X API 当前不支持长文发布，
-                  发布时请在发布中心使用推文串（ThreadComposer），不会把推文串伪装成长文。
+                  X API 当前不支持长文发布：X / Twitter 目标生成的内容适合拆分为推文串，请在发布中心使用推文串工具发布。
                 </p>
               ) : null}
             </div>
@@ -315,7 +271,7 @@ export function StudioPage() {
                   value={targetWords}
                   onChange={(e) => {
                     setTargetWordsTouched(true);
-                    setTargetWords(Number(e.target.value) || defaultTargetWords(articleType));
+                    setTargetWords(Number(e.target.value) || 0);
                   }}
                   aria-label="目标字数"
                 />
@@ -328,36 +284,62 @@ export function StudioPage() {
                         setTargetWordsTouched(true);
                         setTargetWords(num);
                       }}
-                      className={`cursor-pointer rounded border px-1.5 py-1 text-[11px] ${
+                      className={cn(
+                        "cursor-pointer rounded border px-1.5 py-1 text-[11px]",
                         targetWords === num
                           ? "border-primary bg-primary text-white"
-                          : "border-border bg-white text-muted hover:text-foreground"
-                      }`}
+                          : "border-border bg-white text-muted hover:text-foreground",
+                      )}
                     >
                       {num}
                     </button>
                   ))}
                 </div>
               </div>
-              {articleType === "project_recommendation" ? (
-                <p className="mt-1 text-[11px] leading-relaxed text-muted">
-                  项目推荐默认 1500 字（建议 1200-1800 字）；手动修改后按你指定的字数生成。
-                </p>
-              ) : null}
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-muted">目标读者</label>
+              <Input
+                placeholder="例如：一线后端工程师 / 独立开发者"
+                value={targetAudience}
+                onChange={(e) => setTargetAudience(e.target.value)}
+                aria-label="目标读者"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-muted">发布目的</label>
+              <Input
+                placeholder="例如：帮读者判断是否值得尝试，并愿意按步骤体验"
+                value={contentGoal}
+                onChange={(e) => setContentGoal(e.target.value)}
+                aria-label="发布目的"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-muted">语气</label>
+              <Input
+                placeholder="例如：专业克制 / 轻松口语 / 面向团队决策者"
+                value={tone}
+                onChange={(e) => setTone(e.target.value)}
+                aria-label="语气"
+              />
             </div>
           </div>
 
-          {/* 创作要求 + 快捷灵感标签 */}
+          {/* 创作要求 */}
           <div>
             <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
-              <label className="text-xs font-medium text-muted">创作要求与读者定位</label>
+              <label className="text-xs font-medium text-muted">创作要求（custom_instruction）</label>
               <div className="flex flex-wrap gap-1">
                 {REQUIREMENT_CHIPS.map((chip) => (
                   <button
                     key={chip}
                     type="button"
                     onClick={() =>
-                      setInstruction((prev) => (prev ? `${prev}；${chip}` : chip))
+                      setCustomInstruction((prev) => (prev ? `${prev}；${chip}` : chip))
                     }
                     className="cursor-pointer rounded-full bg-muted-bg px-2 py-0.5 text-[10.5px] text-muted hover:bg-primary/10 hover:text-primary"
                   >
@@ -367,160 +349,241 @@ export function StudioPage() {
               </div>
             </div>
             <Textarea
-              className="min-h-20"
-              placeholder="输入切入角度、目标读者、重点关注的数据或避免的写法…"
-              value={instruction}
-              onChange={(e) => setInstruction(e.target.value)}
+              className="min-h-16"
+              placeholder="切入角度、重点关注的数据、避免的写法…"
+              value={customInstruction}
+              onChange={(e) => setCustomInstruction(e.target.value)}
+              aria-label="创作要求"
             />
           </div>
 
-          {/* 三个核心开关：是否使用个人风格 / 是否自动去 AI 味 / 是否自动生成标题 */}
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-muted-bg/25 p-3">
-              <Checkbox
-                className="mt-0.5"
-                checked={useStyle}
-                onChange={(e) => setUseStyle(e.target.checked)}
-              />
-              <div>
-                <div className="text-[12.5px] font-semibold text-foreground">使用个人写作风格</div>
-                <div className="mt-0.5 text-[11px] text-muted">
-                  自动注入风格工场已生效的 {styleProfile.data?.enabled_rules ?? 0} 条偏好规则与语料片段
+          {/* 素材选择 */}
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div className="rounded-lg border border-border p-3">
+              <div className="mb-2 flex items-center justify-between">
+                <div className="text-xs font-semibold text-foreground">
+                  选择已采集素材（{selectedSourceIds.length}）
                 </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => sources.refetch()}
+                  disabled={sources.isFetching}
+                >
+                  <RefreshCw size={12} className={sources.isFetching ? "animate-spin" : ""} />
+                  刷新
+                </Button>
               </div>
-            </label>
+              {sources.isLoading ? (
+                <div className="flex items-center gap-2 py-4 text-xs text-muted">
+                  <Spinner /> 加载素材中…
+                </div>
+              ) : fetchedSources.length === 0 ? (
+                <div className="py-4 text-center text-xs text-muted">
+                  暂无就绪素材，去
+                  <Link to="/sources" className="mx-1 text-primary hover:underline">
+                    素材中心
+                  </Link>
+                  采集，或在右侧粘贴手动素材
+                </div>
+              ) : (
+                <div className="max-h-44 space-y-1 overflow-auto pr-1">
+                  {fetchedSources.map((src) => {
+                    const checked = selectedSourceIds.includes(src.id);
+                    return (
+                      <label
+                        key={src.id}
+                        className={cn(
+                          "flex cursor-pointer items-start gap-2 rounded-md border p-2 text-xs transition-colors",
+                          checked
+                            ? "border-primary/50 bg-primary/[0.04]"
+                            : "border-transparent hover:bg-muted-bg/60",
+                        )}
+                      >
+                        <Checkbox
+                          className="mt-0.5"
+                          checked={checked}
+                          onChange={() => toggleSource(src.id)}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-medium text-foreground">
+                            {src.title || src.url || src.id}
+                          </span>
+                          <span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
+                            <Badge tone="muted">{src.source_type}</Badge>
+                            <Badge tone={src.fetch_status === "FETCHED" ? "success" : "warning"}>
+                              {src.fetch_status}
+                            </Badge>
+                            <span className="truncate">{truncate(src.url || "", 48)}</span>
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-muted-bg/25 p-3">
-              <Checkbox
-                className="mt-0.5"
-                checked={mode === "faithful" ? false : autoDeai}
-                disabled={mode === "faithful"}
-                onChange={(e) => setAutoDeai(e.target.checked)}
-              />
-              <div>
-                <div className="text-[12.5px] font-semibold text-foreground">自动去 AI 味</div>
-                <div className="mt-0.5 text-[11px] text-muted">
-                  {mode === "faithful"
-                    ? "忠实编译模式自动关闭，以严格保持原文表达"
-                    : "组装后自动清理机械套话与排比腔，保留事实"}
-                </div>
+            <div className="rounded-lg border border-border p-3">
+              <div className="mb-2 text-xs font-semibold text-foreground">
+                手动粘贴素材（至少 15 字）
               </div>
-            </label>
-
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-muted-bg/25 p-3">
-              <Checkbox
-                className="mt-0.5"
-                checked={autoTitle}
-                onChange={(e) => setAutoTitle(e.target.checked)}
+              <Input
+                placeholder="素材标题（可选）"
+                value={manualTitle}
+                onChange={(e) => setManualTitle(e.target.value)}
+                aria-label="手动素材标题"
               />
-              <div>
-                <div className="text-[12.5px] font-semibold text-foreground">自动生成标题候选</div>
-                <div className="mt-0.5 text-[11px] text-muted">
-                  产出 6 个带类型、推荐理由和 AI 评分的标题方案
-                </div>
+              <Textarea
+                className="mt-2 min-h-28"
+                placeholder="粘贴参考文章正文或原始资料…"
+                value={manualText}
+                onChange={(e) => setManualText(e.target.value)}
+                aria-label="手动素材正文"
+              />
+              <div className="mt-1 text-right text-[11px] text-muted">
+                {manualText.trim().length} 字
               </div>
-            </label>
+            </div>
           </div>
 
-          {/* 启动栏 */}
+          {/* 作者档案开关 */}
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-muted-bg/25 p-3">
+              <Checkbox
+                className="mt-0.5"
+                checked={authorEnabled}
+                onChange={(e) => setAuthorEnabled(e.target.checked)}
+              />
+              <div>
+                <div className="text-[12.5px] font-semibold text-foreground">注入作者档案</div>
+                <div className="mt-0.5 text-[11px] text-muted">
+                  在设置 → 作者档案中维护的表达习惯将进入写作与修订阶段；文章类型不决定表达风格
+                </div>
+              </div>
+            </label>
+            <div className="flex items-start gap-2.5 rounded-lg border border-border bg-muted-bg/25 p-3 text-[11px] text-muted">
+              平台排版规则会按目标平台自动应用，并与文章类型的内容结构解耦。
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
             <div className="text-xs text-muted">
-              {busySourcesCount > 0 ? (
-                <span className="text-warning">
-                  还有 {busySourcesCount} 个来源正在抓取中，完成后即可启动…
-                </span>
-              ) : canStart ? (
-                <span className="text-success">
-                  素材已就绪（{readySourceIds.length} 个采集源
-                  {hasManual ? " + 手动粘贴素材" : ""}），点击右侧启动完整创作管线
+              {canStart ? (
+                <span className="inline-flex items-center gap-1 text-success">
+                  <CheckCircle2 size={13} />
+                  素材已就绪（{selectedSourceIds.length} 个采集素材
+                  {hasManual ? " + 手动素材" : ""}）
                 </span>
               ) : (
-                <span>请先在上方添加至少 1 个就绪 URL 素材，或填写 ≥ 15 字的手动文本</span>
+                <span>请先选择至少 1 个已采集素材，或填写 ≥ 15 字的手动素材</span>
               )}
             </div>
             <Button
               size="lg"
-              disabled={!canStart || startRun.isPending}
-              onClick={() => startRun.mutate()}
+              disabled={!canStart || createJob.isPending}
+              onClick={() => createJob.mutate()}
             >
-              {startRun.isPending ? (
+              {createJob.isPending ? (
                 <Spinner className="h-4 w-4 border-white border-t-transparent" />
               ) : (
                 <Play size={15} />
               )}
-              启动创作并进入任务详情页
+              创建生成任务
             </Button>
           </div>
         </CardContent>
       </Card>
 
-      {/* 三、创作运行历史（点击直接进入独立三栏任务详情页） */}
+      {/* 最近生成任务 */}
       <Card>
         <CardHeader className="flex items-center justify-between">
           <CardTitle className="flex items-center gap-1.5">
             <Clock size={14} className="text-primary" />
-            创作任务记录（点击进入三栏工作台恢复状态）
+            最近生成任务
           </CardTitle>
           <Link to="/tasks" className="text-xs text-primary hover:underline">
             底层队列监控 →
           </Link>
         </CardHeader>
         <CardContent className="p-0">
-          {runs.data?.items.length ? (
+          {jobs.data?.items.length ? (
             <div className="divide-y divide-border">
-              {runs.data.items.map((item) => {
-                const snap = item.config_snapshot ?? {};
-                return (
-                  <Link
-                    key={item.id}
-                    to={`/studio/runs/${item.id}`}
-                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs transition-colors hover:bg-muted-bg/60"
-                  >
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                      <Badge
-                        tone={
-                          item.status === "SUCCESS"
-                            ? "success"
-                            : item.status === "FAILED"
-                              ? "danger"
-                              : item.status === "RUNNING"
-                                ? "warning"
-                                : "muted"
-                        }
-                      >
-                        {item.status}
-                      </Badge>
-                      <Badge tone="info">{item.mode}</Badge>
-                      {Boolean(snap.platform) && (
-                        <Badge tone="muted">{String(snap.platform)}</Badge>
-                      )}
-                      <span className="truncate font-medium text-foreground">
-                        {item.selected_title ||
-                          item.instruction ||
-                          `目标 ${item.target_words} 字创作任务`}
+              {jobs.data.items.map((job: GenerationJob) => (
+                <Link
+                  key={job.id}
+                  to={`/studio/runs/${job.id}`}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs transition-colors hover:bg-muted-bg/60"
+                >
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                    <Badge tone={JOB_TONE[job.status] ?? "muted"}>{job.status}</Badge>
+                    <Badge tone="muted">{job.article_type}</Badge>
+                    <Badge tone="muted">{job.platform}</Badge>
+                    <span className="truncate font-medium text-foreground">
+                      {job.custom_instruction || `目标 ${job.target_words} 字`}
+                    </span>
+                    {job.status === "RUNNING" && job.current_stage && (
+                      <span className="inline-flex items-center gap-1 text-primary">
+                        <Sparkles size={11} /> {job.current_stage}
                       </span>
-                      {item.status === "RUNNING" && item.stage_progress && (
-                        <span className="inline-flex items-center gap-1 text-primary">
-                          <Sparkles size={11} /> {item.stage_progress}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-3 text-muted">
-                      <span>已完成 {item.completed_stages.length}/20 阶段</span>
-                      <span>{formatTime(item.created_at)}</span>
-                      <span className="inline-flex items-center gap-0.5 font-medium text-primary">
-                        进入工作台 <ArrowRight size={12} />
-                      </span>
-                    </div>
-                  </Link>
-                );
-              })}
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3 text-muted">
+                    <span>目标 {job.target_words} 字</span>
+                    <span>{formatTime(job.created_at)}</span>
+                    <span className="inline-flex items-center gap-0.5 font-medium text-primary">
+                      查看详情 <ArrowRight size={12} />
+                    </span>
+                  </div>
+                </Link>
+              ))}
             </div>
           ) : (
             <EmptyState
-              title="还没有创作运行记录"
-              hint="在上方输入 URL 或文本后点击「启动创作并进入任务详情页」"
+              title="还没有生成任务"
+              hint="选择素材并填写创作要求后点击「创建生成任务」"
             />
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 13 阶段说明 */}
+      <Card>
+        <CardHeader>
+          <CardTitle>13 阶段生成管线</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {catalog.isLoading ? (
+            <div className="flex items-center gap-2 text-xs text-muted">
+              <Spinner /> 加载阶段目录…
+            </div>
+          ) : (
+            <ol className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
+              {(catalog.data?.stages ?? []).map((stage, index) => (
+                <li
+                  key={stage.key}
+                  className="rounded-lg border border-border bg-muted-bg/20 p-2.5 text-xs"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-primary/10 text-[10px] font-semibold text-primary">
+                      {index + 1}
+                    </span>
+                    <span className="font-semibold text-foreground">{stage.label}</span>
+                    <span className="ml-auto font-mono text-[10px] text-muted">{stage.key}</span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-1 text-[10.5px] text-muted">
+                    {stage.reads.length > 0 ? (
+                      <span className="truncate">读取：{stage.reads.join(" / ")}</span>
+                    ) : (
+                      <span>读取：用户请求</span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-muted">
+                    写入：<span className="font-mono">{stage.writes}</span>
+                  </div>
+                </li>
+              ))}
+            </ol>
           )}
         </CardContent>
       </Card>

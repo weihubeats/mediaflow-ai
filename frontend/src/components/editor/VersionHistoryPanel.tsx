@@ -14,8 +14,8 @@ import { useUiStore } from "@/stores/ui";
 const SOURCE_LABELS: Record<string, { label: string; tone: "muted" | "primary" | "warning" | "success" | "info" }> = {
   manual: { label: "手动保存", tone: "muted" },
   ai: { label: "AI 初稿", tone: "primary" },
-  deai: { label: "去 AI 味", tone: "info" },
-  quality: { label: "质量修订", tone: "primary" },
+  deai: { label: "历史处理", tone: "info" },
+  quality: { label: "修订版本", tone: "primary" },
   final_draft: { label: "已确认终稿", tone: "success" },
   restore: { label: "历史恢复", tone: "warning" },
 };

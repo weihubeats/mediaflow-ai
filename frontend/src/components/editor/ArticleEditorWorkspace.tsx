@@ -3,15 +3,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
-  ClipboardCheck,
-  FileCheck2,
   Heading,
   History,
   PenLine,
   Save,
   Sparkles,
   UploadCloud,
-  WandSparkles,
 } from "lucide-react";
 import {
   forwardRef,
@@ -23,10 +20,7 @@ import {
   useState,
 } from "react";
 
-import { DeAIPanel } from "@/components/deai/DeAIPanel";
-import { QualityPanel } from "@/components/quality/QualityPanel";
 import { EditorToolbar } from "@/components/editor/EditorToolbar";
-import { FinalDraftPanel } from "@/components/editor/FinalDraftPanel";
 import {
   ParagraphAssistPanel,
   SelectionQuickBar,
@@ -58,10 +52,7 @@ import { useUiStore } from "@/stores/ui";
 export type AssistDrawerTab =
   | "titles"
   | "paragraph"
-  | "deai"
-  | "quality"
   | "versions"
-  | "final"
   | "full_ai"
   | null;
 
@@ -82,7 +73,6 @@ export const ArticleEditorWorkspace = forwardRef<
   ArticleEditorHandle,
   {
     articleId: string;
-    runId?: string | null;
     sourceId?: string | null;
     initialTitleCandidates?: TitleCandidate[];
     embedded?: boolean;
@@ -91,7 +81,6 @@ export const ArticleEditorWorkspace = forwardRef<
 >(function ArticleEditorWorkspace(
   {
     articleId,
-    runId = null,
     sourceId = null,
     initialTitleCandidates = [],
     embedded = false,
@@ -538,30 +527,6 @@ export const ArticleEditorWorkspace = forwardRef<
             <Button
               size="sm"
               variant="ghost"
-              title="去 AI 味引擎"
-              className={cn(
-                "h-7 px-2 text-[11.5px]",
-                drawerTab === "deai" && "bg-white text-primary shadow-xs",
-              )}
-              onClick={() => setDrawerTab((t) => (t === "deai" ? null : "deai"))}
-            >
-              <WandSparkles size={13} /> 去 AI 味
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              title="深度文章质量评估（十维度评分 / 选择性修订 / 一键修复）"
-              className={cn(
-                "h-7 px-2 text-[11.5px]",
-                drawerTab === "quality" && "bg-white text-primary shadow-xs",
-              )}
-              onClick={() => setDrawerTab((t) => (t === "quality" ? null : "quality"))}
-            >
-              <ClipboardCheck size={13} /> 质量评估
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
               title="历史版本与版本 Diff"
               className={cn(
                 "h-7 px-2 text-[11.5px]",
@@ -584,13 +549,6 @@ export const ArticleEditorWorkspace = forwardRef<
               <UploadCloud size={13} /> 导出
             </Button>
           )}
-          <Button
-            size="sm"
-            className="h-7"
-            onClick={() => setDrawerTab((t) => (t === "final" ? null : "final"))}
-          >
-            <FileCheck2 size={13} /> 确认终稿
-          </Button>
         </div>
       </div>
 
@@ -698,35 +656,24 @@ export const ArticleEditorWorkspace = forwardRef<
       <Drawer
         open={drawerTab !== null}
         onClose={() => setDrawerTab(null)}
-        width={drawerTab === "quality" ? "44rem" : "38rem"}
+        width="38rem"
         title={
           drawerTab === "titles"
             ? "标题候选与评分"
             : drawerTab === "paragraph"
               ? "AI 辅助写作（段落精修 & 全文指令）"
-              : drawerTab === "deai"
-                ? "去 AI 味引擎（双栏 / 行内逐段 Diff）"
-                : drawerTab === "quality"
-                  ? "文章质量评估（十维度 · 确定性 + AI 审阅）"
-                  : drawerTab === "versions"
-                    ? "历史版本与版本 Diff"
-                    : drawerTab === "final"
-                      ? "确认终稿与风格进化"
-                      : "AI 辅助"
+              : drawerTab === "versions"
+                ? "历史版本与版本 Diff"
+                : "AI 辅助"
         }
         subtitle={
           drawerTab === "paragraph"
             ? "选中编辑器任意段落即可局部改写；原文保留，支持一键接受或拒绝"
-            : drawerTab === "deai"
-              ? "FactSnapshot 事实守卫保护，支持逐段接受与一键回滚"
-              : drawerTab === "quality"
-                ? "问题可点击定位；支持选择性修订、一键修复、修订前后 Diff 与事实保护校验"
-                : undefined
+            : undefined
         }
       >
         {drawerTab === "titles" && (
           <TitleCandidatesPanel
-            runId={runId}
             articleId={articleId}
             initialCandidates={initialTitleCandidates}
             currentTitle={title}
@@ -802,39 +749,6 @@ export const ArticleEditorWorkspace = forwardRef<
           </div>
         )}
 
-        {drawerTab === "deai" && (
-          <DeAIPanel
-            articleId={articleId}
-            hasUnsavedEdits={dirty}
-            onEnsureSaved={async () => {
-              await performSave({ silent: true });
-            }}
-            onApplied={async () => {
-              const fresh = await api.getArticle(articleId);
-              applySyncedArticle(fresh, `去 AI 味已应用 v${fresh.current_version_no}`);
-            }}
-          />
-        )}
-
-        {drawerTab === "quality" && (
-          <QualityPanel
-            articleId={articleId}
-            hasUnsavedEdits={dirty}
-            onEnsureSaved={async () => {
-              await performSave({ silent: true });
-            }}
-            onApplied={async () => {
-              const fresh = await api.getArticle(articleId);
-              applySyncedArticle(fresh, `质量修订已应用 v${fresh.current_version_no}`);
-            }}
-            onLocate={(issue) => {
-              if (!issue.excerpt) return;
-              setViewMode((mode) => (mode === "preview" ? "split" : mode));
-              commandsRef.current?.scrollToText(issue.excerpt);
-            }}
-          />
-        )}
-
         {drawerTab === "versions" && (
           <VersionHistoryPanel
             articleId={articleId}
@@ -852,21 +766,6 @@ export const ArticleEditorWorkspace = forwardRef<
           />
         )}
 
-        {drawerTab === "final" && (
-          <FinalDraftPanel
-            articleId={articleId}
-            hasUnsavedEdits={dirty}
-            onEnsureSaved={async () => {
-              await performSave({ silent: true });
-            }}
-            onOpenDeai={() => setDrawerTab("deai")}
-            onOpenTitles={() => setDrawerTab("titles")}
-            onConfirmed={async () => {
-              const fresh = await api.getArticle(articleId);
-              applySyncedArticle(fresh, `终稿已确认 v${fresh.current_version_no}`);
-            }}
-          />
-        )}
       </Drawer>
 
       {/* 隐藏式 Card 引用保活以对齐样式 */}

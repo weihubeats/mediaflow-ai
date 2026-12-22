@@ -1,0 +1,318 @@
+{
+  "repository": "https://github.com/l0ng-ai/openidea",
+  "commit_sha": "32ebf72c982c74cb420970cfb1ac44c8c57885de",
+  "project_type": "tauri_hybrid",
+  "research_status": {
+    "status": "partial",
+    "reasons": [
+      "3 个候选文件因预算为 0 未进入证据集合",
+      "26/37 个采样文件被截断，源码覆盖不完整"
+    ],
+    "coverage": {
+      "source_count": 1,
+      "material_count": 1,
+      "evidence_count": 229,
+      "by_type": {
+        "source_implementation": 121,
+        "test_evidence": 21,
+        "official_claim": 87
+      },
+      "by_verification": {
+        "verified": 10,
+        "partial": 132,
+        "unverified": 87
+      },
+      "code_file_count": 26,
+      "sampled_source_file_count": 20,
+      "module_count": 49,
+      "test_file_count": 6,
+      "benchmark_evidence_count": 0,
+      "official_claim_count": 87,
+      "verified_count": 10,
+      "partial_count": 132,
+      "unverified_count": 87,
+      "has_source_code": true,
+      "has_tests": true,
+      "has_benchmark": false,
+      "sampling": {
+        "planned_files": 46,
+        "attempted_files": 37,
+        "sampled_files": 37,
+        "sampled_source_files": 20,
+        "sampled_test_files": 6,
+        "truncated_files": 26,
+        "failed_files": 0,
+        "skipped_files": 9,
+        "budget_zero_files": 3,
+        "total_source_files": 4661,
+        "tests_discovered": 3070,
+        "entry_files": 56,
+        "tree_truncated": false,
+        "module_count": 49
+      }
+    }
+  },
+  "sampling": {
+    "planned_files": 46,
+    "attempted_files": 37,
+    "sampled_files": 37,
+    "sampled_source_files_summary": 20,
+    "sampled_source_files_actual": 20,
+    "sampled_test_files": 6,
+    "truncated_files": 26,
+    "failed_files": 0,
+    "skipped_files": 9,
+    "budget_zero_files": 3,
+    "too_large_files": 6,
+    "total_source_files": 4661,
+    "tests_discovered": 3070,
+    "entry_files": 56,
+    "tree_truncated": false,
+    "budget": {
+      "max_total_chars": 150000,
+      "total_allocated": 145749,
+      "source_pool_allocated": 97166,
+      "total_kept": 113646,
+      "readme_kept": 4251,
+      "source_kept": 58570,
+      "test_kept": 10214
+    }
+  },
+  "modules": [
+    "src-tauri",
+    "crates/ide-host",
+    "crates/ide-agent",
+    "crates/ide-lsp",
+    "crates/ide-workspace",
+    "src/features/vcs",
+    "src/editor/core",
+    "crates/ide-build",
+    "crates/ide-vcs",
+    "src/features/run",
+    "crates/ide-db",
+    "src/features/agents",
+    "crates/ide-run",
+    "crates/ide-core",
+    "src/editor/lsp",
+    "src/features/settings",
+    "crates/ide-sdk",
+    "src/features/debugger",
+    "src/features/database",
+    "src/features/github",
+    "crates/ide-dap",
+    "crates/ide-heap",
+    "src/features/plugins",
+    "src/workbench",
+    "crates/ide-language",
+    "crates/ide-plugin",
+    "crates/ide-tools",
+    "crates/ide-http",
+    "crates/ide-jdwp",
+    "src",
+    "crates/ide-syntax",
+    "crates/ide-search",
+    "src/features/search",
+    "src/features/viewers",
+    "src/features/project-tree",
+    "crates/ide-ssh",
+    "src/features/http-client",
+    "crates/ide-remote",
+    "crates/ide-vfs",
+    "src/features/terminal",
+    "crates/ide-analysis",
+    "crates/ide-github",
+    "crates/ide-index"
+  ],
+  "evidence": {
+    "total": 229,
+    "by_type": {
+      "source_implementation": 121,
+      "test_evidence": 21,
+      "official_claim": 87
+    },
+    "by_verification": {
+      "verified": 10,
+      "partial": 132,
+      "unverified": 87
+    },
+    "official_claim_count": 87,
+    "metric_claim_count": 6,
+    "perf_claim": {
+      "evidence_id": "ev-0217",
+      "claim": "项目方声称：Benchmark：Window with the project — OpenIDEA 0.9 s；IntelliJ IDEA 2026.2.3 3.1 s",
+      "content": "Benchmark：Window with the project — OpenIDEA 0.9 s；IntelliJ IDEA 2026.2.3 3.1 s",
+      "file_path": "README.md",
+      "line_range": [
+        60,
+        60
+      ],
+      "verification_status": "unverified"
+    },
+    "garbage_claims": [],
+    "sample_source_evidence": [
+      {
+        "evidence_id": "ev-0001",
+        "file_path": "crates/ide-analysis/src/lib.rs",
+        "line_range": [
+          1,
+          38
+        ],
+        "claim": "源码文件 crates/ide-analysis/src/lib.rs（模块 crates/ide-analysis，Rust，保留 1540/1540 字符）"
+      },
+      {
+        "evidence_id": "ev-0002",
+        "file_path": "crates/ide-core/src/lib.rs",
+        "line_range": [
+          1,
+          57
+        ],
+        "claim": "源码文件 crates/ide-core/src/lib.rs（模块 crates/ide-core，Rust，保留 1356/1356 字符）"
+      },
+      {
+        "evidence_id": "ev-0003",
+        "file_path": "crates/ide-github/src/lib.rs",
+        "line_range": [
+          62,
+          65
+        ],
+        "claim": "源码实现：function run（crates/ide-github/src/lib.rs:62-65），调用 command, failure"
+      },
+      {
+        "evidence_id": "ev-0004",
+        "file_path": "crates/ide-github/src/lib.rs",
+        "line_range": [
+          67,
+          84
+        ],
+        "claim": "源码实现：function run_streaming（crates/ide-github/src/lib.rs:67-84），调用 Fn, stream, command, push_str, push, trim"
+      },
+      {
+        "evidence_id": "ev-0005",
+        "file_path": "crates/ide-github/src/lib.rs",
+        "line_range": [
+          135,
+          140
+        ],
+        "claim": "源码实现：class PrStateFilter（crates/ide-github/src/lib.rs:135-140）"
+      }
+    ]
+  },
+  "research_stage": {
+    "status": "partial",
+    "required_areas": [
+      "positioning",
+      "core_features",
+      "pain_points",
+      "performance_highlights",
+      "install_usage"
+    ],
+    "findings": [
+      {
+        "area": "performance_highlights",
+        "kind": "official_claim",
+        "confidence": 0.6,
+        "evidence_ids": [
+          "ev-0217"
+        ]
+      }
+    ],
+    "areas": [
+      {
+        "key": "positioning",
+        "status": "supported",
+        "evidence_ids": [
+          "ev-0098"
+        ],
+        "note": ""
+      },
+      {
+        "key": "core_features",
+        "status": "supported",
+        "evidence_ids": [
+          "ev-0001",
+          "ev-0002",
+          "ev-0006",
+          "ev-0011",
+          "ev-0027",
+          "ev-0053",
+          "ev-0056",
+          "ev-0057"
+        ],
+        "note": ""
+      },
+      {
+        "key": "pain_points",
+        "status": "supported",
+        "evidence_ids": [
+          "ev-0001",
+          "ev-0048",
+          "ev-0127",
+          "ev-0142"
+        ],
+        "note": ""
+      },
+      {
+        "key": "performance_highlights",
+        "status": "official_only",
+        "evidence_ids": [
+          "ev-0217",
+          "ev-0218",
+          "ev-0219",
+          "ev-0220",
+          "ev-0221",
+          "ev-0222",
+          "ev-0145",
+          "ev-0163"
+        ],
+        "note": "仅发现项目方公布的性能数字（official_claim/unverified），没有基准/测试源码证据"
+      },
+      {
+        "key": "install_usage",
+        "status": "supported",
+        "evidence_ids": [
+          "ev-0001",
+          "ev-0003",
+          "ev-0004",
+          "ev-0010",
+          "ev-0012",
+          "ev-0018",
+          "ev-0024",
+          "ev-0025"
+        ],
+        "note": ""
+      }
+    ]
+  },
+  "degraded_without_source": {
+    "status": "degraded",
+    "reasons": [
+      "未采样到源码文件/模块，无法验证实现细节；不代表项目没有实现",
+      "仅有官方声明可引用，且必须标注为项目方说法（unverified）"
+    ],
+    "areas": [
+      {
+        "key": "positioning",
+        "status": "official_only"
+      },
+      {
+        "key": "core_features",
+        "status": "official_only"
+      },
+      {
+        "key": "pain_points",
+        "status": "unknown"
+      },
+      {
+        "key": "performance_highlights",
+        "status": "official_only"
+      },
+      {
+        "key": "install_usage",
+        "status": "official_only"
+      }
+    ]
+  },
+  "failed_without_evidence": "failed",
+  "failures": [],
+  "passed": true
+}

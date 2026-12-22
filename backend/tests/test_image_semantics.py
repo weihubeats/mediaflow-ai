@@ -6,24 +6,52 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 import respx
 
-from mediaflow.pipeline.image_semantics import (
+from mediaflow.media.image_semantics import (
     build_image_metadata,
     image_id_for,
     normalize_image_preferences,
 )
-from mediaflow.pipeline.images import (
+from mediaflow.media.images import (
     inject_semantic_images,
     match_images_to_sections,
 )
 from mediaflow.sources.github.images import ImageRole, classify_image_role
 from mediaflow.sources.github.markdown_sections import parse_markdown_sections
 from mediaflow.sources.github.provider import GitHubProvider
-from tests.test_github_markdown_sections import _mock_repo_api
 
 RAW = "https://raw.githubusercontent.com/openidea/openidea/main"
+
+REPO_API = "https://api.github.com/repos/openidea/openidea"
+
+
+def _mock_repo_api(readme: str):
+    respx.get(REPO_API).mock(return_value=httpx.Response(200, json={
+        "full_name": "openidea/openidea", "description": "openidea repo",
+        "stargazers_count": 1200, "forks_count": 80, "language": "Python",
+        "default_branch": "main", "topics": ["knowledge"], "license": {"name": "MIT"},
+        "homepage": "", "created_at": "", "pushed_at": "", "open_issues_count": 2,
+    }))
+    respx.get(f"{REPO_API}/languages").mock(return_value=httpx.Response(200, json={"Python": 9000}))
+    respx.get(f"{REPO_API}/git/trees/main?recursive=1").mock(return_value=httpx.Response(200, json={
+        "truncated": False,
+        "tree": [
+            {"type": "blob", "path": "README.md", "size": 2000},
+            {"type": "blob", "path": "src/main.py", "size": 200},
+            {"type": "blob", "path": "package.json", "size": 100},
+        ],
+    }))
+    respx.get(f"{REPO_API}/readme").mock(return_value=httpx.Response(200, content=readme.encode()))
+    respx.get(f"{RAW}/src/main.py").mock(return_value=httpx.Response(200, content=b"print('x')\n"))
+    respx.get(f"{RAW}/package.json").mock(return_value=httpx.Response(200, content=b'{"dependencies":{"react":"^18"}}'))
+    respx.get(f"{REPO_API}/releases?per_page=3").mock(return_value=httpx.Response(200, json=[]))
+    respx.get(f"{REPO_API}/commits?per_page=3").mock(return_value=httpx.Response(200, json=[]))
+    respx.get(f"{REPO_API}/issues?per_page=3&state=open&sort=comments").mock(return_value=httpx.Response(200, json=[]))
+
+
 
 OPENIDEA_IMAGE_README = f"""# OpenIDEA
 
@@ -294,7 +322,7 @@ def test_no_duplicate_and_descriptive_alt():
 
     # 仓库名不能作为所有图片的 alt；没有描述时退化为「角色 + 来源章节」
     blank = {**editor.to_dict(), "alt": "OpenIDEA", "image_role": ImageRole.ARCHITECTURE.value}
-    from mediaflow.pipeline.images import descriptive_alt
+    from mediaflow.media.images import descriptive_alt
 
     alt = descriptive_alt(blank, repo_title="OpenIDEA")
     assert alt != "OpenIDEA"

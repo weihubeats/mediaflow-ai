@@ -88,31 +88,55 @@ async def test_fetch_repo_analysis():
     assert "Demo Project" in doc.content
     assert doc.fetch_status == "fetched"
 
-    # 报告：章节齐全 + 事实可追溯
+    # 报告：章节齐全 + 事实可追溯（新素材层分析报告）
     analysis = doc.metadata["analysis"]
     keys = {s["key"] for s in analysis["sections"]}
-    assert {"project_overview", "core_features", "architecture", "technology_stack",
-            "directory_structure", "important_files", "key_implementation_details",
-            "project_highlights", "limitations", "references"} <= keys
+    assert {
+        "project_overview",
+        "sampling_coverage",
+        "repository_structure",
+        "core_modules",
+        "key_symbols",
+        "call_relationships",
+        "tests_and_config",
+        "official_claims_preview",
+        "limitations",
+        "references",
+    } <= keys
     overview = next(s for s in analysis["sections"] if s["key"] == "project_overview")
     assert "Stars 120" in overview["content"]
     assert overview["evidence"][0]["kind"] == "api"
+    assert analysis["project_type"] == "node_project"
 
-    # 采样：node_modules 被过滤；测试文件靠后（限额 20 内都保留，但评分低于 src/）
+    # 采样：node_modules 被过滤；预算/保留/截断策略逐文件显式记录
     sampled = analysis["sampling"]["files"]
     paths = [f["path"] for f in sampled]
     assert "src/engine.py" in paths
     assert not any("node_modules" in p for p in paths)
     assert any(f["category"] == "dependency" for f in sampled)  # package.json
+    usable = [f for f in sampled if f["status"] in ("sampled", "truncated") and f["content"]]
+    assert usable and all(f["allocated_budget"] > 0 for f in usable)
+    assert all("truncation_strategy" in f and "kept_chars" in f for f in sampled)
+    summary = analysis["sampling"]["summary"]
+    assert summary["sampled_source_files"] >= 1
+    assert summary["budget"]["max_total_chars"] == 150000
+    assert summary["modules"]
 
     # 图片：架构图保留（相对路径已转 raw），徽章被过滤
     img_urls = [i["url"] for i in analysis["extracted_images"]]
     assert "https://raw.githubusercontent.com/o/r/main/docs/architecture.png" in img_urls
     assert not any("shields.io" in u for u in img_urls)
 
-    # tech stack 来自 package.json 证据
-    stack = next(s for s in analysis["sections"] if s["key"] == "technology_stack")
-    assert "react" in stack["content"]
+    # 依赖清单内容进入采样素材（react 证据可追溯）
+    package = next(f for f in sampled if f["path"] == "package.json")
+    assert "react" in package["content"]
+
+    # README 语义清洗：HTML/图片/徽章不产生 claim，官方声明全部 unverified
+    extraction = analysis["readme_extraction"]
+    assert extraction["claim_count"] >= 1
+    claim_texts = [c["text"] for c in extraction["claims"]]
+    assert any("演示" in text or "采样" in text for text in claim_texts)
+    assert not any("shields.io" in text or "badge" in text.lower() for text in claim_texts)
 
 
 @respx.mock

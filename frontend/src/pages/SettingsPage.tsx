@@ -4,10 +4,17 @@ import { useEffect, useState } from "react";
 
 import { AISettingsPanel, normalizeAiSettings } from "@/components/settings/AISettingsPanel";
 import {
-  AuthorBrandingPanel,
-  normalizeAuthorBrand,
-} from "@/components/settings/AuthorBrandingPanel";
+  AuthorProfilePanel,
+  normalizeAuthorProfile,
+  type AuthorProfileSettings,
+} from "@/components/settings/AuthorProfilePanel";
+import {
+  PlatformProfilesPanel,
+  normalizePlatformProfiles,
+  type PlatformProfileData,
+} from "@/components/settings/PlatformProfilesPanel";
 import { PricingPanel } from "@/components/settings/PricingPanel";
+import { StyleLearningPanel } from "@/components/settings/StyleLearningPanel";
 import { ThemeStudioPanel } from "@/components/settings/ThemeStudioPanel";
 import {
   ExternalServicesPanel,
@@ -33,12 +40,7 @@ import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardHeader, CardTitle, Spinner } from "@/components/ui/Card";
 import { Input } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
-import type {
-  AISettings,
-  AuthorBrandSettings,
-  BackupSettings,
-  TrendingSettings,
-} from "@/lib/types";
+import type { AISettings, BackupSettings, TrendingSettings } from "@/lib/types";
 import { formatBytes, formatTime } from "@/lib/utils";
 
 function Section({
@@ -77,7 +79,6 @@ export function SettingsPage() {
   const [message, setMessage] = useState<string | null>(null);
 
   const settings = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
-  const branding = useQuery({ queryKey: ["branding"], queryFn: api.getBranding });
   const providers = useQuery({ queryKey: ["ai", "providers"], queryFn: api.aiProviders });
   const sources = useQuery({ queryKey: ["trending", "sources"], queryFn: api.trendingSources });
   const system = useQuery({ queryKey: ["system", "info"], queryFn: api.systemInfo });
@@ -92,14 +93,11 @@ export function SettingsPage() {
   const [reader, setReader] = useState<ReaderSettingsState | null>(null);
   const [twitter, setTwitter] = useState<TwitterSettingsState | null>(null);
   const [publish, setPublish] = useState<PublishSettingsState | null>(null);
-  const [brand, setBrand] = useState<AuthorBrandSettings | null>(null);
-
-  useEffect(() => {
-    // 独立 API 优先；若未就绪，退回 settings 汇总里的 author_brand（兼容旧后端/测试桩）
-    const partial = branding.data ?? (settings.data?.author_brand as unknown);
-    // 即使两者都缺，也用本地默认填充，保证设置页在旧数据/测试桩下正常渲染
-    setBrand(normalizeAuthorBrand(partial ?? {}));
-  }, [branding.data, settings.data]);
+  const [authorProfile, setAuthorProfile] = useState<AuthorProfileSettings | null>(null);
+  const [platformProfiles, setPlatformProfiles] = useState<Record<
+    string,
+    PlatformProfileData
+  > | null>(null);
 
   useEffect(() => {
     if (settings.data) {
@@ -113,6 +111,8 @@ export function SettingsPage() {
       setReader(normalizeReaderSettings(settings.data.reader));
       setTwitter(normalizeTwitterSettings(settings.data.twitter));
       setPublish(normalizePublishSettings(settings.data.publish));
+      setAuthorProfile(normalizeAuthorProfile(settings.data.author_profile));
+      setPlatformProfiles(normalizePlatformProfiles(settings.data.platform_profiles));
     }
   }, [settings.data]);
 
@@ -153,13 +153,22 @@ export function SettingsPage() {
     onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
   });
 
-  const saveBrand = useMutation({
-    mutationFn: (patch: AuthorBrandSettings) =>
-      api.updateBranding(patch as unknown as Record<string, unknown>),
-    onSuccess: (updated) => {
-      setMessage("作者品牌配置已保存");
-      setBrand(normalizeAuthorBrand(updated));
-      queryClient.invalidateQueries({ queryKey: ["branding"] });
+  const saveAuthorProfile = useMutation({
+    mutationFn: (patch: AuthorProfileSettings) =>
+      api.updateSettings("author_profile", patch as unknown as Record<string, unknown>),
+    onSuccess: () => {
+      setMessage("作者档案已保存");
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
+      queryClient.invalidateQueries({ queryKey: ["render", "catalog"] });
+    },
+    onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
+  });
+
+  const savePlatformProfiles = useMutation({
+    mutationFn: (patch: Record<string, PlatformProfileData>) =>
+      api.updateSettings("platform_profiles", patch as unknown as Record<string, unknown>),
+    onSuccess: () => {
+      setMessage("平台规则已保存");
       queryClient.invalidateQueries({ queryKey: ["settings"] });
     },
     onError: (error) => setMessage(`保存失败：${(error as ApiError).message}`),
@@ -227,7 +236,8 @@ export function SettingsPage() {
     !github ||
     !reader ||
     !twitter ||
-    !brand
+    !authorProfile ||
+    !platformProfiles
   ) {
     return (
       <div className="flex justify-center py-24">
@@ -261,23 +271,43 @@ export function SettingsPage() {
       </Section>
 
       <Section
-        id="settings-author-brand"
-        title="个人作者品牌"
-        subtitle="作者身份、固定开头/结尾、签名与排版偏好；与写作风格规则完全独立，默认关闭不影响历史文章。"
+        id="settings-author-profile"
+        title="作者档案"
+        subtitle="只决定「怎么表达」：语气、人称、段落与标题习惯等；与文章类型、内容结构、证据系统和平台规则完全独立。"
       >
-        <AuthorBrandingPanel
-          value={brand}
-          saved={normalizeAuthorBrand(branding.data)}
-          onChange={setBrand}
-          onSave={() =>
-            saveBrand.mutate({
-              ...brand,
-              _meta: undefined,
-            } as unknown as AuthorBrandSettings)
-          }
-          onReset={() => setBrand(normalizeAuthorBrand(branding.data))}
-          saving={saveBrand.isPending}
+        <AuthorProfilePanel
+          value={authorProfile}
+          saved={normalizeAuthorProfile(settings.data.author_profile)}
+          onChange={setAuthorProfile}
+          onSave={() => saveAuthorProfile.mutate(authorProfile)}
+          onReset={() => setAuthorProfile(normalizeAuthorProfile(settings.data.author_profile))}
+          saving={saveAuthorProfile.isPending}
         />
+      </Section>
+
+      <Section
+        id="settings-platform-profiles"
+        title="平台规则"
+        subtitle="只决定「排版与阅读体验」：标题/结构/段落/格式要求与禁止项；生成时按任务目标平台注入。"
+      >
+        <PlatformProfilesPanel
+          value={platformProfiles}
+          saved={normalizePlatformProfiles(settings.data.platform_profiles)}
+          onChange={setPlatformProfiles}
+          onSave={() => savePlatformProfiles.mutate(platformProfiles)}
+          onReset={() =>
+            setPlatformProfiles(normalizePlatformProfiles(settings.data.platform_profiles))
+          }
+          saving={savePlatformProfiles.isPending}
+        />
+      </Section>
+
+      <Section
+        id="settings-style-learning"
+        title="范文参考学习"
+        subtitle="导入多篇公众号/博客范文，提取结构化作者特征并生成风格规则提案；规则需人工批准/可编辑/可禁用/可删除，范文原文不会整篇粘贴进 Prompt。"
+      >
+        <StyleLearningPanel />
       </Section>
 
       <Section
@@ -290,7 +320,7 @@ export function SettingsPage() {
 
       <Section
         title="模型价格表"
-        subtitle="配置各 Provider / 模型的输入与输出单价（每百万 Token），用于估算 Pipeline 阶段与单篇文章费用。"
+        subtitle="配置各 Provider / 模型的输入与输出单价（每百万 Token），用于估算生成任务费用。"
       >
         <PricingPanel
           value={settings.data.pricing}

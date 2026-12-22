@@ -19,13 +19,11 @@ const TITLE_TYPE_LABELS: Record<string, string> = {
 };
 
 export function TitleCandidatesPanel({
-  runId,
   articleId,
   initialCandidates = [],
   currentTitle,
   onSelectTitle,
 }: {
-  runId?: string | null;
   articleId?: string | null;
   initialCandidates?: TitleCandidate[];
   currentTitle: string;
@@ -47,22 +45,13 @@ export function TitleCandidatesPanel({
 
   const regenerate = useMutation({
     mutationFn: async () => {
-      if (runId) {
-        const updatedRun = await api.regenerateRunTitles(runId, customInstruction || undefined);
-        const fresh =
-          (updatedRun.stage_outputs?.title_generation?.titles as TitleCandidate[] | undefined) ?? [];
-        return { titles: fresh, updatedRun };
-      }
-      if (articleId) {
-        const res = await api.generateArticleTitles(articleId, customInstruction || undefined);
-        return { titles: res.titles, updatedRun: null };
-      }
-      throw new Error("缺少关联运行或文章 ID");
+      if (!articleId) throw new Error("缺少关联文章 ID");
+      const res = await api.generateArticleTitles(articleId, customInstruction || undefined);
+      return { titles: res.titles };
     },
     onSuccess: ({ titles }) => {
       setError(null);
       setCandidates(titles);
-      if (runId) queryClient.invalidateQueries({ queryKey: ["pipeline-run", runId] });
       pushToast({
         tone: "success",
         title: "已重新生成标题候选",
@@ -76,21 +65,16 @@ export function TitleCandidatesPanel({
     mutationFn: async (chosenTitle: string) => {
       const trimmed = chosenTitle.trim();
       if (!trimmed) throw new Error("标题不能为空");
-      if (runId) {
-        await api.selectTitle(runId, trimmed);
-      } else if (articleId) {
-        await api.updateArticle(articleId, { title: trimmed });
-      }
+      if (!articleId) throw new Error("缺少关联文章 ID");
+      await api.updateArticle(articleId, { title: trimmed });
       return trimmed;
     },
     onSuccess: (chosenTitle) => {
       setError(null);
       setEditingIdx(null);
       onSelectTitle(chosenTitle);
-      if (runId) queryClient.invalidateQueries({ queryKey: ["pipeline-run", runId] });
       if (articleId) {
         queryClient.invalidateQueries({ queryKey: ["article", articleId] });
-        queryClient.invalidateQueries({ queryKey: ["final-preview", articleId] });
       }
       pushToast({ tone: "success", title: "已选用标题", description: chosenTitle });
     },
@@ -111,7 +95,7 @@ export function TitleCandidatesPanel({
           size="sm"
           variant={candidates.length > 0 ? "outline" : "default"}
           onClick={() => regenerate.mutate()}
-          disabled={regenerate.isPending || (!runId && !articleId)}
+          disabled={regenerate.isPending || !articleId}
         >
           {regenerate.isPending ? (
             <Spinner className="h-3.5 w-3.5" />

@@ -17,16 +17,11 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from mediaflow.branding.config import (
-    ARTICLE_TYPES,
-    AUTHOR_BRAND_DEFAULTS,
-    PLATFORMS,
-    SETTING_AUTHOR_BRAND,
-    clean_author_brand,
-    resolve_author_brand,
-)
 from mediaflow.core.errors import NotFoundError, ValidationError
-from mediaflow.pipeline.article_types import normalize_article_type
+from mediaflow.generation.profiles import (
+    DEFAULT_PLATFORM_PROFILES,
+    normalize_article_type_label,
+)
 from mediaflow.publishers.themes import (
     DEFAULT_THEME,
     THEME_KEYS,
@@ -43,9 +38,43 @@ from mediaflow.publishers.themes import (
     theme_design_spec,
     theme_snapshot,
 )
-from mediaflow.services.settings_service import SETTING_THEMES, SettingsService
+from mediaflow.services.settings_service import (
+    SETTING_THEME_ASSIGNMENTS,
+    SETTING_THEMES,
+    SettingsService,
+)
 
 SCOPES = ("global", "platform", "article_type", "article")
+PLATFORM_KEYS = tuple(DEFAULT_PLATFORM_PROFILES.keys()) + ("wordpress",)
+
+
+def _clean_assignments(raw: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "default_theme": DEFAULT_THEME,
+        "platform_overrides": {},
+        "article_type_overrides": {},
+        "article_overrides": {},
+    }
+    if not isinstance(raw, dict):
+        return base
+    default_theme = str(raw.get("default_theme") or DEFAULT_THEME).strip() or DEFAULT_THEME
+    base["default_theme"] = default_theme
+    for name in ("platform_overrides", "article_type_overrides", "article_overrides"):
+        bucket = raw.get(name)
+        if not isinstance(bucket, dict):
+            continue
+        clean: dict[str, str] = {}
+        for target, value in bucket.items():
+            key = str(target or "").strip()
+            theme = (
+                str(value.get("default_theme") or "").strip()
+                if isinstance(value, dict)
+                else str(value or "").strip()
+            )
+            if key and theme:
+                clean[key] = theme
+        base[name] = clean
+    return base
 
 
 def _now_iso() -> str:
@@ -405,28 +434,21 @@ class ThemeService:
         await self._settings.mutate(SETTING_THEMES, _remove)
         reset_scopes: list[str] = []
 
-        def _cleanup_brand(current: dict[str, Any]) -> dict[str, Any]:
-            config = dict(current or {})
-            if str(config.get("default_theme") or "") == target:
-                config["default_theme"] = DEFAULT_THEME
+        def _cleanup_assignments(current: dict[str, Any]) -> dict[str, Any]:
+            assignments = _clean_assignments(current)
+            if assignments["default_theme"] == target:
+                assignments["default_theme"] = DEFAULT_THEME
                 reset_scopes.append("global")
             for bucket_name in ("platform_overrides", "article_type_overrides", "article_overrides"):
-                bucket = config.get(bucket_name)
-                if not isinstance(bucket, dict):
-                    continue
-                new_bucket: dict[str, Any] = {}
-                for name, patch in bucket.items():
-                    if isinstance(patch, dict) and str(patch.get("default_theme") or "") == target:
-                        remaining = {k: v for k, v in patch.items() if k != "default_theme"}
+                bucket = dict(assignments.get(bucket_name) or {})
+                for name, value in list(bucket.items()):
+                    if value == target:
+                        bucket.pop(name, None)
                         reset_scopes.append(f"{bucket_name}:{name}")
-                        if remaining:
-                            new_bucket[name] = remaining
-                        continue
-                    new_bucket[name] = patch
-                config[bucket_name] = new_bucket
-            return config
+                assignments[bucket_name] = bucket
+            return assignments
 
-        await self._settings.mutate(SETTING_AUTHOR_BRAND, _cleanup_brand)
+        await self._settings.mutate(SETTING_THEME_ASSIGNMENTS, _cleanup_assignments)
         return {
             "deleted": target,
             "fallback_theme": DEFAULT_THEME,
@@ -471,30 +493,14 @@ class ThemeService:
     # ---- 默认主题与作用域 ----
 
     async def get_assignments(self) -> dict[str, Any]:
-        stored = await self._settings.get(SETTING_AUTHOR_BRAND)
-        merged = dict(AUTHOR_BRAND_DEFAULTS)
-        merged.update(clean_author_brand(stored))
-
-        def _bucket(name: str) -> dict[str, str]:
-            raw = merged.get(name) if isinstance(merged.get(name), dict) else {}
-            return {
-                str(key): str(patch.get("default_theme"))
-                for key, patch in raw.items()
-                if isinstance(patch, dict) and str(patch.get("default_theme") or "").strip()
-            }
-
-        return {
-            "default_theme": str(merged.get("default_theme") or DEFAULT_THEME).strip() or DEFAULT_THEME,
-            "platform_overrides": _bucket("platform_overrides"),
-            "article_type_overrides": _bucket("article_type_overrides"),
-            "article_overrides": _bucket("article_overrides"),
-        }
+        stored = await self._settings.get(SETTING_THEME_ASSIGNMENTS)
+        return _clean_assignments(stored)
 
     async def set_default(self, key: str) -> dict[str, Any]:
         theme = await self.resolve_theme(key)
         await self._settings.mutate(
-            SETTING_AUTHOR_BRAND,
-            lambda current: {**current, "default_theme": theme.key},
+            SETTING_THEME_ASSIGNMENTS,
+            lambda current: {**_clean_assignments(current), "default_theme": theme.key},
         )
         return {
             "default_theme": theme.key,
@@ -516,8 +522,11 @@ class ThemeService:
 
         if scope_name == "global":
             await self._settings.mutate(
-                SETTING_AUTHOR_BRAND,
-                lambda current: {**current, "default_theme": resolved_key or DEFAULT_THEME},
+                SETTING_THEME_ASSIGNMENTS,
+                lambda current: {
+                    **_clean_assignments(current),
+                    "default_theme": resolved_key or DEFAULT_THEME,
+                },
             )
         else:
             if not target_name:
@@ -529,32 +538,22 @@ class ThemeService:
                 "article_type": "article_type_overrides",
                 "article": "article_overrides",
             }[scope_name]
-            if scope_name == "platform" and target_name not in PLATFORMS:
-                raise ValidationError(f"未知平台: {target_name}（可选 {'/'.join(PLATFORMS)}）")
+            if scope_name == "platform" and target_name not in PLATFORM_KEYS:
+                raise ValidationError(f"未知平台: {target_name}（可选 {'/'.join(PLATFORM_KEYS)}）")
             if scope_name == "article_type":
-                # 旧别名自动归一化为 canonical；未知类型明确拒绝，不静默映射
-                target_name = normalize_article_type(target_name)
-                if target_name not in ARTICLE_TYPES:
-                    raise ValidationError(
-                        f"未知文章类型: {target_name}（可选 {'/'.join(ARTICLE_TYPES)}）"
-                    )
+                target_name = normalize_article_type_label(target_name)
 
             def _apply(current: dict[str, Any]) -> dict[str, Any]:
-                bucket = dict(current.get(bucket_name) or {})
-                if not resolved_key:
-                    patch = dict(bucket.get(target_name) or {})
-                    patch.pop("default_theme", None)
-                    if patch:
-                        bucket[target_name] = patch
-                    else:
-                        bucket.pop(target_name, None)
+                assignments = _clean_assignments(current)
+                bucket = dict(assignments.get(bucket_name) or {})
+                if resolved_key:
+                    bucket[target_name] = resolved_key
                 else:
-                    patch = dict(bucket.get(target_name) or {})
-                    patch["default_theme"] = resolved_key
-                    bucket[target_name] = patch
-                return {**current, bucket_name: bucket}
+                    bucket.pop(target_name, None)
+                assignments[bucket_name] = bucket
+                return assignments
 
-            await self._settings.mutate(SETTING_AUTHOR_BRAND, _apply)
+            await self._settings.mutate(SETTING_THEME_ASSIGNMENTS, _apply)
 
         return {
             "scope": scope_name,
@@ -578,43 +577,47 @@ class ThemeService:
         article_id: str | None = None,
         template_overrides: dict[str, Any] | None = None,
     ) -> tuple[Theme, str]:
-        """按「显式 > 请求覆盖 > 单篇 > 文章类型 > 平台 > 全局 > default」解析主题。
-
-        返回 (Theme 对象, theme_source)。引用了已删除主题时回退 default
-        并标记 source="fallback"，保证历史文章不会因主题删除而渲染失败。
-        """
+        """按「显式 > 单次覆盖 > 单篇 > 文章类型 > 平台 > 全局 > default」解析主题。"""
         explicit = (explicit_theme or "").strip()
         if explicit:
-            # 显式指定不存在的主题属于参数错误，必须拒绝（历史回退只针对已保存的失效引用）
             return await self.resolve_theme(explicit), "explicit"
 
         override = ""
         if isinstance(author_brand_input, dict):
             override = str(author_brand_input.get("default_theme") or "").strip()
         if override:
-            return await self.resolve_theme(override), "author_brand"
+            return await self.resolve_theme(override), "request_override"
 
-        stored = await self._settings.get(SETTING_AUTHOR_BRAND)
-        config = dict(AUTHOR_BRAND_DEFAULTS)
-        config.update(clean_author_brand(stored))
         if isinstance(template_overrides, dict):
-            # 单篇临时主题覆盖（预览/发布 options 里传入的 article_brand）
             temp = str(template_overrides.get("default_theme") or "").strip()
             if temp:
                 if await self.theme_exists(temp):
                     return await self.resolve_theme(temp), "article_override"
                 return THEMES[DEFAULT_THEME], "fallback"
-        effective = resolve_author_brand(
-            config, platform=platform, article_type=article_type, article_id=article_id
-        )
-        brand_theme = str(effective.get("default_theme") or "").strip()
-        if not brand_theme:
+
+        assignments = _clean_assignments(await self._settings.get(SETTING_THEME_ASSIGNMENTS))
+        candidates: list[tuple[str, str]] = []
+        if article_id:
+            candidates.append((str(article_id), "article_override"))
+        if article_type:
+            candidates.append((normalize_article_type_label(article_type), "article_type"))
+        if platform:
+            candidates.append((platform, "platform"))
+        for target, source in candidates:
+            bucket_name = {
+                "article_override": "article_overrides",
+                "article_type": "article_type_overrides",
+                "platform": "platform_overrides",
+            }[source]
+            theme_key = str((assignments.get(bucket_name) or {}).get(target) or "").strip()
+            if theme_key:
+                if await self.theme_exists(theme_key):
+                    return await self.resolve_theme(theme_key), source
+                return THEMES[DEFAULT_THEME], "fallback"
+        default_key = str(assignments.get("default_theme") or DEFAULT_THEME).strip() or DEFAULT_THEME
+        if not await self.theme_exists(default_key):
             return THEMES[DEFAULT_THEME], "default"
-        if not await self.theme_exists(brand_theme):
-            return THEMES[DEFAULT_THEME], "fallback"
-        theme = await self.resolve_theme(brand_theme)
-        source = "settings" if brand_theme == str(config.get("default_theme") or "") else "scoped"
-        return theme, source
+        return await self.resolve_theme(default_key), "settings"
 
     async def snapshot_for_key(self, key: str | None) -> dict[str, Any]:
         theme = await self.resolve_theme(key, fallback_default=True)

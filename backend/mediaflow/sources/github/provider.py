@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import asdict
 from datetime import UTC, datetime
 
 from mediaflow.core.errors import NotFoundError, ValidationError
+from mediaflow.evidence.readme import extract_readme
 from mediaflow.sources.base import (
     TARGET_BLOB,
     TARGET_ISSUE,
@@ -21,12 +23,7 @@ from mediaflow.sources.base import (
 from mediaflow.sources.github.analysis import RepositoryAnalysisBuilder
 from mediaflow.sources.github.analyzer import (
     DEFAULT_LIMITS,
-    SKIP_BUDGET_EXHAUSTED,
-    SKIP_EMPTY_CONTENT,
-    SKIP_FETCH_FAILED,
-    SKIP_FILE_TOO_LARGE,
     RepositoryAnalyzer,
-    SampledFile,
 )
 from mediaflow.sources.github.client import GitHubClient, GitHubNotFoundError
 from mediaflow.sources.github.images import (
@@ -36,11 +33,13 @@ from mediaflow.sources.github.images import (
     is_junk_github_image_by_alt,
     resolve_github_image_url,
 )
-from mediaflow.sources.github.markdown_sections import (
-    collect_excluded_sections,
-    parse_markdown_sections,
+from mediaflow.sources.github.markdown_sections import parse_markdown_sections
+from mediaflow.sources.github.sampler import (
+    append_too_large_records,
+    make_readme_record,
+    sample_plan_files,
+    summarize_sampling,
 )
-from mediaflow.sources.github.symbol_slicing import slice_source
 from mediaflow.sources.github.urls import GitHubTarget, parse_github_url
 from mediaflow.sources.urls import normalize_url
 
@@ -54,59 +53,6 @@ class GitHubProvider(SourceProvider):
 
     def __init__(self, client: GitHubClient | None = None):
         self._client = client or GitHubClient()
-
-    async def _sample_one(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        branch: str,
-        path: str,
-        category: str,
-        analyzer: RepositoryAnalyzer,
-        warnings: list[str],
-        enable_symbol_slicing: bool = True,
-    ) -> SampledFile:
-        """拉取单文件原文 → （源码）符号切片 → 预算截断。任何失败都返回明确标记 skipped 的记录。
-
-        绝不返回 0 字符空壳作为成功采集；也不把跳过记录加入 evidence_index。
-        """
-        fetch_cap = int(analyzer.limits["source_fetch_max_chars"])
-        per_file_cap = (
-            analyzer.limits["readme_max_chars"] if category == "readme"
-            else analyzer.limits["doc_file_max_chars"] if category == "doc"
-            else analyzer.limits["source_file_max_chars"]
-        )
-        try:
-            raw = await self._client.get_blob_content(
-                owner, repo, branch, path, max_chars=fetch_cap
-            )
-        except Exception as exc:  # noqa: BLE001 单文件失败不阻断
-            warnings.append(f"文件 {path} 读取失败: {exc}")
-            return analyzer.skipped(path, category, SKIP_FETCH_FAILED)
-
-        if not raw or not raw.strip():
-            warnings.append(f"跳过空文件 {path}")
-            return analyzer.skipped(path, category, SKIP_EMPTY_CONTENT)
-
-        symbols_meta: list[dict] = []
-        content_to_budget = raw
-        if enable_symbol_slicing and category == "source":
-            sliced = slice_source(raw, path, max_chars=int(per_file_cap))
-            content_to_budget = sliced["text"] or raw[:int(per_file_cap)]
-            symbols_meta = sliced.get("symbols") or []
-            if sliced.get("sliced") and sliced.get("coverage", 1.0) < 1.0:
-                warnings.append(
-                    f"源码 {path} 按符号切片：采纳 {len(symbols_meta)}/{sliced.get('identified_symbols', 0)} "
-                    f"个符号（优先保留入口/核心类/关键函数）"
-                )
-
-        sampled = analyzer.truncate(path, category, content_to_budget)
-        if sampled is None:
-            warnings.append(f"预算耗尽，跳过文件 {path}（不计入成功采集）")
-            return analyzer.skipped(path, category, SKIP_BUDGET_EXHAUSTED, original_chars=len(raw))
-        sampled.symbols = symbols_meta
-        return sampled
 
     # ---- inspect：轻探测 ----
 
@@ -190,96 +136,125 @@ class GitHubProvider(SourceProvider):
             tree_data = {}
             warnings.append(f"分支 {branch} 目录树获取失败，仅基于 README 分析")
 
-        languages = {}
+        languages: dict = {}
         try:
             languages = await self._client.get_languages(target.owner, target.repo)
         except Exception:  # noqa: BLE001
             warnings.append("语言分布获取失败")
-        primary_languages = tuple(sorted(languages, key=languages.get, reverse=True)[:3]) if languages else tuple(
-            [repo.get("language")] if repo.get("language") else []
-        )
+        primary_languages = tuple(
+            sorted(languages, key=languages.get, reverse=True)[:3]
+        ) if languages else tuple([repo.get("language")] if repo.get("language") else [])
 
         tree_files = analyzer.analyze_tree(tree_data, primary_languages)
-        plan = analyzer.plan(tree_files)
+        profile = analyzer.detect_profile(tree_files, languages)
+        structure = analyzer.discover_structure(tree_files, profile)
 
-        # README（专用接口，独立预算池；不参与符号切片）
+        # README（专用接口；独立预算池，记录显式预算/读取/保留）
         await self._progress("获取 README")
+        readme_raw = ""
         readme_text = ""
         try:
-            readme_text = await self._client.get_readme(
-                target.owner, target.repo, max_chars=analyzer.limits["readme_max_chars"]
+            readme_raw = await self._client.get_readme(
+                target.owner,
+                target.repo,
+                max_chars=min(
+                    int(analyzer.limits["source_fetch_max_chars"]),
+                    max(int(analyzer.limits["readme_max_chars"]) * 2, 30000),
+                ),
             )
         except GitHubNotFoundError:
             warnings.append("仓库没有 README")
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"README 获取失败: {exc}")
-        if readme_text and not readme_text.strip():
+        if readme_raw and not readme_raw.strip():
             warnings.append("README 内容为空，跳过")
-            readme_text = ""
+            readme_raw = ""
+        if readme_raw:
+            readme_text = readme_raw[: int(analyzer.limits["readme_max_chars"])]
+        readme_size = next(
+            (f.size for f in tree_files if f.path.lower() == "readme.md"),
+            len(readme_raw.encode("utf-8")) if readme_raw else 0,
+        )
+        readme_record = make_readme_record(
+            raw_text=readme_raw,
+            kept_text=readme_text,
+            original_size=readme_size,
+            limits=analyzer.limits,
+        ) if readme_raw else None
 
-        # README 章节语义识别：只做标注，原文与图片清单完整保留
-        readme_sections = parse_markdown_sections(readme_text) if readme_text else []
-        readme_section_dicts = [section.to_dict() for section in readme_sections]
-        for section in readme_section_dicts:
-            for image in section.get("images") or []:
-                raw_src = str(image.get("url") or "")
-                resolved = resolve_github_image_url(
-                    raw_src, owner=target.owner, repo=target.repo,
-                    branch=branch, source_file="README.md",
-                )
-                image["resolved_url"] = resolved or ""
-                image["junk"] = bool(
-                    not resolved
-                    or is_junk_github_image(resolved)
-                    or is_junk_github_image_by_alt(str(image.get("alt") or ""))
-                )
-                # 图片语义标注：章节上下文优先，规则分类结果随 SourceDocument 元数据保留
-                role, confidence = classify_image_role(
-                    alt=str(image.get("alt") or ""),
-                    source_path="README.md",
-                    url=resolved or raw_src,
-                    section_heading=str(section.get("heading") or ""),
-                    content_role=str(section.get("content_role") or ""),
-                    section_text=str(section.get("raw_content") or ""),
-                )
-                image["image_role"] = role.value
-                image["role_confidence"] = round(confidence, 2)
-        excluded_sections = collect_excluded_sections(readme_sections)
+        # README 章节语义标注（供前端素材过滤面板使用；原文完整保留）
+        readme_section_dicts: list[dict] = []
+        readme_section_dicts_for_meta: list[dict] = []
+        if readme_text:
+            readme_sections = parse_markdown_sections(readme_text)
+            readme_section_dicts_for_meta = [section.to_dict() for section in readme_sections]
+            readme_section_dicts = readme_section_dicts_for_meta
+            for section in readme_section_dicts:
+                for image in section.get("images") or []:
+                    raw_src = str(image.get("url") or "")
+                    resolved = resolve_github_image_url(
+                        raw_src, owner=target.owner, repo=target.repo,
+                        branch=branch, source_file="README.md",
+                    )
+                    image["resolved_url"] = resolved or ""
+                    image["junk"] = bool(
+                        not resolved
+                        or is_junk_github_image(resolved)
+                        or is_junk_github_image_by_alt(str(image.get("alt") or ""))
+                    )
+                    role, confidence = classify_image_role(
+                        alt=str(image.get("alt") or ""),
+                        source_path="README.md",
+                        url=resolved or raw_src,
+                        section_heading=str(section.get("heading") or ""),
+                        content_role=str(section.get("content_role") or ""),
+                        section_text=str(section.get("raw_content") or ""),
+                    )
+                    image["image_role"] = role.value
+                    image["role_confidence"] = round(confidence, 2)
+        excluded_sections = [
+            {
+                "key": d.get("key", ""),
+                "heading": d.get("heading", ""),
+                "role": d.get("content_role", ""),
+                "reason": d.get("exclusion_reason", ""),
+                "start_line": d.get("start_line", 0),
+                "end_line": d.get("end_line", 0),
+                "source_path": d.get("source_path", "README.md"),
+            }
+            for d in readme_section_dicts
+            if d.get("exclusion_reason")
+        ]
         if excluded_sections:
             warnings.append(
-                f"README 章节语义识别：共 {len(readme_sections)} 个章节，"
-                f"{len(excluded_sections)} 个赞助/推广章节按技术解读默认策略排除"
-                "（原文完整保留，可在素材中心手动恢复）"
+                f"README 章节语义识别：{len(excluded_sections)} 个赞助/推广章节默认排除（原文完整保留）"
             )
 
-        # 采样文件内容（含 skipped 记录，供采集诊断统计；skipped 不进 evidence_index）
-        sampled: list[SampledFile] = []
-        analyzer.reset_budget()
-        if readme_text:
-            readme_sample = analyzer.truncate("README.md", "readme", readme_text)
-            if readme_sample is not None:
-                sampled.append(readme_sample)
-            else:
-                warnings.append("README 超出独立预算池，跳过")
-        total_planned = sum(len(items) for items in plan.values())
-        planned_count = total_planned + (1 if readme_text else 0)
-        done = 0
-        for category, items in plan.items():
-            for tree_file in items:
-                done += 1
-                if done % 3 == 0 or done == total_planned:
-                    await self._progress(f"采样源码 {done}/{total_planned}")
-                if tree_file.size > analyzer.limits["max_file_size_bytes"]:
-                    warnings.append(f"跳过大文件 {tree_file.path}（{tree_file.size} bytes）")
-                    sampled.append(analyzer.skipped(
-                        tree_file.path, tree_file.category, SKIP_FILE_TOO_LARGE, tree_file.size))
-                    continue
-                sampled.append(await self._sample_one(
-                    owner=target.owner, repo=target.repo, branch=branch,
-                    path=tree_file.path, category=category,
-                    analyzer=analyzer, warnings=warnings,
-                ))
-        _ = planned_count  # 诊断用：计划文件数（README + plan）
+        # 源码计划与预算化采样（README 已占用部分总预算）
+        readme_kept = readme_record.kept_chars if readme_record else 0
+        available = max(0, int(analyzer.limits["max_total_chars"]) - readme_kept)
+        plan = analyzer.plan(tree_files, structure, available_chars=available)
+        sampled_records = await sample_plan_files(
+            self._client,
+            owner=target.owner,
+            repo=target.repo,
+            branch=branch,
+            plan=plan,
+            limits=analyzer.limits,
+            warnings=warnings,
+            progress=self._progress,
+        )
+        sampled_records = append_too_large_records(
+            sampled_records, tree_files=tree_files, limits=analyzer.limits
+        )
+        all_records = ([readme_record] if readme_record else []) + sampled_records
+        summary = summarize_sampling(
+            all_records,
+            structure=structure,
+            profile=profile,
+            tree_truncated=bool(tree_data.get("truncated")),
+            limits=analyzer.limits,
+        )
 
         # 图片提取：README + 文档文件
         await self._progress("提取图片链接")
@@ -287,8 +262,8 @@ class GitHubProvider(SourceProvider):
             readme_text, owner=target.owner, repo=target.repo,
             branch=branch, source_path="README.md",
         )
-        for doc_file in sampled:
-            if doc_file.category == "doc" and doc_file.path != "README.md":
+        for doc_file in sampled_records:
+            if doc_file.category == "doc" and doc_file.usable and doc_file.path != "README.md":
                 images.extend(extract_github_images(
                     doc_file.content, owner=target.owner, repo=target.repo,
                     branch=branch, source_path=doc_file.path,
@@ -296,9 +271,9 @@ class GitHubProvider(SourceProvider):
         images = _dedupe_images(images)[:15]
 
         # 辅助事实（失败不阻断）
-        releases, commits, issues = [], [], []
+        _releases, commits, _issues = [], [], []
         try:
-            releases = await self._client.get_releases(target.owner, target.repo, limit=3)
+            _releases = await self._client.get_releases(target.owner, target.repo, limit=3)
         except Exception:  # noqa: BLE001
             warnings.append("Releases 获取失败")
         try:
@@ -306,41 +281,38 @@ class GitHubProvider(SourceProvider):
         except Exception:  # noqa: BLE001
             warnings.append("提交记录获取失败")
         try:
-            issues = await self._client.get_issues(target.owner, target.repo, limit=3)
+            _issues = await self._client.get_issues(target.owner, target.repo, limit=3)
         except Exception:  # noqa: BLE001
             warnings.append("Issues 获取失败")
 
-        # 采集诊断（Task 4）：成功率 / 预算分配 / 截断与空内容文件清单
-        collection_diagnostics = _build_collection_diagnostics(analyzer, sampled, planned_count)
-
-        # 报告（确定性事实，可追溯）：保留 commit SHA 以便证据链定位到具体版本
         commit_sha = ""
         if commits:
             commit_sha = str((commits[0] or {}).get("sha") or "") if isinstance(commits[0], dict) else ""
+        readme_extraction = extract_readme(readme_text) if readme_text else None
+        now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         builder = RepositoryAnalysisBuilder(
-            repo_info=repo, readme_text=readme_text, sampled_files=sampled,
-            languages=languages, releases=releases, commits=commits,
-            issues=issues, doc_files=[f for f in sampled if f.category == "doc"],
-            images=images, tree_stats=analyzer.tree_stats,
-            sections=readme_section_dicts,
+            repo_info=repo,
+            readme_text=readme_text,
+            records=all_records,
+            summary=summary,
+            structure=structure,
+            profile=profile,
+            image_dicts=[asdict(img) for img in images],
+            readme_extraction=readme_extraction,
             commit_sha=commit_sha,
             repo_url=f"https://github.com/{repo.get('full_name') or target.slug}",
             branch=branch,
-            collection_diagnostics=collection_diagnostics,
+            generated_at=now,
+            limits=analyzer.limits,
         )
         analysis = builder.build()
-        analysis["generated_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        analysis["generated_at"] = now
 
-        content = _compose_content(repo, readme_text)
+        content = readme_text or "\n".join(
+            part for part in (str(repo.get("full_name") or ""), str(repo.get("description") or "")) if part
+        )
         code_blocks = _extract_code_blocks(readme_text)
-        # README 行号映射：落库正文由「仓库标题/描述/topics + README」拼接而成，
-        # 记录 README 在组合正文中的行偏移与总行数，参考来源才能给出真实 README 行号。
         readme_line_count = readme_text.count("\n") + 1 if readme_text else 0
-        readme_line_offset = 0
-        if readme_text:
-            readme_index = content.rfind(readme_text)
-            if readme_index > 0:
-                readme_line_offset = content[:readme_index].count("\n")
 
         return SourceDocument(
             source_type=self.source_type,
@@ -357,10 +329,13 @@ class GitHubProvider(SourceProvider):
                 "target_kind": TARGET_REPO,
                 "branch": branch,
                 "commit_sha": commit_sha,
+                "collected_at": now,
                 "repo_url": f"https://github.com/{repo.get('full_name') or target.slug}",
                 "readme_path": "README.md",
-                "readme_line_offset": readme_line_offset,
+                "readme_line_offset": 0,
                 "readme_line_count": readme_line_count,
+                "project_type": profile.project_type,
+                "stacks": profile.stacks,
                 "repo": {k: repo.get(k) for k in (
                     "full_name", "description", "stargazers_count", "forks_count",
                     "language", "default_branch", "license", "topics", "homepage",
@@ -369,10 +344,10 @@ class GitHubProvider(SourceProvider):
                 "languages": languages,
                 "tree_stats": analyzer.tree_stats,
                 "sampling_limits": analyzer.limits,
-                "collection_diagnostics": collection_diagnostics,
-                "analysis": analysis,  # RepositoryAnalysis 报告（事实可追溯）
-                # 章节语义标注与默认过滤结果（均不删改原始 SourceDocument）
-                "markdown_sections": readme_section_dicts,
+                "sampling_summary": summary,
+                "collection_diagnostics": summary,
+                "analysis": analysis,
+                "markdown_sections": readme_section_dicts_for_meta,
                 "material_filter": {
                     "strategy": "auto",
                     "overrides": [],
@@ -387,13 +362,13 @@ class GitHubProvider(SourceProvider):
                              options: dict) -> SourceDocument:
         assert target.branch and target.path
         warnings: list[str] = []
+        limits = {k: v for k, v in options.items() if k in DEFAULT_LIMITS}
         repo = await self._client.get_repo(target.owner, target.repo)
         branch = target.branch or repo.get("default_branch") or "main"
 
         await self._progress(f"读取子目录 {target.path}")
-        analyzer = RepositoryAnalyzer()
+        analyzer = RepositoryAnalyzer(limits=limits)
         tree_data = await self._client.get_tree(target.owner, target.repo, branch)
-        # 过滤出子目录内的条目
         prefix = target.path.rstrip("/") + "/"
         subtree = {
             "tree": [e for e in (tree_data.get("tree") or []) if str(e.get("path", "")).startswith(prefix)],
@@ -402,38 +377,46 @@ class GitHubProvider(SourceProvider):
         if not subtree["tree"]:
             raise NotFoundError(f"子目录不存在或为空: {target.path}")
 
-        languages = await self._client.get_languages(target.owner, target.repo)
-        _ = languages  # 子目录分析暂不使用语言分布（保留接口对称性）
-        tree_files = analyzer.analyze_tree(subtree, tuple([repo.get("language")] if repo.get("language") else []))
-        plan = analyzer.plan(tree_files)
-        analyzer.reset_budget()
-
-        sampled: list[SampledFile] = []
-        planned_count = sum(len(items) for items in plan.values())
-        for category, items in plan.items():
-            for tree_file in items:
-                if tree_file.size > analyzer.limits["max_file_size_bytes"]:
-                    warnings.append(f"跳过大文件 {tree_file.path}（{tree_file.size} bytes）")
-                    sampled.append(analyzer.skipped(
-                        tree_file.path, tree_file.category, SKIP_FILE_TOO_LARGE, tree_file.size))
-                    continue
-                sampled.append(await self._sample_one(
-                    owner=target.owner, repo=target.repo, branch=branch,
-                    path=tree_file.path, category=category,
-                    analyzer=analyzer, warnings=warnings,
-                ))
-        subtree_diagnostics = _build_collection_diagnostics(analyzer, sampled, planned_count)
+        languages: dict = {}
+        try:
+            languages = await self._client.get_languages(target.owner, target.repo)
+        except Exception:  # noqa: BLE001
+            warnings.append("语言分布获取失败")
+        tree_files = analyzer.analyze_tree(
+            subtree,
+            tuple(sorted(languages, key=languages.get, reverse=True)[:3]) if languages else (),
+        )
+        profile = analyzer.detect_profile(tree_files, languages)
+        structure = analyzer.discover_structure(tree_files, profile)
+        plan = analyzer.plan(tree_files, structure)
+        sampled_records = await sample_plan_files(
+            self._client,
+            owner=target.owner,
+            repo=target.repo,
+            branch=branch,
+            plan=plan,
+            limits=analyzer.limits,
+            warnings=warnings,
+            progress=self._progress,
+        )
+        summary = summarize_sampling(
+            sampled_records,
+            structure=structure,
+            profile=profile,
+            tree_truncated=bool(tree_data.get("truncated")),
+            limits=analyzer.limits,
+        )
 
         images: list[SourceImage] = []
-        for doc_file in sampled:
-            if doc_file.category in ("doc", "readme"):
+        for doc_file in sampled_records:
+            if doc_file.category in ("doc", "readme") and doc_file.usable:
                 images.extend(extract_github_images(
                     doc_file.content, owner=target.owner, repo=target.repo,
                     branch=branch, source_path=doc_file.path,
                 ))
         images = _dedupe_images(images)[:15]
 
-        collected_files = [f for f in sampled if f.collected]
+        collected_files = [f for f in sampled_records if f.usable]
         body_lines = [f"# {target.owner}/{target.repo} 子目录：{target.path}", ""]
         for f in collected_files:
             if f.category == "doc":
@@ -450,7 +433,7 @@ class GitHubProvider(SourceProvider):
             normalized_url=normalized,
             title=f"{target.slug}/tree/{branch}/{target.path}",
             author=target.owner,
-            description=f"子目录采样（{len(sampled)} 个文件）",
+            description=f"子目录采样（{len(collected_files)} 个文件）",
             content=content[:_MAX_RAW_STORE],
             markdown_content=content[:_MAX_RAW_STORE],
             images=images,
@@ -458,13 +441,16 @@ class GitHubProvider(SourceProvider):
                 "target_kind": TARGET_TREE,
                 "branch": branch,
                 "path": target.path,
+                "collected_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "project_type": profile.project_type,
+                "stacks": profile.stacks,
                 "repo": {"full_name": repo.get("full_name"), "description": repo.get("description")},
-                "sampled": [
-                    {"path": f.path, "category": f.category, "chars": f.chars,
-                     "status": f.status, "skip_reason": f.skip_reason}
-                    for f in sampled
-                ],
-                "collection_diagnostics": subtree_diagnostics,
+                "sampling": {
+                    "files": [_record_sampling_dict(r) for r in sampled_records],
+                    "summary": summary,
+                },
+                "sampling_summary": summary,
+                "collection_diagnostics": summary,
             },
             fetch_status="fetched",
             warnings=warnings,
@@ -643,36 +629,10 @@ class GitHubProvider(SourceProvider):
             await hook(message)
 
 
-def _build_collection_diagnostics(
-    analyzer: RepositoryAnalyzer, sampled: list[SampledFile], planned_count: int
-) -> dict:
-    """汇总文件采集成功率、预算分配、截断/跳过/空内容清单（确定性，供诊断面板）。"""
-    total = len(sampled) or planned_count
-    succeeded = [f for f in sampled if f.collected]
-    skipped = [f for f in sampled if f.status == "skipped"]
-    truncated = [f for f in sampled if f.truncated and f.collected]
-    empty = [f for f in sampled if f.status == "skipped" and f.skip_reason in ("empty_content",)]
-    return {
-        "planned_files": planned_count,
-        "attempted_files": total,
-        "collected_files": len(succeeded),
-        "skipped_files": len(skipped),
-        "success_rate": round(len(succeeded) / total, 4) if total else 0.0,
-        "budget": analyzer.budget_report(),
-        "truncated_files": [
-            {"path": f.path, "original_chars": f.original_chars,
-             "kept_chars": max(0, f.original_chars - f.omitted_chars),
-             "omitted_chars": f.omitted_chars}
-            for f in truncated
-        ],
-        "empty_files": [
-            {"path": f.path, "reason": f.skip_reason} for f in empty
-        ],
-        "skipped_files_detail": [
-            {"path": f.path, "reason": f.skip_reason, "original_chars": f.original_chars}
-            for f in skipped
-        ],
-    }
+def _record_sampling_dict(record) -> dict:  # noqa: ANN001
+    from mediaflow.sources.github.sampler import record_to_sampling_dict
+
+    return record_to_sampling_dict(record)
 
 
 def _dedupe_images(images: list[SourceImage]) -> list[SourceImage]:

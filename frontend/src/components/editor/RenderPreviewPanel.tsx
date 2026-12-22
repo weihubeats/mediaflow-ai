@@ -1,12 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
 import { Eye, Maximize2, Minimize2, RotateCcw, Smartphone } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { ArticleRendererPreview } from "@/components/markdown/ArticleRendererPreview";
 import { Button } from "@/components/ui/Button";
 import { Select } from "@/components/ui/Input";
-import { api } from "@/lib/api";
 import {
   DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS,
   FALLBACK_PLATFORMS,
@@ -64,19 +62,12 @@ export function EditorRenderPreviewPanel({
   }, [expanded]);
 
   const catalog = useRenderCatalog();
-  const branding = useQuery({
-    queryKey: ["branding"],
-    queryFn: api.getBranding,
-    staleTime: 60_000,
-    retry: false,
-  });
 
   const themes = catalog.data?.themes?.length ? catalog.data.themes : FALLBACK_THEMES;
   const platforms = catalog.data?.platforms?.length
     ? catalog.data.platforms
     : FALLBACK_PLATFORMS;
-  const defaultThemeKey =
-    branding.data?.default_theme || catalog.data?.default_theme || "default";
+  const defaultThemeKey = catalog.data?.default_theme || "default";
   const defaultThemeLabel =
     themes.find((item) => item.key === defaultThemeKey)?.label ?? defaultThemeKey;
   const selectedThemeOption = theme ? themes.find((item) => item.key === theme) : undefined;
@@ -86,16 +77,6 @@ export function EditorRenderPreviewPanel({
     if (!theme || !catalog.data?.themes?.length) return;
     if (!catalog.data.themes.some((item) => item.key === theme)) setTheme(null);
   }, [theme, catalog.data, setTheme]);
-
-  const authorBrand = useMemo(() => {
-    if (!branding.data) return null;
-    return {
-      author_name: branding.data.author_name,
-      author_signature: branding.data.author_signature,
-      default_platform: branding.data.default_platform,
-      default_theme: branding.data.default_theme,
-    };
-  }, [branding.data]);
 
   const wechatReading = platform === "wechat" && viewport === "mobile";
 
@@ -237,7 +218,6 @@ export function EditorRenderPreviewPanel({
         themeFingerprint={selectedThemeOption?.updated_at ?? null}
         articleType={articleType}
         articleId={articleId}
-        authorBrand={authorBrand}
         viewport={viewport}
         debounceMs={debounceMs}
         fill
@@ -283,8 +263,7 @@ export function EditorRenderPreviewPanel({
               themeFingerprint={selectedThemeOption?.updated_at ?? null}
               articleType={articleType}
               articleId={articleId}
-              authorBrand={authorBrand}
-              viewport={viewport}
+                    viewport={viewport}
               debounceMs={debounceMs}
               fill
               expanded

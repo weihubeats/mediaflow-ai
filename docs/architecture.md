@@ -7,7 +7,7 @@
 
 ```
 浏览器 ──> FastAPI（127.0.0.1:8200）
-            ├─ /api/v1/*    JSON REST（health/system/articles/assets/tasks/ai/sources/pipeline/trending/deai/style/publish/settings）
+            ├─ /api/v1/*    JSON REST（health/system/articles/assets/tasks/ai/sources/generation/prompts/trending/publish/settings）
             ├─ /files/*     静态素材与导出文件（LocalStorageProvider.get_url 的服务端实现）
             └─ /*           frontend/dist SPA（路由兜底回 index.html）
 ```
@@ -77,24 +77,32 @@ api/  ──>  services/  ──>  repositories/  ──>  SQLAlchemy 2 (async, 
 （`publishers/base.py`）。未来接 PostgreSQL/对象存储/新发布平台时新增实现类即可，
 Service 与 API 层不动；不提前引入任何 V1.0 用不到的基础设施。
 
-## 多阶段生成管线（pipeline/）
+## 生成管线（generation/，13 阶段新架构）
 
-`pipeline/runner.py` 负责编排/进度/取消/恢复，`pipeline/stages.py` 每阶段只做
-「渲染 Prompt → 调 Provider → 校验」；阶段顺序 20 个：
-`source_analysis → understand → article_type_selection → source_research →
-fact_extraction → angle_selection → editorial_brief → outline → outline_review →
-targeted_research → writing → article_assembly → style_polish → title_generation →
-quality_review → editorial_quality_review → quality_revise → deai → technical_review →
-final_validation`。阶段结果经 `StageRecorder` 短事务落库（AI 调用期间不持有事务）；
-`StageRun` 记录 prompt 快照/模板版本/Token。`extra.start_stage` 用于强制重跑（单章重生成），
-未指定则自然恢复跳过已有输出的阶段。`final_validation` 汇总来源引用并追加「## 参考来源」。
+旧 20 阶段 `pipeline/`、`branding/`、`deai/` 已全部删除，统一由 `generation/` 承载：
+- `GenerationService` 负责任务 CRUD（`/api/v1/generation/jobs`）与重试/重新生产；
+  数据表为 `generation_jobs` + `generation_stage_runs`（迁移 `0025`）；
+- `GenerationOrchestrator` 按 `STAGE_SEQUENCE` 执行 13 个阶段：
+  `task_config → source_collection → evidence_extraction → research_analysis →
+  angle_planning → editorial_brief → outline_generation → article_drafting →
+  editorial_revision → factual_validation → structural_validation →
+  final_quality_gate → publishing`；
+- 每阶段显式声明 `reads`/`writes`/`output_model`，输入经 `build_input_view` 只读视图，
+  产物为冻结 Pydantic Schema（`generation/schemas.py`），失败即停、产物保留、可按阶段重试；
+- `GenerationRuntime` 通过 `PromptStore` 渲染 `gen_*` Prompt（DB 覆盖 + 版本/hash）并记录
+  每次模型调用追踪（失败调用也记录）；AI 调用期间不持有数据库事务；
+- 素材与证据分离：`materials/` 只保存原始素材与采样预算（`MaterialFile` 的原始大小、分配预算、
+  实际读取、保留字符、截断策略、失败原因）；`evidence/` 独立 Evidence Engine 产出结构化证据
+  （`official_claim / source_implementation / test_evidence / benchmark_evidence / external_evidence /
+  user_observation / inference / unknown`），`official_claim` 永远 `unverified`，不得写成实测结论；
+  README/MDX 经语义解析只提取自然语言声明，HTML/徽章/导航/JSX/赞助章节不进入证据；
+  研究状态由证据覆盖确定性判定为 `complete / partial / degraded / failed`，无源码时明确
+  「不代表项目没有实现」；研究维度按文章 Goal 区分（项目推荐 vs 深度分析）；
+- 发布门禁 `publishing_gate.py` 读取 `artifacts["final_quality_gate"]` 的 `ValidationReport`
+  并核对 `content_hash`；设置页维护 `author_profile`（作者档案）与 `platform_profiles`（平台规则）。
 
-文章类型与结构化写作风格由 `pipeline/article_types.py` 统一注册（8 个类型、章节角色词表、
-类型默认风格基线、写作模板路由），`GET /api/v1/article-types` 暴露目录；`article_type_selection`
-在显式已知类型时零模型调用，auto 时一次轻量模型判断并回退确定性推断；`targeted_research`
-按章节定向检索证据；`style_polish` 按作者表达基线润色正文（faithful 跳过）。有效风格由
-`branding/style_inheritance.py` 按「单篇 > 作者全局/平台/类型 > 类型默认基线」解析并固化在
-`config_snapshot.effective_style`，下游审查/修订读取润色后的正文。
+详细架构图、模块职责、Schema、API 与测试说明见
+[generation-architecture-refactor.md](generation-architecture-refactor.md)。
 
 ## 发布中心（publishers/，Prompt 07）
 

@@ -49,12 +49,14 @@ export interface ArticleLineageAsset {
 
 export interface ArticleLineageRun {
   id: string;
-  mode: string;
+  article_type: string;
   status: string;
   current_stage: string;
-  selected_title: string | null;
-  source_id: string | null;
+  target_words: number;
+  source_ids: string[];
   task_id: string | null;
+  error_code: string;
+  error_message: string | null;
   total_input_tokens: number;
   total_output_tokens: number;
   created_at: string | null;
@@ -1240,23 +1242,11 @@ export type AuthorBrandStyleField =
   | "technical_simplification"
   | "title_style_preference";
 
-export interface ArticleTypeCatalogItem {
-  key: string;
-  label: string;
-  short_label: string;
-  description: string;
-  target_reader: string;
-  writing_purpose: string;
-  technical_depth: string;
-  writing_template: string;
-  section_roles: string[];
-  legacy_keys: string[];
-  is_primary: boolean;
-}
-
 export interface ArticleTypeCatalog {
   types: ArticleTypeCatalogItem[];
+  article_types?: ArticleTypeCatalogItem[];
   default_type: string;
+  default_article_type?: string;
 }
 
 export interface ArticleTypePlan {
@@ -3409,4 +3399,866 @@ export interface StyleCompareFeedbackPayload {
   disliked_structures?: Array<{ variant?: string; aspect?: string; note?: string }>;
   notes?: string;
   add_to_learning?: boolean;
+}
+
+// ---- 新生成架构（13 阶段 Pipeline：generation_jobs / generation_stage_runs） ----
+
+export interface ArticleStructureBlueprint {
+  role: string;
+  title: string;
+  purpose: string;
+}
+
+export interface ArticleTypeCatalogItem {
+  key: string;
+  label: string;
+  description: string;
+  writing_goal: string;
+  target_reader: string;
+  core_content: string[];
+  recommended_structure: ArticleStructureBlueprint[];
+  required_sections: string[];
+  forbidden_content: string[];
+  recommended_words: number;
+  word_range: number[];
+  quality_criteria: string[];
+}
+
+export interface GenerationStageInfo {
+  key: string;
+  label: string;
+  reads: string[];
+  writes: string;
+  output_schema: string;
+  status?: string;
+  attempt?: number;
+  error_code?: string;
+  error_message?: string | null;
+  duration_ms?: number | null;
+  model?: string;
+}
+
+export interface GenerationCatalog {
+  stages: GenerationStageInfo[];
+  article_types: ArticleTypeCatalogItem[];
+  default_article_type: string;
+}
+
+export interface GenerationJob {
+  id: string;
+  article_id: string | null;
+  task_id: string | null;
+  status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED" | string;
+  current_stage: string;
+  article_type: string;
+  platform: string;
+  target_words: number;
+  target_audience: string;
+  content_goal: string;
+  tone: string;
+  source_ids: string[];
+  config: Record<string, unknown>;
+  custom_instruction: string;
+  model: string;
+  provider_name: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_duration_ms: number;
+  retry_count: number;
+  error_code: string;
+  error_message: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface QualityIssueItem {
+  issue_id: string;
+  category: "factual" | "editorial" | "structural" | "platform" | string;
+  code: string;
+  message: string;
+  severity: "blocker" | "warning" | "suggestion" | string;
+  location?: string;
+  fix_suggestion?: string;
+  revision_status?: string;
+  revision_task_id?: string;
+  excerpt?: string;
+}
+
+export type ValidationIssueItem = QualityIssueItem;
+
+export interface QualityLayerReportData {
+  issues: QualityIssueItem[];
+  passed: boolean;
+  summary?: string;
+  word_count?: number;
+  heading_count?: number;
+  table_count?: number;
+  image_count?: number;
+  numbers_checked?: number;
+  checks?: Record<string, boolean>;
+}
+
+export interface QualityFixTaskData {
+  task_id: string;
+  category: string;
+  action: string;
+  issue_ids: string[];
+  instruction: string;
+  status: string;
+  changed: boolean;
+  result: string;
+  error: string;
+}
+
+export interface ValidationReportData {
+  status: "PASSED" | "WARNING" | "BLOCKED" | string;
+  publishable: boolean;
+  requires_confirmation: boolean;
+  blocked?: boolean;
+  factual?: QualityLayerReportData;
+  editorial?: QualityLayerReportData;
+  structural?: QualityLayerReportData;
+  platform?: QualityLayerReportData;
+  issues?: QualityIssueItem[];
+  blockers: QualityIssueItem[];
+  warnings: QualityIssueItem[];
+  suggestions: QualityIssueItem[];
+  fix_tasks?: QualityFixTaskData[];
+  revised_content?: string;
+  layers?: Record<string, string>;
+  summary: string;
+  content_hash: string;
+}
+
+export interface FinalArticleData {
+  title: string;
+  content: string;
+  word_count: number;
+  gate_status: string;
+  evidence_used: string[];
+  content_hash: string;
+}
+
+export interface StyleConflict {
+  field: string;
+  higher_layer: string;
+  lower_layer: string;
+  higher_value: string;
+  lower_value: string;
+  winner: string;
+  resolution: string;
+  message: string;
+}
+
+export interface StyleResolution {
+  priority: string[];
+  conflicts: StyleConflict[];
+  effective: Record<string, string>;
+  learned_rules: string[];
+  notes: string[];
+  article_type_key: string;
+  article_type_label: string;
+  summary: string;
+}
+
+export interface AuthorProfileData {
+  name: string;
+  enabled: boolean;
+  tone: string;
+  self_reference: string;
+  fixed_opening: string;
+  fixed_ending: string;
+  common_vocabulary: string[];
+  sentence_length: string;
+  paragraph_habit: string;
+  opinion_expression: string;
+  colloquial_level: string;
+  emoji_usage: string;
+  title_habit: string;
+  taboos: string[];
+}
+
+export interface PlatformProfileData {
+  key: string;
+  label: string;
+  description: string;
+  content_format: string;
+  title_rule: string;
+  heading_rule: string;
+  paragraph_rule: string;
+  emoji_rule: string;
+  length_rule: string;
+  markdown_rules: string[];
+  forbidden: string[];
+  mobile_friendly: boolean;
+  short_paragraphs: boolean;
+  paragraph_max_chars: number;
+  subheading_frequency: string;
+}
+
+export interface StyleResolutionSnapshot {
+  article_type: string;
+  author_profile: AuthorProfileData | null;
+  platform_profile: PlatformProfileData | null;
+  resolution: StyleResolution | null;
+}
+
+export interface GenerationStageRun {
+  id: string;
+  job_id: string;
+  stage_key: string;
+  attempt: number;
+  status: string;
+  model: string;
+  provider_name: string;
+  prompt_key: string;
+  prompt_version: string;
+  prompt_hash: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  duration_ms: number | null;
+  input_snapshot: Record<string, unknown> | null;
+  output: Record<string, unknown> | null;
+  trace: { calls?: Array<Record<string, unknown>> } | null;
+  error_code: string;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface GenerationTraceCall {
+  stage_key?: string;
+  attempt?: number;
+  call_index?: number;
+  prompt_id?: string;
+  prompt_key: string;
+  prompt_version: string;
+  prompt_hash?: string;
+  template_content?: string;
+  template_source?: string;
+  rendered_prompt?: string;
+  prompt_content?: string;
+  prompt_chars?: number;
+  variables_snapshot?: Record<string, unknown>;
+  missing_variables?: string[];
+  raw_output?: string;
+  model: string;
+  provider?: string;
+  model_parameters?: Record<string, unknown>;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  duration_ms?: number;
+  latency_ms?: number;
+  latency?: number;
+  error?: string;
+  redacted?: boolean;
+}
+
+export interface GenerationStageAttempt {
+  id: string;
+  stage_key: string;
+  attempt: number;
+  status: string;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  model: string;
+  provider_name: string;
+  prompt_key: string;
+  prompt_version: string;
+  prompt_hash: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  error_code: string;
+  error_message: string | null;
+  input_snapshot: Record<string, unknown> | null;
+  output: Record<string, unknown> | null;
+  calls: GenerationTraceCall[];
+}
+
+export interface GenerationStageTimelineEntry {
+  stage_key: string;
+  label: string;
+  reads: string[];
+  writes: string;
+  output_schema: string;
+  status: string;
+  attempt: number;
+  attempt_count: number;
+  retry_count: number;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  model: string;
+  provider_name: string;
+  prompt_key: string;
+  prompt_version: string;
+  prompt_hash: string;
+  input_tokens: number;
+  output_tokens: number;
+  error_code: string;
+  error_message: string | null;
+  input_snapshot: Record<string, unknown> | null;
+  output: Record<string, unknown> | null;
+  calls: GenerationTraceCall[];
+  attempts: GenerationStageAttempt[];
+}
+
+export interface GenerationTraceSummary {
+  stage_count: number;
+  status_counts: Record<string, number>;
+  retry_count: number;
+  call_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  first_failed_stage: string;
+  first_error_code: string;
+}
+
+export interface EvidenceTraceEvidence {
+  evidence_id: string;
+  claim: string;
+  content: string;
+  source_id: string;
+  source_type: string;
+  source_url: string;
+  source_file: string;
+  file_path: string;
+  commit_sha: string;
+  line_range: [number, number] | null;
+  line_start: number | null;
+  line_end: number | null;
+  location: string;
+  evidence_type: string;
+  verification_status: string;
+  official_claim: boolean;
+  source_verified: boolean;
+  human_confirmed: boolean;
+  confidence?: number | null;
+  metadata: Record<string, unknown>;
+  used_fact_ids: string[];
+  used_in_sections: string[];
+  used_in_stages: string[];
+  used_in_article: boolean;
+}
+
+export interface EvidenceTraceFact {
+  fact_id: string;
+  claim: string;
+  criticality: string;
+  section_id: string;
+  paragraph_index: number;
+  numbers: string[];
+  units: string[];
+  evidence_ids: string[];
+  article_excerpt: string;
+  used_in_article: boolean;
+  official_claim: boolean;
+  source_verified: boolean;
+  human_confirmed: boolean;
+  missing_evidence_ids: string[];
+}
+
+export interface LostSourceEvidence {
+  evidence_id: string;
+  claim: string;
+  source_file: string;
+  source_url: string;
+  commit_sha: string;
+  line_range: [number, number] | null;
+  last_seen_stage: string;
+  dropped_at_stage: string;
+}
+
+export interface EvidenceTrace {
+  facts: EvidenceTraceFact[];
+  evidence: EvidenceTraceEvidence[];
+  summary: {
+    fact_count: number;
+    evidence_count: number;
+    source_evidence_count: number;
+    used_evidence_count: number;
+    official_claim_count: number;
+    source_verified_count: number;
+    human_confirmed_count: number;
+    lost_source_evidence_count: number;
+    missing_evidence_id_count: number;
+  };
+  stage_coverage: Record<
+    string,
+    { count: number; evidence_ids: string[] }
+  >;
+  lost_source_evidence: LostSourceEvidence[];
+  missing_evidence_ids: string[];
+  missing_fact_evidence: Array<{ fact_id: string; evidence_ids: string[] }>;
+  diagnostics?: GenerationDiagnostic[];
+}
+
+export interface GenerationDiagnostic {
+  code: string;
+  severity: string;
+  stage_key: string;
+  stage_label?: string;
+  title: string;
+  message: string;
+  error_code?: string;
+  error_message?: string;
+  attempt?: number;
+  task?: string;
+  task_label?: string;
+  issues?: Array<Record<string, string>>;
+  before_hash?: string;
+  after_hash?: string;
+  issue_id?: string;
+  category?: string;
+  issue_code?: string;
+  location?: string;
+  revision_status?: string;
+  revision_task_id?: string;
+  fix_suggestion?: string;
+  related_calls?: Array<Record<string, unknown>>;
+  evidence_id?: string;
+  source_file?: string;
+  source_url?: string;
+  commit_sha?: string;
+  line_range?: [number, number] | null;
+  last_seen_stage?: string;
+  dropped_at_stage?: string;
+  evidence_ids?: string[];
+  blockers?: string[];
+}
+
+export interface GenerationTrace {
+  job_id?: string;
+  status?: string;
+  quality_status?: string;
+  timeline: GenerationStageTimelineEntry[];
+  calls: GenerationTraceCall[];
+  summary: GenerationTraceSummary;
+  evidence_trace?: EvidenceTrace;
+  diagnostics?: GenerationDiagnostic[];
+}
+
+export interface GenerationJobDetail extends GenerationJob {
+  artifacts: Record<string, unknown>;
+  stage_runs: GenerationStageRun[];
+  stages: GenerationStageInfo[];
+  validation: ValidationReportData | null;
+  final_article: FinalArticleData | null;
+  style?: StyleResolutionSnapshot;
+  trace?: GenerationTrace | null;
+  evidence_trace?: EvidenceTrace | null;
+  diagnostics?: GenerationDiagnostic[];
+}
+
+export interface RunComparisonMetric {
+  key: string;
+  label: string;
+  left_value: unknown;
+  right_value: unknown;
+  left: unknown;
+  right: unknown;
+  delta: unknown;
+  winner: "left" | "right" | "tie" | "different" | "incomparable" | string;
+  note: string;
+}
+
+export interface ParagraphDiffOp {
+  type: "equal" | "replace" | "delete" | "insert" | string;
+  left_start: number;
+  left_end: number;
+  right_start: number;
+  right_end: number;
+  left: string[];
+  right: string[];
+  similarity: number | null;
+}
+
+export interface RunComparison {
+  left: {
+    id: string;
+    status: string;
+    quality_status: string;
+    title: string;
+    article_type: string;
+    platform: string;
+    model: string;
+    created_at: string | null;
+    article_id: string | null;
+  };
+  right: RunComparison["left"];
+  differences: Array<{ field: string; label: string; left: unknown; right: unknown }>;
+  same_source: boolean;
+  metrics: RunComparisonMetric[];
+  paragraph_diff: {
+    left_paragraph_count: number;
+    right_paragraph_count: number;
+    similarity: number;
+    ops: ParagraphDiffOp[];
+  };
+  summary: {
+    changed_fields: string[];
+    left_quality_status: string;
+    right_quality_status: string;
+    left_word_count: number;
+    right_word_count: number;
+  };
+}
+
+export interface ExperimentVariableMeta {
+  key: string;
+  label: string;
+  description: string;
+  value_type: string;
+}
+
+export interface ExperimentArm {
+  label: string;
+  value: unknown;
+  job_id: string;
+  status: string;
+  job_status?: string;
+  quality_status?: string;
+  title?: string;
+  word_count?: number | null;
+  article_id?: string | null;
+  error_code?: string;
+  error_message?: string | null;
+}
+
+export interface GenerationExperiment {
+  id: string;
+  name: string;
+  variable: string;
+  status: string;
+  error_message: string | null;
+  base_config: Record<string, unknown>;
+  fixed_fields: {
+    source: {
+      source_ids: string[];
+      article_id: string | null;
+      manual_title: string;
+      manual_text: string;
+    };
+    model: string;
+    model_parameters: Record<string, unknown>;
+    article_type: string;
+    platform: string;
+    author_profile: Record<string, unknown>;
+  };
+  arms: ExperimentArm[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ExperimentMeta {
+  variables: ExperimentVariableMeta[];
+  fixed_fields: string[];
+}
+
+export interface ExperimentCreatePayload {
+  name?: string;
+  variable: string;
+  values: unknown[];
+  base: Record<string, unknown>;
+}
+
+export interface GenerationJobListResponse {
+  items: GenerationJob[];
+  total: number;
+}
+
+export interface GenerationCreatePayload {
+  source_ids?: string[];
+  source_id?: string;
+  article_id?: string | null;
+  manual_title?: string;
+  manual_text?: string;
+
+  platform?: string;
+  article_type?: string;
+  target_audience?: string;
+  content_goal?: string;
+  target_words?: number;
+  tone?: string;
+  author_profile?: { enabled?: boolean } | boolean | Record<string, unknown>;
+  custom_instruction?: string;
+}
+
+export interface PromptVariableDefinition {
+  name: string;
+  label: string;
+  description: string;
+  required: boolean;
+  type: string;
+  sample: unknown;
+}
+
+export interface PromptCatalogItem {
+  key: string;
+  name: string;
+  description: string;
+  stage_key: string;
+  stage_label: string;
+  stage_order: number;
+  version: string;
+  effective_version: string;
+  content_hash: string;
+  content: string;
+  source: string;
+  template_source: string;
+  has_override: boolean;
+  is_user_modified: boolean;
+  file_content: string;
+  file_version: string;
+  file_hash: string;
+  db_version: string;
+  db_hash: string;
+  db_content: string;
+  variables: string[];
+  variable_definitions: PromptVariableDefinition[];
+  sample_variables: Record<string, unknown>;
+}
+
+export interface PromptStageFilter {
+  key: string;
+  label: string;
+  order: number;
+  count: number;
+}
+
+export interface PromptCatalogResponse {
+  items: PromptCatalogItem[];
+  total?: number;
+  template_count?: number;
+  stages?: PromptStageFilter[];
+}
+
+export interface PromptVersionItem {
+  version: string;
+  version_no: number;
+  label: string;
+  source: string;
+  note: string;
+  content: string;
+  content_hash: string;
+  created_at: string | null;
+  active: boolean;
+}
+
+export interface PromptVersionsResponse {
+  key: string;
+  active_version: string;
+  effective_version: string;
+  versions: PromptVersionItem[];
+}
+
+export interface PromptDiffResult {
+  key: string;
+  from_version: string;
+  to_version: string;
+  from_content_hash: string;
+  to_content_hash: string;
+  identical: boolean;
+  diff: string;
+  from_content: string;
+  to_content: string;
+}
+
+export interface PromptRenderResult {
+  key: string;
+  rendered: string | null;
+  rendered_chars: number;
+  rendered_lines: number;
+  template_content: string;
+  version: string;
+  content_hash: string;
+  active_version: string;
+  source: string;
+  variables_input: Record<string, unknown>;
+  variables: string[];
+  missing_variables: string[];
+  extra_variables: string[];
+  variable_definitions: PromptVariableDefinition[];
+  error: string;
+}
+
+export interface PromptTestResult {
+  id: string;
+  key: string;
+  prompt_key: string;
+  prompt_id: string;
+  prompt_version: string;
+  prompt_hash: string;
+  template_content: string;
+  rendered_prompt: string;
+  variables_snapshot: Record<string, unknown>;
+  missing_variables: string[];
+  model: string;
+  provider: string;
+  model_parameters: Record<string, unknown>;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  latency_ms: number | null;
+  raw_output: string;
+  model_output: string;
+  error: string;
+  redacted: boolean;
+  created_at: string | null;
+  template_source?: string;
+}
+
+export interface PromptTestRunListResponse {
+  items: PromptTestResult[];
+  total: number;
+}
+
+export interface PromptCallRecord {
+  prompt_id: string;
+  prompt_key: string;
+  prompt_version: string;
+  prompt_hash: string;
+  template_content: string;
+  template_source: string;
+  rendered_prompt: string;
+  variables_snapshot: Record<string, unknown>;
+  missing_variables: string[];
+  model: string;
+  provider: string;
+  model_parameters: Record<string, unknown>;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  latency_ms: number | null;
+  raw_output: string;
+  error: string;
+  redacted: boolean;
+}
+
+export interface PromptRunStage {
+  stage_key: string;
+  stage_label: string;
+  run_id: string;
+  attempt: number;
+  status: string;
+  model: string;
+  provider: string;
+  prompt_key: string;
+  prompt_version: string;
+  prompt_hash: string;
+  calls: PromptCallRecord[];
+}
+
+export interface PromptRunReplay {
+  job_id: string;
+  status: string;
+  model: string;
+  provider: string;
+  article_type: string;
+  platform: string;
+  target_words: number;
+  custom_instruction: string;
+  style?: StyleResolutionSnapshot;
+  stages: PromptRunStage[];
+}
+
+export interface StyleReferenceFeatures {
+  char_count: number;
+  paragraph_count: number;
+  sentence_count: number;
+  avg_paragraph_chars: number;
+  avg_sentence_chars: number;
+  emoji_count: number;
+  heading_count: number;
+  self_reference: string;
+  opening_pattern: string;
+  ending_pattern: string;
+  common_vocabulary: string[];
+  sentence_length: string;
+  paragraph_habit: string;
+  opinion_expression: string;
+  colloquial_level: string;
+  emoji_usage: string;
+  title_habit: string;
+  [key: string]: unknown;
+}
+
+export interface StyleRuleData {
+  id: string;
+  reference_id: string | null;
+  field: string;
+  category: string;
+  label: string;
+  rule: string;
+  rule_value: unknown;
+  description: string;
+  confidence: number;
+  evidence: string;
+  status: "proposed" | "approved" | "disabled" | string;
+  manually_edited: boolean;
+  approved_at: string | null;
+  disabled_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface StyleReferenceData {
+  id: string;
+  title: string;
+  source: string;
+  platform: string;
+  content: string;
+  content_hash: string;
+  char_count: number;
+  enabled: boolean;
+  features: StyleReferenceFeatures;
+  metadata: Record<string, unknown>;
+  rule_counts: {
+    total: number;
+    proposed: number;
+    approved: number;
+    disabled: number;
+  };
+  rules?: StyleRuleData[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface StyleReferenceListResponse {
+  items: StyleReferenceData[];
+  total: number;
+}
+
+export interface StyleRuleListResponse {
+  items: StyleRuleData[];
+  total: number;
+}
+
+export interface StyleCompareResult {
+  reference_id: string;
+  article_id: string | null;
+  reference: { title: string; features: StyleReferenceFeatures };
+  article: { title: string; features: StyleReferenceFeatures };
+  differences: Array<{
+    metric: string;
+    label: string;
+    reference: unknown;
+    article: unknown;
+    delta?: number;
+    same?: boolean;
+    message: string;
+  }>;
+  summary: {
+    style_match_score: number;
+    matched_dimensions: number;
+    total_text_dimensions: number;
+  };
+  note: string;
+}
+
+export interface StyleProfilesResponse {
+  priority: string[];
+  priority_labels: Record<string, string>;
+  author_profile_schema: Record<string, unknown>;
+  platform_profiles: Record<string, Record<string, unknown>>;
+  effective_preview: StyleResolution;
 }

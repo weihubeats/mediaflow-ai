@@ -20,6 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mediaflow.core.errors import InvalidStateError, NotFoundError, ValidationError
 from mediaflow.db.base import utcnow
 from mediaflow.db.fts import remove_article_fts, search_article_ids, sync_article_fts
+from mediaflow.generation.models import GenerationJob
+from mediaflow.generation.profiles import normalize_article_type_label as normalize_article_type
 from mediaflow.models.article import (
     ARTICLE_STATUS_ARCHIVED,
     ARTICLE_STATUS_DRAFT,
@@ -39,7 +41,6 @@ from mediaflow.models.article import (
     VERSION_SOURCE_MANUAL,
     Article,
     ArticleCategory,
-    ArticleGenerationLease,
     ArticlePublication,
     ArticleRepoLink,
     ArticleSourceLink,
@@ -48,8 +49,6 @@ from mediaflow.models.article import (
     ArticleTopicLink,
     ArticleVersion,
 )
-from mediaflow.models.pipeline import RUN_PENDING, RUN_RUNNING, GenerationRun
-from mediaflow.pipeline.article_types import normalize_article_type
 from mediaflow.repositories.articles import (
     ArticleRepository,
     ArticleVersionRepository,
@@ -1096,9 +1095,9 @@ class ArticleService:
 
             run_rows = (
                 await session.execute(
-                    select(GenerationRun)
-                    .where(GenerationRun.article_id == article_id)
-                    .order_by(GenerationRun.created_at.desc())
+                    select(GenerationJob)
+                    .where(GenerationJob.article_id == article_id)
+                    .order_by(GenerationJob.created_at.desc())
                 )
             ).scalars().all()
 
@@ -1126,16 +1125,11 @@ class ArticleService:
                         "created_at": _iso(link.created_at),
                     }
                 )
-            # 兼容旧管线数据：运行记录里引用但尚未显式关联的来源也纳入链路
+            # 生成任务引用但尚未显式关联的来源也纳入链路
             for run in run_rows:
-                candidate_ids: list[str] = []
-                if run.source_id:
-                    candidate_ids.append(run.source_id)
-                for sid in (run.extra or {}).get("source_ids") or []:
-                    if str(sid) not in candidate_ids:
-                        candidate_ids.append(str(sid))
-                for sid in candidate_ids:
-                    if sid in seen_source_ids:
+                for raw_sid in run.source_ids or []:
+                    sid = str(raw_sid or "").strip()
+                    if not sid or sid in seen_source_ids:
                         continue
                     source = await session.get(Source, sid)
                     if source is None:
@@ -1243,12 +1237,14 @@ class ArticleService:
             runs_out = [
                 {
                     "id": run.id,
-                    "mode": run.mode,
+                    "article_type": run.article_type,
                     "status": run.status,
                     "current_stage": run.current_stage,
-                    "selected_title": run.selected_title,
-                    "source_id": run.source_id,
+                    "target_words": run.target_words,
+                    "source_ids": list(run.source_ids or []),
                     "task_id": run.task_id,
+                    "error_code": run.error_code,
+                    "error_message": run.error_message,
                     "total_input_tokens": run.total_input_tokens,
                     "total_output_tokens": run.total_output_tokens,
                     "created_at": _iso(run.created_at),
@@ -1357,39 +1353,34 @@ class ArticleService:
         article.updated_at = next_ts
         return version
 
-    async def persist_ai_result(
+    async def persist_generated_article(
         self,
         *,
         article_id: str | None,
+        job_id: str,
         title: str,
         content: str,
-        note: str,
-        bind_run_id: str | None = None,
+        note: str = "",
         source_ids: list[str] | None = None,
         topic_id: str | None = None,
         article_type: str | None = None,
-        publish_platform: str | None = None,
+        platform: str | None = None,
+        gate_status: str | None = None,
         creation_source: str | None = None,
-        expected_lease_token: int | None = None,
         expected_version_no: int | None = None,
         expected_updated_at: str | None = None,
-    ) -> dict:
-        """原子落库 AI 生成结果：创建/更新文章 + 备份人工修改 + AI 版本 + 绑定 run.article_id。
+    ) -> str:
+        """把生成任务最终产物原子落库：创建/更新文章 + 备份人工修改 + 新版本 + 绑定任务。
 
-        全部在同一个短事务内完成：崩溃前未提交则整体回滚；崩溃后重试时若最新 AI 版本
-        已与当前内容一致则跳过重复存版本，绝不重复创建文章或版本。
-        Prompt 06：新文章同时写入创作来源/类型/平台并关联来源素材、会话选题与 GitHub 仓库；
-        这些关联写入失败不阻断文章落库（来源可能已被删除）。
-
-        并发提交保护（传入 expected_lease_token 时生效）：在同一事务内校验 run 仍活跃、
-        租约 run_id + fencing token 仍匹配当前 run、文章版本仍等于预期值。任一不符即
-        抛 InvalidStateError，绝不静默覆盖新 run 的内容或用户在生成期间的人工编辑。
+        同一短事务内完成；AI 调用期间不持有事务（调用方在阶段外完成模型调用）。
+        返回文章 ID；若已有 AI 版本与当前内容一致则不重复创建版本（幂等）。
         """
         from mediaflow.models.source import Source
         from mediaflow.models.topic import TrendingTopic
 
-        clean_title = (title or "").strip()[:MAX_TITLE_LEN]
+        clean_title = (title or "").strip()[:MAX_TITLE_LEN] or "未命名生成"
         body = content or ""
+        article_type_value = normalize_article_type(article_type) if article_type else None
         async with self._factory() as session:
             repo, version_repo = self._repos(session)
             backup_created = False
@@ -1397,35 +1388,15 @@ class ArticleService:
                 article = await repo.get(article_id)
                 if article is None:
                     raise NotFoundError(f"文章不存在: {article_id}")
-
-                # 提交前一致性校验：run 仍活跃 + 租约/fencing token 匹配 + 版本符合预期。
-                # 与后续写文章/存版本在同一短事务内，SQLite 串行化写入保证校验与提交原子。
-                if bind_run_id and expected_lease_token is not None:
-                    run_row = await session.get(GenerationRun, bind_run_id)
-                    if run_row is None or run_row.status not in (RUN_PENDING, RUN_RUNNING):
-                        raise InvalidStateError(
-                            "生成运行已结束或取消，无权限提交文章版本", code="stale_run"
-                        )
-                    lease = await session.get(ArticleGenerationLease, article_id)
-                    if (
-                        lease is None
-                        or lease.run_id != bind_run_id
-                        or int(lease.token or 0) != int(expected_lease_token)
-                    ):
-                        raise InvalidStateError(
-                            "文章生成提交权已被其它运行接管，当前运行不能覆盖",
-                            code="lease_lost",
-                        )
                 if (
                     expected_version_no is not None
                     and article.current_version_no != expected_version_no
                 ):
                     raise InvalidStateError(
-                        f"文章已被其它运行提交新版本"
+                        f"文章已被其它任务提交新版本"
                         f"（当前 v{article.current_version_no} != 预期 v{expected_version_no}），拒绝覆盖",
                         code="version_conflict",
                     )
-                # 人工编辑只改正文/updated_at、不增加版本号：用 updated_at 乐观锁检出此类冲突
                 if expected_updated_at is not None and article.updated_at is not None:
                     current_iso = article.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ")
                     if current_iso != expected_updated_at:
@@ -1433,7 +1404,6 @@ class ArticleService:
                             "文章在生成期间被人工编辑修改，拒绝覆盖用户输入",
                             code="manual_edit_conflict",
                         )
-
                 versions = await version_repo.list_for_article(article_id)
                 latest_content = versions[0].content if versions else None
                 if (article.content or "").strip() and latest_content != article.content:
@@ -1445,13 +1415,12 @@ class ArticleService:
                         source=VERSION_SOURCE_MANUAL,
                     )
                     backup_created = True
-                if clean_title:
-                    article.title = clean_title
+                article.title = clean_title
                 article.content = body
-                if article_type and not article.article_type:
-                    article.article_type = normalize_article_type(article_type)
-                if publish_platform and not article.publish_platform:
-                    article.publish_platform = publish_platform.strip()[:32]
+                if article_type_value and not article.article_type:
+                    article.article_type = article_type_value
+                if platform and not article.publish_platform:
+                    article.publish_platform = platform.strip()[:32]
                 article.updated_at = _monotonic_now(article.updated_at)
                 await self._sync_fts(session, article)
             else:
@@ -1461,19 +1430,18 @@ class ArticleService:
                 if source_value not in CREATION_SOURCES:
                     source_value = CREATION_SOURCE_AI
                 article = Article(
-                    title=clean_title or "未命名生成",
+                    title=clean_title,
                     content=body,
                     tags="[]",
                     status=ARTICLE_STATUS_DRAFT,
-                    article_type=normalize_article_type(article_type),
-                    publish_platform=(publish_platform or "").strip()[:32],
+                    article_type=article_type_value or normalize_article_type(""),
+                    publish_platform=(platform or "").strip()[:32],
                     creation_source=source_value,
                 )
                 await repo.create(article)
                 await self._apply_tags(session, article, names=["AI 生成"])
                 await self._sync_fts(session, article)
 
-            # 关联来源素材 / 热点选题 / GitHub 仓库（仅追加，不覆盖已有关系）
             linked_source_ids: list[str] = []
             for sid in source_ids or []:
                 sid = str(sid or "").strip()
@@ -1513,22 +1481,20 @@ class ArticleService:
                 and latest.title == article.title
                 and latest.content == article.content
             ):
+                version_note = note or (
+                    f"生成任务 {job_id[:8]}（门禁 {gate_status}）" if gate_status else f"生成任务 {job_id[:8]}"
+                )
                 await self._add_version(
-                    session, version_repo, article, note=note, source=VERSION_SOURCE_AI
+                    session, version_repo, article, note=version_note, source=VERSION_SOURCE_AI
                 )
                 version_created = True
 
-            if bind_run_id:
-                run_row = await session.get(GenerationRun, bind_run_id)
-                if run_row is not None:
-                    run_row.article_id = article.id
+            job_row = await session.get(GenerationJob, job_id)
+            if job_row is not None:
+                job_row.article_id = article.id
             await session.commit()
-            return {
-                "article_id": article.id,
-                "title": article.title,
-                "version_created": version_created,
-                "backup_created": backup_created,
-            }
+            _ = (backup_created, version_created)
+            return article.id
 
     async def list_versions(self, article_id: str) -> list[ArticleVersion]:
         await self.get(article_id)  # 校验存在

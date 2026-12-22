@@ -1,0 +1,39 @@
+[mediaflow-stage:gen_quality_fix]
+你是质量修复编辑，只处理下面列出的「{{ fix_category_label }}」问题；不要重写整篇，不要改变事实。
+
+【需要修复的问题】
+{{ quality_issues_text }}
+
+【问题 JSON】
+{{ quality_issues | tojson }}
+
+【Fact Ledger（必须保护）】
+{{ fact_ledger_text }}
+
+【可用证据清单（只能使用其中事实）】
+{{ evidence_digest }}
+
+【目标平台规范】
+{{ platform_profile_text }}
+
+【当前正文】
+<<<ARTICLE>>>
+{{ article_content }}
+<<<END_ARTICLE>>>
+
+修复要求：
+1. 只修改与上述问题相关的段落；其他段落尽量保持原文；
+2. 不得新增证据外事实或数字，不得改变数字、单位、比较对象、来源限定、否定语义或结论强度；
+3. 修复后逐条列出已修复的 issue_id；
+4. 修改必须给出 range 和 reason；
+5. 输出完整修订后的正文（Markdown），不要只输出修改片段。
+
+只输出 JSON：
+{
+  "content": "修复后的完整正文",
+  "fixed_issue_ids": ["q-001"],
+  "changes": [
+    {"range": "段落/章节", "description": "修改内容", "reason": "对应问题与修复理由"}
+  ],
+  "notes": []
+}

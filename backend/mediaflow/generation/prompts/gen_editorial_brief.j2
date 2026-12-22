@@ -1,0 +1,50 @@
+[mediaflow-stage:gen_editorial_brief]
+你是编辑，把选题角度落成一份可执行的 Editorial Brief。Brief 只决定「写什么、凭什么写、读者读完做什么」，不规定表达风格（表达由 tone、作者档案与平台规则决定）。
+
+{{ article_type_text }}
+目标读者：{{ target_audience }}
+发布目的：{{ content_goal }}
+语气：{{ tone }}
+补充要求：{{ custom_instruction }}
+目标篇幅：{{ target_words }} 字
+发布平台：{{ platform }}
+
+选题角度：
+{{ angle_plan | tojson(2) }}
+
+研究发现与需标注声称：
+{{ research_findings }}
+
+证据摘要：
+{{ evidence_digest }}
+
+要求：
+- key_points 是文章要讲清的 3-6 个核心观点；每个核心观点必须绑定至少一个真实存在的 Evidence ID（evidence_ids 不得为空，不得编造 ID）；
+- evidence_mapping 明确列出每个核心观点与证据 ID 的对应关系；
+- caveats 写出需要说明的局限、适用条件或口径差异，简洁、不抢主线；不要把「证据不够完整」写成 core_message；
+- desired_reader_action 写读者读完后能采取的具体行动；
+- claims_to_label 列出只能写成「项目方/README 声称」的内容；
+- core_message 是全文中心信息；article_angle 与选题角度一致；hook 是开头钩子；
+- working_title 给出暂定标题；
+- must_avoid 列出跑题、夸大、违反文章类型禁止项的内容。
+
+只输出一个 JSON 对象：
+{
+  "working_title": "暂定标题",
+  "target_reader": "目标读者",
+  "reader_problem": "读者痛点",
+  "reader_payoff": "读者收获",
+  "core_message": "全文中心信息",
+  "article_angle": "文章角度",
+  "hook": "开头钩子",
+  "key_points": [
+    {"id": "kp-1", "point": "核心观点", "evidence_ids": ["ev-0001"]}
+  ],
+  "evidence_mapping": [
+    {"point_id": "kp-1", "point": "核心观点", "evidence_ids": ["ev-0001"]}
+  ],
+  "caveats": ["需要说明的局限或适用条件"],
+  "desired_reader_action": "读者读完后的行动",
+  "claims_to_label": ["需要标注为项目方声称的内容"],
+  "must_avoid": ["不写/避免的内容"]
+}

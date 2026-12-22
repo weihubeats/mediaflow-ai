@@ -16,41 +16,26 @@ from fastapi.staticfiles import StaticFiles
 
 from mediaflow import __version__
 from mediaflow.api.file_security import apply_file_security_headers
-from mediaflow.branding.learning_service import BrandLearningService
-from mediaflow.branding.service import AuthorBrandingService
 from mediaflow.config import Settings
 from mediaflow.core.logging import setup_logging
 from mediaflow.db.engine import create_db_engine, run_migrations
 from mediaflow.db.session import make_session_factory
-from mediaflow.deai.rules_config import DeAIRulesService
-from mediaflow.deai.service import DeAIService
-from mediaflow.pipeline.prompts import PromptManager
+from mediaflow.generation.experiments import ExperimentService
+from mediaflow.generation.orchestrator import GenerationOrchestrator
+from mediaflow.generation.prompt_store import PromptStore
+from mediaflow.generation.service import GenerationService
 from mediaflow.publishers.local_markdown import LocalMarkdownPublisher
 from mediaflow.publishers.service import PublishService
 from mediaflow.publishers.theme_service import ThemeService
-from mediaflow.quality.regression_experiment import RegressionHistoryStore
-from mediaflow.quality.service import QualityService
 from mediaflow.scheduler import MediaflowScheduler
 from mediaflow.services.ai_service import AIService
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.asset_service import AssetService
 from mediaflow.services.backup_service import BackupService
-from mediaflow.services.model_eval_service import ModelEvalService
-from mediaflow.services.pipeline_service import PipelineService
-from mediaflow.services.regression_service import RegressionService
 from mediaflow.services.settings_service import SettingsService
 from mediaflow.services.source_service import SourceService
 from mediaflow.services.trending_service import TrendingService
 from mediaflow.storage.local import LocalStorageProvider
-from mediaflow.style.ab_service import ABTestService
-from mediaflow.style.compare_service import StyleCompareService
-from mediaflow.style.context_builder import StyleContextBuilder
-from mediaflow.style.corpus_service import CorpusService
-from mediaflow.style.evolution_service import EvolutionService
-from mediaflow.style.feedback_service import FeedbackService
-from mediaflow.style.import_service import ImportService
-from mediaflow.style.reference_importer import StyleReferenceImporter
-from mediaflow.style.rule_service import RuleService
 from mediaflow.tasks.handlers.deps import set_services
 from mediaflow.tasks.service import CancelHub, TaskDefaults, TaskService
 from mediaflow.tasks.worker import TaskWorker
@@ -111,25 +96,12 @@ class Container:
         self.publisher: LocalMarkdownPublisher | None = None
         self.publish_service: PublishService | None = None
         self.source_service: SourceService | None = None
-        self.pipeline_service: PipelineService | None = None
-        self.model_eval_service: ModelEvalService | None = None
-        self.regression_service: RegressionService | None = None
-        self.prompt_manager: PromptManager | None = None
-        self.deai_service: DeAIService | None = None
-        self.quality_service: QualityService | None = None
-        self.deai_rules_service: DeAIRulesService | None = None
-        self.rule_service: RuleService | None = None
-        self.feedback_service: FeedbackService | None = None
-        self.evolution_service: EvolutionService | None = None
-        self.import_service: ImportService | None = None
-        self.style_reference_importer: StyleReferenceImporter | None = None
-        self.corpus_service: CorpusService | None = None
-        self.style_context_builder: StyleContextBuilder | None = None
-        self.ab_test_service: ABTestService | None = None
-        self.style_compare_service: StyleCompareService | None = None
-        self.author_branding_service: AuthorBrandingService | None = None
         self.themes_service: ThemeService | None = None
-        self.brand_learning_service: BrandLearningService | None = None
+        self.prompt_store: PromptStore | None = None
+        self.prompt_studio_service = None
+        self.generation_orchestrator: GenerationOrchestrator | None = None
+        self.generation_service: GenerationService | None = None
+        self.experiment_service: ExperimentService | None = None
 
     async def startup(self) -> None:
         s = self.settings
@@ -144,8 +116,10 @@ class Container:
         self.storage = LocalStorageProvider(s.storage_dir)
         self.settings_service = SettingsService(self.session_factory)
         self.themes_service = ThemeService(self.settings_service)
-        self.author_branding_service = AuthorBrandingService(self.settings_service)
-        self.brand_learning_service = BrandLearningService(
+        self.prompt_store = PromptStore(self.session_factory)
+        from mediaflow.services.prompt_studio_service import PromptStudioService
+
+        self.prompt_studio_service = PromptStudioService(
             self.session_factory, self.settings_service
         )
         self.article_service = ArticleService(self.session_factory)
@@ -185,61 +159,27 @@ class Container:
             settings_service=self.settings_service,
             storage=self.storage,
         )
-        self.pipeline_service = PipelineService(
-            self.session_factory, task_service=self.task_service
-        )
-        self.model_eval_service = ModelEvalService(self.session_factory)
-        self.regression_service = RegressionService(
+        self.generation_orchestrator = GenerationOrchestrator(
             self.session_factory,
-            store=RegressionHistoryStore(
-                s.data_home / "regression" / "openidea_history.jsonl"
-            ),
+            settings_service=self.settings_service,
+            prompt_store=self.prompt_store,
         )
-        self.prompt_manager = PromptManager(self.session_factory)
-        # 系统模板版本对齐：只自动升级「未用户修改且内容仍等于基线」的系统模板；
-        # 用户修改/legacy 行仅在日志中提示，等待管理页显式同步。失败不阻断启动。
-        try:
-            sync_report = await self.prompt_manager.sync_system_templates()
-            attention = (
-                sync_report["auto_updated"]
-                + sync_report["skipped_user_modified"]
-                + sync_report["skipped_legacy"]
-                + sync_report["skipped_dirty"]
-            )
-            if attention or sync_report["errors"]:
-                logger.warning(
-                    "Prompt 模板同步：新增=%d 自动更新=%d 用户修改跳过=%d 待确认基线跳过=%d "
-                    "内容偏移跳过=%d 失败=%d；详情见 /api/v1/prompts/sync-status",
-                    len(sync_report["seeded"]),
-                    len(sync_report["auto_updated"]),
-                    len(sync_report["skipped_user_modified"]),
-                    len(sync_report["skipped_legacy"]),
-                    len(sync_report["skipped_dirty"]),
-                    len(sync_report["errors"]),
-                )
-        except Exception as exc:  # noqa: BLE001 模板同步失败不影响服务启动与文章生成
-            logger.warning("Prompt 模板同步检查失败（忽略，继续启动）：%s", exc)
-        self.deai_service = DeAIService(self.session_factory)
-        self.quality_service = QualityService(self.session_factory)
-        self.deai_rules_service = DeAIRulesService(self.session_factory)
-        self.rule_service = RuleService(self.session_factory)
-        self.feedback_service = FeedbackService(self.session_factory)
-        self.evolution_service = EvolutionService(self.session_factory)
-        self.import_service = ImportService(self.session_factory)
-        self.style_reference_importer = StyleReferenceImporter(self.session_factory)
-        self.corpus_service = CorpusService(self.session_factory)
-        self.style_context_builder = StyleContextBuilder(self.session_factory)
-        self.ab_test_service = ABTestService(self.session_factory)
-        self.style_compare_service = StyleCompareService(
+        self.generation_service = GenerationService(
             self.session_factory,
             task_service=self.task_service,
             settings_service=self.settings_service,
         )
+        self.experiment_service = ExperimentService(
+            self.session_factory,
+            self.generation_service,
+            settings_service=self.settings_service,
+            prompt_store=self.prompt_store,
+        )
 
         # 注册 handler 并注入依赖定位器
+        import mediaflow.generation.service  # noqa: F401
         import mediaflow.services.ai_service  # noqa: F401
         import mediaflow.services.asset_service  # noqa: F401
-        import mediaflow.services.pipeline_service  # noqa: F401
         import mediaflow.services.source_service  # noqa: F401
         import mediaflow.services.trending_service  # noqa: F401
 
@@ -247,8 +187,9 @@ class Container:
 
         self.worker = TaskWorker(self.session_factory, self.hub, concurrency=s.worker_concurrency)
         await self.worker.start()
-        # 收尾历史遗留的僵尸运行（run 仍 RUNNING/PENDING 但任务已终态/不存在），避免页面卡死且无法重新生成
-        await self.pipeline_service.reconcile_orphan_runs()
+        fixed = await self.generation_service.reconcile_orphan_jobs()
+        if fixed:
+            logger.warning("生成任务恢复：%d 个中断任务已标记", fixed)
 
         self.scheduler = MediaflowScheduler(
             settings_service=self.settings_service,

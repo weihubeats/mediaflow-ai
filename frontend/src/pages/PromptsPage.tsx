@@ -1,286 +1,242 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle,
-  Braces,
+  Beaker,
   CheckCircle2,
-  Code2,
-  Database,
-  FileText,
-  GitCompareArrows,
+  Diff,
+  FileCode2,
   History,
-  Layers,
-  RefreshCw,
+  PlayCircle,
   RotateCcw,
   Save,
   Search,
-  ShieldAlert,
+  Variable,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 
 import { PromptCodeEditor } from "@/components/prompts/PromptCodeEditor";
-import { PromptDebugPanel } from "@/components/prompts/PromptDebugPanel";
 import { Button } from "@/components/ui/Button";
 import {
   Badge,
   Card,
   CardContent,
+  CardHeader,
+  CardTitle,
   EmptyState,
-  ErrorState,
   Spinner,
 } from "@/components/ui/Card";
-import { ConfirmDialog } from "@/components/ui/Dialog";
-import { DiffViewer } from "@/components/ui/DiffViewer";
-import { SegmentedTabs } from "@/components/ui/Drawer";
-import { Input, Select } from "@/components/ui/Input";
+import { Input, Select, Textarea } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
-import { computeLineDiff } from "@/lib/diffUtils";
 import type {
-  PromptCategory,
-  PromptTemplateInfo,
-  PromptVersionInfo,
+  PromptCallRecord,
+  PromptCatalogItem,
+  PromptRunStage,
+  PromptTestResult,
 } from "@/lib/types";
-import { cn, formatTime } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 
-type PageTab = "editor" | "debug" | "file_diff" | "history" | "variables";
-type FeedbackTone = "success" | "danger" | "info";
+type StudioTab = "prompt" | "variables" | "versions" | "test" | "runs";
 
-const FALLBACK_CATEGORIES: PromptCategory[] = [
-  { key: "material_understanding", label: "素材理解", order: 1, description: "" },
-  { key: "topic_planning", label: "选题策划", order: 2, description: "" },
-  { key: "outline", label: "大纲生成", order: 3, description: "" },
-  { key: "writing", label: "正文写作", order: 4, description: "" },
-  { key: "style_polish", label: "风格润色", order: 5, description: "" },
-  { key: "deai", label: "去 AI 味", order: 6, description: "" },
-  { key: "quality_review", label: "质量审查", order: 7, description: "" },
-  { key: "quality_revise", label: "质量修订", order: 8, description: "" },
-  { key: "technical_review", label: "技术审查", order: 9, description: "" },
-  { key: "final_validation", label: "最终校验", order: 10, description: "" },
+const TABS: Array<{ key: StudioTab; label: string; icon: typeof FileCode2 }> = [
+  { key: "prompt", label: "模板与预览", icon: FileCode2 },
+  { key: "variables", label: "变量定义", icon: Variable },
+  { key: "versions", label: "版本与 Diff", icon: History },
+  { key: "test", label: "模板测试", icon: Beaker },
+  { key: "runs", label: "Run 还原", icon: PlayCircle },
 ];
 
-const SOURCE_LABELS: Record<string, string> = {
-  system: "系统模板",
-  user: "用户修改",
-  legacy: "历史模板",
-  rollback: "历史回滚",
-};
-
-const SYNC_STATUS_LABELS: Record<string, string> = {
-  synced: "已同步",
-  db_not_seeded: "数据库未初始化",
-  file_missing: "本地文件缺失",
-  file_changed_after_db: "本地文件晚于数据库",
-  db_overrides_file: "数据库覆盖本地文件",
-};
-
-const TEMPLATE_STATUS_LABELS: Record<string, string> = {
-  synced: "系统模板已同步",
-  system_update_available: "系统模板有新版本可自动更新",
-  user_modified: "用户已修改，自动同步不会覆盖",
-  user_modified_update_available: "用户已修改且本地文件有新版",
-  legacy_baseline_missing: "历史模板缺少同步基线",
-  file_missing: "本地文件缺失",
-  db_not_seeded: "数据库未初始化",
-  system_dirty: "系统模板内容偏移（已保护）",
-};
-
-function shortHash(value: string | null | undefined): string {
-  if (!value) return "-";
-  return value.length > 12 ? `${value.slice(0, 12)}…` : value;
+function parseVariables(text: string): { value: Record<string, unknown>; error: string } {
+  try {
+    const parsed = JSON.parse(text || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { value: {}, error: "变量必须是 JSON 对象" };
+    }
+    return { value: parsed as Record<string, unknown>, error: "" };
+  } catch (err) {
+    return { value: {}, error: err instanceof Error ? err.message : "JSON 解析失败" };
+  }
 }
 
-function sourceTone(source: string | undefined): "primary" | "warning" | "muted" | "info" {
-  if (source === "system") return "primary";
-  if (source === "user") return "warning";
-  if (source === "rollback") return "info";
-  return "muted";
+function errorText(error: unknown, fallback = "请求失败"): string {
+  if (error instanceof ApiError) return error.message;
+  if (error instanceof Error) return error.message;
+  return fallback;
 }
 
-function versionSourceTone(source: string): "primary" | "warning" | "muted" | "info" {
-  if (source === "system") return "primary";
-  if (source === "user") return "warning";
-  if (source === "rollback") return "info";
-  return "muted";
+function pretty(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? {}, null, 2);
+  } catch {
+    return String(value ?? "");
+  }
 }
 
-function feedbackClass(tone: FeedbackTone): string {
-  if (tone === "success") return "border-success/30 bg-success-bg/50 text-success";
-  if (tone === "danger") return "border-danger/30 bg-danger-bg/50 text-danger";
-  return "border-info/30 bg-info-bg/50 text-info";
-}
-
-function MetaItem({
-  label,
-  value,
-  sub,
-}: {
-  label: string;
-  value: string;
-  sub?: string;
-}) {
+function PromptMeta({ current }: { current: PromptCatalogItem }) {
   return (
-    <div className="rounded-md border border-border bg-muted-bg/20 px-2.5 py-2">
-      <div className="text-[10.5px] text-muted">{label}</div>
-      <div className="mt-0.5 truncate text-[12px] font-medium text-foreground" title={value}>
-        {value}
-      </div>
-      {sub && (
-        <div className="mt-0.5 truncate font-mono text-[10px] text-muted/80" title={sub}>
-          {sub}
-        </div>
-      )}
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+      <Badge tone="info">{current.key}</Badge>
+      <span>实际生效 {current.effective_version || current.version}</span>
+      <span className="font-mono text-[10.5px]">
+        {(current.content_hash || "").slice(0, 8)}
+      </span>
+      <Badge tone={current.source === "db" ? "warning" : "muted"}>
+        {current.template_source || current.source || "file"}
+      </Badge>
+      {current.has_override ? <Badge tone="muted">DB 覆盖</Badge> : null}
+      {current.is_user_modified ? <Badge tone="muted">用户修改</Badge> : null}
     </div>
   );
 }
 
-function TemplateListItem({
-  template,
-  active,
-  onSelect,
-}: {
-  template: PromptTemplateInfo;
-  active: boolean;
-  onSelect: () => void;
-}) {
-  const dbVersion = template.db_version ?? template.version;
-  const fileVersion =
-    template.file_exists === false
-      ? "无本地文件"
-      : template.file_version || `file@${shortHash(template.file_hash)}`;
-  const activeSourceLabel =
-    template.active_source === "database"
-      ? "生效:DB"
-      : template.active_source === "file"
-        ? "生效:文件"
-        : "生效:-";
+function CallCard({ call }: { call: PromptCallRecord }) {
   return (
-    <button
-      type="button"
-      onClick={onSelect}
-      aria-current={active ? "true" : undefined}
-      className={cn(
-        "mb-1.5 w-full cursor-pointer rounded-md border px-2.5 py-2 text-left transition-colors",
-        active
-          ? "border-primary bg-primary/[0.05] shadow-xs"
-          : "border-transparent hover:border-border hover:bg-muted-bg/50",
-      )}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-[12.5px] font-medium text-foreground">
-          {template.name || template.key}
-        </span>
-        <code className="shrink-0 rounded bg-muted-bg px-1 py-0.5 text-[10px] text-muted">
-          {template.key}
-        </code>
+    <div className="space-y-2 rounded-lg border border-border bg-white p-3">
+      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+        <Badge tone="info">{call.prompt_id || call.prompt_key}</Badge>
+        <span>版本 {call.prompt_version}</span>
+        <span className="font-mono">{call.prompt_hash?.slice(0, 8)}</span>
+        <span>模板来源 {call.template_source || "—"}</span>
+        <span>模型 {call.model || "—"}</span>
+        <span>{call.provider || "—"}</span>
+        {call.redacted ? <Badge tone="muted">已脱敏</Badge> : null}
+        {call.error ? <Badge tone="danger">错误</Badge> : null}
       </div>
-      <div className="mt-1 flex flex-wrap items-center gap-1">
-        <Badge tone="muted" className="px-1.5 py-0 text-[10px]">
-          DB v{dbVersion}
-        </Badge>
-        <Badge tone="muted" className="px-1.5 py-0 text-[10px]">
-          {fileVersion}
-        </Badge>
-        <Badge
-          tone={template.active_source === "database" ? "primary" : "muted"}
-          className="px-1.5 py-0 text-[10px]"
-        >
-          {activeSourceLabel}
-        </Badge>
-        {template.is_user_modified && (
-          <Badge tone="warning" className="px-1.5 py-0 text-[10px]">
-            用户已改
-          </Badge>
-        )}
-        {template.has_sync_diff && (
-          <Badge tone="warning" className="px-1.5 py-0 text-[10px]">
-            同步差异
-          </Badge>
-        )}
+      <div className="grid gap-2 text-[11.5px] sm:grid-cols-2">
+        <div className="rounded bg-slate-50 p-2">
+          <div className="font-medium">模型参数</div>
+          <pre className="mt-1 overflow-auto whitespace-pre-wrap break-all text-[11px]">
+            {pretty(call.model_parameters)}
+          </pre>
+          <div className="mt-1 text-muted">
+            tokens {call.input_tokens ?? "—"} / {call.output_tokens ?? "—"} · 延迟{" "}
+            {call.latency_ms ?? "—"} ms
+          </div>
+        </div>
+        <div className="rounded bg-slate-50 p-2">
+          <div className="font-medium">变量快照</div>
+          <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all text-[11px]">
+            {pretty(call.variables_snapshot)}
+          </pre>
+          {call.missing_variables?.length ? (
+            <div className="mt-1 text-warning">
+              缺失变量：{call.missing_variables.join("、")}
+            </div>
+          ) : null}
+        </div>
       </div>
-      <div className="mt-1 truncate font-mono text-[10px] text-muted">
-        hash {shortHash(template.active_hash || template.content_hash)} ·{" "}
-        {formatTime(template.last_modified_at)}
-      </div>
-    </button>
+      <details className="text-[11.5px]">
+        <summary className="cursor-pointer font-medium">原始模板</summary>
+        <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+          {call.template_content || "（无模板记录）"}
+        </pre>
+      </details>
+      <details className="text-[11.5px]" open>
+        <summary className="cursor-pointer font-medium">最终渲染 Prompt</summary>
+        <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+          {call.rendered_prompt || "（无渲染记录）"}
+        </pre>
+      </details>
+      <details className="text-[11.5px]">
+        <summary className="cursor-pointer font-medium">
+          原始模型输出{call.error ? " / 错误" : ""}
+        </summary>
+        <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+          {call.error || call.raw_output || "（无输出）"}
+        </pre>
+      </details>
+    </div>
   );
 }
 
-/** 独立 Prompt 可视化管理中心：分类列表 + 详情 + Jinja2 编辑器 + 文件 Diff + 版本历史。 */
+/** Prompt Studio：管理 gen_* 模板、变量、版本、测试与 Run 执行还原。 */
 export function PromptsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const pushToast = useUiStore((s) => s.pushToast);
 
-  const [selectedKey, setSelectedKey] = useState<string>("");
-  const [activeCategory, setActiveCategory] = useState<string>("all");
-  const [search, setSearch] = useState("");
-  const [tab, setTab] = useState<PageTab>("editor");
+  const [keyword, setKeyword] = useState("");
+  const [stageFilter, setStageFilter] = useState("");
+  const [tab, setTab] = useState<StudioTab>("prompt");
+  const [note, setNote] = useState("");
   const [draft, setDraft] = useState("");
   const [revision, setRevision] = useState(0);
-  const [validation, setValidation] = useState<{
-    valid: boolean;
-    variables: string[];
+  const [variablesText, setVariablesText] = useState("{}");
+  const [useDraft, setUseDraft] = useState(false);
+  const [preview, setPreview] = useState<{
+    rendered: string | null;
+    missing_variables: string[];
+    extra_variables: string[];
+    error: string;
+    template_content: string;
   } | null>(null);
-  const [editorMessage, setEditorMessage] = useState<{
-    tone: FeedbackTone;
-    text: string;
-  } | null>(null);
-  const [feedback, setFeedback] = useState<{
-    tone: FeedbackTone;
-    text: string;
-  } | null>(null);
-  const [confirmSyncOpen, setConfirmSyncOpen] = useState(false);
-  const [restoreTarget, setRestoreTarget] = useState<number | null>(null);
-  const [viewVersion, setViewVersion] = useState<number | null>(null);
-  const [compareFrom, setCompareFrom] = useState<number | null>(null);
-  const [compareTo, setCompareTo] = useState<number | null>(null);
-  const loadedStampRef = useRef("");
+  const [renderError, setRenderError] = useState("");
+  const [temperature, setTemperature] = useState("0.4");
+  const [maxTokens, setMaxTokens] = useState("4096");
+  const [testResult, setTestResult] = useState<PromptTestResult | null>(null);
+  const [testError, setTestError] = useState("");
+  const [fromVersion, setFromVersion] = useState("file");
+  const [toVersion, setToVersion] = useState("");
+  const [diffError, setDiffError] = useState("");
+  const [runJobId, setRunJobId] = useState(searchParams.get("job") || "");
+  const [runJobInput, setRunJobInput] = useState(searchParams.get("job") || "");
+  const [runStageKey, setRunStageKey] = useState("");
+  const [runError, setRunError] = useState("");
 
-  const promptsQuery = useQuery({
-    queryKey: ["prompts"],
-    queryFn: () => api.listPrompts(),
+  const listQuery = useQuery({
+    queryKey: ["prompts", stageFilter],
+    queryFn: () => api.listPrompts(stageFilter || undefined),
   });
 
-  const templates = useMemo(
-    () => promptsQuery.data?.templates ?? [],
-    [promptsQuery.data],
-  );
-  const categories = useMemo(() => {
-    const raw = promptsQuery.data?.categories;
-    if (raw && raw.length > 0) return [...raw].sort((a, b) => a.order - b.order);
-    return FALLBACK_CATEGORIES;
-  }, [promptsQuery.data]);
+  const items = listQuery.data?.items ?? [];
+  const selectedKey = searchParams.get("key") || items[0]?.key || "";
 
-  useEffect(() => {
-    if (templates.length === 0) return;
-    if (!selectedKey || !templates.some((item) => item.key === selectedKey)) {
-      setSelectedKey(templates[0].key);
+  const filtered = useMemo(() => {
+    const q = keyword.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.key.toLowerCase().includes(q) ||
+        (item.name || "").toLowerCase().includes(q),
+    );
+  }, [items, keyword]);
+
+  const stages = useMemo(() => {
+    if (listQuery.data?.stages?.length) return listQuery.data.stages;
+    const map = new Map<string, { key: string; label: string; order: number; count: number }>();
+    for (const item of listQuery.data?.items ?? []) {
+      const key = item.stage_key || "other";
+      const existing = map.get(key);
+      if (existing) existing.count += 1;
+      else
+        map.set(key, {
+          key,
+          label: item.stage_label || key,
+          order: item.stage_order ?? 99,
+          count: 1,
+        });
     }
-  }, [templates, selectedKey]);
+    return Array.from(map.values()).sort((a, b) => a.order - b.order);
+  }, [listQuery.data]);
 
-  const selectedTemplate = useMemo(
-    () => templates.find((item) => item.key === selectedKey) ?? null,
-    [templates, selectedKey],
-  );
-
-  useEffect(() => {
-    if (!selectedTemplate) return;
-    const stamp = `${selectedTemplate.key}:${selectedTemplate.version}:${selectedTemplate.content_hash}`;
-    if (loadedStampRef.current === stamp) return;
-    loadedStampRef.current = stamp;
-    setDraft(selectedTemplate.content);
-    setRevision((value) => value + 1);
-    setValidation(null);
-    setEditorMessage(null);
-    setViewVersion(null);
-    setCompareFrom(null);
-    setCompareTo(null);
-  }, [selectedTemplate]);
-
-  const syncQuery = useQuery({
-    queryKey: ["prompt-sync-status", selectedKey],
-    queryFn: () => api.getPromptSyncStatus(selectedKey),
+  const promptQuery = useQuery({
+    queryKey: ["prompt", selectedKey],
+    queryFn: () => api.getPrompt(selectedKey),
     enabled: Boolean(selectedKey),
   });
+
+  useEffect(() => {
+    if (!promptQuery.data) return;
+    if (promptQuery.data.key !== selectedKey) return;
+    setDraft(promptQuery.data.content);
+    setNote("");
+    setRevision((v) => v + 1);
+    setVariablesText(pretty(promptQuery.data.sample_variables ?? {}));
+    setPreview(null);
+    setTestResult(null);
+    setRenderError("");
+    setTestError("");
+  }, [promptQuery.data, selectedKey]);
 
   const versionsQuery = useQuery({
     queryKey: ["prompt-versions", selectedKey],
@@ -288,982 +244,713 @@ export function PromptsPage() {
     enabled: Boolean(selectedKey),
   });
 
-  const versions = versionsQuery.data ?? [];
-  const uniqueVersions = useMemo(() => {
-    const seen = new Set<number>();
-    return versions.filter((item) => {
-      if (seen.has(item.version)) return false;
-      seen.add(item.version);
-      return true;
-    });
-  }, [versions]);
-
   useEffect(() => {
-    if (versions.length === 0) {
-      setViewVersion(null);
-      setCompareFrom(null);
-      setCompareTo(null);
-      return;
+    if (!versionsQuery.data) return;
+    setToVersion(versionsQuery.data.effective_version || versionsQuery.data.active_version);
+    const versions = versionsQuery.data.versions ?? [];
+    if (!versions.some((item) => item.version === fromVersion)) {
+      setFromVersion(versions[0]?.version ?? "file");
     }
-    const nums = versions.map((item) => item.version);
-    setCompareTo((prev) =>
-      prev !== null && nums.includes(prev) ? prev : versions[0].version,
-    );
-    setCompareFrom((prev) =>
-      prev !== null && nums.includes(prev)
-        ? prev
-        : (versions[1]?.version ?? versions[0].version),
-    );
-    setViewVersion((prev) =>
-      prev !== null && nums.includes(prev) ? prev : versions[0].version,
-    );
-  }, [versions]);
+  }, [versionsQuery.data, fromVersion]);
 
-  const dirty = Boolean(selectedTemplate && draft !== selectedTemplate.content);
-
-  const validateMutation = useMutation({
-    mutationFn: (content: string) => api.validatePrompt(content),
-    onSuccess: (result) => {
-      setValidation({ valid: result.valid, variables: result.variables });
-      if (result.valid) {
-        setEditorMessage({
-          tone: "success",
-          text: `Jinja2 语法校验通过 · ${result.variables.length} 个模板变量 · ${result.lines} 行`,
-        });
-        pushToast({
-          tone: "success",
-          title: "语法校验通过",
-          description: `${result.variables.length} 个模板变量 · ${result.lines} 行`,
-        });
-      } else {
-        const message = result.error || "模板语法错误";
-        setEditorMessage({ tone: "danger", text: `语法校验失败：${message}` });
-        pushToast({ tone: "danger", title: "Jinja2 语法校验失败", description: message });
-      }
-    },
-    onError: (error) => {
-      const message = (error as ApiError).message || "语法校验请求失败";
-      setEditorMessage({ tone: "danger", text: `语法校验失败：${message}` });
-      pushToast({ tone: "danger", title: "语法校验失败", description: message });
-    },
-  });
+  const parsedVariables = useMemo(() => parseVariables(variablesText), [variablesText]);
 
   const saveMutation = useMutation({
-    mutationFn: async (content: string) => {
-      const result = await api.validatePrompt(content);
-      setValidation({ valid: result.valid, variables: result.variables });
-      if (!result.valid) {
-        throw new ApiError(422, "validation_error", result.error || "模板语法错误");
-      }
-      return api.updatePrompt(selectedKey, content);
-    },
-    onSuccess: (result) => {
-      const unchanged = result.changed === false;
-      const text = unchanged
-        ? `内容未变化，当前仍为 v${result.version}`
-        : `已保存为 v${result.version}，下一次生成将使用新版本`;
-      setEditorMessage({ tone: "success", text });
-      setFeedback({ tone: "success", text });
+    mutationFn: () => api.updatePrompt(selectedKey, draft, note.trim() || undefined),
+    onSuccess: (saved) => {
+      queryClient.invalidateQueries({ queryKey: ["prompts"] });
+      queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
+      queryClient.setQueryData(["prompt", selectedKey], saved);
+      setDraft(saved.content);
+      setNote("");
+      setRevision((v) => v + 1);
       pushToast({
         tone: "success",
-        title: unchanged ? "内容未变化" : `已保存 Prompt v${result.version}`,
-        description: text,
-      });
-      queryClient.invalidateQueries({ queryKey: ["prompts"] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-sync-status", selectedKey] });
-    },
-    onError: (error) => {
-      const apiError = error as ApiError;
-      const message = apiError.message || "保存失败";
-      const validationFailed = apiError.code === "validation_error";
-      const text = validationFailed ? `语法校验失败：${message}` : `保存失败：${message}`;
-      setEditorMessage({ tone: "danger", text });
-      setFeedback({ tone: "danger", text });
-      pushToast({
-        tone: "danger",
-        title: validationFailed ? "Jinja2 语法校验失败" : "保存失败",
-        description: message,
+        title: "Prompt 已保存",
+        description: `${saved.key} 版本 ${saved.effective_version || saved.version}（${(saved.content_hash || "").slice(0, 8)}）`,
       });
     },
+    onError: (err) =>
+      pushToast({ tone: "danger", title: "保存失败", description: errorText(err) }),
   });
 
-  const syncMutation = useMutation({
-    mutationFn: () => api.syncPromptFromFile(selectedKey),
+  const renderMutation = useMutation({
+    mutationFn: () => {
+      if (parsedVariables.error) throw new Error(`变量 JSON 错误：${parsedVariables.error}`);
+      return api.renderPrompt(selectedKey, {
+        variables: parsedVariables.value,
+        content: useDraft && dirty ? draft : undefined,
+      });
+    },
     onSuccess: (result) => {
-      const unchanged = result.changed === false;
-      const text = unchanged
-        ? "本地文件与数据库内容一致，已刷新同步基线并交还系统管理"
-        : `已从本地文件同步为 v${result.version}，并交还系统管理`;
-      setFeedback({ tone: "success", text });
-      pushToast({ tone: "success", title: "已同步本地文件到数据库", description: text });
-      setConfirmSyncOpen(false);
-      queryClient.invalidateQueries({ queryKey: ["prompts"] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-sync-status", selectedKey] });
+      setRenderError("");
+      setPreview(result);
     },
-    onError: (error) => {
-      const message = (error as ApiError).message || "同步失败";
-      setFeedback({ tone: "danger", text: `同步失败：${message}` });
-      pushToast({ tone: "danger", title: "同步本地文件失败", description: message });
-    },
+    onError: (err) => setRenderError(errorText(err, "渲染失败")),
   });
 
-  const restoreMutation = useMutation({
-    mutationFn: (version: number) => api.restorePromptVersion(selectedKey, version),
+  const testMutation = useMutation({
+    mutationFn: () => {
+      if (parsedVariables.error) throw new Error(`变量 JSON 错误：${parsedVariables.error}`);
+      const temp = Number(temperature);
+      const tokens = Number(maxTokens);
+      if (Number.isNaN(temp)) throw new Error("temperature 必须是数字");
+      if (!Number.isInteger(tokens) || tokens <= 0) throw new Error("max_tokens 必须是正整数");
+      return api.testPrompt(selectedKey, {
+        variables: parsedVariables.value,
+        content: useDraft && dirty ? draft : undefined,
+        temperature: temp,
+        max_tokens: tokens,
+      });
+    },
     onSuccess: (result) => {
-      const unchanged = result.changed === false;
-      const text = unchanged
-        ? `当前内容已与 v${result.restored_from} 一致，未产生新版本`
-        : `已回滚到 v${result.restored_from}，生成新版本 v${result.version}（历史版本保留）`;
-      setFeedback({ tone: "success", text });
-      pushToast({ tone: "success", title: "Prompt 版本回滚成功", description: text });
-      setRestoreTarget(null);
-      queryClient.invalidateQueries({ queryKey: ["prompts"] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-sync-status", selectedKey] });
+      setTestError("");
+      setTestResult(result);
+      queryClient.invalidateQueries({ queryKey: ["prompt-test-runs"] });
     },
-    onError: (error) => {
-      const message = (error as ApiError).message || "回滚失败";
-      setFeedback({ tone: "danger", text: `回滚失败：${message}` });
-      pushToast({ tone: "danger", title: "回滚失败", description: message });
-    },
+    onError: (err) => setTestError(errorText(err, "模板测试失败")),
   });
 
-  const systemSyncMutation = useMutation({
-    mutationFn: () => api.syncSystemPrompts(),
-    onSuccess: (report) => {
-      const text = `扫描 ${report.scanned} 个模板：自动更新 ${report.auto_updated.length}，用户修改跳过 ${report.skipped_user_modified.length}，待确认基线跳过 ${report.skipped_legacy.length}，失败 ${report.errors.length}`;
-      setFeedback({ tone: "success", text });
-      pushToast({ tone: "success", title: "系统模板同步完成", description: text });
-      queryClient.invalidateQueries({ queryKey: ["prompts"] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
-      queryClient.invalidateQueries({ queryKey: ["prompt-sync-status", selectedKey] });
-    },
-    onError: (error) => {
-      const message = (error as ApiError).message || "同步系统模板失败";
-      setFeedback({ tone: "danger", text: `同步系统模板失败：${message}` });
-      pushToast({ tone: "danger", title: "同步系统模板失败", description: message });
-    },
+  const testRunsQuery = useQuery({
+    queryKey: ["prompt-test-runs", selectedKey],
+    queryFn: () => api.listPromptTestRuns(selectedKey),
+    enabled: tab === "test" && Boolean(selectedKey),
   });
 
-  const searchLower = search.trim().toLowerCase();
-  const groups = useMemo(() => {
-    const known = new Set(categories.map((cat) => cat.key));
-    const extras = Array.from(
-      new Set(
-        templates
-          .map((item) => item.category || "uncategorized")
-          .filter((key) => !known.has(key)),
-      ),
-    ).map((key, index) => ({
-      key,
-      label: templates.find((item) => (item.category || "uncategorized") === key)?.category_label || "未分类",
-      order: 100 + index,
-      description: "",
-    }));
-    const allCategories = [...categories, ...extras];
-    return allCategories
-      .map((category) => {
-        const items = templates.filter((item) => {
-          if ((item.category || "uncategorized") !== category.key) return false;
-          if (!searchLower) return true;
-          const haystack = `${item.name ?? ""} ${item.key} ${item.description ?? ""} ${item.category_label ?? ""}`.toLowerCase();
-          return haystack.includes(searchLower);
-        });
-        return { ...category, templates: items };
-      })
-      .filter((group) => activeCategory === "all" || group.key === activeCategory)
-      .filter((group) => !searchLower || group.templates.length > 0 || activeCategory === group.key);
-  }, [activeCategory, categories, searchLower, templates]);
+  const diffQuery = useQuery({
+    queryKey: ["prompt-diff", selectedKey, fromVersion, toVersion],
+    queryFn: () => api.diffPrompt(selectedKey, fromVersion || undefined, toVersion || undefined),
+    enabled: Boolean(selectedKey && toVersion && tab === "versions"),
+  });
 
-  const fileDiffSegments = useMemo(() => {
-    const dbContent = syncQuery.data?.db_content ?? selectedTemplate?.content ?? "";
-    const fileContent =
-      syncQuery.data?.file_content ?? selectedTemplate?.file_content ?? "";
-    return computeLineDiff(dbContent, fileContent);
-  }, [selectedTemplate, syncQuery.data]);
+  useEffect(() => {
+    if (diffQuery.error) setDiffError(errorText(diffQuery.error));
+    else setDiffError("");
+  }, [diffQuery.error]);
 
-  const fromVersionContent =
-    versions.find((item) => item.version === compareFrom)?.content ?? "";
-  const toVersionContent =
-    versions.find((item) => item.version === compareTo)?.content ?? "";
-  const versionDiffSegments = useMemo(
-    () => computeLineDiff(fromVersionContent, toVersionContent),
-    [fromVersionContent, toVersionContent],
-  );
-  const viewingVersionContent =
-    versions.find((item) => item.version === viewVersion)?.content ?? "";
+  const publishMutation = useMutation({
+    mutationFn: (version: string) => api.publishPrompt(selectedKey, version),
+    onSuccess: (saved) => {
+      queryClient.invalidateQueries({ queryKey: ["prompts"] });
+      queryClient.invalidateQueries({ queryKey: ["prompt", selectedKey] });
+      queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
+      setDraft(saved.content);
+      setRevision((v) => v + 1);
+      pushToast({ tone: "success", title: "版本已发布", description: `生效 ${saved.effective_version}` });
+    },
+    onError: (err) => pushToast({ tone: "danger", title: "发布失败", description: errorText(err) }),
+  });
 
-  const variables = validation?.variables ?? selectedTemplate?.variables ?? [];
-  const stages = selectedTemplate?.stages ?? [];
-  const summary = promptsQuery.data?.summary;
+  const rollbackMutation = useMutation({
+    mutationFn: (version: string) => api.rollbackPrompt(selectedKey, version),
+    onSuccess: (saved) => {
+      queryClient.invalidateQueries({ queryKey: ["prompts"] });
+      queryClient.invalidateQueries({ queryKey: ["prompt", selectedKey] });
+      queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
+      setDraft(saved.content);
+      setRevision((v) => v + 1);
+      pushToast({ tone: "success", title: "已回滚", description: `生效 ${saved.effective_version}` });
+    },
+    onError: (err) => pushToast({ tone: "danger", title: "回滚失败", description: errorText(err) }),
+  });
 
-  const handleResetDraft = () => {
-    if (!selectedTemplate) return;
-    setDraft(selectedTemplate.content);
-    setRevision((value) => value + 1);
-    setValidation(null);
-    setEditorMessage({ tone: "info", text: "已重置为数据库当前生效内容" });
-  };
+  const runReplayQuery = useQuery({
+    queryKey: ["prompt-run-replay", runJobId],
+    queryFn: () => api.getPromptRunReplay(runJobId),
+    enabled: Boolean(runJobId),
+    retry: false,
+  });
 
-  const handleCopyVariable = async (name: string) => {
-    const token = `{{ ${name} }}`;
-    try {
-      await navigator.clipboard?.writeText(token);
-      pushToast({ tone: "success", title: "已复制变量占位符", description: token });
-    } catch {
-      pushToast({ tone: "info", title: "变量占位符", description: token });
-    }
+  useEffect(() => {
+    if (runReplayQuery.error) setRunError(errorText(runReplayQuery.error, "加载 Run 失败"));
+    else setRunError("");
+  }, [runReplayQuery.error]);
+
+  const replayStages = runReplayQuery.data?.stages ?? [];
+  const selectedStage: PromptRunStage | undefined =
+    replayStages.find((stage) => stage.stage_key === runStageKey) ?? replayStages[0];
+
+  const current = promptQuery.data;
+  const dirty = Boolean(current && draft !== current.content);
+  const loading = listQuery.isLoading || (Boolean(selectedKey) && promptQuery.isLoading);
+
+  const selectPrompt = (key: string) => {
+    const next: Record<string, string> = { key };
+    if (runJobId) next.job = runJobId;
+    setSearchParams(next, { replace: true });
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
-      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-white px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <Code2 size={16} className="shrink-0 text-primary" />
-          <h1 className="text-sm font-bold">Prompt 管理</h1>
-          {summary && (
-            <span className="hidden truncate text-[11px] text-muted md:inline">
-              共 {summary.templates_total} 个模板 · 已同步 {summary.synced} · 需关注{" "}
-              {summary.needs_attention.length}
-            </span>
-          )}
+    <div className="flex h-full min-h-0 flex-col gap-3 p-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-xl font-bold text-foreground">Prompt 管理 · Prompt Studio</h1>
+          <p className="mt-0.5 text-xs text-muted">
+            按 Pipeline 阶段筛选、编辑模板、查看变量定义与预览、管理版本/发布/回滚/Diff、独立测试模型，并还原任意 Run 的模板、变量、模型参数与输出。
+          </p>
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              queryClient.invalidateQueries({ queryKey: ["prompts"] });
-              queryClient.invalidateQueries({ queryKey: ["prompt-sync-status", selectedKey] });
-              queryClient.invalidateQueries({ queryKey: ["prompt-versions", selectedKey] });
-            }}
-          >
-            <RefreshCw size={12} /> 刷新
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => systemSyncMutation.mutate()}
-            disabled={systemSyncMutation.isPending}
-            title="只自动升级未被用户修改的系统模板；用户修改与 legacy 模板会跳过"
-          >
-            <ShieldAlert size={12} />
-            {systemSyncMutation.isPending ? "同步中…" : "同步系统模板"}
-          </Button>
-        </div>
-      </header>
+        {current ? <PromptMeta current={current} /> : null}
+      </div>
 
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <aside className="flex min-h-0 w-full shrink-0 flex-col border-b border-border bg-white lg:h-full lg:w-80 lg:border-r lg:border-b-0">
-          <div className="space-y-2 border-b border-border p-3">
+      <div className="flex min-h-0 flex-1 gap-4">
+        {/* 模板列表 */}
+        <Card className="flex w-72 shrink-0 flex-col overflow-hidden">
+          <CardHeader className="space-y-2">
+            <CardTitle>模板列表（{items.length}）</CardTitle>
             <div className="relative">
               <Search
                 size={13}
-                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted"
+                className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-muted"
               />
               <Input
-                className="h-7 pl-7 text-[12px]"
-                placeholder="搜索模板名称 / key / 说明"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
+                className="h-8 pl-7 text-xs"
+                placeholder="搜索 gen_* 模板"
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
                 aria-label="搜索 Prompt 模板"
               />
             </div>
-            <div className="flex flex-wrap gap-1">
-              <button
-                type="button"
-                onClick={() => setActiveCategory("all")}
-                className={cn(
-                  "cursor-pointer rounded-md border px-1.5 py-0.5 text-[10.5px] transition-colors",
-                  activeCategory === "all"
-                    ? "border-primary bg-primary text-primary-fg"
-                    : "border-border text-muted hover:bg-muted-bg hover:text-foreground",
-                )}
-              >
-                全部 {templates.length}
-              </button>
-              {categories.map((category) => {
-                const count = templates.filter(
-                  (item) => (item.category || "uncategorized") === category.key,
-                ).length;
-                return (
-                  <button
-                    key={category.key}
-                    type="button"
-                    onClick={() =>
-                      setActiveCategory((prev) =>
-                        prev === category.key ? "all" : category.key,
-                      )
-                    }
-                    title={category.description}
-                    className={cn(
-                      "cursor-pointer rounded-md border px-1.5 py-0.5 text-[10.5px] transition-colors",
-                      activeCategory === category.key
-                        ? "border-primary bg-primary text-primary-fg"
-                        : "border-border text-muted hover:bg-muted-bg hover:text-foreground",
-                    )}
-                  >
-                    {category.label} {count}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto p-2">
-            {promptsQuery.isPending ? (
-              <div className="flex justify-center py-10">
-                <Spinner />
+            <Select
+              value={stageFilter}
+              onChange={(e) => setStageFilter(e.target.value)}
+              aria-label="按 Pipeline 阶段筛选"
+            >
+              <option value="">全部 Pipeline 阶段</option>
+              {stages.map((stage) => (
+                <option key={stage.key} value={stage.key}>
+                  {stage.label}（{stage.count}）
+                </option>
+              ))}
+            </Select>
+          </CardHeader>
+          <CardContent className="min-h-0 flex-1 overflow-y-auto p-1.5">
+            {listQuery.isLoading ? (
+              <div className="flex items-center gap-2 p-3 text-xs text-muted">
+                <Spinner /> 加载中…
               </div>
-            ) : promptsQuery.isError ? (
-              <ErrorState
-                message={((promptsQuery.error as ApiError) ?? new Error("加载失败")).message}
-              />
-            ) : groups.length === 0 ? (
-              <div className="px-2 py-6 text-center text-[12px] text-muted">
-                没有匹配的模板
-              </div>
+            ) : filtered.length === 0 ? (
+              <div className="p-4 text-center text-xs text-muted">没有匹配的模板</div>
             ) : (
-              groups.map((group) => (
-                <div key={group.key} className="mb-3">
-                  <div className="flex items-center justify-between px-1.5 py-1 text-[11px] font-semibold text-muted">
-                    <span>{group.label}</span>
-                    <span className="tabular-nums">{group.templates.length}</span>
-                  </div>
-                  {group.templates.length === 0 ? (
-                    <div className="px-2 pb-1 text-[10.5px] leading-relaxed text-muted/75">
-                      {group.description || "暂无模板"}
-                    </div>
-                  ) : (
-                    group.templates.map((template) => (
-                      <TemplateListItem
-                        key={template.key}
-                        template={template}
-                        active={template.key === selectedKey}
-                        onSelect={() => {
-                          setSelectedKey(template.key);
-                          setTab("editor");
-                          setFeedback(null);
-                        }}
-                      />
-                    ))
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </aside>
-
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-          {promptsQuery.isPending ? (
-            <div className="flex justify-center py-24">
-              <Spinner />
-            </div>
-          ) : promptsQuery.isError ? (
-            <ErrorState
-              message={((promptsQuery.error as ApiError) ?? new Error("加载失败")).message}
-            />
-          ) : !selectedTemplate ? (
-            <EmptyState title="请选择一个 Prompt 模板" hint="从左侧分类列表中选择要查看或编辑的模板" />
-          ) : (
-            <>
-              <Card className="mb-3">
-                <CardContent className="space-y-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-base font-bold text-foreground">
-                        {selectedTemplate.name || selectedTemplate.key}
-                      </h2>
-                      <code className="rounded bg-muted-bg px-1.5 py-0.5 text-[11px] text-muted">
-                        {selectedTemplate.key}
-                      </code>
-                      <Badge tone="info">
-                        {selectedTemplate.category_label || "未分类"}
-                      </Badge>
-                      <Badge tone={sourceTone(selectedTemplate.source)}>
-                        {SOURCE_LABELS[selectedTemplate.source ?? "system"] ??
-                          selectedTemplate.source ??
-                          "未知来源"}
-                      </Badge>
-                      {selectedTemplate.is_user_modified && (
-                        <Badge tone="warning">用户已修改</Badge>
-                      )}
-                      <Badge
-                        tone={selectedTemplate.has_sync_diff ? "warning" : "success"}
-                      >
-                        {selectedTemplate.has_sync_diff ? "存在同步差异" : "已同步"}
-                      </Badge>
-                    </div>
-                    {selectedTemplate.description && (
-                      <p className="mt-1.5 text-[12px] leading-relaxed text-muted">
-                        {selectedTemplate.description}
-                      </p>
-                    )}
-                  </div>
-
-                  {selectedTemplate.warning && (
-                    <div className="flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning-bg/50 px-2.5 py-2 text-[12px] leading-relaxed text-foreground">
-                      <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warning" />
-                      <span>{selectedTemplate.warning}</span>
-                    </div>
-                  )}
-
-                  {feedback && (
-                    <div
-                      role="status"
+              <div className="space-y-0.5">
+                {filtered.map((item) => {
+                  const active = item.key === selectedKey;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => selectPrompt(item.key)}
                       className={cn(
-                        "flex items-center gap-1.5 rounded-md border px-2.5 py-2 text-[12px]",
-                        feedbackClass(feedback.tone),
+                        "block w-full cursor-pointer rounded-md px-2.5 py-2 text-left text-xs transition-colors",
+                        active
+                          ? "bg-primary/[0.07] text-primary"
+                          : "text-foreground hover:bg-muted-bg/70",
                       )}
                     >
-                      {feedback.tone === "success" ? (
-                        <CheckCircle2 size={13} className="shrink-0" />
-                      ) : (
-                        <AlertTriangle size={13} className="shrink-0" />
-                      )}
-                      <span>{feedback.text}</span>
-                    </div>
-                  )}
+                      <div className="truncate font-mono text-[11.5px] font-medium">{item.key}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted">
+                        <span>{item.name || ""}</span>
+                        <span>{item.effective_version || item.version}</span>
+                        <span className="font-mono">
+                          {(item.content_hash || "").slice(0, 8)}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
 
-                  <div className="grid gap-2 text-[11px] sm:grid-cols-2 xl:grid-cols-4">
-                    <MetaItem
-                      label="数据库版本"
-                      value={`v${selectedTemplate.db_version ?? selectedTemplate.version}`}
-                      sub={`hash ${shortHash(
-                        selectedTemplate.db_content_hash ?? selectedTemplate.content_hash,
-                      )}`}
-                    />
-                    <MetaItem
-                      label="本地文件版本"
-                      value={
-                        selectedTemplate.file_exists === false
-                          ? "文件不存在"
-                          : selectedTemplate.file_version ||
-                            `file@${shortHash(selectedTemplate.file_hash)}`
-                      }
-                      sub={
-                        selectedTemplate.file_modified_at
-                          ? formatTime(selectedTemplate.file_modified_at)
-                          : "—"
-                      }
-                    />
-                    <MetaItem
-                      label="实际生效来源"
-                      value={
-                        selectedTemplate.active_source === "database"
-                          ? "数据库版本"
-                          : selectedTemplate.active_source === "file"
-                            ? "本地文件"
-                            : "未知"
-                      }
-                      sub={
-                        selectedTemplate.active_version ||
-                        selectedTemplate.effective_version ||
-                        "—"
-                      }
-                    />
-                    <MetaItem
-                      label="内容 Hash"
-                      value={shortHash(
-                        selectedTemplate.active_hash ?? selectedTemplate.content_hash,
-                      )}
-                      sub={
-                        selectedTemplate.active_full_hash
-                          ? `${selectedTemplate.active_full_hash.slice(0, 24)}…`
-                          : "SHA-256"
-                      }
-                    />
-                    <MetaItem
-                      label="同步状态"
-                      value={
-                        SYNC_STATUS_LABELS[selectedTemplate.sync_status ?? ""] ??
-                        selectedTemplate.sync_status ??
-                        "—"
-                      }
-                      sub={
-                        TEMPLATE_STATUS_LABELS[selectedTemplate.template_status ?? ""] ??
-                        selectedTemplate.template_status ??
-                        "—"
-                      }
-                    />
-                    <MetaItem
-                      label="最近修改时间"
-                      value={formatTime(selectedTemplate.last_modified_at)}
-                      sub={`DB 更新 ${formatTime(selectedTemplate.db_updated_at)}`}
-                    />
-                    <MetaItem
-                      label="是否被用户修改"
-                      value={
-                        selectedTemplate.is_user_modified
-                          ? "是（自动同步不会覆盖）"
-                          : "否"
-                      }
-                      sub={`模板来源：${
-                        SOURCE_LABELS[selectedTemplate.source ?? "system"] ??
-                        selectedTemplate.source ??
-                        "-"
-                      }`}
-                    />
-                    <MetaItem
-                      label="内容规模"
-                      value={`${selectedTemplate.chars ?? selectedTemplate.content.length} 字符 / ${
-                        selectedTemplate.lines ??
-                        selectedTemplate.content.split("\n").length
-                      } 行`}
-                      sub={`本地文件 ${
-                        selectedTemplate.file_chars ??
-                        selectedTemplate.file_content?.length ??
-                        0
-                      } 字符`}
-                    />
-                  </div>
-                </CardContent>
-              </Card>
-
-              <SegmentedTabs
-                value={tab}
-                onChange={setTab}
-                options={[
-                  { value: "editor", label: "编辑" },
-                  { value: "debug", label: "调试" },
-                  {
-                    value: "file_diff",
-                    label: "本地文件 Diff",
-                    badge: selectedTemplate.has_sync_diff ? "!" : undefined,
-                  },
-                  {
-                    value: "history",
-                    label: "历史版本",
-                    badge: versions.length || undefined,
-                  },
-                  { value: "variables", label: "变量与调用" },
-                ]}
+        {/* 详情 */}
+        <Card className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="font-mono text-[13px]">{selectedKey || "Prompt 模板"}</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                className="h-8 w-44 text-xs"
+                placeholder="保存说明（可选）"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                aria-label="Prompt 保存说明"
               />
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!current || !dirty}
+                onClick={() => {
+                  if (!current) return;
+                  setDraft(current.content);
+                  setRevision((v) => v + 1);
+                }}
+              >
+                <RotateCcw size={12} /> 还原
+              </Button>
+              <Button
+                size="sm"
+                disabled={!current || !dirty || !draft.trim() || saveMutation.isPending}
+                onClick={() => saveMutation.mutate()}
+              >
+                {saveMutation.isPending ? (
+                  <Spinner className="h-3.5 w-3.5 border-white border-t-transparent" />
+                ) : (
+                  <Save size={12} />
+                )}
+                保存
+              </Button>
+            </div>
+          </CardHeader>
 
-              {tab === "editor" && (
-                <Card className="mt-3">
-                  <CardContent className="space-y-2.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        size="sm"
-                        onClick={() => saveMutation.mutate(draft)}
-                        disabled={saveMutation.isPending || !dirty || !draft.trim()}
-                      >
-                        <Save size={13} />
-                        {saveMutation.isPending ? "校验并保存中…" : "保存"}
-                      </Button>
+          <div className="flex flex-wrap gap-1 border-b border-border px-4 pb-2">
+            {TABS.map(({ key, label, icon: Icon }) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setTab(key)}
+                className={cn(
+                  "flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1.5 text-[12px] transition-colors",
+                  tab === key
+                    ? "bg-primary text-primary-fg"
+                    : "text-muted hover:bg-muted-bg hover:text-foreground",
+                )}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <CardContent className="min-h-0 flex-1 overflow-y-auto">
+            {loading ? (
+              <div className="flex h-40 items-center justify-center">
+                <Spinner />
+              </div>
+            ) : !selectedKey ? (
+              <EmptyState title="暂无 gen_* Prompt 模板" />
+            ) : promptQuery.isError ? (
+              <div className="p-6 text-center text-xs text-danger">
+                {errorText(promptQuery.error, "加载失败")}
+              </div>
+            ) : current ? (
+              <>
+                {tab === "prompt" && (
+                  <div className="flex min-h-[420px] flex-col gap-2">
+                    {dirty ? (
+                      <div className="text-[11px] text-warning">有未保存的修改</div>
+                    ) : (
+                      <div className="flex items-center gap-1 text-[11px] text-success">
+                        <CheckCircle2 size={12} /> 已与数据库版本一致
+                      </div>
+                    )}
+                    <div className="min-h-[280px] flex-1">
+                      <PromptCodeEditor
+                        value={draft}
+                        onChange={setDraft}
+                        documentKey={selectedKey}
+                        revision={revision}
+                        ariaLabel={`${selectedKey} Prompt 编辑器`}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 rounded-md bg-slate-50 p-2 text-[11.5px]">
+                      <label className="flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={useDraft}
+                          onChange={(e) => setUseDraft(e.target.checked)}
+                        />
+                        使用当前草稿渲染
+                      </label>
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => validateMutation.mutate(draft)}
-                        disabled={validateMutation.isPending}
+                        disabled={renderMutation.isPending}
+                        onClick={() => renderMutation.mutate()}
                       >
-                        <CheckCircle2 size={13} />
-                        {validateMutation.isPending ? "校验中…" : "语法校验"}
+                        {renderMutation.isPending ? "渲染中…" : "只渲染（不调用模型）"}
                       </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={handleResetDraft}
-                        disabled={!dirty}
-                      >
-                        <RotateCcw size={13} /> 重置
-                      </Button>
-                      {dirty && <Badge tone="warning">未保存修改</Badge>}
-                      <span className="ml-auto text-[11px] text-muted">
-                        {draft.length} 字符 · {draft.split("\n").length} 行 · 支持
-                        Ctrl/Cmd+F 搜索与行号
+                      <span className="text-muted">
+                        变量在「变量定义」标签中编辑；渲染不会产生模型费用。
                       </span>
                     </div>
-
-                    {editorMessage && (
-                      <div
-                        role="status"
-                        className={cn(
-                          "flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12px]",
-                          feedbackClass(editorMessage.tone),
-                        )}
-                      >
-                        {editorMessage.tone === "success" ? (
-                          <CheckCircle2 size={13} className="shrink-0" />
-                        ) : (
-                          <AlertTriangle size={13} className="shrink-0" />
-                        )}
-                        <span>{editorMessage.text}</span>
-                      </div>
-                    )}
-
-                    <PromptCodeEditor
-                      value={draft}
-                      onChange={(next) => {
-                        setDraft(next);
-                        setValidation(null);
-                        setEditorMessage(null);
-                      }}
-                      documentKey={selectedTemplate.key}
-                      revision={revision}
-                    />
-
-                    <p className="text-[11px] leading-relaxed text-muted">
-                      保存前会先执行 Jinja2 语法校验；每次保存都会产生新的版本记录，不覆盖历史版本。模板实际生效来源为数据库，保存后下一次生成立即使用新版本；用户修改的模板不会被系统自动同步覆盖。
-                    </p>
-                  </CardContent>
-                </Card>
-              )}
-
-              {tab === "debug" && (
-                <PromptDebugPanel
-                  key={`${selectedTemplate.key}:${selectedTemplate.version}:${selectedTemplate.content_hash}`}
-                  templateKey={selectedTemplate.key}
-                />
-              )}
-
-              {tab === "file_diff" && (
-                <Card className="mt-3">
-                  <CardContent className="space-y-3">
-                    {syncQuery.isPending ? (
-                      <div className="flex justify-center py-12">
-                        <Spinner />
-                      </div>
-                    ) : syncQuery.isError ? (
-                      <ErrorState
-                        message={
-                          ((syncQuery.error as ApiError) ?? new Error("加载同步状态失败"))
-                            .message
-                        }
-                      />
-                    ) : (
-                      <>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 text-[12px] text-muted">
-                            <Database size={13} />
-                            <span>
-                              数据库生效版本 v
-                              {syncQuery.data.db_version ?? syncQuery.data.version} ·
-                              同步状态：
-                              {SYNC_STATUS_LABELS[syncQuery.data.sync_status ?? ""] ??
-                                syncQuery.data.sync_status}
-                              {syncQuery.data.has_sync_diff
-                                ? "（存在差异）"
-                                : "（内容一致）"}
+                    {renderError && <div className="text-[12px] text-danger">{renderError}</div>}
+                    {preview && (
+                      <div className="space-y-1 rounded-md border border-border p-2 text-[11.5px]">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium">渲染结果</span>
+                          <Badge tone={preview.error ? "danger" : "success"}>
+                            {preview.error ? "存在错误" : "渲染成功"}
+                          </Badge>
+                          {preview.missing_variables.length > 0 && (
+                            <span className="text-warning">
+                              缺失变量：{preview.missing_variables.join("、")}
                             </span>
-                          </div>
-                          <Button
-                            size="sm"
-                            onClick={() => setConfirmSyncOpen(true)}
-                            disabled={
-                              syncQuery.data.file_exists === false ||
-                              syncMutation.isPending
-                            }
+                          )}
+                          {preview.extra_variables.length > 0 && (
+                            <span className="text-muted">
+                              多余变量：{preview.extra_variables.join("、")}
+                            </span>
+                          )}
+                        </div>
+                        {preview.error && (
+                          <div className="text-danger">{preview.error}</div>
+                        )}
+                        <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+                          {preview.rendered || "（无渲染结果）"}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {tab === "variables" && (
+                  <div className="grid gap-3 lg:grid-cols-[1fr_1fr]">
+                    <div className="space-y-2">
+                      <div className="text-[12px] font-medium">
+                        模板变量定义（{current.variables?.length ?? 0} 个）
+                      </div>
+                      <div className="space-y-1.5">
+                        {(current.variable_definitions ?? []).map((def) => (
+                          <div
+                            key={def.name}
+                            className="rounded-md border border-border p-2 text-[11.5px]"
                           >
-                            <RefreshCw size={13} />
-                            {syncMutation.isPending ? "同步中…" : "同步本地文件到数据库"}
-                          </Button>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <code className="font-mono text-[11px] text-primary">
+                                {`{{ ${def.name} }}`}
+                              </code>
+                              <span className="font-medium">{def.label}</span>
+                              <Badge tone={def.required ? "warning" : "muted"}>
+                                {def.required ? "必填" : "可选"}
+                              </Badge>
+                            </div>
+                            <div className="mt-1 text-muted">{def.description}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[12px] font-medium">变量 JSON（可手动调整）</span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            setVariablesText(pretty(current.sample_variables ?? {}))
+                          }
+                        >
+                          填入示例变量
+                        </Button>
+                      </div>
+                      <Textarea
+                        className="min-h-72 font-mono text-[12px]"
+                        value={variablesText}
+                        onChange={(e) => setVariablesText(e.target.value)}
+                        aria-label="Prompt 变量 JSON"
+                      />
+                      {parsedVariables.error && (
+                        <div className="text-[12px] text-danger">
+                          JSON 错误：{parsedVariables.error}
                         </div>
-                        {syncQuery.data.warning && (
-                          <div className="flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning-bg/50 px-2.5 py-2 text-[12px] leading-relaxed">
-                            <AlertTriangle
-                              size={13}
-                              className="mt-0.5 shrink-0 text-warning"
-                            />
-                            <span>{syncQuery.data.warning}</span>
-                          </div>
-                        )}
-                        {syncQuery.data.file_exists === false ? (
-                          <div className="rounded-md border border-border bg-muted-bg/30 p-4 text-center text-[12px] text-muted">
-                            本地 {selectedTemplate.key}.j2 文件不存在，当前仅使用数据库版本 v
-                            {syncQuery.data.db_version ?? syncQuery.data.version}
-                          </div>
-                        ) : (
-                          <DiffViewer
-                            segments={fileDiffSegments}
-                            leftLabel={`数据库生效版本 v${
-                              syncQuery.data.db_version ?? syncQuery.data.version
-                            }`}
-                            rightLabel={`本地文件 ${selectedTemplate.key}.j2`}
-                            defaultMode="split"
-                            maxHeight="30rem"
-                          />
-                        )}
-                        <p className="text-[11px] leading-relaxed text-muted">
-                          渲染时始终以数据库版本为准。若直接修改了 .j2 文件，需要在此查看差异后显式同步到数据库；显式同步会生成新版本并将模板交还系统管理（清除用户修改标记），系统自动同步不会覆盖用户修改。
-                        </p>
-                      </>
-                    )}
-                  </CardContent>
-                </Card>
-              )}
+                      )}
+                      <div className="text-[11px] text-muted">
+                        变量只用于预览/测试；真实生成时由各阶段写入，并记录在 Run 调用快照中。
+                      </div>
+                    </div>
+                  </div>
+                )}
 
-              {tab === "history" && (
-                <Card className="mt-3">
-                  <CardContent className="space-y-3">
-                    {versionsQuery.isPending ? (
-                      <div className="flex justify-center py-12">
+                {tab === "versions" && (
+                  <div className="grid gap-3 lg:grid-cols-[1fr_1fr]">
+                    <div className="space-y-2">
+                      <div className="text-[12px] font-medium">
+                        版本历史（生效：{versionsQuery.data?.effective_version ?? current.effective_version}）
+                      </div>
+                      {versionsQuery.isLoading ? (
                         <Spinner />
+                      ) : (
+                        <div className="space-y-1.5">
+                          {(versionsQuery.data?.versions ?? []).map((version) => (
+                            <div
+                              key={version.version}
+                              className="rounded-md border border-border p-2 text-[11.5px]"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-medium">{version.version}</span>
+                                {version.active ? (
+                                  <Badge tone="success">当前生效</Badge>
+                                ) : null}
+                                <Badge tone="muted">{version.source}</Badge>
+                                <span className="font-mono text-[10.5px] text-muted">
+                                  {version.content_hash?.slice(0, 8)}
+                                </span>
+                                <span className="text-muted">{version.created_at || ""}</span>
+                              </div>
+                              {version.note && (
+                                <div className="mt-1 text-muted">{version.note}</div>
+                              )}
+                              {!version.active && (
+                                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={publishMutation.isPending}
+                                    onClick={() => publishMutation.mutate(version.version)}
+                                  >
+                                    发布为此版本
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={rollbackMutation.isPending}
+                                    onClick={() => rollbackMutation.mutate(version.version)}
+                                  >
+                                    回滚到此版本
+                                  </Button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 text-[12px] font-medium">
+                        <Diff className="h-3.5 w-3.5" /> Prompt Diff
                       </div>
-                    ) : versionsQuery.isError ? (
-                      <ErrorState
-                        message={
-                          ((versionsQuery.error as ApiError) ??
-                            new Error("加载历史版本失败")).message
-                        }
-                      />
-                    ) : versions.length === 0 ? (
-                      <EmptyState
-                        title="暂无历史版本"
-                        hint="保存、同步或回滚后会生成版本记录"
-                      />
-                    ) : (
-                      <div className="grid gap-4 lg:grid-cols-2">
-                        <div className="space-y-2">
-                          <div className="flex items-center gap-1.5 text-[12px] font-semibold">
-                            <History size={13} />
-                            版本历史（共 {versions.length} 条，永不覆盖）
-                          </div>
-                          <div className="max-h-[30rem] space-y-1.5 overflow-y-auto pr-1">
-                            {versions.map((version, index) => (
-                              <VersionRow
-                                key={`${version.version}-${version.created_at}-${index}`}
-                                version={version}
-                                active={viewVersion === version.version}
-                                restoring={restoreMutation.isPending}
-                                onView={() => setViewVersion(version.version)}
-                                onRestore={() => setRestoreTarget(version.version)}
-                              />
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="text-[11px]">
+                          <div className="mb-1 text-muted">旧版本</div>
+                          <Select
+                            value={fromVersion}
+                            onChange={(e) => setFromVersion(e.target.value)}
+                          >
+                            {(versionsQuery.data?.versions ?? []).map((version) => (
+                              <option key={version.version} value={version.version}>
+                                {version.version}
+                              </option>
                             ))}
+                          </Select>
+                        </label>
+                        <label className="text-[11px]">
+                          <div className="mb-1 text-muted">新版本</div>
+                          <Select
+                            value={toVersion}
+                            onChange={(e) => setToVersion(e.target.value)}
+                          >
+                            {(versionsQuery.data?.versions ?? []).map((version) => (
+                              <option key={version.version} value={version.version}>
+                                {version.version}
+                              </option>
+                            ))}
+                          </Select>
+                        </label>
+                      </div>
+                      {diffError && <div className="text-[12px] text-danger">{diffError}</div>}
+                      {diffQuery.isLoading ? (
+                        <Spinner />
+                      ) : diffQuery.data ? (
+                        <div className="rounded-md border border-border p-2 text-[11.5px]">
+                          <div className="mb-1 text-muted">
+                            {diffQuery.data.identical
+                              ? "两个版本内容一致"
+                              : `${diffQuery.data.from_version} → ${diffQuery.data.to_version}`}
                           </div>
+                          <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+                            {diffQuery.data.diff || "（无差异）"}
+                          </pre>
                         </div>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
 
-                        <div className="space-y-3">
-                          <div>
-                            <div className="mb-1 flex items-center gap-1.5 text-[12px] font-semibold">
-                              <FileText size={13} />
-                              版本内容 {viewVersion ? `v${viewVersion}` : ""}
+                {tab === "test" && (
+                  <div className="space-y-3">
+                    <div className="grid gap-2 rounded-md bg-slate-50 p-2 sm:grid-cols-[1fr_1fr_auto]">
+                      <label className="text-[11.5px]">
+                        <div className="mb-1 text-muted">temperature</div>
+                        <Input
+                          className="h-8 text-xs"
+                          value={temperature}
+                          onChange={(e) => setTemperature(e.target.value)}
+                        />
+                      </label>
+                      <label className="text-[11.5px]">
+                        <div className="mb-1 text-muted">max_tokens</div>
+                        <Input
+                          className="h-8 text-xs"
+                          value={maxTokens}
+                          onChange={(e) => setMaxTokens(e.target.value)}
+                        />
+                      </label>
+                      <div className="flex items-end">
+                        <Button
+                          size="sm"
+                          disabled={
+                            testMutation.isPending ||
+                            Boolean(parsedVariables.error)
+                          }
+                          onClick={() => testMutation.mutate()}
+                        >
+                          <Beaker className="h-3.5 w-3.5" />
+                          {testMutation.isPending ? "调用模型测试中…" : "调用模型测试"}
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="text-[11px] text-muted">
+                      测试会独立调用当前生效模型并记录 prompt_id、版本、哈希、模板、变量、模型参数、tokens、延迟与脱敏输出；不写入文章。
+                    </div>
+                    {testError && <div className="text-[12px] text-danger">{testError}</div>}
+                    <details className="rounded-md border border-border p-2 text-[11.5px]">
+                      <summary className="cursor-pointer font-medium">
+                        最近测试任务（{testRunsQuery.data?.total ?? 0}）
+                      </summary>
+                      <div className="mt-2 space-y-1.5">
+                        {(testRunsQuery.data?.items ?? []).map((run) => (
+                          <button
+                            key={run.id}
+                            type="button"
+                            onClick={() => setTestResult(run)}
+                            className="block w-full cursor-pointer rounded border border-border p-1.5 text-left hover:border-primary/40"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted">
+                              <span className="font-mono">{run.prompt_version}</span>
+                              <span>{run.model || "—"}</span>
+                              <span>
+                                tokens {run.input_tokens ?? "—"} / {run.output_tokens ?? "—"}
+                              </span>
+                              <span>{run.latency_ms ?? "—"} ms</span>
+                              <span>{run.created_at || ""}</span>
                             </div>
-                            <pre className="max-h-56 overflow-auto rounded-md border border-border bg-muted-bg/30 p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap">
-                              {viewingVersionContent || "（无内容）"}
-                            </pre>
-                          </div>
-
-                          <div className="space-y-2 rounded-md border border-border p-2.5">
-                            <div className="flex items-center gap-1.5 text-[12px] font-semibold">
-                              <GitCompareArrows size={13} />
-                              两个版本之间的 Diff
+                            <div className="mt-0.5 truncate text-[11px]">
+                              {run.raw_output || run.error}
                             </div>
-                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                              <label className="flex items-center gap-1">
-                                基准
-                                <Select
-                                  className="h-7 w-24 text-[11px]"
-                                  aria-label="基准版本"
-                                  value={compareFrom ?? ""}
-                                  onChange={(event) =>
-                                    setCompareFrom(Number(event.target.value))
-                                  }
-                                >
-                                  {uniqueVersions.map((item) => (
-                                    <option key={item.version} value={item.version}>
-                                      v{item.version}
-                                    </option>
-                                  ))}
-                                </Select>
-                              </label>
-                              <span className="text-muted">→</span>
-                              <label className="flex items-center gap-1">
-                                对比
-                                <Select
-                                  className="h-7 w-24 text-[11px]"
-                                  aria-label="对比版本"
-                                  value={compareTo ?? ""}
-                                  onChange={(event) =>
-                                    setCompareTo(Number(event.target.value))
-                                  }
-                                >
-                                  {uniqueVersions.map((item) => (
-                                    <option key={item.version} value={item.version}>
-                                      v{item.version}
-                                    </option>
-                                  ))}
-                                </Select>
-                              </label>
-                            </div>
-                            <DiffViewer
-                              segments={versionDiffSegments}
-                              leftLabel={`版本 v${compareFrom ?? "-"}`}
-                              rightLabel={`版本 v${compareTo ?? "-"}`}
-                              defaultMode="inline"
-                              maxHeight="22rem"
-                            />
-                          </div>
+                          </button>
+                        ))}
+                      </div>
+                    </details>
+                    {testResult && (
+                      <div className="space-y-2 rounded-md border border-border p-3 text-[11.5px]">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge tone="info">{testResult.prompt_id || testResult.prompt_key}</Badge>
+                          <span>版本 {testResult.prompt_version}</span>
+                          <span className="font-mono">
+                            {testResult.prompt_hash?.slice(0, 8)}
+                          </span>
+                          <span>模型 {testResult.model}</span>
+                          <span>参数 {pretty(testResult.model_parameters)}</span>
+                          <span>
+                            tokens {testResult.input_tokens ?? "—"} /{" "}
+                            {testResult.output_tokens ?? "—"}
+                          </span>
+                          <span>延迟 {testResult.latency_ms ?? "—"} ms</span>
+                          {testResult.redacted ? <Badge tone="muted">已脱敏</Badge> : null}
                         </div>
+                        <details open className="text-[11.5px]">
+                          <summary className="cursor-pointer font-medium">真实渲染 Prompt</summary>
+                          <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+                            {testResult.rendered_prompt}
+                          </pre>
+                        </details>
+                        <details open className="text-[11.5px]">
+                          <summary className="cursor-pointer font-medium">原始模型输出</summary>
+                          <pre className="mt-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+                            {testResult.error || testResult.raw_output || "（无输出）"}
+                          </pre>
+                        </details>
                       </div>
                     )}
-                  </CardContent>
-                </Card>
-              )}
+                  </div>
+                )}
 
-              {tab === "variables" && (
-                <Card className="mt-3">
-                  <CardContent className="space-y-4">
-                    <div>
-                      <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
-                        <Braces size={13} />
-                        模板变量
-                        <Badge tone="muted">{variables.length}</Badge>
-                      </div>
-                      {variables.length === 0 ? (
-                        <div className="text-[12px] text-muted">
-                          当前模板未声明 Jinja2 变量（或内容尚未通过语法解析）。
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {variables.map((name) => (
+                {tab === "runs" && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-end gap-2 rounded-md bg-slate-50 p-2">
+                      <label className="min-w-64 flex-1 text-[11.5px]">
+                        <div className="mb-1 text-muted">生成 Run（Job ID）</div>
+                        <Input
+                          className="h-8 text-xs"
+                          placeholder="粘贴生成任务 ID 或从 Run 详情页跳转"
+                          value={runJobInput}
+                          onChange={(e) => setRunJobInput(e.target.value)}
+                        />
+                      </label>
+                      <Button
+                        size="sm"
+                        disabled={!runJobInput.trim()}
+                        onClick={() => {
+                          const id = runJobInput.trim();
+                          setRunJobId(id);
+                          setRunStageKey("");
+                          setSearchParams({ key: selectedKey, job: id }, { replace: true });
+                        }}
+                      >
+                        加载 Run
+                      </Button>
+                    </div>
+                    {runError && <div className="text-[12px] text-danger">{runError}</div>}
+                    {runReplayQuery.isLoading && <Spinner />}
+                    {runReplayQuery.data && (
+                      <div className="grid gap-3 lg:grid-cols-[240px_1fr]">
+                        <div className="space-y-1.5">
+                          <div className="text-[12px] font-medium">
+                            Pipeline 阶段（{replayStages.length}）
+                          </div>
+                          {replayStages.map((stage) => (
                             <button
-                              key={name}
+                              key={`${stage.stage_key}-${stage.run_id}`}
                               type="button"
-                              onClick={() => handleCopyVariable(name)}
-                              title="点击复制变量占位符"
-                              className="inline-flex cursor-pointer items-center rounded-md border border-border bg-muted-bg/40 px-2 py-1 font-mono text-[11px] transition-colors hover:border-primary/40 hover:text-primary"
+                              onClick={() => setRunStageKey(stage.stage_key)}
+                              className={cn(
+                                "block w-full cursor-pointer rounded-md border p-2 text-left text-[11.5px]",
+                                selectedStage?.stage_key === stage.stage_key
+                                  ? "border-primary bg-primary/5"
+                                  : "border-border hover:border-primary/40",
+                              )}
                             >
-                              {`{{ ${name} }}`}
+                              <div className="font-medium">{stage.stage_label}</div>
+                              <div className="mt-0.5 text-[10.5px] text-muted">
+                                {stage.stage_key} · {stage.status} ·{" "}
+                                {stage.prompt_key || "—"} · {stage.calls.length} 次调用
+                              </div>
                             </button>
                           ))}
                         </div>
-                      )}
-                      <p className="mt-1.5 text-[11px] text-muted">
-                        变量由后端基于 Jinja2 AST 静态提取；
-                        {validation
-                          ? "当前展示草稿校验结果。"
-                          : "当前展示生效版本变量，编辑后点击「语法校验」可刷新草稿变量。"}
-                      </p>
-                    </div>
-
-                    <div>
-                      <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
-                        <Layers size={13} />
-                        调用阶段
-                        <Badge tone="muted">{stages.length}</Badge>
+                        <div className="space-y-2">
+                          {runReplayQuery.data.style?.resolution && (
+                            <details className="rounded-md border border-border p-2 text-[11.5px]">
+                              <summary className="cursor-pointer font-medium">
+                                本次 Run 生效风格与冲突诊断
+                              </summary>
+                              <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 text-[11px]">
+                                {pretty(runReplayQuery.data.style.resolution)}
+                              </pre>
+                            </details>
+                          )}
+                          {selectedStage ? (
+                            selectedStage.calls.length > 0 ? (
+                              selectedStage.calls.map((call, index) => (
+                                <CallCard key={`${selectedStage.stage_key}-${index}`} call={call} />
+                              ))
+                            ) : (
+                              <EmptyState
+                                title="该阶段无模型调用"
+                                hint="本地确定性阶段只记录输出，不调用模型。"
+                              />
+                            )
+                          ) : (
+                            <EmptyState title="没有阶段记录" />
+                          )}
+                        </div>
                       </div>
-                      {stages.length === 0 ? (
-                        <div className="rounded-md border border-border bg-muted-bg/30 p-3 text-[12px] text-muted">
-                          当前未检测到调用（确定性阶段或历史模板）。
-                        </div>
-                      ) : (
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          {stages.map((stage, index) => (
-                            <div
-                              key={`${stage.stage}-${index}`}
-                              className="rounded-md border border-border p-2.5"
-                            >
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[12px] font-medium">
-                                  {stage.label}
-                                </span>
-                                <Badge tone={stage.kind === "service" ? "info" : "primary"}>
-                                  {stage.kind === "service" ? "服务调用" : "管线阶段"}
-                                </Badge>
-                              </div>
-                              <div className="mt-1 font-mono text-[10.5px] text-muted">
-                                {stage.stage}
-                                {stage.detail ? ` · ${stage.detail}` : ""}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </CardContent>
-                </Card>
-              )}
-            </>
-          )}
-        </main>
-      </div>
-
-      <ConfirmDialog
-        open={confirmSyncOpen}
-        onClose={() => setConfirmSyncOpen(false)}
-        onConfirm={() => syncMutation.mutate()}
-        title="同步本地文件到数据库"
-        message={`将用本地 ${selectedKey}.j2 覆盖数据库当前版本并生成新版本；模板将交还系统管理（清除用户修改标记）。历史版本仍会保留。`}
-        confirmLabel="确认同步"
-      />
-
-      <ConfirmDialog
-        open={restoreTarget !== null}
-        onClose={() => setRestoreTarget(null)}
-        onConfirm={() => {
-          if (restoreTarget !== null) restoreMutation.mutate(restoreTarget);
-        }}
-        title={`回滚到 v${restoreTarget ?? ""}`}
-        message="将基于该历史版本内容生成一个新版本（不会删除或覆盖任何历史版本），并标记为用户修改，系统自动同步不会覆盖它。"
-        confirmLabel="确认回滚"
-      />
-    </div>
-  );
-}
-
-function VersionRow({
-  version,
-  active,
-  restoring,
-  onView,
-  onRestore,
-}: {
-  version: PromptVersionInfo;
-  active: boolean;
-  restoring: boolean;
-  onView: () => void;
-  onRestore: () => void;
-}) {
-  return (
-    <div
-      className={cn(
-        "rounded-md border p-2.5 text-[12px] transition-colors",
-        active ? "border-primary/50 bg-primary/[0.03]" : "border-border",
-      )}
-    >
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={onView}
-          className="cursor-pointer font-semibold text-primary hover:underline"
-        >
-          v{version.version}
-        </button>
-        <Badge tone={versionSourceTone(version.source)}>
-          {SOURCE_LABELS[version.source] ?? version.source}
-        </Badge>
-        {version.is_current && <Badge tone="success">当前生效</Badge>}
-        <span className="ml-auto text-[10.5px] text-muted">
-          {formatTime(version.created_at)}
-        </span>
-      </div>
-      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted">
-        <span className="font-mono">hash {shortHash(version.content_hash)}</span>
-        <span>{version.chars} 字符</span>
-        {version.note && <span>备注：{version.note}</span>}
-      </div>
-      <div className="mt-1.5 flex gap-1.5">
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-6 px-2 text-[11px]"
-          onClick={onView}
-        >
-          查看内容
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-6 px-2 text-[11px]"
-          onClick={onRestore}
-          disabled={version.is_current || restoring}
-        >
-          <RotateCcw size={11} /> 回滚到此版本
-        </Button>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : null}
+          </CardContent>
+        </Card>
       </div>
     </div>
   );

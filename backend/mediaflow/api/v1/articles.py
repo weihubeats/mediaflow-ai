@@ -24,8 +24,8 @@ from mediaflow.api.schemas import (
     iso_z,
 )
 from mediaflow.core.errors import NotFoundError, ValidationError
+from mediaflow.generation.profiles import normalize_article_type_label as normalize_article_type
 from mediaflow.models.article import ARTICLE_STATUS_LABELS, ARTICLE_STATUSES
-from mediaflow.pipeline.article_types import normalize_article_type
 from mediaflow.services.article_service import load_tags
 
 router = APIRouter(prefix="/articles", tags=["articles"])

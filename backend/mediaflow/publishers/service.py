@@ -68,13 +68,23 @@ from mediaflow.publishers.renderers import get_renderer
 from mediaflow.publishers.theme_service import ThemeService
 from mediaflow.publishers.themes import Theme, theme_snapshot
 from mediaflow.publishers.thread import ThreadComposer, validate_thread_tweets
-from mediaflow.quality.publish_gate import (
-    build_quality_confirmation,
-    evaluate_publish_quality_gate,
+from mediaflow.publishing_gate import (
+    build_gate_confirmation as build_quality_confirmation,
+)
+from mediaflow.publishing_gate import (
+    evaluate_publish_validation_gate as evaluate_publish_quality_gate,
+)
+from mediaflow.publishing_gate import (
+    gate_audit_meta as quality_audit_meta,
+)
+from mediaflow.publishing_gate import (
+    gate_warning_items as quality_warning_items,
+)
+from mediaflow.publishing_gate import (
     hash_content,
-    load_latest_valid_quality_report,
-    quality_audit_meta,
-    quality_warning_items,
+)
+from mediaflow.publishing_gate import (
+    load_latest_valid_validation_report as load_latest_valid_quality_report,
 )
 from mediaflow.services.article_service import ArticleService
 from mediaflow.services.settings_service import SETTING_PUBLISH, SettingsService
@@ -257,10 +267,13 @@ class PublishService:
         return {
             "quality_gate": gate,
             "quality_report": gate.get("report"),
-            "quality_status": gate.get("status"),
+            "quality_status": gate.get("quality_state") or gate.get("status"),
+            "quality_state": gate.get("quality_state") or gate.get("status"),
+            "quality_gate_status": gate.get("status"),
             "quality_blockers": len(gate.get("blockers") or []),
             "quality_warnings": len(gate.get("warnings") or []),
             "quality_suggestions": len(gate.get("suggestions") or []),
+            "quality_fix_tasks": gate.get("fix_tasks") or [],
             "quality_requires_confirmation": bool(gate.get("requires_confirmation")),
         }
 

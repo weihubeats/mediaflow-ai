@@ -12,7 +12,6 @@ import { Badge } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Drawer } from "@/components/ui/Drawer";
 import { api } from "@/lib/api";
-import type { TitleCandidate } from "@/lib/types";
 import { formatTime } from "@/lib/utils";
 
 const PUBLICATION_STATUS_LABELS: Record<string, string> = {
@@ -36,19 +35,14 @@ export function ArticleEditorPage() {
   const editorHandle = useRef<ArticleEditorHandle | null>(null);
   const [lineageOpen, setLineageOpen] = useState(false);
 
-  // 自动查找关联的生成运行（如有，可直接在独立编辑器内复用该运行的标题候选与可靠素材）
+  // 查找该文章关联的最近生成任务（用于展示来源与跳转任务详情）
   const runsQuery = useQuery({
-    queryKey: ["pipeline-runs", "for-article", id],
-    queryFn: () => api.listRuns({ limit: 30 }),
+    queryKey: ["generation-jobs", { article_id: id }],
+    queryFn: () => api.listGenerationJobs({ article_id: id, limit: 10 }),
     enabled: Boolean(id),
   });
 
-  const matchedRun = runsQuery.data?.items.find((r) => r.article_id === id) ?? null;
-  const runDetail = useQuery({
-    queryKey: ["pipeline-run", matchedRun?.id ?? "none"],
-    queryFn: () => api.getRun(matchedRun!.id),
-    enabled: Boolean(matchedRun?.id),
-  });
+  const matchedRun = runsQuery.data?.items[0] ?? null;
 
   const lineageQuery = useQuery({
     queryKey: ["article-lineage", id],
@@ -63,19 +57,10 @@ export function ArticleEditorPage() {
 
   const initialTab = searchParams.get("panel") as Exclude<AssistDrawerTab, null> | null;
   useEffect(() => {
-    if (
-      initialTab &&
-      ["titles", "paragraph", "deai", "quality", "versions", "final", "full_ai"].includes(
-        initialTab,
-      )
-    ) {
+    if (initialTab && ["titles", "paragraph", "versions", "full_ai"].includes(initialTab)) {
       editorHandle.current?.openDrawer(initialTab);
     }
   }, [initialTab]);
-
-  const titleCandidates =
-    (runDetail.data?.stage_outputs?.title_generation?.titles as TitleCandidate[] | undefined) ??
-    [];
   const lineage = lineageQuery.data;
   const meta = lineageArticle.data;
 
@@ -84,9 +69,7 @@ export function ArticleEditorPage() {
       <ArticleEditorWorkspace
         ref={editorHandle}
         articleId={id}
-        runId={matchedRun?.id ?? null}
-        sourceId={matchedRun?.source_id ?? null}
-        initialTitleCandidates={titleCandidates}
+        sourceId={matchedRun?.source_ids?.[0] ?? null}
         headerLeft={
           <div className="flex items-center gap-2">
             <Link
@@ -290,7 +273,7 @@ export function ArticleEditorPage() {
                       className="flex items-center justify-between gap-2 rounded-md border border-border p-2"
                     >
                       <div className="min-w-0">
-                        <div className="truncate font-medium">{run.mode}</div>
+                        <div className="truncate font-medium">{run.article_type}</div>
                         <div className="text-[11px] text-muted">
                           {run.status} ｜ {formatTime(run.created_at)}
                         </div>

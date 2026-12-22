@@ -102,16 +102,16 @@ async def wait_task(client: httpx.AsyncClient, task_id: str, timeout: float = 10
 
 @pytest.fixture()
 def scripted_provider(monkeypatch):
-    """把 runner 的 Provider 构建替换为 ScriptedProvider（记录调用）。"""
-    from tests.test_pipeline import ScriptedProvider
+    """把生成编排器的 Provider 构建替换为 ScriptedProvider（记录调用/可注入失败）。"""
+    from tests.generation_helpers import ScriptedProvider
 
     provider = ScriptedProvider()
-    import mediaflow.pipeline.runner as runner_mod
+    import mediaflow.generation.orchestrator as orchestrator_mod
 
     def _fake_build(config):
         return provider
 
-    monkeypatch.setattr(runner_mod, "build_provider", _fake_build)
+    monkeypatch.setattr(orchestrator_mod, "build_provider", _fake_build)
     return provider
 
 

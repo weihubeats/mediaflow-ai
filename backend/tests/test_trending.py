@@ -266,7 +266,7 @@ async def test_compose_rejects_thin_source(client, monkeypatch):
     )
     assert task["status"] in ("FAILED", "PENDING")
     assert "正文" in (task["last_error"] or "")
-    runs = (await client.get("/api/v1/pipeline/runs")).json()
+    runs = (await client.get("/api/v1/generation/jobs")).json()
     assert runs["total"] == 0
 
 

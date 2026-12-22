@@ -10,12 +10,10 @@ from mediaflow.api.v1 import (
     article_types,
     articles,
     assets,
-    branding,
-    deai,
+    generation,
     health,
-    pipeline,
+    prompts,
     publish,
-    quality,
     render,
     settings,
     sources,
@@ -37,13 +35,11 @@ api_router.include_router(tasks.router)
 api_router.include_router(ai.router)
 api_router.include_router(trending.router)
 api_router.include_router(sources.router)
-api_router.include_router(pipeline.router)
-api_router.include_router(deai.router)
-api_router.include_router(quality.router)
+api_router.include_router(generation.router)
+api_router.include_router(prompts.router)
 api_router.include_router(style.router)
 api_router.include_router(publish.router)
 api_router.include_router(render.router)
 api_router.include_router(themes.router)
 api_router.include_router(settings.router)
-api_router.include_router(branding.router)
 api_router.include_router(system.router)

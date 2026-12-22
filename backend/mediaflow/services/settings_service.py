@@ -13,10 +13,14 @@ from copy import deepcopy
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from mediaflow.branding.config import AUTHOR_BRAND_DEFAULTS, SETTING_AUTHOR_BRAND
 from mediaflow.core.errors import NotFoundError, ValidationError
+from mediaflow.generation.profiles import (
+    SETTING_AUTHOR_PROFILE,
+    SETTING_PLATFORM_PROFILES,
+    clean_author_profile,
+    clean_platform_profiles,
+)
 from mediaflow.repositories.settings import SqlAlchemySettingRepository
-from mediaflow.style.layered_config import SETTING_STYLE_CONFIG, default_style_config
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,8 @@ SETTING_TWITTER = "twitter"
 SETTING_PUBLISH = "publish"
 SETTING_PRICING = "pricing"
 SETTING_THEMES = "custom_themes"
+# 主题作用域分配：global default_theme + platform/article_type/article overrides
+SETTING_THEME_ASSIGNMENTS = "theme_assignments"
 # 调度器内部状态：故意不放进 KNOWN_KEYS，避免出现在设置 API 或被用户覆盖
 SCHEDULER_STATE_KEY = "__scheduler_state"
 KNOWN_KEYS = (
@@ -40,8 +46,9 @@ KNOWN_KEYS = (
     SETTING_TWITTER,
     SETTING_PUBLISH,
     SETTING_PRICING,
-    SETTING_AUTHOR_BRAND,
-    SETTING_STYLE_CONFIG,
+    SETTING_AUTHOR_PROFILE,
+    SETTING_PLATFORM_PROFILES,
+    SETTING_THEME_ASSIGNMENTS,
     SETTING_THEMES,
 )
 
@@ -114,10 +121,17 @@ DEFAULT_SETTINGS: dict[str, dict] = {
         "default_currency": "USD",
         "models": {},
     },
-    # 作者品牌：老用户升级默认全部关闭，不自动改动任何旧文章
-    SETTING_AUTHOR_BRAND: deepcopy(AUTHOR_BRAND_DEFAULTS),
-    # 分层风格配置：内置默认即可生效，用户可按全局/平台/类型/组合/用户规则/范文学习覆盖
-    SETTING_STYLE_CONFIG: default_style_config(),
+    # 作者档案：只决定「如何表达」，与文章类型/内容结构/平台规则/证据解耦
+    SETTING_AUTHOR_PROFILE: clean_author_profile(None),
+    # 平台规则：只决定排版与阅读体验（标题/小标题/段落/Emoji/Markdown 约束）
+    SETTING_PLATFORM_PROFILES: clean_platform_profiles(None),
+    # 主题作用域分配：default_theme + platform_overrides/article_type_overrides/article_overrides
+    SETTING_THEME_ASSIGNMENTS: {
+        "default_theme": "default",
+        "platform_overrides": {},
+        "article_type_overrides": {},
+        "article_overrides": {},
+    },
     # 自定义排版主题（安全 JSON token，内置主题不在此存储、不可覆盖）
     SETTING_THEMES: {"themes": []},
 }
@@ -351,7 +365,7 @@ class SettingsService:
     @staticmethod
     def _merge_pricing(current: dict, patch: dict) -> dict:
         """价格表更新：models 整体替换（便于删除模型条目），并严格校验非法价格。"""
-        from mediaflow.pipeline.cost import validate_pricing
+        from mediaflow.pricing import validate_pricing
 
         candidate = {
             "default_currency": patch.get("default_currency", current.get("default_currency", "USD")),

@@ -6,7 +6,6 @@ import {
   FolderKanban,
   Images,
   ListChecks,
-  Palette,
   Send,
   WandSparkles,
 } from "lucide-react";
@@ -36,13 +35,9 @@ export function DashboardPage() {
     queryFn: () => api.listArticles({ limit: 6 }),
   });
   const runs = useQuery({
-    queryKey: ["pipeline-runs", { dashboard: true }],
-    queryFn: () => api.listRuns({ limit: 5 }),
+    queryKey: ["generation-jobs", { dashboard: true }],
+    queryFn: () => api.listGenerationJobs({ limit: 5 }),
     refetchInterval: 5_000,
-  });
-  const proposals = useQuery({
-    queryKey: ["style", "proposals"],
-    queryFn: () => api.styleProposals("PENDING"),
   });
 
   const runningTasks =
@@ -53,10 +48,10 @@ export function DashboardPage() {
     { label: "图片资产", value: info.data?.counts.assets, icon: Images, to: "/assets" },
     { label: "热点话题", value: info.data?.counts.topics, icon: Compass, to: "/trending" },
     {
-      label: "待审风格提案",
-      value: proposals.data?.length ?? 0,
-      icon: Palette,
-      to: "/style",
+      label: "生成任务",
+      value: runs.data?.total ?? 0,
+      icon: WandSparkles,
+      to: "/studio",
     },
   ];
 
@@ -117,11 +112,11 @@ export function DashboardPage() {
             </Link>
             <span>→</span>
             <Link to="/articles" className="font-medium text-foreground hover:text-primary">
-              3. 分屏精修与去 AI 味
+              3. 文章管理精修与发布前校验
             </Link>
             <span>→</span>
-            <Link to="/style" className="font-medium text-foreground hover:text-primary">
-              4. 确认终稿进化风格
+            <Link to="/settings" className="font-medium text-foreground hover:text-primary">
+              4. 作者档案与平台规则
             </Link>
             <span>→</span>
             <Link to="/publish" className="font-medium text-foreground hover:text-primary">
@@ -138,7 +133,7 @@ export function DashboardPage() {
         {/* 最近创作任务 */}
         <Card>
           <CardHeader className="flex items-center justify-between">
-            <CardTitle>最近创作管线</CardTitle>
+            <CardTitle>最近生成任务</CardTitle>
             <Link className="text-xs text-primary hover:underline" to="/studio">
               创作中心 →
             </Link>
@@ -156,7 +151,7 @@ export function DashboardPage() {
                         <div className="flex items-center gap-1.5">
                           <Badge
                             tone={
-                              run.status === "SUCCESS"
+                              run.status === "SUCCEEDED"
                                 ? "success"
                                 : run.status === "FAILED"
                                   ? "danger"
@@ -168,11 +163,11 @@ export function DashboardPage() {
                             {run.status}
                           </Badge>
                           <span className="truncate font-medium text-foreground">
-                            {truncate(run.selected_title || run.instruction || `${run.mode} 创作`, 22)}
+                            {truncate(run.custom_instruction || `${run.article_type} 生成`, 22)}
                           </span>
                         </div>
                         <div className="mt-0.5 text-[10.5px] text-muted">
-                          {run.completed_stages.length}/20 阶段 · {formatTime(run.created_at)}
+                          {run.current_stage || "waiting"} · {formatTime(run.created_at)}
                         </div>
                       </div>
                       <ArrowRight size={13} className="shrink-0 text-muted" />

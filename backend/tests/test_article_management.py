@@ -18,6 +18,7 @@ from sqlalchemy import create_engine, func, select, text
 from mediaflow.app import create_app
 from mediaflow.config import Settings
 from mediaflow.db.engine import MIGRATIONS_DIR, run_migrations
+from mediaflow.generation.models import GenerationJob
 from mediaflow.models.article import (
     ArticlePublication,
     ArticleRepoLink,
@@ -26,7 +27,6 @@ from mediaflow.models.article import (
     ArticleTopicLink,
 )
 from mediaflow.models.asset import Asset
-from mediaflow.models.pipeline import GenerationRun
 from mediaflow.models.source import Source
 from mediaflow.models.topic import TrendingTopic
 
@@ -447,12 +447,12 @@ async def test_lineage_associations_and_publication_isolation(app, client: httpx
             height=64,
             format="PNG",
         )
-        run = GenerationRun(
+        run = GenerationJob(
             article_id=aid,
-            source_id=manual_source["id"],
-            mode="technical",
-            instruction="链路测试",
-            extra={"source_ids": [manual_source["id"]]},
+            source_ids=[manual_source["id"]],
+            article_type="deep_analysis",
+            custom_instruction="链路测试",
+            config={"article_type": "deep_analysis", "source_ids": [manual_source["id"]]},
         )
         session.add_all([asset, run])
         await session.commit()

@@ -18,10 +18,10 @@ from mediaflow.ai.base import GenerateRequest
 from mediaflow.ai.factory import build_provider
 from mediaflow.core.errors import NotFoundError, ValidationError
 from mediaflow.db.base import utcnow
+from mediaflow.generation.prompt_store import PromptStore
 from mediaflow.models.source import SOURCE_FETCHED
 from mediaflow.models.task import TASK_CANCELLED, TASK_FAILED, TASK_SUCCESS
 from mediaflow.models.topic import TOPIC_STATUSES, TrendingTopic
-from mediaflow.pipeline.prompts import PromptManager
 from mediaflow.repositories.topics import SqlAlchemyTopicRepository
 from mediaflow.services.settings_service import SETTING_TRENDING, SETTING_TWITTER, SettingsService
 from mediaflow.tasks.context import TaskCancelledError, TaskContext
@@ -79,7 +79,7 @@ class TrendingService:
         self._factory = session_factory
         self._tasks = task_service
         self._settings = settings_service
-        self._prompts = PromptManager(session_factory)
+        self._prompts = PromptStore(session_factory)
 
     async def list_topics(
         self,
@@ -266,10 +266,27 @@ class TrendingService:
                 "published_at": topic.published_at.isoformat() if topic.published_at else "",
                 "category": topic.category,
             }
-        prompt, _version = await self._prompts.render("trending_analyze", snapshot)
+        rendered = await self._prompts.render(
+            "gen_trending_analyze",
+            {
+                "title": snapshot["title"],
+                "content": "\n".join(
+                    part
+                    for part in (
+                        snapshot.get("summary") or "",
+                        f"来源：{snapshot.get('source')}",
+                        f"指标：{snapshot.get('metric')}",
+                        f"链接：{snapshot.get('url')}",
+                    )
+                    if part
+                ),
+            },
+        )
         ai_config = await self._settings.get("ai")
         provider = build_provider(ai_config)
-        result = await provider.generate(GenerateRequest(prompt=prompt, max_tokens=1800, temperature=0.3))
+        result = await provider.generate(
+            GenerateRequest(prompt=rendered.text, max_tokens=1800, temperature=0.3)
+        )
         parsed = _parse_analysis(result.text)
         origin = {
             "title": snapshot["title"],
@@ -337,27 +354,30 @@ class TrendingService:
         if related:
             instruction += "相关线索（未核实全文）：\n" + "\n".join(f"- {item}" for item in related)
 
-        created = await services.pipeline_service.create_run(
-            mode="technical",
-            source_id=source.id,
-            instruction=instruction,
-            target_words=1800,
-            platform="generic",
-            article_type="tech_analysis",
-            use_style=True,
-            auto_deai=True,
-            auto_title=True,
+        from mediaflow.generation.service import GenerationService
+
+        generation_service = getattr(services, "generation_service", None) or GenerationService(
+            self._factory, task_service=self._tasks
         )
+        created = await generation_service.create_job(
+            {
+                "article_type": "deep_analysis",
+                "source_ids": [source.id],
+                "custom_instruction": instruction,
+                "target_words": 1800,
+                "platform": "generic",
+            }
+        )
+        job_id = created["job"]["id"]
         pipeline_task_id = created["task_id"]
         finished = await self._wait_task(pipeline_task_id, timeout=150)
-        if finished.status != TASK_SUCCESS:
-            raise ValidationError(f"文章生成失败：{finished.last_error or finished.status}")
-        run = created["run"]
-        run_id = run.id if hasattr(run, "id") else run["id"]
-        article_id = getattr(run, "article_id", None) or (run.get("article_id") if isinstance(run, dict) else None)
-        if article_id is None:
-            detail = await services.pipeline_service.get_run(run_id)
-            article_id = detail.get("article_id") if isinstance(detail, dict) else getattr(detail, "article_id", None)
+        job = await generation_service.get_job(job_id)
+        if finished.status != TASK_SUCCESS or job.get("status") != "SUCCEEDED":
+            raise ValidationError(
+                f"文章生成失败：{job.get('error_message') or finished.last_error or finished.status}"
+            )
+        run_id = job_id
+        article_id = job.get("article_id")
 
         if article_id is not None:
             # 关联内容生产链路：热点选题 + 来源素材 + 创建来源（trending）
@@ -384,6 +404,7 @@ class TrendingService:
             "topic_id": topic_id,
             "source_id": source.id,
             "run_id": run_id,
+            "job_id": job_id,
             "article_id": article_id,
             "pipeline_task_id": pipeline_task_id,
             "content_chars": len(body),

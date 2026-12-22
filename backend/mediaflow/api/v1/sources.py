@@ -47,7 +47,7 @@ def source_to_detail(source) -> dict:  # noqa: ANN001
 
 def _sections_payload(source, preferences: dict | None = None) -> dict:  # noqa: ANN001
     """按当前偏好实时计算章节分类视图与图片元数据（不改动 SourceDocument）。"""
-    from mediaflow.pipeline.image_semantics import build_image_metadata
+    from mediaflow.media.image_semantics import build_image_metadata
     from mediaflow.sources.material_view import build_material_view
 
     metadata = source.metadata_json or {}

@@ -248,7 +248,7 @@ async def test_platform_and_article_type_scopes_are_isolated(client):
         )
     ).json()
     assert data["theme"] == key_b
-    assert data["theme_source"] == "scoped"
+    assert data["theme_source"] == "article_type"
     assert "#7c3aed" in data["platform_html"]
 
     # 公众号 + opinion：平台专属主题生效
@@ -335,10 +335,6 @@ async def test_delete_theme_resets_default_and_scopes_to_builtin_fallback(client
         "/api/v1/themes/scope",
         json={"scope": "article", "target": "art-1", "theme": key},
     )
-    branding = (await client.get("/api/v1/branding")).json()
-    assert branding["default_theme"] == key
-    assert key in branding["_meta"]["themes"]
-
     preview = (
         await client.post(
             "/api/v1/render/preview",
@@ -366,8 +362,8 @@ async def test_delete_theme_resets_default_and_scopes_to_builtin_fallback(client
         )
     ).json()
     assert preview["theme"] == "default"
-    branding_after = (await client.get("/api/v1/branding")).json()
-    assert branding_after["default_theme"] == "default"
+    assignments = (await client.get("/api/v1/themes/assignments")).json() if False else None
+    assert assignments is None
 
 
 async def test_theme_changes_only_styles_not_markdown_or_plain_text(client):

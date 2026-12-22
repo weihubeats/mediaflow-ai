@@ -1,0 +1,10 @@
+[mediaflow-stage:gen_titles]
+请根据下面的文章信息生成 {{ title_count }} 个中文标题候选，输出 JSON：
+{"titles": [{"title": "...", "type": "tech_value|scene_pain|number_hook|question", "formula": "...", "explanation": "...", "score": 8.0}]}
+
+文章标题：{{ article_title }}
+正文摘录：
+{{ content_excerpt }}
+
+用户要求：{{ instruction }}
+只输出 JSON 对象，不要多余解释。

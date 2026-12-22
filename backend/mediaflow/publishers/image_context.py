@@ -13,11 +13,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mediaflow.media.image_semantics import build_image_metadata
+from mediaflow.media.images import build_image_refs
 from mediaflow.models.article import ArticleSourceLink
 from mediaflow.models.asset import Asset
 from mediaflow.models.source import Source
-from mediaflow.pipeline.image_semantics import build_image_metadata
-from mediaflow.pipeline.images import build_image_refs
 from mediaflow.publishers.markdown_normalizer import normalize_markdown
 from mediaflow.publishers.markdown_validation import (
     ImageValidationContext,

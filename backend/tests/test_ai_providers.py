@@ -15,7 +15,6 @@ from mediaflow.ai.config import (
 )
 from mediaflow.ai.factory import build_provider
 from mediaflow.core.errors import ValidationError
-from tests.test_pipeline import _wait_run_status
 
 DEEPSEEK = {
     "id": "deepseek",
@@ -275,43 +274,6 @@ def test_factory_builds_selected_provider_entry():
     except ValidationError as exc:
         assert "缺地址服务" in str(exc)
         assert "base_url" in str(exc)
-
-
-async def test_pipeline_run_snapshot_records_provider_and_resume_keeps_it(
-    client, scripted_provider
-):
-    """运行快照记录 provider_id/provider_label；断点续跑沿用快照，不随设置切换漂移。"""
-    resp = await client.put("/api/v1/settings/ai", json=_multi_provider_payload("deepseek"))
-    assert resp.status_code == 200, resp.text
-
-    resp = await client.post(
-        "/api/v1/pipeline/runs",
-        json={
-            "mode": "creative",
-            "manual_text": "性能优化工具素材：顺序写速度提升 42%，默认开启 WAL 模式。",
-            "manual_title": "性能优化工具",
-            "target_words": 1500,
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    run_id = resp.json()["run"]["id"]
-    run = await _wait_run_status(client, run_id)
-    assert run["status"] == "SUCCESS", run.get("error_message")
-    snapshot = run["config_snapshot"]
-    assert snapshot["provider_id"] == "deepseek"
-    assert snapshot["provider_label"] == "DeepSeek 官方"
-    assert snapshot["model"] == "deepseek-chat"
-
-    # 切换到另一个供应商后从 outline 断点续跑：快照仍固定为 deepseek
-    resp = await client.put("/api/v1/settings/ai", json=_multi_provider_payload("siliconflow"))
-    assert resp.status_code == 200, resp.text
-    resp = await client.post(f"/api/v1/pipeline/runs/{run_id}/resume", json={"from_stage": "outline"})
-    assert resp.status_code == 200, resp.text
-    resumed = await _wait_run_status(client, run_id)
-    assert resumed["status"] == "SUCCESS", resumed.get("error_message")
-    assert resumed["config_snapshot"]["provider_id"] == "deepseek"
-    assert resumed["config_snapshot"]["provider_label"] == "DeepSeek 官方"
-    assert resumed["config_snapshot"]["model"] == "deepseek-chat"
 
 
 # ---------------------------------------------------------------------------

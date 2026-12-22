@@ -63,8 +63,9 @@ function TaskRow({ task }: { task: TaskItem }) {
           )}
         </div>
         <div className="flex shrink-0 gap-1.5">
-          {task.type === "pipeline_generate" && Boolean(task.payload?.run_id) && (
-            <Link to={`/studio/runs/${String(task.payload.run_id)}`}>
+          {task.type === "generation_run" &&
+            Boolean(task.payload?.job_id ?? task.payload?.run_id) && (
+            <Link to={`/studio/runs/${String(task.payload?.job_id ?? task.payload?.run_id)}`}>
               <Button variant="outline" size="sm">
                 <ExternalLink size={12} /> 任务详情页
               </Button>
@@ -88,7 +89,7 @@ function TaskRow({ task }: { task: TaskItem }) {
 
       {/* Pipeline 任务不展示估算百分比（阶段进度见任务详情页）；其它任务按真实进度展示 */}
       {task.status === "RUNNING" &&
-        task.type !== "pipeline_generate" &&
+        task.type !== "generation_run" &&
         task.progress > 1 && <ProgressBar value={task.progress} className="mt-2" />}
 
       {showLogs && (

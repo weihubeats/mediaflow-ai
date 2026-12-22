@@ -247,7 +247,7 @@ class SourceService:
 
     async def update_material_filter(self, source_id: str, payload: dict) -> dict:
         """保存素材过滤偏好（策略/手动分类/恢复开关）；只改 metadata_json，原文与 document 不变。"""
-        from mediaflow.pipeline.image_semantics import normalize_image_preferences
+        from mediaflow.media.image_semantics import normalize_image_preferences
         from mediaflow.sources.material_view import STRATEGIES, normalize_overrides
 
         body = payload if isinstance(payload, dict) else {}
