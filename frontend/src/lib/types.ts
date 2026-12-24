@@ -3451,7 +3451,7 @@ export interface StyleCompareFeedbackPayload {
   add_to_learning?: boolean;
 }
 
-// ---- 新生成架构（15 阶段 Pipeline：generation_jobs / generation_stage_runs） ----
+// ---- 新生成架构（16 阶段 Pipeline：generation_jobs / generation_stage_runs） ----
 
 export interface ArticleStructureBlueprint {
   role: string;
@@ -3620,6 +3620,8 @@ export interface AuthorProfileData {
   self_reference: string;
   fixed_opening: string;
   fixed_ending: string;
+  opening_enabled: boolean;
+  ending_enabled: boolean;
   common_vocabulary: string[];
   sentence_length: string;
   paragraph_habit: string;
@@ -4031,9 +4033,15 @@ export interface GenerationCreatePayload {
 
   platform?: string;
   article_type?: string;
+  /** 文章形态：quick_take 轻量推荐 / deep_review 深度评估；留空按深度评估处理 */
+  writing_profile?: "quick_take" | "deep_review" | "";
   target_audience?: string;
   content_goal?: string;
   target_words?: number;
+  /** 字数策略：free 默认自由写作；target/range/platform_limit 需显式启用 */
+  word_mode?: "free" | "target" | "range" | "platform_limit" | "";
+  word_min?: number;
+  word_max?: number;
   tone?: string;
   author_profile?: { enabled?: boolean } | boolean | Record<string, unknown>;
   custom_instruction?: string;
@@ -4189,6 +4197,9 @@ export interface RegenerationPayload {
   target_audience?: string;
   content_goal?: string;
   target_words?: number;
+  word_mode?: "free" | "target" | "range" | "platform_limit" | "";
+  word_min?: number;
+  word_max?: number;
   tone?: string;
   author_profile?: { enabled?: boolean } | boolean | Record<string, unknown>;
   model?: string;

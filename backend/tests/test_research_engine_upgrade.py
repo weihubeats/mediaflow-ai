@@ -346,9 +346,10 @@ async def test_source_url_is_traceable_from_evidence_store_to_final_article(
     content = job["final_article"]["content"]
     assert article["content"] == content
     assert "## 参考来源" in content
-    assert source_ev["citation_url"] in content
-    assert source_ev["source_url"] in content or source_ev["citation_url"] in content
-    assert readme_ev["citation_url"] in content
+    # 默认 auto 策略：GitHub 仓库折叠成一条仓库主页链接，不再逐条列 blob 行号
+    assert "https://github.com/demo/" in content
+    assert "/src/engine.py#L1-L" not in content
+    assert content.count("](https://github.com/") == 1
     # 引用来源使用真实证据 URL，没有编造相对路径/空链接
     refs = content.split("## 参考来源", 1)[1]
     assert "](http" in refs
@@ -452,9 +453,16 @@ def test_reference_section_preserves_official_and_third_party_urls():
     assert merged.count("## 参考来源") == 1
     assert "https://docs.example.com/cache/guide" in merged
     assert "https://blog.thirdparty.dev/reviews/cache" in merged
-    assert "https://github.com/demo/cache/blob/main/src/cache.py#L1-L2" in merged
+    # auto 策略：GitHub 只保留一条仓库主页链接，不展开 blob 行号
+    assert "https://github.com/demo/cache" in merged
+    assert "blob" not in merged
     # 已存在的同一 URL 不重复追加
     assert merged.count("https://docs.example.com/cache/guide") == 1
+
+    detailed = attach_reference_section(
+        body, store, evidence_ids=["ev-doc", "ev-third", "ev-src"], policy="detailed"
+    )
+    assert "https://github.com/demo/cache/blob/main/src/cache.py#L1-L2" in detailed
 
 
 async def test_unsupported_technical_principle_not_written_as_certain_conclusion():

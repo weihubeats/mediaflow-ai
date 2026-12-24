@@ -47,6 +47,11 @@ from mediaflow.generation.text import (
     render_evidence_list,
 )
 from mediaflow.generation.titles import resolve_title_candidate
+from mediaflow.generation.word_policy import resolve_word_policy
+from mediaflow.generation.writing_profiles import (
+    profile_checks,
+    resolve_writing_profile,
+)
 from mediaflow.markdown.normalizer import normalize_markdown
 from mediaflow.quality.actionability import verify_actionability
 from mediaflow.quality.deterministic import (
@@ -81,6 +86,59 @@ from mediaflow.research import attach_reference_section
 analyze_structure = analyze_structure_quality
 
 
+def _profile_budget_overflow(before: str, after: str, config: Any) -> str:
+    """用户没有显式设字数时不做长度拦截；设了才禁止质量修复把正文撑出上限。"""
+    from mediaflow.generation.word_policy import resolve_word_policy
+
+    policy = resolve_word_policy(config)
+    if not policy.enforced or policy.maximum <= 0:
+        return ""
+    import re
+
+    def zh(text: str) -> int:
+        return len(re.findall(r"[\u4e00-\u9fff]", text or ""))
+
+    after_chars = zh(after)
+    if after_chars <= policy.maximum or after_chars <= zh(before):
+        return ""
+    return f"修订后正文 {after_chars} 字超出字数上限 {policy.maximum} 字，已保留原文"
+
+
+def _structure_regression(before: str, after: str) -> str:
+    """修订前后结构对比：变差就拒绝，避免「修一处坏一片」。"""
+    if after.strip() == before.strip():
+        return ""
+    from mediaflow.publishers.markdown_validation import validate_markdown_structure
+
+    def profile(text: str) -> tuple[int, int, int]:
+        try:
+            issues = validate_markdown_structure(text).get("issues") or []
+        except Exception:  # noqa: BLE001
+            return 0, 0, len(text)
+        blockers = sum(1 for item in issues if str(item.get("severity")) == "error")
+        duplicates = sum(
+            1 for item in issues if str(item.get("code")) == "duplicate_heading"
+        )
+        return blockers, duplicates, len(text)
+
+    before_blockers, before_duplicates, before_chars = profile(before)
+    after_blockers, after_duplicates, after_chars = profile(after)
+    if after_duplicates > before_duplicates:
+        return f"重复标题 {before_duplicates} → {after_duplicates}"
+    if after_blockers > before_blockers:
+        return f"结构阻断项 {before_blockers} → {after_blockers}"
+    if before_chars and after_chars < before_chars * 0.75:
+        return f"正文缩短 {before_chars} → {after_chars} 字"
+    from mediaflow.markdown.normalizer import find_duplicate_paragraphs
+
+    before_paragraph_dupes = len(find_duplicate_paragraphs(before))
+    after_paragraph_dupes = len(find_duplicate_paragraphs(after))
+    if after_paragraph_dupes > before_paragraph_dupes:
+        sample = find_duplicate_paragraphs(after)[0]
+        return f"新增重复段落（{before_paragraph_dupes} → {after_paragraph_dupes}）：{sample[:30]}"
+    return ""
+
+
 def _normalize_issue(issue: QualityIssue) -> QualityIssue:
     updates: dict[str, str] = {}
     if issue.category not in {"factual", "editorial", "structural", "platform"}:
@@ -104,11 +162,123 @@ def _normalize_issue(issue: QualityIssue) -> QualityIssue:
     return issue.model_copy(update=updates) if updates else issue
 
 
-def _claim_issues(claims: list[QualityClaim]) -> list[QualityIssue]:
+_INFERENCE_MARKERS = (
+    "推断",
+    "推测",
+    "我判断",
+    "我的判断",
+    "我倾向于",
+    "大概率",
+    "待验证",
+    "有待验证",
+    "假设",
+)
+
+
+_ARGUMENT_MARKERS = (
+    "不等于",
+    "并不意味着",
+    "不能把",
+    "不应该",
+    "值得",
+    "意味着",
+    "可能",
+    "我认为",
+    "我的判断",
+    "与其",
+    "不如",
+    "素材中没有",
+    "素材未提供",
+    "素材里没有",
+    "没有提供",
+    "降低",
+    "提升",
+    "减少",
+)
+
+
+def _is_labeled_inference(text: str) -> bool:
+    """作者已在正文明确标注为推断/判断/假设，或写成作者论证，不算把推断写成事实。"""
+    body = text or ""
+    return any(
+        marker in body for marker in _INFERENCE_MARKERS + _ARGUMENT_MARKERS
+    )
+
+
+_CLAIM_TOKEN_RE = re.compile(
+    r"`([^`]{2,60})`"
+    r"|([A-Za-z][A-Za-z0-9_.+-]{1,}|\d+(?:\.\d+)?\s*(?:%|ms|s|MB|GB|KB|个|种|条|次)?)"
+)
+_QUALITATIVE_MIN_TOKENS = 0
+
+
+def _claim_key_tokens(text: str) -> list[str]:
+    """提取可核验的关键 token：标识符、路径、命令、数字/单位。"""
+    tokens: list[str] = []
+    for backticked, bare in _CLAIM_TOKEN_RE.findall(text or ""):
+        token = (backticked or bare or "").strip()
+        if len(token) < 2:
+            continue
+        lowered = token.lower()
+        if lowered in {"the", "and", "for", "with", "this", "that", "code", "file"}:
+            continue
+        tokens.append(token)
+    return list(dict.fromkeys(tokens))
+
+
+def _evidence_mentions(tokens: list[str], store: EvidenceStore | None) -> list[str]:
+    if not tokens or store is None:
+        return []
+    haystack = "\n".join(
+        f"{item.claim}\n{item.content}".lower() for item in store.items
+    )
+    return [token for token in tokens if token.lower() in haystack]
+
+
+def _claim_issues(
+    claims: list[QualityClaim], store: EvidenceStore | None = None
+) -> list[QualityIssue]:
     issues: list[QualityIssue] = []
     for claim in claims:
         if claim.status == "supported":
             continue
+        if _is_labeled_inference(claim.text):
+            issues.append(
+                QualityIssue(
+                    category="factual",
+                    code="labeled_inference",
+                    severity="suggestion",
+                    location="正文",
+                    message=f"作者已标注为推断/判断，不计入事实错误：{claim.text[:100]}",
+                    fix_suggestion="保持「推断/我判断」等限定词，不要把该句改写成确定事实",
+                    excerpt=claim.text[:200],
+                    revision_status="confirmed",
+                )
+            )
+            continue
+        tokens = _claim_key_tokens(claim.text)
+        if tokens:
+            hits = _evidence_mentions(tokens, store)
+            enough = len(hits) >= max(2, (len(tokens) + 1) // 2) or (
+                len(tokens) == 1 and hits
+            )
+            if enough:
+                issues.append(
+                    QualityIssue(
+                        category="factual",
+                        code="claim_needs_confirmation",
+                        severity="warning",
+                        location="正文",
+                        message=(
+                            f"证据中出现相关标识（{'、'.join(hits[:3])}），"
+                            f"表述范围需人工确认：{claim.text[:100]}"
+                        ),
+                        fix_suggestion="对照证据原文确认该表述的范围与强度，必要时补上限定词",
+                        excerpt=claim.text[:200],
+                        revision_status="manual_required",
+                    )
+                )
+                continue
         code = "unsupported_claim" if claim.status == "unsupported" else "overclaimed_claim"
         message = (
             f"陈述缺少证据支持：{claim.text[:100]}"
@@ -138,6 +308,13 @@ class FactualValidationStage(Stage):
     reads = ("task_config", "editorial_brief", "evidence_store", "revision_report")
     writes = "factual_validation"
     output_model = FactualQualityReport
+    quality_conditions = (
+        "数字/单位/版本/命令与素材原文一致",
+        "无证据支持的声称被标记为 blocker 或降级",
+    )
+    accepted_warnings = ("存在需人工确认的事实问题", "证据覆盖不足但未虚构")
+    failure_conditions = ("事实审查模型调用失败", "事实报告不符合 FactualQualityReport Schema")
+    failure_disposition = "manual_fix"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> FactualQualityReport:
         config: TaskConfig = inputs.task_config
@@ -187,7 +364,7 @@ class FactualValidationStage(Stage):
             )
             claims.append(claim)
 
-        issues = dedupe_issues(deterministic.issues + _claim_issues(claims))
+        issues = dedupe_issues(deterministic.issues + _claim_issues(claims, store))
         passed = not any(item.severity == "blocker" for item in issues)
         return FactualQualityReport(
             claims=claims,
@@ -206,6 +383,13 @@ class StructuralValidationStage(Stage):
     reads = ("task_config", "platform_profile", "revision_report")
     writes = "structural_validation"
     output_model = StructuralQualityReport
+    quality_conditions = (
+        "标题层级、代码块、表格与链接结构完整",
+        "篇幅与目标字数/平台约束差异在可接受范围",
+    )
+    accepted_warnings = ("段落偏长/篇幅偏差等建议性问题",)
+    failure_conditions = ("结构报告无法生成或不符合 Schema",)
+    failure_disposition = "manual_fix"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> StructuralQualityReport:
         _ = runtime
@@ -215,6 +399,7 @@ class StructuralValidationStage(Stage):
         return analyze_structure_quality(
             revision.content,
             target_words=config.target_words,
+            word_policy=resolve_word_policy(config),
             platform_profile=proxy,
         )
 
@@ -333,6 +518,17 @@ class FinalQualityGateStage(Stage):
     )
     writes = "validation_report"
     output_model = QualityReport
+    quality_conditions = (
+        "四层质量问题全部汇总为带 location/fix_suggestion 的 Issue 列表",
+        "blocker 与 warning 分层明确，门禁状态可复现",
+    )
+    accepted_warnings = (
+        "质量状态 WARNING（发布前需人工确认）",
+        "质量状态 BLOCKED（Run 完成但禁止发布）",
+        "部分问题标记 manual_required",
+    )
+    failure_conditions = ("编辑/平台质量审查模型调用失败", "质量问题修订结果无法应用")
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> QualityReport:
         config: TaskConfig = inputs.task_config
@@ -382,7 +578,9 @@ class FinalQualityGateStage(Stage):
         base_vars: dict[str, Any] = {
             "article_title": title,
             "article_content": content,
-            "article_type_text": render_article_type_guidance(config.article_type),
+            "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
             "platform": config.platform,
             "platform_profile_text": (
                 render_platform_profile_text(platform_profile)
@@ -548,6 +746,7 @@ class FinalQualityGateStage(Stage):
             current_structural = analyze_structure_quality(
                 current,
                 target_words=config.target_words,
+                word_policy=resolve_word_policy(config),
                 platform_profile=platform_profile,
             )
             expression = evaluate_expression_style(
@@ -762,7 +961,7 @@ class FinalQualityGateStage(Stage):
                 in {"quality_source_qualification_repetition", "quality_repeated_disclaimer"}
             )
         ]
-        if source_targets:
+        if source_targets and resolve_writing_profile(config).key != "quick_take":
             before = content
             fixed_content, changes = apply_source_expression_revision(
                 content, store, issues=source_targets
@@ -818,7 +1017,7 @@ class FinalQualityGateStage(Stage):
                 "quality_paraphrased_paragraph",
             }
         ]
-        if duplicate_targets:
+        if duplicate_targets and resolve_writing_profile(config).key != "quick_take":
             before = content
             duplicate_report = current_diag["duplicates"]
             fixed_content, _changes = apply_duplicate_viewpoint_revision(
@@ -913,7 +1112,11 @@ class FinalQualityGateStage(Stage):
             ]
 
         # 3）模型局部修订循环：每个问题最多 2 次；只接受目标段落修改并保护事实
-        model_actions = {"fix_factual_claims", "revise_editorial", "revise_platform"}
+        model_actions = (
+            set()
+            if resolve_writing_profile(config).key == "quick_take"
+            else {"fix_factual_claims", "revise_editorial", "revise_platform"}
+        )
         fresh_issue_ids: set[str] = set()
 
         def add_fresh_issue(issue: QualityIssue) -> None:
@@ -1020,6 +1223,34 @@ class FinalQualityGateStage(Stage):
                     task=task.action,
                 )
                 accepted_content = normalize_markdown(protection.content).normalized
+                regression = _structure_regression(content, accepted_content)
+                if regression:
+                    register_attempts(
+                        task_issues,
+                        task_id=task.task_id,
+                        action=task.action,
+                        before=content,
+                        after=content,
+                        changed=False,
+                        still_present={item.issue_id for item in task_issues},
+                        error=f"修订后结构变差（{regression}），已保留原文",
+                    )
+                    continue
+                budget_overflow = _profile_budget_overflow(
+                    content, accepted_content, config
+                )
+                if budget_overflow:
+                    register_attempts(
+                        task_issues,
+                        task_id=task.task_id,
+                        action=task.action,
+                        before=content,
+                        after=content,
+                        changed=False,
+                        still_present={item.issue_id for item in task_issues},
+                        error=budget_overflow,
+                    )
+                    continue
                 changed = accepted_content.strip() != content.strip()
                 if changed:
                     content = accepted_content
@@ -1086,12 +1317,49 @@ class FinalQualityGateStage(Stage):
         rechecked_structural = analyze_structure_quality(
             content,
             target_words=config.target_words,
+            word_policy=resolve_word_policy(config),
             platform_profile=platform_profile,
         )
         all_issues = _merge_rechecked_issues(
             all_issues,
             [("factual", rechecked_factual.issues), ("structural", rechecked_structural.issues)],
         )
+
+        # 文章形态：轻量推荐不把“表述范围需确认”当作阻断，只提示；并做形态达成度检查
+        writing_profile = resolve_writing_profile(config)
+        if not writing_profile.gate_strict_factual:
+            soften = {
+                "overclaimed_claim",
+                "unsupported_claim",
+                "claim_needs_confirmation",
+            }
+            all_issues = [
+                issue.model_copy(update={"severity": "warning"})
+                if issue.severity == "blocker" and issue.code in soften
+                else issue
+                for issue in all_issues
+            ]
+        for check in (
+            profile_checks(
+                content,
+                writing_profile,
+                enforce_length=resolve_word_policy(config).enforced,
+            )
+            if writing_profile.key == "quick_take"
+            else []
+        ):
+            all_issues.append(
+                QualityIssue(
+                    category="editorial",
+                    code=f"profile_{check['key']}",
+                    severity="warning",
+                    location="全文",
+                    message=check["message"],
+                    fix_suggestion="按文章形态要求调整篇幅、章节数、段落密度或必备要素",
+                    revision_status="open",
+                )
+            )
+        all_issues = assign_issue_ids(dedupe_issues(all_issues))
         final_actionability_check = verify_actionability(
             content, store, article_type=article_type, brief=brief
         )
@@ -1110,6 +1378,8 @@ class FinalQualityGateStage(Stage):
                 content,
                 store,
                 evidence_ids=reference_ids,
+                policy=config.reference_policy,
+                limit=12 if (config.reference_policy or "auto") == "detailed" else 4,
             )
             if content_with_references != content:
                 content = normalize_markdown(content_with_references).normalized
@@ -1522,6 +1792,13 @@ class PublishingStage(Stage):
     reads = ("task_config", "final_article", "validation_report", "platform_profile")
     writes = "publication_package"
     output_model = PublicationPackage
+    quality_conditions = (
+        "文章成功落库并返回 article_id",
+        "发布包的 gate_status / ready_to_publish 与质量报告一致",
+    )
+    accepted_warnings = ("质量门禁 BLOCKED/WARNING 时仍生成发布包供预览",)
+    failure_conditions = ("文章落库失败或未返回 article_id",)
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> PublicationPackage:
         config: TaskConfig = inputs.task_config
@@ -1531,7 +1808,11 @@ class PublishingStage(Stage):
             config.article_id, article, config, report
         )
         if not article_id:
-            raise StageFailure("persist_failed", "文章落库失败，未返回 article_id")
+            raise StageFailure(
+                "content_application_failed",
+                "文章落库失败，未返回 article_id",
+                category="content_application",
+            )
         return PublicationPackage(
             article_id=article_id,
             title=article.title,

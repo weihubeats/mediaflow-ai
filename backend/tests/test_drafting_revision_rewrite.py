@@ -156,6 +156,7 @@ async def test_drafting_is_per_section_and_revision_runs_seven_tasks(
         json={
             "manual_text": MANUAL_TEXT,
             "target_words": 900,
+            "word_mode": "target",
             "platform": "wechat",
             "article_type": "project_recommendation",
         },
@@ -302,6 +303,7 @@ async def test_revision_task_failure_rolls_back_only_bad_paragraph(client, scrip
         json={
             "manual_text": MANUAL_TEXT,
             "target_words": 900,
+            "word_mode": "target",
             "platform": "wechat",
             "article_type": "project_recommendation",
         },
@@ -358,6 +360,7 @@ async def test_title_optimization_updates_final_title_with_range_and_reason(
         json={
             "manual_text": MANUAL_TEXT,
             "target_words": 900,
+            "word_mode": "target",
             "platform": "wechat",
             "article_type": "project_recommendation",
         },

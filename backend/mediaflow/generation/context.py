@@ -33,7 +33,9 @@ class PipelineState(BaseModel):
     factual_validation: Any | None = None
     structural_validation: Any | None = None
     validation_report: Any | None = None
+    image_plan: Any | None = None
     final_article: Any | None = None
+    brand_report: dict[str, Any] | None = None
     title_set: Any | None = None
     publication_package: Any | None = None
 
@@ -52,6 +54,7 @@ class PipelineState(BaseModel):
             "article_drafting": "draft_sections",
             "editorial_revision": "revision_report",
             "factual_validation": "factual_validation",
+            "image_planning": "image_plan",
             "structural_validation": "structural_validation",
             "final_quality_gate": "validation_report",
             "title_finalization": "title_set",
@@ -87,6 +90,8 @@ class PipelineState(BaseModel):
             result["title_plan_set"] = self.title_plan_set.model_dump(mode="json")
         if self.title_set is not None and hasattr(self.title_set, "model_dump"):
             result["title_set"] = self.title_set.model_dump(mode="json")
+        if self.brand_report:
+            result["brand"] = dict(self.brand_report)
         return result
 
     @classmethod
@@ -107,6 +112,8 @@ class PipelineState(BaseModel):
             from mediaflow.generation.schemas import FinalArticle
 
             state.final_article = FinalArticle.model_validate(data["final_article"])
+        if isinstance(data.get("brand"), dict):
+            state.brand_report = dict(data["brand"])
         if data.get("author_profile") is not None:
             from mediaflow.generation.schemas import AuthorProfile
 

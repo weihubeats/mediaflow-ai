@@ -6,7 +6,7 @@
 发布目的：{{ content_goal }}
 语气：{{ tone }}
 补充要求：{{ custom_instruction }}
-目标篇幅：{{ target_words }} 字
+{{ word_guidance | default('篇幅：不限字数，按内容需要自然决定，不要为凑字数扩写或删减内容。') }}
 发布平台：{{ platform }}
 
 选题角度：

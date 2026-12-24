@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from mediaflow.ai.base import AIProvider, GenerateRequest
 from mediaflow.ai.config import resolve_ai_config_secrets, resolve_provider_entry
 from mediaflow.ai.factory import build_provider
+from mediaflow.ai.json_reliability import CallPolicy, JsonCallError, call_json
 from mediaflow.core.errors import ExternalServiceError, ValidationError
 from mediaflow.models.article import VERSION_SOURCE_AI
 from mediaflow.models.task import TaskRecord
@@ -39,7 +40,8 @@ PARAGRAPH_ACTIONS: dict[str, str] = {
 AI_MODE_CREATE = "create"    # 按指令从头创作，替换正文
 AI_MODE_POLISH = "polish"    # 润色改写现有正文
 AI_MODE_CONTINUE = "continue"  # 在现有正文后继续写
-AI_MODES = (AI_MODE_CREATE, AI_MODE_POLISH, AI_MODE_CONTINUE)
+AI_MODE_EDIT = "edit"          # 按用户指令修改现有正文，保留未要求改动的部分
+AI_MODES = (AI_MODE_CREATE, AI_MODE_POLISH, AI_MODE_CONTINUE, AI_MODE_EDIT)
 
 _SYSTEM_PROMPT = (
     "你是专业的中文自媒体写作助手。输出 Markdown 格式正文（含小标题），"
@@ -98,6 +100,13 @@ _MODE_PROMPTS = {
     AI_MODE_CONTINUE: (
         "请接着下面的文章继续写作（直接续写正文，不要重复已有内容）。\n\n"
         "写作要求：\n{instruction}\n\n已有正文：\n{content}\n"
+    ),
+    AI_MODE_EDIT: (
+        "请根据修改要求修改下面这篇现有文章，并输出修改后的完整正文。\n"
+        "要求：只改与修改要求相关的部分；未要求改动的事实、数字、版本号、文件路径、"
+        "命令、代码块、图片 Markdown 和标题层级保持原样，不要补充素材之外的新事实，"
+        "不要输出解释或修改说明。只输出完整 Markdown 正文。\n\n"
+        "修改要求：\n{instruction}\n\n现有正文：\n{content}\n"
     ),
 }
 
@@ -216,8 +225,6 @@ class AIService:
             render_platform_profile_text,
         )
         from mediaflow.generation.prompt_store import PromptStore
-        from mediaflow.generation.runtime import extract_json_object
-
         _ = source_id
         cleaned_sel = (selection or "").strip()
         if not cleaned_sel:
@@ -282,19 +289,33 @@ class AIService:
 
         ai_config = await self._settings.get(SETTING_AI)
         provider = self.build_provider(ai_config)
-        gen_result = await provider.generate(
-            GenerateRequest(prompt=rendered.text, max_tokens=2048, temperature=0.5)
-        )
-        raw_text = (gen_result.text or "").strip()
+        raw_text = ""
+        parsed_payload: dict | None = None
+        gen_result = None
+        try:
+            outcome = await call_json(
+                provider,
+                GenerateRequest(prompt=rendered.text, max_tokens=2048, temperature=0.5),
+                policy=CallPolicy(max_attempts=2),
+            )
+            parsed_payload = outcome.payload
+            raw_text = (outcome.text or "").strip()
+            gen_result = outcome.result
+        except JsonCallError as exc:
+            # 模型直出纯文本（未按 JSON 返回）时仍按原文返回，但保留失败原因便于定位
+            raw_text = (exc.text or "").strip()
+            gen_result = None
+        if gen_result is None:
+            from mediaflow.ai.base import GenerateResult
+
+            gen_result = GenerateResult(
+                text=raw_text, model=provider.model, provider=provider.name
+            )
         revised = raw_text
         explanation = f"已完成{PARAGRAPH_ACTIONS[action]}"
-        try:
-            parsed = extract_json_object(raw_text)
-            if str(parsed.get("revised") or "").strip():
-                revised = str(parsed["revised"]).strip()
-                explanation = str(parsed.get("explanation") or explanation).strip()
-        except Exception:  # noqa: BLE001 模型直出纯文本时按原文返回
-            revised = raw_text
+        if parsed_payload is not None and str(parsed_payload.get("revised") or "").strip():
+            revised = str(parsed_payload["revised"]).strip()
+            explanation = str(parsed_payload.get("explanation") or explanation).strip()
 
         return {
             "action": action,
@@ -318,7 +339,6 @@ class AIService:
         from mediaflow.evidence import EvidenceStore
         from mediaflow.generation.models import GenerationJob
         from mediaflow.generation.prompt_store import PromptStore
-        from mediaflow.generation.runtime import extract_json_object
         from mediaflow.generation.text import render_evidence_list
         from mediaflow.generation.titles import (
             TITLE_CATEGORIES,
@@ -376,15 +396,21 @@ class AIService:
         )
         ai_config = await self._settings.get(SETTING_AI)
         provider = self.build_provider(ai_config)
-        result = await provider.generate(
-            GenerateRequest(
-                prompt=rendered.text,
-                max_tokens=4096,
-                temperature=0.6,
-                json_mode=True,
+        try:
+            outcome = await call_json(
+                provider,
+                GenerateRequest(
+                    prompt=rendered.text,
+                    max_tokens=4096,
+                    temperature=0.6,
+                    json_mode=True,
+                ),
+                policy=CallPolicy(max_attempts=2),
             )
-        )
-        data = extract_json_object(result.text)
+        except JsonCallError as exc:
+            raise ExternalServiceError(f"模型未返回可用标题 JSON：{exc.message}") from exc
+        result = outcome.result
+        data = outcome.payload or {}
         try:
             title_set = build_title_set(
                 data,
@@ -449,8 +475,9 @@ async def ai_generate_handler(ctx: TaskContext) -> dict:
         await article_service.update(article.id, content=new_content)
     else:
         await article_service.update(article.id, content=result.text)
+    note = f"AI 修改（{mode}）" if mode == AI_MODE_EDIT else f"AI 生成（{mode}）"
     version = await article_service.save_version(
-        article.id, note=f"AI 生成（{mode}）", source=VERSION_SOURCE_AI
+        article.id, note=note, source=VERSION_SOURCE_AI
     )
     await ctx.log(
         f"生成完成：{len(result.text)} 字符，保存为版本 v{version.version_no}"

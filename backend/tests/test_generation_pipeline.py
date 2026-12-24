@@ -133,7 +133,7 @@ async def test_generation_pipeline_end_to_end(client, scripted_provider):
     assert job["status"] == "SUCCEEDED", job.get("error_message")
     assert job["current_stage"] == "publishing"
     assert job["retry_count"] == 0
-    assert len(job["stages"]) == 15
+    assert len(job["stages"]) == 16
     assert [stage["key"] for stage in job["stages"]] == list(STAGE_SEQUENCE)
     assert all(stage["status"] == "SUCCESS" for stage in job["stages"])
     assert job["article_id"]
@@ -217,7 +217,17 @@ async def test_generation_pipeline_end_to_end(client, scripted_provider):
     )
     assert job["final_article"]["title"] == selected_title
     assert job["final_article"]["title_candidate_id"] == title_set["selected_candidate_id"]
-    assert job["final_article"]["content"] == artifacts["editorial_revision"]["content"]
+    from mediaflow.generation.profiles import profile_from_settings
+    from mediaflow.generation.text import apply_fixed_brand
+    from mediaflow.markdown.normalizer import normalize_markdown
+
+    expected_content = normalize_markdown(
+        apply_fixed_brand(
+            artifacts["editorial_revision"]["content"], profile_from_settings(None)
+        )
+    ).normalized
+    assert job["final_article"]["content"] == expected_content
+    assert artifacts["brand"]["opening_applied"] is True
     assert job["final_article"]["gate_status"] == report["status"]
     assert job["final_article"]["word_count"] > 0
     assert artifacts["publishing"]["article_id"] == job["article_id"]
@@ -551,7 +561,7 @@ async def test_list_jobs_filters_and_prompt_api(client, scripted_provider):
     # Prompt 管理 API：只允许 gen_*，保存后版本提升
     prompt_list = (await client.get("/api/v1/prompts")).json()
     keys = {item["key"] for item in prompt_list["items"]}
-    assert len(keys) == 15 and all(key.startswith("gen_") for key in keys)
+    assert len(keys) == 16 and all(key.startswith("gen_") for key in keys)
     detail = (await client.get("/api/v1/prompts/gen_titles")).json()
     assert detail["key"] == "gen_titles" and detail["content"]
     saved = await client.put(

@@ -436,7 +436,10 @@ def default_words_for(article_type: ArticleType | str) -> int:
     return definition_for(article_type).recommended_words
 
 
-def render_article_type_guidance(article_type: ArticleType | str) -> str:
+def render_article_type_guidance(
+    article_type: ArticleType | str, *, word_policy: Any | None = None
+) -> str:
+    """类型指引；字数只在显式启用字数策略时给出，自由写作模式不传递固定字数。"""
     definition = definition_for(article_type)
     lines = [
         f"文章类型：{definition.label}（{definition.key.value}）",
@@ -454,10 +457,18 @@ def render_article_type_guidance(article_type: ArticleType | str) -> str:
         )
     )
     lines.append("禁止内容：" + "；".join(definition.forbidden_content))
-    lines.append(
-        f"推荐字数：{definition.recommended_words}（建议范围 "
-        f"{definition.word_range[0]}-{definition.word_range[1]} 字）"
-    )
+    if word_policy is not None and getattr(word_policy, "enforced", False):
+        lines.append(
+            f"推荐字数：{definition.recommended_words}（建议范围 "
+            f"{definition.word_range[0]}-{definition.word_range[1]} 字）"
+        )
+    elif word_policy is None:
+        lines.append(
+            f"推荐字数：{definition.recommended_words}（建议范围 "
+            f"{definition.word_range[0]}-{definition.word_range[1]} 字）"
+        )
+    else:
+        lines.append("篇幅：不限字数，按内容需要自然决定，不要为凑字数扩写或删减内容。")
     lines.append("质量评价标准：")
     for item in definition.quality_criteria:
         lines.append(f"- {item}")

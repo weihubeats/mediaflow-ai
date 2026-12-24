@@ -182,6 +182,12 @@ async def retry_job(job_id: str, request: Request, body: dict | None = None) -> 
     return await _service(request).retry_job(job_id, from_stage=from_stage)
 
 
+@router.post("/jobs/{job_id}/stages/{stage_key}/retry")
+async def retry_stage(job_id: str, stage_key: str, request: Request) -> dict:
+    """阶段级重试：从指定阶段继续执行，已成功阶段不会重复调用模型。"""
+    return await _service(request).retry_stage(job_id, stage_key)
+
+
 @router.post("/jobs/{job_id}/regenerate/preview")
 @router.post("/jobs/{job_id}/regenerate/preflight")
 async def preview_regenerate_job(

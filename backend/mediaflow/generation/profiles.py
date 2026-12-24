@@ -76,6 +76,8 @@ __all__ = [
 ]
 
 
+DEFAULT_FIXED_OPENING = "大家好，这里是**小奏技术**，觉得文章不错可以点个赞和关注"
+
 AUTHOR_PROFILE_FIELDS: tuple[str, ...] = (
     "name",
     "enabled",
@@ -83,6 +85,8 @@ AUTHOR_PROFILE_FIELDS: tuple[str, ...] = (
     "self_reference",
     "fixed_opening",
     "fixed_ending",
+    "opening_enabled",
+    "ending_enabled",
     "common_vocabulary",
     "sentence_length",
     "paragraph_habit",
@@ -98,8 +102,10 @@ DEFAULT_AUTHOR_PROFILE: dict[str, Any] = {
     "enabled": True,
     "tone": "",
     "self_reference": "我（与读者交流时用“你”）",
-    "fixed_opening": "",
+    "fixed_opening": DEFAULT_FIXED_OPENING,
     "fixed_ending": "",
+    "opening_enabled": True,
+    "ending_enabled": True,
     "common_vocabulary": [],
     "sentence_length": "短句为主，每句 15-25 字，避免连续长句",
     "paragraph_habit": "短段落：每段 1-3 句，手机一屏能读完",
@@ -125,7 +131,10 @@ DEFAULT_PLATFORM_PROFILES: dict[str, dict[str, Any]] = {
             "代码块必须闭合并标注语言",
             "表格仅在确实需要对比时使用，且保证每行列数一致",
         ],
-        "length_rule": "以任务 target_words 为准，控制在目标字数的 85%-125%",
+        "length_rule": (
+            "以任务字数模式（word_mode）为准：目标/范围模式下把篇幅控制在目标区间内，"
+            "自由模式下按内容完整度自然决定"
+        ),
         "forbidden": ["HTML 标签", "未闭合代码块", "空章节", "虚假链接"],
         "mobile_friendly": True,
         "short_paragraphs": True,
@@ -163,7 +172,7 @@ DEFAULT_PLATFORM_PROFILES: dict[str, dict[str, Any]] = {
             "表格列数一致，复杂对比可使用表格",
             "链接使用真实 URL，不输出虚假链接",
         ],
-        "length_rule": "以任务 target_words 为准，不强行压缩或拉长",
+        "length_rule": "以任务字数模式（word_mode）为准，不强行压缩或拉长",
         "forbidden": ["HTML 标签", "未闭合代码块", "空章节", "虚假链接"],
         "mobile_friendly": False,
         "short_paragraphs": False,
@@ -180,7 +189,7 @@ DEFAULT_PLATFORM_PROFILES: dict[str, dict[str, Any]] = {
         "paragraph_rule": "段落适中，逻辑递进清晰",
         "emoji_rule": "正文不使用 Emoji",
         "markdown_rules": ["兼容 Markdown"],
-        "length_rule": "按目标字数，论证完整",
+        "length_rule": "以任务字数模式（word_mode）为准，论证完整",
         "forbidden": ["HTML 标签"],
         "mobile_friendly": True,
         "short_paragraphs": True,
@@ -197,7 +206,7 @@ DEFAULT_PLATFORM_PROFILES: dict[str, dict[str, Any]] = {
         "paragraph_rule": "段落清晰，避免超长段落",
         "emoji_rule": "克制",
         "markdown_rules": ["代码块闭合", "表格列数一致"],
-        "length_rule": "以 target_words 为准",
+        "length_rule": "以任务字数模式（word_mode）为准",
         "forbidden": ["HTML 标签"],
         "mobile_friendly": True,
         "short_paragraphs": True,
@@ -214,7 +223,7 @@ DEFAULT_PLATFORM_PROFILES: dict[str, dict[str, Any]] = {
         "paragraph_rule": "段落清晰",
         "emoji_rule": "不限制",
         "markdown_rules": ["标准 Markdown"],
-        "length_rule": "以 target_words 为准",
+        "length_rule": "以任务字数模式（word_mode）为准",
         "forbidden": [],
         "mobile_friendly": False,
         "short_paragraphs": False,
@@ -268,7 +277,7 @@ def clean_author_profile(raw: dict[str, Any] | None) -> dict[str, Any]:
         value = raw[field]
         if field in ("common_vocabulary", "taboos"):
             merged[field] = _clean_list(value)
-        elif field == "enabled":
+        elif field in ("enabled", "opening_enabled", "ending_enabled"):
             merged[field] = bool(value)
         else:
             merged[field] = "" if value is None else str(value).strip()
@@ -342,8 +351,18 @@ def render_author_profile_text(profile: AuthorProfile) -> str:
     for label, value in (
         ("语气", profile.tone),
         ("自称方式", profile.self_reference),
-        ("固定开场", profile.fixed_opening),
-        ("固定结尾", profile.fixed_ending),
+        (
+            "固定开场",
+            f"{profile.fixed_opening}（由程序插入到正文开头，正文里不要再写这句，也不要改写它）"
+            if profile.fixed_opening and profile.opening_enabled
+            else "",
+        ),
+        (
+            "固定结尾",
+            f"{profile.fixed_ending}（由程序插入到文末，正文里不要重复）"
+            if profile.fixed_ending and profile.ending_enabled
+            else "",
+        ),
         ("句子长度", profile.sentence_length),
         ("段落习惯", profile.paragraph_habit),
         ("观点表达", profile.opinion_expression),

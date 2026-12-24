@@ -24,6 +24,13 @@ import {
   Spinner,
 } from "@/components/ui/Card";
 import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
+import {
+  WordModeField,
+  type WordMode,
+  type WordModeValue,
+  wordModePayload,
+  describeWordBudget,
+} from "@/components/generation/WordModeField";
 import { api, ApiError } from "@/lib/api";
 import type { GenerationJob } from "@/lib/types";
 import { cn, formatTime, truncate } from "@/lib/utils";
@@ -37,8 +44,6 @@ const PLATFORM_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "generic", label: "通用 Markdown" },
   { value: "local_markdown", label: "本地 Markdown" },
 ];
-
-const WORD_PRESETS = [1500, 3000, 5000, 8000];
 
 const REQUIREMENT_CHIPS = [
   "面向一线后端工程师，开头直接给结论",
@@ -89,6 +94,13 @@ export function StudioPage() {
   const [platform, setPlatform] = useState("wechat");
   const [targetWords, setTargetWords] = useState(1500);
   const [targetWordsTouched, setTargetWordsTouched] = useState(false);
+  // 文章形态：轻量推荐（短、钩子+数字+步骤）与深度评估（证据链长文）
+  const [writingProfile, setWritingProfile] = useState<"quick_take" | "deep_review">("quick_take");
+  const [writingProfileTouched, setWritingProfileTouched] = useState(false);
+  // 统一字数策略：默认自由写作，只有显式选择时才向生成链路传约束
+  const [wordMode, setWordMode] = useState<WordMode>("free");
+  const [wordMin, setWordMin] = useState(1000);
+  const [wordMax, setWordMax] = useState(2000);
   const [targetAudience, setTargetAudience] = useState("");
   const [contentGoal, setContentGoal] = useState("");
   const [tone, setTone] = useState("");
@@ -143,11 +155,20 @@ export function StudioPage() {
     if (!template) return;
     const cfg = template.config as Record<string, unknown>;
     if (typeof cfg.article_type === "string") setArticleType(cfg.article_type);
+    if (cfg.writing_profile === "quick_take" || cfg.writing_profile === "deep_review") {
+      setWritingProfile(cfg.writing_profile);
+      setWritingProfileTouched(true);
+    }
     if (typeof cfg.platform === "string") setPlatform(cfg.platform);
     if (cfg.target_words !== undefined) {
       setTargetWordsTouched(true);
       setTargetWords(Number(cfg.target_words) || 1500);
     }
+    if (typeof cfg.word_mode === "string" && cfg.word_mode) {
+      setWordMode(cfg.word_mode as WordMode);
+    }
+    if (cfg.word_min !== undefined) setWordMin(Number(cfg.word_min) || 0);
+    if (cfg.word_max !== undefined) setWordMax(Number(cfg.word_max) || 0);
     if (typeof cfg.target_audience === "string") setTargetAudience(cfg.target_audience);
     if (typeof cfg.content_goal === "string") setContentGoal(cfg.content_goal);
     if (typeof cfg.tone === "string") setTone(cfg.tone);
@@ -165,9 +186,15 @@ export function StudioPage() {
       api.createGenerationJob({
         article_type: articleType || undefined,
         platform,
+        writing_profile: writingProfile,
         target_audience: targetAudience.trim() || undefined,
         content_goal: contentGoal.trim() || undefined,
-        target_words: targetWords,
+        ...wordModePayload({
+          mode: wordMode,
+          target: targetWords,
+          min: wordMin,
+          max: wordMax,
+        }),
         tone: tone.trim() || undefined,
         author_profile: { enabled: authorEnabled },
         custom_instruction: customInstruction.trim() || undefined,
@@ -294,6 +321,13 @@ export function StudioPage() {
                     const def = catalog.data?.article_types.find((item) => item.key === next);
                     if (def) setTargetWords(def.recommended_words);
                   }
+                  if (!writingProfileTouched) {
+                    setWritingProfile(
+                      next === "project_recommendation" || next === "product_experience"
+                        ? "quick_take"
+                        : "deep_review",
+                    );
+                  }
                 }}
                 aria-label="文章类型"
               >
@@ -308,6 +342,26 @@ export function StudioPage() {
                   {currentArticleType.writing_goal}
                 </p>
               ) : null}
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-muted">文章形态</label>
+              <Select
+                value={writingProfile}
+                onChange={(e) => {
+                  setWritingProfile(e.target.value as "quick_take" | "deep_review");
+                  setWritingProfileTouched(true);
+                }}
+                aria-label="文章形态"
+              >
+                <option value="quick_take">轻量推荐（钩子+数字+步骤，字数按你的设置）</option>
+                <option value="deep_review">深度评估（证据链长文，字数按你的设置）</option>
+              </Select>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                {writingProfile === "quick_take"
+                  ? "4-7 节结构，要求一组可核对数字与 2-3 步上手路径；字数按你的设置，不设就不限。"
+                  : "按章节展开证据与代价分析，保留来源限定与推断标注；字数同样按你的设置。"}
+              </p>
             </div>
 
             <div>
@@ -330,42 +384,17 @@ export function StudioPage() {
               ) : null}
             </div>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-muted">目标字数</label>
-              <div className="flex items-center gap-1.5">
-                <Input
-                  type="number"
-                  min={300}
-                  max={20000}
-                  value={targetWords}
-                  onChange={(e) => {
-                    setTargetWordsTouched(true);
-                    setTargetWords(Number(e.target.value) || 0);
-                  }}
-                  aria-label="目标字数"
-                />
-                <div className="flex shrink-0 gap-1">
-                  {WORD_PRESETS.map((num) => (
-                    <button
-                      key={num}
-                      type="button"
-                      onClick={() => {
-                        setTargetWordsTouched(true);
-                        setTargetWords(num);
-                      }}
-                      className={cn(
-                        "cursor-pointer rounded border px-1.5 py-1 text-[11px]",
-                        targetWords === num
-                          ? "border-primary bg-primary text-white"
-                          : "border-border bg-white text-muted hover:text-foreground",
-                      )}
-                    >
-                      {num}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <WordModeField
+              value={{ mode: wordMode, target: targetWords, min: wordMin, max: wordMax }}
+              platform={platform}
+              onChange={(next: WordModeValue) => {
+                setWordMode(next.mode);
+                setTargetWords(next.target);
+                setWordMin(next.min);
+                setWordMax(next.max);
+                setTargetWordsTouched(true);
+              }}
+            />
 
             <div>
               <label className="mb-1 block text-xs font-medium text-muted">目标读者</label>
@@ -589,7 +618,8 @@ export function StudioPage() {
                     <Badge tone="muted">{job.article_type}</Badge>
                     <Badge tone="muted">{job.platform}</Badge>
                     <span className="truncate font-medium text-foreground">
-                      {job.custom_instruction || `目标 ${job.target_words} 字`}
+                      {job.custom_instruction ||
+                        describeWordBudget(job.config, job.target_words, job.platform)}
                     </span>
                     {job.status === "RUNNING" && job.current_stage && (
                       <span className="inline-flex items-center gap-1 text-primary">
@@ -598,7 +628,7 @@ export function StudioPage() {
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-3 text-muted">
-                    <span>目标 {job.target_words} 字</span>
+                    <span>{describeWordBudget(job.config, job.target_words, job.platform)}</span>
                     <span>{formatTime(job.created_at)}</span>
                     <span className="inline-flex items-center gap-0.5 font-medium text-primary">
                       查看详情 <ArrowRight size={12} />
@@ -616,10 +646,10 @@ export function StudioPage() {
         </CardContent>
       </Card>
 
-      {/* 15 阶段说明 */}
+      {/* 16 阶段说明 */}
       <Card>
         <CardHeader>
-          <CardTitle>15 阶段生成管线</CardTitle>
+          <CardTitle>16 阶段生成管线</CardTitle>
         </CardHeader>
         <CardContent>
           {catalog.isLoading ? (

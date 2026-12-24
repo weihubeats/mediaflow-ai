@@ -225,6 +225,12 @@ class SourceService:
         await self._bind_task(source_id, task.id)
         return {"source": await self.get(source_id), "task_id": task.id}
 
+    async def refresh_inline(self, source_id: str, *, options: dict | None = None) -> Source:
+        """同步重抓（不进任务队列）：生成管线发现素材格式过期时自动修复。"""
+        return await refresh_source_inline(
+            self._factory, source_id, options=options
+        )
+
     # ---- 查询 ----
 
     async def get(self, source_id: str) -> Source:
@@ -327,6 +333,43 @@ class SourceService:
         if analysis:
             source.analysis = analysis
         source.fetched_at = datetime.now(UTC).replace(tzinfo=None)
+
+
+async def refresh_source_inline(
+    session_factory: async_sessionmaker[AsyncSession],
+    source_id: str,
+    *,
+    options: dict | None = None,
+) -> Source:
+    """同步重抓一个来源并落库（不经任务队列，供生成管线自动修复旧素材）。"""
+    from mediaflow.services.settings_service import SettingsService
+
+    async with session_factory() as session:
+        row = await SqlAlchemySourceRepository(session).get(source_id)
+        if row is None:
+            raise NotFoundError(f"来源不存在: {source_id}")
+        url = row.url
+        source_type = row.source_type
+    if not url or source_type == SOURCE_MANUAL:
+        raise InvalidStateError("该来源没有可重抓的 URL")
+
+    configs = await load_provider_configs(SettingsService(session_factory))
+    provider = build_provider(detect_source_type(url), **configs)
+    document = await provider.fetch(url, options=options or {})
+
+    async with session_factory() as session:
+        repo = SqlAlchemySourceRepository(session)
+        row = await repo.get(source_id)
+        if row is None:
+            raise NotFoundError(f"来源不存在: {source_id}")
+        SourceService._apply_document(row, document)
+        await session.commit()
+
+    async with session_factory() as session:
+        refreshed = await SqlAlchemySourceRepository(session).get(source_id)
+    if refreshed is None:
+        raise NotFoundError(f"来源不存在: {source_id}")
+    return refreshed
 
 
 _STATUS_BY_DOC = {

@@ -938,7 +938,7 @@ def validate_markdown_structure(
                     issues.append(
                         _issue(
                             "duplicate_heading",
-                            "warning",
+                            "error",
                             f"标题「{title}」与第 {seen_headings[key]} 行重复（第 {line_no} 行）",
                             line=line_no,
                             category="heading",

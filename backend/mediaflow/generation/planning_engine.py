@@ -994,13 +994,25 @@ def plan_outline_progressively(
     article_type: ArticleType | str,
     *,
     known_evidence_ids: set[str] | None = None,
+    normalize_budget: bool = True,
 ) -> ArticleOutline:
-    """规划阶段确定性补齐章节计划、合并重复章节、重规划缺失独立任务的章节并返回递进报告。"""
+    """规划阶段确定性补齐章节计划、合并重复章节、重规划缺失独立任务的章节并返回递进报告。
+
+    `normalize_budget=False`（自由写作模式）时不把章节预算强行归一到目标字数，
+    estimated_words 只保留模型的自然估计，避免为了凑总字数分配篇幅。
+    """
     strategy = planning_strategy_for(article_type)
-    total_target = int(
-        outline.total_target_words
-        or sum(section.estimated_words or section.expected_word_budget for section in outline.sections)
-        or 1500
+    total_target = (
+        int(
+            outline.total_target_words
+            or sum(
+                section.estimated_words or section.expected_word_budget
+                for section in outline.sections
+            )
+            or 1500
+        )
+        if normalize_budget
+        else 0
     )
     sections: list[OutlineSection] = []
     for index, section in enumerate(outline.sections):
@@ -1125,11 +1137,16 @@ def plan_outline_progressively(
 
     sections = _reindex(sections)
     sections = _repair_dependencies(sections, article_type, brief)
-    sections = _normalize_budgets(sections, total_target)
+    if normalize_budget:
+        sections = _normalize_budgets(sections, total_target)
     updated = outline.model_copy(
         update={
             "sections": sections,
-            "total_target_words": sum(section.expected_word_budget for section in sections),
+            "total_target_words": (
+                sum(section.expected_word_budget for section in sections)
+                if normalize_budget
+                else 0
+            ),
         }
     )
     report = evaluate_outline_progression(

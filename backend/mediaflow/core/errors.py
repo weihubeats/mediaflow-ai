@@ -46,6 +46,13 @@ class ExternalServiceError(MediaflowError):
     code = "external_service_error"
 
 
+class ProviderTransientError(ExternalServiceError):
+    """可重试的模型调用失败（网络中断/超时/429/5xx），与配置错误区分开。"""
+
+    status_code = 503
+    code = "provider_transient_error"
+
+
 class PublishOutcomeUnknownError(ExternalServiceError):
     """外部发布请求超时/服务端异常：平台可能已接收，结果未知，禁止自动重试。"""
 

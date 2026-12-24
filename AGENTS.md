@@ -713,3 +713,74 @@ cd frontend && npm run test && npx tsc -b && npm run build
 - **Markdown URL 转义**：`normalize_markdown` 修复普通文本/链接中的 `https\://`（及 `https:\/\/`）为 `https://` 并记录 `url_escape` 变更，同时保护围栏代码、行内代码、`$...$`/`$$...$$` 与显式 LaTeX `\(...\)`/`\[...\]` 区域；重复执行保持幂等。
 - **发布门禁**：`analyze_markdown` 增加 `reference_report` 并进入 `errors/warnings`；`/publish/preview` 始终校验数据库原始 `article.content`，返回 `reference_status`（blocked/needs_confirmation/passed）与 `reference_report`；`publishable` 仅在平台能力允许且全部通过时为 true，WARNING 可保存但需确认，真实 `publish()` 在存在 WARNING 时要求 `options.confirm_warnings=true`，BLOCKER 直接拒绝。
 - **测试**：`tests/test_reference_source_gate.py` 11 项覆盖 README、GitHub 源码、普通网页、缺少 commit SHA、错误行号、AI 摘要/分析报告过滤、多文件/多证据位置、Claim 关联、URL 转义幂等、Markdown BLOCKER/WARNING 与发布预览/确认门禁；`tests/test_markdown_reference_quality.py` 既有用例兼容。全量后端 `1028 passed, 1 skipped`。
+
+## 模型调用层 JSON 可靠性与有限重试（ai/json_reliability.py）
+
+- **单一实现**：`ai/json_reliability.py` 统一处理「截断识别 → 失败分类 → 有限重试 → 记录每次尝试」，
+  `GenerationRuntime.complete_json/complete_text` 与 `AIService` 的段落辅助/标题候选都走它；
+  不要在 Provider 或阶段里另写重试循环。
+- **截断判定三信号**：Provider 明确信号（`finish_reason` ∈ length/max_tokens/max_output_tokens/token_limit、
+  `raw.truncated=true`）、Token 预算用尽（`output_tokens ≥ 0.9 × 本次预算`）且 JSON 结构未闭合、
+  输出未闭合但未报告截断（仍按截断重试并抬预算）。JSON 语法错误（括号配平但解析失败）与截断必须分开报告，
+  禁止把解析失败一律当截断。
+- **有限重试**：`CallPolicy(max_attempts ≤ 4，默认 2)`；截断类问题按 `budget_growth` 抬高预算（上限为模型
+  `max_output_tokens`），格式/空输出类问题降低 temperature 0.2，Provider 异常只在
+  `ProviderTransientError`（网络/408/409/425/429/5xx）时重试，认证/参数类 4xx 立即终止。
+  重试耗尽抛 `JsonCallError(code=output_truncated | invalid_model_json | empty_model_output | model_call_failed)`，
+  消息包含每次尝试的 tokens/耗时/失败原因；`output_truncated` 归 `FailureCategory.MODEL_CALL`，
+  `model_call_rejected` 为非重试码。
+- **模型能力表**：`ModelCapabilities`/`capabilities_for()` 决定 `max_tokens` vs `max_completion_tokens`
+  （o1/o3/o4/gpt-5 系列）、`response_format` 是否可用（Anthropic 不支持）、预算上限、是否支持 temperature、
+  思考开关策略（`always_disabled` / `toggle` / `unsupported`）。关闭思考只对能力表声明支持的模型下发，
+  且由「JSON 模式或用户显式配置」触发，禁止对所有模型无条件 `disable_thinking`。
+- **输出预算**：`runtime.PROMPT_OUTPUT_BUDGETS` 给编辑修订/质量审查/标题等结构化阶段设置较小预算
+  （`min(用户 max_tokens, 阶段预算)`），截断时由重试层抬高；编辑任务只要求局部修改，不要求返回全文。
+- **审计**：`ModelCallRecord` 增加 `finish_reason` / `truncated` / `attempts`（每次尝试的 tokens、耗时、错误码），
+  阶段 trace 的 `calls` 每次尝试一条，失败尝试保留 `error` 与原始输出。
+- **测试**：`tests/test_ai_json_reliability.py` 18 项覆盖正常 JSON、截断 JSON、finish_reason=length、
+  token 超限、Provider 异常（可重试/不可重试）、JSON 语法错误、重试成功、重试耗尽、
+  按 Prompt 预算夹紧、能力表差异与 runtime 审计链。
+
+## 段落级安全 Patch（generation/paragraph_patch.py）
+
+- **唯一实现**：`paragraph_patch.py` 的 `index_paragraphs` / `apply_paragraph_patch` /
+  `validate_patch_structure` 是编辑协议的单一来源；`apply_paragraph_edits` 检测到编辑项带
+  `paragraph_id`/`operation` 时转交它，旧 `before` 协议与整篇 `content` 协议保留兼容。
+- **稳定 paragraph_id**：按原文块序号生成 `p-001…`（生命周期内稳定，不按文本相似度猜段落）；
+  插入块不分配可复用 id，章节重排后按文本回填 id。`WritingContext`/Prompt 的【段落清单】
+  由 `paragraph_units_text` 输出 `[p-003] …`，模型只能引用清单里的 id。
+- **协议**：`{"edits":[{"paragraph_id":"p-003","operation":"replace|insert|delete|rewrite_heading|no_change",
+  "after":"…","anchor_paragraph_id":"仅 insert","position":"before|after","reason":"…"}]}`；
+  不再要求模型回传修改前全文。
+- **结构保护（应用后确定性校验，失败整批回滚）**：标题数量/层级序列不变（章节重排需显式
+  `reorder_sections` 并保持标题集合）、未声明段落不得丢失、不得新增重复段落（≥20 字重复）、
+  图片与链接标记不得丢失、代码围栏必须配对、正文不得无故缩短到 60% 以下；
+  标题块只能 `rewrite_heading`（层级必须一致），代码块/标题块禁止删除，正文改写不得夹带新标题。
+- **局部失败与回滚**：不存在的 id、空 `after`、非法操作只记录并跳过（不影响其他段落）；
+  同一段落被重复编辑、结构校验失败时 `PatchResult.rolled_back=True` 且 `content` 保持原文，
+  `issues` 带 code/message 供重新生成局部 Patch；`ParagraphEditResult` 增加
+  `rolled_back`/`issues`，`stage_editorial_revision` 把拒绝原因写入任务 notes。
+- **测试**：`tests/test_editorial_patch_safety.py` 12 项覆盖稳定 id、标题删除/层级改动、
+  复制段落、段落丢失（旧整篇协议）、重复编辑、不存在的 id、空内容、图片/链接保护、
+  锚点插入与禁止插入标题、部分成功部分失败。
+
+## 字数策略：默认自由写作（generation/word_policy.py）
+
+- **单一解析入口**：`word_policy.resolve_word_policy(config)` 返回 `WordPolicy(mode/target/minimum/maximum)`，
+  四态 `free`（默认）/`target`/`range`/`platform_limit`；TaskConfig 新增 `word_mode`/`word_min`/`word_max`
+  （旧 `target_words` 保留但默认只是提示与统计，不再强制）。
+- **free 模式**：不向 Prompt 传任何固定字数（`word_guidance` 输出「不限字数」，`word_budget_text`
+  输出「按内容需要，不设固定字数」，类型指引不出现「推荐字数」），大纲不把章节预算归一到目标总量
+  （`plan_outline_progressively(normalize_budget=False)`），质量检查不产生任何字数 issue，
+  也不因字数触发压缩/扩写或额外模型调用。
+- **target/range 模式**：仅用户显式 `word_mode` 才启用；规划参考目标、初稿优先内容完整，
+  质量检查产出 `below_target`/`too_short`/`over_target` 且全部为 warning，修复建议明确
+  「内容完整可保留，只对确有遗漏/重复的局部调整」，禁止机械截断与为凑字数扩写。
+- **platform_limit 模式**：`PLATFORM_WORD_LIMITS` 给出平台硬上限（x/twitter 280、weibo 2000），
+  超出才产生 `platform_word_limit` blocker（无法发布），其余字数条件永远不阻断。
+- **兼容**：`analyze_structure_quality` 只传 `target_words`（旧调用）时保持历史阈值；
+  传入 `word_policy` 才用新语义。Stage/Prompt 统一取 `resolve_word_policy(config)`，
+  不要在各阶段自行判断字数。
+- **测试**：`tests/test_word_policy.py` 11 项覆盖默认 free 不传字数、target 1500、range 1000-2000、
+  platform_limit 上限、3500 字不压缩、800 字不扩写、超出但有价值不截断、字数检查不影响其他质量检查、
+  非法 word_mode 拒绝，以及管线级「free/target 两种 Prompt 与阶段输入」。

@@ -67,7 +67,7 @@ interface ConflictState {
   reason: string;
 }
 
-type FullAiMode = "create" | "polish" | "continue";
+type FullAiMode = "edit" | "create" | "polish" | "continue";
 
 export const ArticleEditorWorkspace = forwardRef<
   ArticleEditorHandle,
@@ -110,7 +110,7 @@ export const ArticleEditorWorkspace = forwardRef<
   const [showConflictDiff, setShowConflictDiff] = useState(false);
 
   // 全文 AI 辅助（非阻塞抽屉）
-  const [fullAiMode, setFullAiMode] = useState<FullAiMode>("polish");
+  const [fullAiMode, setFullAiMode] = useState<FullAiMode>("edit");
   const [fullAiInstruction, setFullAiInstruction] = useState("");
   const [fullAiStatus, setFullAiStatus] = useState<{
     progress: number;
@@ -527,6 +527,18 @@ export const ArticleEditorWorkspace = forwardRef<
             <Button
               size="sm"
               variant="ghost"
+              title="基于现有文章按指令 AI 修改"
+              className={cn(
+                "h-7 px-2 text-[11.5px]",
+                drawerTab === "full_ai" && "bg-white text-primary shadow-xs",
+              )}
+              onClick={() => setDrawerTab((t) => (t === "full_ai" ? null : "full_ai"))}
+            >
+              <Sparkles size={13} /> AI 修改
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
               title="历史版本与版本 Diff"
               className={cn(
                 "h-7 px-2 text-[11.5px]",
@@ -662,14 +674,18 @@ export const ArticleEditorWorkspace = forwardRef<
             ? "标题候选与评分"
             : drawerTab === "paragraph"
               ? "AI 辅助写作（段落精修 & 全文指令）"
-              : drawerTab === "versions"
-                ? "历史版本与版本 Diff"
-                : "AI 辅助"
+              : drawerTab === "full_ai"
+                ? "AI 修改全文"
+                : drawerTab === "versions"
+                  ? "历史版本与版本 Diff"
+                  : "AI 辅助"
         }
         subtitle={
           drawerTab === "paragraph"
             ? "选中编辑器任意段落即可局部改写；原文保留，支持一键接受或拒绝"
-            : undefined
+            : drawerTab === "full_ai"
+              ? "基于当前生成的文章按指令修改，完成后自动保存新版本，可随时回退"
+              : undefined
         }
       >
         {drawerTab === "titles" && (
@@ -685,21 +701,24 @@ export const ArticleEditorWorkspace = forwardRef<
           />
         )}
 
-        {drawerTab === "paragraph" && (
+        {(drawerTab === "paragraph" || drawerTab === "full_ai") && (
           <div className="space-y-4">
-            <ParagraphAssistPanel
+            {drawerTab === "paragraph" && <ParagraphAssistPanel
               articleId={articleId}
               sourceId={sourceId}
               selection={selection}
               onAcceptReplace={(from, to, revisedText) => {
                 commandsRef.current?.replaceRange(from, to, revisedText);
               }}
-            />
+            />}
 
-            <details className="rounded-lg border border-border bg-muted-bg/25 p-3">
+            <details
+              open={drawerTab === "full_ai"}
+              className="rounded-lg border border-border bg-muted-bg/25 p-3"
+            >
               <summary className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-foreground">
                 <PenLine size={13} className="text-primary" />
-                全文级 AI 指令生成 / 续写（异步后台任务）
+                AI 修改全文（基于现有文章按指令改动）
               </summary>
               <div className="mt-2.5 space-y-2">
                 <Select
@@ -707,13 +726,14 @@ export const ArticleEditorWorkspace = forwardRef<
                   onChange={(e) => setFullAiMode(e.target.value as FullAiMode)}
                   disabled={aiRunning}
                 >
+                  <option value="edit">按指令修改全文（保留未改动内容）</option>
                   <option value="polish">全文润色（保持结构与事实）</option>
                   <option value="continue">全文续写（在末尾继续展开）</option>
                   <option value="create">按指令重写初稿（自动保存旧版本）</option>
                 </Select>
                 <Textarea
                   className="min-h-20 bg-white"
-                  placeholder="输入全文写作/续写要求…"
+                  placeholder="例如：把开头改得更有冲突感、压缩第二节、判断更明确；不要改数字和代码…"
                   value={fullAiInstruction}
                   onChange={(e) => setFullAiInstruction(e.target.value)}
                   disabled={aiRunning}

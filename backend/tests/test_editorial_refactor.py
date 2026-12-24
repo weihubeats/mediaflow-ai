@@ -243,6 +243,7 @@ def test_task_config_contains_eight_creation_fields_and_decouples_type_from_styl
             "target_audience": "正在选型的后端工程师",
             "content_goal": "让读者判断是否值得尝试并完成第一次体验",
             "target_words": 1500,
+            "word_mode": "target",
             "tone": "专业克制",
             "author_profile": {"enabled": True, "self_reference": "笔者", "fixed_ending": "欢迎留言讨论"},
             "custom_instruction": "开头直接给结论",
@@ -316,6 +317,7 @@ async def test_angle_planning_considers_reader_value_and_treats_caveats_as_cavea
                 target_audience="正在评估 IDE 的开发者",
                 content_goal="让读者判断是否值得尝试",
                 target_words=1500,
+                word_mode="target",
                 tone="专业克制",
                 custom_instruction="突出快速体验",
             ),
@@ -396,6 +398,7 @@ async def test_editorial_brief_binds_every_key_point_to_real_evidence():
                 manual_text="素材",
                 article_type=ArticleType.PROJECT_RECOMMENDATION,
                 target_words=1500,
+                word_mode="target",
             ),
             "evidence_store": store,
             "research_report": ResearchReport(
@@ -507,6 +510,7 @@ async def test_outline_requires_reader_facing_section_fields():
                 manual_text="素材",
                 article_type=ArticleType.PROJECT_RECOMMENDATION,
                 target_words=1500,
+                word_mode="target",
                 platform="wechat",
             ),
             "evidence_store": store,
@@ -551,6 +555,7 @@ async def test_project_recommendation_prompt_answers_six_reader_questions(app):
             "tone": "专业克制",
             "custom_instruction": "无",
             "target_words": 1500,
+            "word_mode": "target",
             "platform": "wechat",
             "research_findings": "无",
             "evidence_digest": "无",
@@ -633,6 +638,7 @@ async def test_openidea_project_recommendation_generates_reader_oriented_outline
             "target_audience": "正在评估是否迁移 IDE 的开发者",
             "content_goal": "让读者判断 OpenIDEA 是否值得尝试，并知道如何快速体验",
             "target_words": 1500,
+            "word_mode": "target",
             "tone": "专业克制",
             "author_profile": {"enabled": True},
             "custom_instruction": "开头用一个真实使用场景切入，推荐结论要明确",
@@ -741,6 +747,7 @@ async def test_openidea_deep_analysis_keeps_rigorous_technical_structure(
             "target_audience": "具备 Rust/Tauri 基础的开发者",
             "content_goal": "解释 OpenIDEA 的架构、实现机制与设计取舍",
             "target_words": 3000,
+            "word_mode": "target",
             "tone": "严谨客观",
         },
     )
@@ -810,6 +817,7 @@ async def test_outline_rejects_missing_required_sections_for_article_type():
                 manual_text="素材",
                 article_type=ArticleType.PROJECT_RECOMMENDATION,
                 target_words=1000,
+                word_mode="target",
             ),
             "evidence_store": store,
             "research_report": ResearchReport(
@@ -854,6 +862,8 @@ async def test_all_seven_article_types_generate_valid_outline(
             "manual_text": OPENIDEA_MANUAL_TEXT,
             "platform": "wechat",
             "article_type": article_type,
+            # 本用例验证"启用目标字数时"各类型的章节预算归一到目标字数
+            "word_mode": "target",
         },
     )
     assert created.status_code == 200, created.text

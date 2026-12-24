@@ -10,7 +10,7 @@
 发布目的：{{ content_goal }}
 语气：{{ tone }}
 补充要求：{{ custom_instruction }}
-目标篇幅：{{ target_words }} 字
+{{ word_guidance | default('篇幅：不限字数，按内容需要自然决定，不要为凑字数扩写或删减内容。') }}
 
 【当前文章标题】
 {{ article_title }}
@@ -83,25 +83,34 @@
 6. 表达优化面向目标平台与文章类型：具体场景痛点、鲜明观点、明确读者收益、可操作步骤、良好可读性；减少过度保守措辞与研究报告术语，保留作者个人表达。不要只靠增加 Emoji 或口语词制造公众号感。
 7. 优先处理【章节局部修改任务】：当任务针对某章节的低增量、重复前文或缺少作者分析时，只修改目标章节：删除与前文重复的句子/结论，补充目标章节自己的 evidence_ids 支撑的新事实、新证据、新解释、读者行动信息或作者独立分析；作者分析必须标明推断性质，不得编造体验；不要为了局部任务重写整篇或删除关键事实。
 8. 不得加入证据清单与当前正文中不存在的数字、事实或结论；严格遵守【风格优先级】与【层级冲突诊断】。
-9. 即使判定无需修改，也返回一条 `action: "no_change"` 的说明，并写明修改范围与原因；任何实际修改都必须记录修改前 before、修改后 after、修改范围 location 和修改原因 reason。
+9. 即使判定无需修改，也返回一条 `operation: "no_change"` 的说明；任何实际修改都必须给出 paragraph_id、operation、after、修改范围（location/paragraph_id）与修改原因 reason，不要重复返回修改前全文。
 
-只输出一个 JSON 对象（优先 edits 段落编辑协议）：
+只输出一个 JSON 对象（段落级 Patch 协议）：
 {
   "task": "{{ edit_task_key }}",
   "title": "可选：仅标题优化任务返回优化后的文章标题",
   "edits": [
     {
-      "paragraph_id": "可选：段落编号或定位",
-      "location": "章节/段落范围（修改范围）",
-      "action": "rewrite / merge / split / delete / insert / reorder_sections / rewrite_heading / no_change",
-      "before": "修改前原文（逐字引用当前段落；insert 可为空）",
-      "after": "修改后文本（delete 可为空；reorder_sections 可配合 section_order）",
-      "section_order": ["可选：仅 reorder_sections 使用，按标题顺序排列"],
+      "paragraph_id": "p-003（必须是【段落清单】里给出的 id）",
+      "operation": "replace / insert / delete / rewrite_heading / no_change",
+      "after": "修改后的段落文本（delete 可为空；replace/insert 必填）",
+      "anchor_paragraph_id": "仅 insert 使用：插到该段落前后",
+      "position": "仅 insert 使用：before / after",
       "reason": "修改原因"
     }
   ],
   "changes": [
-    {"range": "章节/段落范围", "location": "章节/段落位置", "description": "改了什么", "reason": "为什么改"}
+    {"range": "段落 id 或章节", "description": "改了什么", "reason": "为什么改"}
   ],
   "notes": ["仍需作者留意的事项"]
 }
+
+Patch 约束（违反会被程序拒绝并保留原文）：
+- 只提交需要修改的段落，使用【段落清单】中的 paragraph_id 定位；不要用文本相似度猜段落，也不要返回修改前原文。
+- replace 只能改一个段落；需要拆段/合并时把该段的新全文写在 after 里。
+- 删除段落用 delete；不允许删除标题块或代码块，章节标题只能用 rewrite_heading 改写且必须保持原有 # 层级。
+- 不允许新增 Markdown 标题、不允许复制其他段落内容制造重复段落、不允许丢失图片与参考链接。
+- 同一段落一次只能提交一条 edit；判定无需修改时返回一条 operation: "no_change" 的说明。
+- 每条 edit 必须写清修改范围与修改原因，便于逐条核对；不要用全文重写代替局部 Patch。
+- 单次最多提交 12 条 edit：优先处理对本任务影响最大、最具体的 6-12 处，不要逐段重写整篇；输出被截断会导致整批修改被丢弃。
+- 改写标题时，after 只能是该标题自己的新文本；不要把下一节的标题文案写到当前标题上（标题整体错位会被整批拒绝）。

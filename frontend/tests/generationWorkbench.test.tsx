@@ -305,7 +305,7 @@ function makeJobDetail(overrides: Partial<GenerationJobDetail> = {}): Generation
 }
 
 describe("创作中心：新建生成任务", () => {
-  it("选择已采集素材并填写要求后创建 15 阶段生成任务并跳转详情", async () => {
+  it("选择已采集素材并填写要求后创建 16 阶段生成任务并跳转详情", async () => {
     const calls = stubFetch((url, init) => {
       const method = (init?.method ?? "GET").toUpperCase();
       if (url.pathname === "/api/v1/generation/stages") return jsonResponse(CATALOG);
@@ -369,7 +369,7 @@ describe("创作中心：新建生成任务", () => {
       expect(post!.body).toMatchObject({
         article_type: "project_recommendation",
         platform: "wechat",
-        target_words: 1500,
+        word_mode: "free",
         custom_instruction: "突出架构设计与取舍",
         target_audience: "一线后端工程师",
         content_goal: "帮读者判断是否值得尝试",
@@ -411,7 +411,7 @@ describe("生成任务详情", () => {
       "/studio/runs/job-1",
     );
 
-    expect(await screen.findByText("15 阶段执行进度")).toBeInTheDocument();
+    expect(await screen.findByText("16 阶段执行进度")).toBeInTheDocument();
     expect(screen.getAllByText("事实核查").length).toBeGreaterThan(0);
 
     // 阶段详情默认展示公开调用追踪
@@ -496,6 +496,7 @@ describe("生成任务详情", () => {
       expect(post!.body).toMatchObject({
         custom_instruction: "突出架构设计",
         target_words: 1500,
+        word_mode: "free",
         article_type: "project_recommendation",
       });
     });

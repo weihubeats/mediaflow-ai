@@ -488,6 +488,7 @@ class MockProvider(AIProvider):
             "gen_title_finalization": self._title_finalization,
             "gen_article_drafting": self._draft,
             "gen_editorial_revision": self._revision,
+            "gen_quick_take_rewrite": self._quick_take_rewrite,
             "gen_factual_validation": self._factual,
             "gen_editorial_quality": self._editorial_quality,
             "gen_platform_quality": self._platform_quality,
@@ -499,6 +500,41 @@ class MockProvider(AIProvider):
         if handler is not None:
             return handler(prompt)
         return "OK"
+
+    def _quick_take_rewrite(self, prompt: str) -> str:
+        """轻量推荐重写：把初稿收回 4-6 个 H2 小节、约 1000 字。"""
+        start = prompt.find("【初稿（需要重写，不是照抄）】")
+        end = prompt.find("【可用事实清单", start + 1)
+        draft = prompt[start:end] if start >= 0 and end > start else prompt
+        sections = re.split(r"^##\s+", draft, flags=re.MULTILINE)[1:]
+        parts: list[str] = []
+        for raw in sections[:6]:
+            lines = [line.strip() for line in raw.splitlines() if line.strip()]
+            if not lines:
+                continue
+            title = lines[0][:40]
+            body = "\n\n".join(lines[1:3]) or "这一节给出可核对的事实与判断。"
+            parts.append(f"## {title}\n\n{body}")
+        if not parts:
+            parts = ["## 快速判断\n\n先给结论，再给可核对的事实与上手路径。"]
+        content = "\n\n".join(parts)[:1400]
+        for term in ("口径", "可核对", "验证清单", "项目方声称", "不能外推", "证据显示", "证据链"):
+            content = content.replace(term, "")
+        title = _field_value(prompt, "文章标题", "轻量推荐：值得试一次，但先验证")
+        return json.dumps(
+            {
+                "title": title[:40],
+                "content": content,
+                "changes": [
+                    {
+                        "range": "全文",
+                        "description": "重写为轻量推荐短文",
+                        "reason": "压缩篇幅、合并小节、保留可核对事实",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
 
     def _research(self, prompt: str) -> str:
         evidence = _evidence(prompt)
@@ -696,7 +732,9 @@ class MockProvider(AIProvider):
 
     def _outline(self, prompt: str) -> str:
         ids = self._all_evidence_ids(prompt)
-        target = _int_value(prompt, "目标篇幅", 1500)
+        # 自由写作模式（不限字数）没有固定目标，Mock 用一个适中总量保证离线链路可跑
+        free_mode = "不限字数" in prompt
+        target = _int_value(prompt, "目标篇幅", 0) or (600 if free_mode else 1500)
         article_type = self._article_type_key(prompt)
         plan = _MOCK_OUTLINE_PLANS.get(article_type, _MOCK_OUTLINE_PLANS["project_recommendation"])
         total_weight = sum(item[5] for item in plan) or 1.0
@@ -730,9 +768,15 @@ class MockProvider(AIProvider):
             index = max(1, int(re.search(r"\d+", index_text).group(0)))
         except (AttributeError, ValueError):
             index = 1
-        budget_text = _field_value(prompt, "本章字数预算", "")
+        budget_text = _field_value(prompt, "本章字数预算", "") or _field_value(
+            prompt, "本章篇幅", ""
+        )
         budget_match = re.search(r"\d+", budget_text)
-        target_chars = int(budget_match.group(0)) if budget_match else 300
+        if budget_match:
+            target_chars = int(budget_match.group(0))
+        else:
+            expected = re.search(r'"expected_word_budget"\s*:\s*(\d+)', prompt)
+            target_chars = int(expected.group(1)) if expected else 300
         target_chars = max(60, int(target_chars * 0.85))
         evidence = _evidence(prompt)
         _ = evidence
@@ -1111,10 +1155,51 @@ class MockProvider(AIProvider):
                     "reason": "当前内容已满足任务要求",
                 }
             )
-        content = self._join_revision_blocks(new_blocks) or draft
+        # 新协议：只返回 paragraph_id 级 Patch，不重复整篇正文
+        edits: list[dict[str, str]] = []
+        for index, block in enumerate(blocks):
+            paragraph_id = f"p-{index + 1:03d}"
+            if block not in new_blocks:
+                edits.append(
+                    {
+                        "paragraph_id": paragraph_id,
+                        "operation": "delete",
+                        "reason": "删除重复解释段落",
+                    }
+                )
+                continue
+            updated_block = new_blocks[new_blocks.index(block)]
+            if updated_block != block:
+                edits.append(
+                    {
+                        "paragraph_id": paragraph_id,
+                        "operation": "replace",
+                        "after": updated_block,
+                        "reason": "按任务改写该段落",
+                    }
+                )
+            elif task == "paragraph_splitting":
+                pieces = self._split_long_paragraph(block)
+                if len(pieces) > 1:
+                    edits.append(
+                        {
+                            "paragraph_id": paragraph_id,
+                            "operation": "replace",
+                            "after": "\n\n".join(pieces),
+                            "reason": "拆分过长段落",
+                        }
+                    )
+        if not edits:
+            edits.append(
+                {
+                    "paragraph_id": "",
+                    "operation": "no_change",
+                    "reason": "当前内容已满足任务要求",
+                }
+            )
         payload: dict[str, object] = {
             "task": task,
-            "content": content,
+            "edits": edits,
             "changes": changes,
             "notes": [],
         }

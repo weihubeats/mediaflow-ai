@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/Card";
 import { DiffViewer } from "@/components/ui/DiffViewer";
 import { SegmentedTabs } from "@/components/ui/Drawer";
 import { findUnclosedBlocks } from "@/lib/blocks";
+import { absolutizeAssetHtml } from "@/lib/render";
 import { computeLineDiff } from "@/lib/diffUtils";
 import { DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS, useRenderPreview } from "@/lib/render";
 import type {
@@ -214,7 +215,7 @@ export function MarkdownQualityPanel({
                   <iframe
                     data-testid="quality-wechat-preview-iframe"
                     title="公众号最终效果"
-                    srcDoc={wechatHtml}
+                    srcDoc={absolutizeAssetHtml(wechatHtml)}
                     sandbox=""
                     className="h-[560px] w-full bg-white"
                   />

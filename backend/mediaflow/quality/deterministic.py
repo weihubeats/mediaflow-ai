@@ -67,16 +67,23 @@ def _strip_code_blocks(content: str) -> str:
 
 
 def _unit_variants(unit: str) -> tuple[str, ...]:
+    """单位双向归一：中英文/大小写写法都视为同一单位。"""
     raw = unit.strip()
     low = raw.lower()
     if raw in ("%", "％") or low == "%":
         return ("%", "％")
-    if low == "s":
-        return ("s", "秒", "sec", "second", "seconds")
-    if low == "ms":
-        return ("ms", "毫秒")
-    if low in ("mb", "gb", "kb"):
-        return (low, low.upper(), "兆" if low == "mb" else low)
+    if raw in ("s", "秒", "sec", "second", "seconds") or low == "s":
+        return ("s", "S", "秒", "sec", "second", "seconds")
+    if raw in ("ms", "毫秒") or low == "ms":
+        return ("ms", "MS", "毫秒")
+    if raw in ("min", "分钟"):
+        return ("min", "minute", "minutes", "分钟")
+    if raw in ("mb", "兆", "m"):
+        return ("mb", "MB", "兆", "M")
+    if raw in ("gb", "吉"):
+        return ("gb", "GB", "吉", "G")
+    if raw in ("kb", "千字节"):
+        return ("kb", "KB", "千字节")
     if raw == "倍":
         return ("倍", "x", "×")
     return (raw,)
@@ -84,6 +91,9 @@ def _unit_variants(unit: str) -> tuple[str, ...]:
 
 def _number_re(number: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\d.]){re.escape(number)}(?![\d.])")
+
+
+_COUNT_UNITS = {"个", "次", "种", "行", "个文件", "核", "线程", "种语言"}
 
 
 def _number_unit_supported(number: str, unit: str, corpus: str) -> tuple[bool, bool]:
@@ -195,6 +205,9 @@ def check_factual_rules(
             seen_numbers.add(key)
             numbers_checked += 1
             exists, unit_ok = _number_unit_supported(number, unit, corpus)
+            if unit.lower() in _COUNT_UNITS:
+                # 计数单位（个/次/种/行…）没有可比口径，只要数字有出处就接受
+                unit_ok = True
             if not exists:
                 issues.append(
                     _issue(
@@ -361,11 +374,21 @@ def _map_structure_issue(code: str, severity: str, message: str, line_no: int) -
             location=location,
             fix_suggestion="修复 Markdown 语法，确保标题、图片、链接可被正常渲染",
         )
+    if code == "duplicate_heading":
+        # 重复标题意味着章节与内容已经错位，属于结构性缺陷，必须阻断发布
+        return _issue(
+            category,
+            "heading_hierarchy",
+            "blocker",
+            message,
+            location=location,
+            fix_suggestion="合并重复标题或恢复各章节原始标题，确保每个小标题只出现一次",
+        )
     if code in {
         "heading_level_jump",
         "heading_h1",
         "heading_missing_space",
-        "duplicate_heading",
+        "heading_body_mismatch",
     }:
         return _issue(
             category,
@@ -486,13 +509,44 @@ def _is_separator(row: str) -> bool:
     return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell or "") for cell in cells)
 
 
+_HEADING_GENERIC_BIGRAMS = {
+    "什么", "怎么", "为什", "如何", "么样", "可以", "一个", "的是", "是不", "不是",
+    "这个", "那个", "我们", "你们", "自己", "这些", "那些", "以及", "时候", "如果",
+    "因为", "所以", "但是", "而且", "或者", "还有", "就是", "已经", "没有", "需要",
+    "应该", "先给", "值得", "到底",
+}
+
+
+def heading_body_mismatch(title: str, body: str) -> bool:
+    """标题里的概念在本节正文中完全没有出现：疑似标题与内容错位。"""
+    clean_title = re.sub(r"^#{1,6}\s*", "", (title or "").strip())
+    body_lower = (body or "").lower()
+    if not clean_title or not body_lower.strip():
+        return False
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9_.+-]{1,}", clean_title):
+        if token.lower() in body_lower:
+            return False
+    bigrams = {
+        clean_title[index : index + 2]
+        for index in range(len(clean_title) - 1)
+        if re.fullmatch(r"[\u4e00-\u9fff]{2}", clean_title[index : index + 2])
+    } - _HEADING_GENERIC_BIGRAMS
+    if not bigrams:
+        return False
+    return not any(bigram in body_lower for bigram in bigrams)
+
+
 def analyze_structure_quality(
     content: str,
     *,
     target_words: int = 0,
     platform_profile=None,
+    word_policy=None,
 ) -> StructuralQualityReport:
-    """确定性 Structural Quality：标题、表格、扩展块、Markdown、段落与图片位置。"""
+    """确定性 Structural Quality：标题、表格、扩展块、Markdown、段落与图片位置。
+
+    字数只在显式启用字数策略时参与检查；自由写作模式下字数仅是统计信息。
+    """
     text = content or ""
     issues: list[QualityIssue] = []
     word_count = count_words(text)
@@ -617,6 +671,38 @@ def analyze_structure_quality(
                     )
                 )
 
+        inline_refs = [
+            line
+            for line in (text or "").splitlines()
+            if re.match(r"^\s*(?:参考来源|参考链接|参考资料|来源)\s*[：:]\s*\S+", line)
+            and not line.lstrip().startswith("#")
+        ]
+        has_reference_section = bool(re.search(r"^##\s*(?:参考来源|参考链接|参考资料)", text or "", re.M))
+        if inline_refs and has_reference_section:
+            issues.append(
+                _issue(
+                    "structural",
+                    "reference_section_duplicate",
+                    "warning",
+                    "正文里自写了「来源：…」行，文末又有参考来源章节，属于重复引用",
+                    location="参考来源",
+                    fix_suggestion="删除正文里的来源行，统一由文末参考来源章节列出",
+                    excerpt=inline_refs[0].strip()[:120],
+                )
+            )
+        elif inline_refs:
+            issues.append(
+                _issue(
+                    "structural",
+                    "trailing_source_line",
+                    "warning",
+                    "正文里残留「来源：…」行，来源应集中在文末参考来源章节",
+                    location="正文末尾",
+                    fix_suggestion="删除正文里的来源行，统一由文末参考来源章节列出",
+                    excerpt=inline_refs[0].strip()[:120],
+                )
+            )
+
         try:
             references = validate_markdown_references(text)
         except Exception:  # noqa: BLE001
@@ -650,6 +736,29 @@ def analyze_structure_quality(
                             fix_suggestion="为空章节补充正文，或合并/删除该章节",
                         )
                     )
+
+        # 标题与本节正文是否对应（标题错位是编辑修订最常见的结构性坏结果）
+        heading_parts = re.split(r"^##\s+(.+)$", text, flags=re.MULTILINE)
+        for index in range(1, len(heading_parts) - 1, 2):
+            section_title = heading_parts[index].strip()
+            section_body = heading_parts[index + 1]
+            body_clean = re.sub(r"\s+", "", section_body)
+            # 只在「标题概念完全不出现、本节又只剩一两句」时提示，避免误伤短小但正常的章节
+            if not body_clean or len(body_clean) >= 60:
+                continue
+            if not heading_body_mismatch(section_title, section_body):
+                continue
+            issues.append(
+                _issue(
+                    "structural",
+                    "heading_body_mismatch",
+                    "warning",
+                    f"章节「{section_title}」的正文与该标题几乎没有共同概念"
+                    f"（本节仅 {len(body_clean)} 字），疑似标题与内容错位",
+                    location=f"章节：{section_title}",
+                    fix_suggestion="核对本节标题与正文是否错位，恢复或重写标题，使其与本节内容一致",
+                )
+            )
 
         # 段落长度
         max_chars = int(getattr(platform_profile, "paragraph_max_chars", 0) or 0) or 500
@@ -707,41 +816,94 @@ def analyze_structure_quality(
                 )
             )
 
-    if target_words and word_count:
-        ratio = word_count / target_words
-        if ratio < 0.5:
-            issues.append(
-                _issue(
-                    "structural",
-                    "too_short",
-                    "blocker",
-                    f"正文 {word_count} 字，明显低于目标 {target_words} 字（不足 50%）",
-                    location="全文",
-                    fix_suggestion="补充正文或调整目标字数后重新生成",
+    if word_policy is None:
+        # 旧调用（只传 target_words）保留历史阈值，避免改变已发布行为
+        if target_words and word_count:
+            ratio = word_count / target_words
+            if ratio < 0.5:
+                issues.append(
+                    _issue(
+                        "structural",
+                        "too_short",
+                        "blocker",
+                        f"正文 {word_count} 字，明显低于目标 {target_words} 字（不足 50%）",
+                        location="全文",
+                        fix_suggestion="补充正文或调整目标字数后重新生成",
+                    )
                 )
-            )
-        elif ratio < 0.75:
-            issues.append(
-                _issue(
-                    "structural",
-                    "below_target",
-                    "warning",
-                    f"正文 {word_count} 字，低于目标 {target_words} 字",
-                    location="全文",
-                    fix_suggestion="补充关键论据或适度精简目标",
+            elif ratio < 0.75:
+                issues.append(
+                    _issue(
+                        "structural",
+                        "below_target",
+                        "warning",
+                        f"正文 {word_count} 字，低于目标 {target_words} 字",
+                        location="全文",
+                        fix_suggestion="补充关键论据或适度精简目标",
+                    )
                 )
-            )
-        elif ratio > 2.0:
-            issues.append(
-                _issue(
-                    "structural",
-                    "too_long",
-                    "warning",
-                    f"正文 {word_count} 字，超过目标 {target_words} 字两倍",
-                    location="全文",
-                    fix_suggestion="拆分不必要的重复解释，保留核心信息",
+            elif ratio > 2.0:
+                issues.append(
+                    _issue(
+                        "structural",
+                        "too_long",
+                        "warning",
+                        f"正文 {word_count} 字，超过目标 {target_words} 字两倍",
+                        location="全文",
+                        fix_suggestion="拆分不必要的重复解释，保留核心信息",
+                    )
                 )
-            )
+        policy = None
+    else:
+        policy = word_policy
+    if policy is not None and policy.enforced and word_count:
+        if policy.mode == "platform_limit" and policy.maximum > 0:
+            if word_count > policy.maximum:
+                issues.append(
+                    _issue(
+                        "structural",
+                        "platform_word_limit",
+                        "blocker",
+                        f"正文 {word_count} 字，超过发布平台字数上限 {policy.maximum} 字，"
+                        "无法直接发布",
+                        location="全文",
+                        fix_suggestion=(
+                            "优先删除重复解释与冗余表达，保留必要事实、技术细节与作者观点"
+                        ),
+                    )
+                )
+        else:
+            low = policy.minimum or policy.target
+            high = policy.maximum or policy.target
+            if low and word_count < low:
+                severe = word_count < int(low * 0.6)
+                issues.append(
+                    _issue(
+                        "structural",
+                        "below_target" if not severe else "too_short",
+                        "warning",
+                        f"正文 {word_count} 字，低于目标下限 {low} 字",
+                        location="全文",
+                        fix_suggestion=(
+                            "先判断是否确有重要内容缺失；内容已完整则保留现状，"
+                            "只对确有遗漏的章节做局部补充，不要为凑字数扩写"
+                        ),
+                    )
+                )
+            elif high and word_count > int(high * 1.2):
+                issues.append(
+                    _issue(
+                        "structural",
+                        "over_target",
+                        "warning",
+                        f"正文 {word_count} 字，超出目标上限 {high} 字",
+                        location="全文",
+                        fix_suggestion=(
+                            "仅当存在重复观点或冗余解释时做局部精简；"
+                            "信息密度高的内容可以保留，不要机械截断"
+                        ),
+                    )
+                )
 
     if platform_profile is not None:
         forbidden = " ".join(getattr(platform_profile, "forbidden", []) or []).lower()

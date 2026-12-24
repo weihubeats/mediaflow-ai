@@ -378,6 +378,19 @@ def _verify_command(
         ids = corpus.match_exact(cleaned)
     if ids:
         return "verified", ids, f"在证据 {', '.join(ids)} 中找到相同命令"
+    # 命令可能写在源码里（如 Command::new("xcode-select").arg("-p")）：
+    # 所有 token 都出现在同一条证据中时，记为“部分核验”，不直接判为编造。
+    tokens = [token for token in re.split(r"\s+", cleaned) if len(token) >= 3]
+    if tokens:
+        for evidence_id, _, haystack in corpus.haystacks:
+            lower = haystack.lower()
+            if any(token.lower() not in lower for token in tokens):
+                continue
+            return (
+                "unverified",
+                [evidence_id],
+                f"命令由证据 {evidence_id} 中的调用/代码片段组合而来，需读者按实际环境核对",
+            )
     return "unsupported", [], "素材证据中没有提供该命令，不能把模型推测写成可执行命令"
 
 

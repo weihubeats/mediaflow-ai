@@ -68,8 +68,8 @@ async def test_trace_endpoints_expose_stage_timeline_and_model_calls(client):
     assert trace_resp.status_code == 200, trace_resp.text
     trace = trace_resp.json()
     assert [item["stage_key"] for item in trace["timeline"]] == list(STAGE_SEQUENCE)
-    assert len(trace["timeline"]) == 15
-    assert trace["summary"]["stage_count"] == 15
+    assert len(trace["timeline"]) == 16
+    assert trace["summary"]["stage_count"] == 16
     assert trace["summary"]["call_count"] == len(trace["calls"])
     assert trace["summary"]["input_tokens"] > 0
     assert trace["summary"]["output_tokens"] > 0
@@ -118,7 +118,7 @@ async def test_trace_endpoints_expose_stage_timeline_and_model_calls(client):
     )
     assert structural["calls"] == []
     # get_job 同步内嵌 trace/evidence_trace/diagnostics，便于单页面定位
-    assert job["trace"]["summary"]["stage_count"] == 15
+    assert job["trace"]["summary"]["stage_count"] == 16
     assert "evidence_trace" in job["trace"]
     assert isinstance(job["diagnostics"], list)
 

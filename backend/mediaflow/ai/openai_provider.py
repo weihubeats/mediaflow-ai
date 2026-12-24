@@ -12,7 +12,12 @@ import logging
 import httpx
 
 from mediaflow.ai.base import AIProvider, GenerateRequest, GenerateResult
-from mediaflow.core.errors import ExternalServiceError
+from mediaflow.ai.json_reliability import (
+    TRUNCATION_FINISH_REASONS,
+    ModelCapabilities,
+    capabilities_for,
+)
+from mediaflow.core.errors import ExternalServiceError, ProviderTransientError
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +48,13 @@ class _OpenAIStyleProvider(AIProvider):
     def model(self) -> str:
         return self._model
 
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def capabilities(self) -> ModelCapabilities:
+        return capabilities_for(self.name, self._model, base_url=self._base_url)
+
     def _endpoint(self) -> str:
         return f"{self._base_url}/chat/completions"
 
@@ -57,14 +69,15 @@ class _OpenAIStyleProvider(AIProvider):
         if request.system:
             messages.append({"role": "system", "content": request.system})
         messages.append({"role": "user", "content": request.prompt})
+        capabilities = self.capabilities()
         body: dict = {
             "model": self._model,
             "messages": messages,
-            "max_tokens": request.max_tokens,
+            capabilities.max_tokens_parameter: request.max_tokens,
         }
-        if request.temperature is not None:
+        if request.temperature is not None and capabilities.supports_temperature:
             body["temperature"] = request.temperature
-        if request.json_mode:
+        if request.json_mode and capabilities.supports_json_mode:
             body["response_format"] = {"type": "json_object"}
         body.update(self._extra_body(request))
         return body
@@ -80,11 +93,16 @@ class _OpenAIStyleProvider(AIProvider):
                     self._endpoint(), headers=self._headers(), json=self._body(request)
                 )
         except httpx.HTTPError as exc:
-            raise ExternalServiceError(f"{self.name} 请求失败: {exc}") from exc
+            raise ProviderTransientError(f"{self.name} 请求失败: {exc}") from exc
 
         if resp.status_code >= 400:
             detail = self._extract_error(resp)
-            raise ExternalServiceError(f"{self.name} 返回 {resp.status_code}: {detail}")
+            error_cls = (
+                ProviderTransientError
+                if _is_transient_status(resp.status_code)
+                else ExternalServiceError
+            )
+            raise error_cls(f"{self.name} 返回 {resp.status_code}: {detail}")
 
         data = resp.json()
         try:
@@ -116,7 +134,15 @@ class _OpenAIStyleProvider(AIProvider):
             input_tokens=usage.get("prompt_tokens"),
             output_tokens=usage.get("completion_tokens"),
             finish_reason=finish_reason,
-            raw={"usage": usage},
+            raw={
+                "usage": usage,
+                "finish_reason": finish_reason,
+                # Provider 明确的截断状态：兼容层只需看这个标记，不必重新猜
+                "truncated": str(finish_reason or "").lower() in TRUNCATION_FINISH_REASONS,
+                "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get(
+                    "reasoning_tokens"
+                ),
+            },
         )
 
     async def health_check(self) -> dict:
@@ -174,6 +200,11 @@ class _OpenAIStyleProvider(AIProvider):
             return resp.text[:300]
 
 
+def _is_transient_status(status_code: int) -> bool:
+    """429 限流与 5xx/408 属于可重试；401/403/404/422 是配置问题，重试无意义。"""
+    return status_code in {408, 409, 425, 429} or status_code >= 500
+
+
 class OpenAIProvider(_OpenAIStyleProvider):
     name = "openai"
 
@@ -213,25 +244,20 @@ class OpenAICompatibleProvider(_OpenAIStyleProvider):
         )
 
     def _extra_body(self, request: GenerateRequest) -> dict:
-        """思考模型在结构化阶段显式关闭思考，避免耗尽正文 token 导致 JSON 截断。
+        """思考开关只对能力表声明支持的模型下发（不再对所有模型无条件关闭）。
 
-        - 商汤 SenseNova：默认开启思考，所有阶段都关闭（沿用既有行为）。
-        - DeepSeek V4 系列：思考默认开启且 effort=high，思考与正文共享 max_tokens；
-          JSON 阶段对输出完整性要求高，关闭思考后输出稳定且更省 token。
-          非 JSON 阶段保留思考，写作质量不受影响。
+        - always_disabled（如商汤 SenseNova 默认常开思考）：总是显式关闭；
+        - toggle（如 DeepSeek 思考模型）：由运行时按 JSON 模式或用户配置决定，
+          是否关闭已体现在 request.disable_thinking 上。
         """
-        host = ""
-        try:
-            from urllib.parse import urlparse
-
-            host = (urlparse(self._base_url).hostname or "").lower()
-        except ValueError:
-            host = ""
-        model = (self._model or "").lower()
-        if host == "token.sensenova.cn" or "sensenova" in model:
-            return {"thinking": {"type": "disabled"}}
-        if (request.json_mode or request.disable_thinking) and (
-            host in {"api.deepseek.com", "maas-api.antdigital.com"} and "deepseek" in model
-        ):
+        capabilities = self.capabilities()
+        if capabilities.thinking_mode == "unsupported":
+            return {}
+        disable = (
+            capabilities.thinking_mode == "always_disabled"
+            or request.disable_thinking
+            or (request.json_mode and capabilities.disable_thinking_when_json)
+        )
+        if disable:
             return {"thinking": {"type": "disabled"}}
         return {}

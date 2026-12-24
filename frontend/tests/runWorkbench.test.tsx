@@ -487,7 +487,8 @@ describe("RunDetailPage 文章创作工作台", () => {
     expect(await screen.findByText("文章 v3")).toBeTruthy();
     expect(screen.getAllByText("技术项目推荐").length).toBeGreaterThan(0);
     expect(screen.getAllByText("微信公众号").length).toBeGreaterThan(0);
-    expect(screen.getByText("目标字数 / 实际字数")).toBeTruthy();
+    // 未设置 word_mode 的 run 按自由写作展示（不宣称字数目标）
+    expect(screen.getByText("实际字数（自由写作）")).toBeTruthy();
     expect(screen.getByText("1.2s")).toBeTruthy();
     expect(screen.getAllByText("模型").length).toBeGreaterThan(0);
     expect(screen.getByText("生成版本")).toBeTruthy();

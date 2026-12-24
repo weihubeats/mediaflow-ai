@@ -16,7 +16,12 @@ from mediaflow.ai.factory import build_provider
 from mediaflow.core.errors import MediaflowError
 from mediaflow.db.base import utcnow
 from mediaflow.generation.context import PipelineState, build_input_view
-from mediaflow.generation.contracts import Stage, StageFailure
+from mediaflow.generation.contracts import (
+    Stage,
+    StageFailure,
+    StageWarning,
+    failure_category,
+)
 from mediaflow.generation.models import (
     JOB_CANCELLED,
     JOB_FAILED,
@@ -24,7 +29,9 @@ from mediaflow.generation.models import (
     JOB_SUCCEEDED,
     STAGE_CANCELLED,
     STAGE_FAILED,
+    STAGE_RETRYING,
     STAGE_RUNNING,
+    STAGE_SUCCEEDED_WITH_WARNINGS,
     STAGE_SUCCESS,
     GenerationJob,
     GenerationStageRun,
@@ -166,7 +173,9 @@ class GenerationOrchestrator:
         try:
             view = build_input_view(state, stage.reads)
         except MediaflowError as exc:
-            await self._record_stage_failure(job_id, stage, 1, "missing_input", exc.message, None)
+            await self._record_stage_failure(
+                job_id, stage, 1, "missing_input", exc.message, None, category="input"
+            )
             await self._fail_job(job_id, "missing_input", f"阶段 {stage.key}: {exc.message}")
             return STAGE_FAILED
 
@@ -200,7 +209,15 @@ class GenerationOrchestrator:
         except StageFailure as exc:
             duration_ms = int((time.perf_counter() - started) * 1000)
             await self._record_stage_failure(
-                job_id, stage, attempt, exc.code, exc.message, runtime.calls, duration_ms
+                job_id,
+                stage,
+                attempt,
+                exc.code,
+                exc.message,
+                runtime.calls,
+                duration_ms,
+                category=exc.category.value,
+                retryable=exc.retryable,
             )
             await self._fail_job(job_id, exc.code, f"[{stage.key}] {exc.message}")
             return STAGE_FAILED
@@ -208,7 +225,14 @@ class GenerationOrchestrator:
             duration_ms = int((time.perf_counter() - started) * 1000)
             message = f"阶段输出不符合 Schema：{exc}"
             await self._record_stage_failure(
-                job_id, stage, attempt, "invalid_stage_output", message, runtime.calls, duration_ms
+                job_id,
+                stage,
+                attempt,
+                "invalid_stage_output",
+                message,
+                runtime.calls,
+                duration_ms,
+                category="schema",
             )
             await self._fail_job(job_id, "invalid_stage_output", f"[{stage.key}] {message}")
             return STAGE_FAILED
@@ -216,7 +240,14 @@ class GenerationOrchestrator:
             duration_ms = int((time.perf_counter() - started) * 1000)
             logger.exception("阶段执行异常 job=%s stage=%s", job_id, stage.key)
             await self._record_stage_failure(
-                job_id, stage, attempt, "stage_exception", str(exc), runtime.calls, duration_ms
+                job_id,
+                stage,
+                attempt,
+                "stage_exception",
+                str(exc),
+                runtime.calls,
+                duration_ms,
+                category="internal",
             )
             await self._fail_job(job_id, "stage_exception", f"[{stage.key}] {exc}")
             return STAGE_FAILED
@@ -224,14 +255,30 @@ class GenerationOrchestrator:
         if check_cancel is not None:
             check_cancel()
         duration_ms = int((time.perf_counter() - started) * 1000)
+        warnings = self._assess_stage(stage, output)
         state.apply(stage.key, output)
         if stage.key == "task_config":
             await self._resolve_profiles(state)
         artifacts = state.model_dump_for_storage()
         await self._finish_stage_success(
-            job_id, stage, attempt, output, runtime.calls, duration_ms, artifacts
+            job_id, stage, attempt, output, runtime.calls, duration_ms, artifacts, warnings
         )
-        return STAGE_SUCCESS
+        return STAGE_SUCCEEDED_WITH_WARNINGS if warnings else STAGE_SUCCESS
+
+    @staticmethod
+    def _assess_stage(stage: Stage, output: Any) -> list[StageWarning]:
+        """质量评估失败不能反过来伪造阶段成功或吞掉产物，只记录评估异常。"""
+        try:
+            return stage.assess(output)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("阶段质量评估异常 stage=%s: %s", stage.key, exc)
+            return [
+                StageWarning(
+                    code="quality_assessment_error",
+                    message=f"阶段质量评估异常：{exc}",
+                    severity="warning",
+                )
+            ]
 
     # ---- 作者档案 / 平台规则解析（配置派生，非 AI 阶段） ----
 
@@ -285,9 +332,17 @@ class GenerationOrchestrator:
             if outline is not None
             else revision.title
         )
-        selected_title, candidate_id = resolve_title_candidate(
-            title_set, fallback_title or revision.title or "未命名文章"
+        from mediaflow.generation.writing_profiles import resolve_writing_profile as _profile
+
+        is_quick_take = (
+            state.task_config is not None and _profile(state.task_config).key == "quick_take"
         )
+        if is_quick_take and (revision.title or "").strip():
+            selected_title, candidate_id = revision.title.strip(), ""
+        else:
+            selected_title, candidate_id = resolve_title_candidate(
+                title_set, fallback_title or revision.title or "未命名文章"
+            )
         title = selected_title or "未命名文章"
         evidence_ids: list[str] = []
         if outline is not None:
@@ -295,11 +350,22 @@ class GenerationOrchestrator:
                 for evidence_id in section.evidence_ids:
                     if evidence_id not in evidence_ids:
                         evidence_ids.append(evidence_id)
-        content = normalize_markdown(
-            self._apply_fixed_brand(
-                report.revised_content or revision.content, state
-            )
-        ).normalized
+        from mediaflow.generation.stages.images import insert_planned_images
+        from mediaflow.generation.stages.writing import _normalize_quick_take
+        from mediaflow.generation.text import brand_report
+        from mediaflow.generation.writing_profiles import resolve_writing_profile
+
+        base_content = report.revised_content or revision.content
+        if (
+            state.task_config is not None
+            and resolve_writing_profile(state.task_config).key == "quick_take"
+        ):
+            # 终稿最后一道确定性保险：质量修复可能再塞回重复段落或来源开头
+            base_content = _normalize_quick_take(base_content)
+        with_images = insert_planned_images(base_content, state.image_plan)
+        branded = self._apply_fixed_brand(with_images, state)
+        content = normalize_markdown(branded).normalized
+        state.brand_report = brand_report(content, state.author_profile)
         article = FinalArticle(
             title=title,
             content=content,
@@ -311,6 +377,8 @@ class GenerationOrchestrator:
         )
         state.final_article = article
         artifacts = state.model_dump_for_storage()
+        if state.brand_report:
+            artifacts["brand"] = state.brand_report
         async with self._factory() as session:
             row = await session.get(GenerationJob, job_id)
             if row is not None:
@@ -394,7 +462,7 @@ class GenerationOrchestrator:
                 job_id=job_id,
                 stage_key=stage.key,
                 attempt=attempt,
-                status=STAGE_RUNNING,
+                status=STAGE_RETRYING if attempt > 1 else STAGE_RUNNING,
                 input_snapshot=input_snapshot,
                 started_at=started_at,
             )
@@ -414,8 +482,14 @@ class GenerationOrchestrator:
         calls: list[Any],
         duration_ms: int,
         artifacts: dict[str, Any],
+        warnings: list[StageWarning] | None = None,
     ) -> None:
+        warnings = warnings or []
         traces = [call.to_trace() for call in calls]
+        trace_payload: dict[str, Any] = {"calls": traces}
+        if warnings:
+            trace_payload["warnings"] = [item.to_dict() for item in warnings]
+            trace_payload["outcome"] = STAGE_SUCCEEDED_WITH_WARNINGS
         first = calls[0] if calls else None
         input_tokens = sum(int(call.input_tokens or 0) for call in calls)
         output_tokens = sum(int(call.output_tokens or 0) for call in calls)
@@ -430,9 +504,11 @@ class GenerationOrchestrator:
                 )
             ).scalars().first()
             if row is not None:
-                row.status = STAGE_SUCCESS
+                row.status = (
+                    STAGE_SUCCEEDED_WITH_WARNINGS if warnings else STAGE_SUCCESS
+                )
                 row.output = output.model_dump(mode="json")
-                row.trace = {"calls": traces}
+                row.trace = trace_payload
                 row.finished_at = utcnow()
                 row.duration_ms = duration_ms
                 row.input_tokens = input_tokens
@@ -465,10 +541,15 @@ class GenerationOrchestrator:
         message: str,
         calls: list[Any] | None,
         duration_ms: int | None = None,
+        *,
+        category: str = "",
+        retryable: bool = True,
     ) -> None:
         call_list = calls or []
         traces = [call.to_trace() for call in call_list]
         first = call_list[0] if call_list else None
+        failure_category_name = category or failure_category(code).value
+        disposition = stage.failure_disposition if retryable else "manual_fix"
         async with self._factory() as session:
             row = (
                 await session.execute(
@@ -483,7 +564,16 @@ class GenerationOrchestrator:
                 row.status = STAGE_FAILED
                 row.error_code = code
                 row.error_message = message
-                row.trace = {"calls": traces}
+                row.trace = {
+                    "calls": traces,
+                    "failure": {
+                        "code": code,
+                        "category": failure_category_name,
+                        "retryable": retryable,
+                        "disposition": disposition,
+                        "stage_key": stage.key,
+                    },
+                }
                 row.finished_at = utcnow()
                 row.duration_ms = duration_ms
                 row.input_tokens = sum(int(call.input_tokens or 0) for call in call_list) or None

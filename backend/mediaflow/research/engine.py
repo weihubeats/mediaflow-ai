@@ -644,10 +644,79 @@ def select_citation_items(
     return selected
 
 
+_GITHUB_REPO_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+
+
+def github_repo_url(url: str) -> str:
+    """GitHub 仓库主页地址（去掉 blob/tree/文件行号），非仓库返回空串。"""
+    match = _GITHUB_REPO_RE.match(url or "")
+    if not match:
+        return ""
+    owner, repo = match.group(1), match.group(2)
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    return f"https://github.com/{owner}/{repo}"
+
+
+def _aggregated_citation_lines(
+    selected: list[EvidenceItem], *, limit: int
+) -> list[str]:
+    """聚合参考资料：GitHub 仓库只给一条主页链接，其余来源按站点去重。"""
+    lines: list[str] = []
+    repos: dict[str, str] = {}
+    others: dict[str, str] = {}
+    for item in selected:
+        url = item.citation_url or item.source_url
+        repo_url = github_repo_url(url)
+        if repo_url:
+            repos.setdefault(repo_url, repo_url.rsplit("/", 2)[-2] + "/" + repo_url.rsplit("/", 1)[-1])
+            continue
+        host = re.sub(r"^https?://", "", url).split("/", 1)[0]
+        others.setdefault(
+            host,
+            f"- [{source_title_from_url(url) or host}]({url})",
+        )
+    for repo_url, label in repos.items():
+        if len(lines) >= limit:
+            break
+        lines.append(f"- [{label}]({repo_url})")
+    for line in others.values():
+        if len(lines) >= limit:
+            break
+        lines.append(line)
+    return lines
+
+
 def _citation_line(item: EvidenceItem) -> str:
     url = item.citation_url or item.source_url
     label = citation_label(item).replace("[", "(").replace("]", ")")
     return f"- [{label}]({url})"
+
+
+def _write_reference_block(text: str, lines: list[str]) -> str:
+    """用给定条目重写（或补上）参考来源章节，其他章节原样保留。"""
+    if not lines:
+        return text
+    source_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    ref_index = _find_reference_heading(source_lines)
+    if ref_index is not None:
+        end = len(source_lines)
+        for index in range(ref_index + 1, len(source_lines)):
+            if _HEADING_RE.match(source_lines[index].strip()):
+                end = index
+                break
+        rebuilt = source_lines[: ref_index + 1] + ["", *lines]
+        if end < len(source_lines):
+            rebuilt.extend(["", *source_lines[end:]])
+        return "\n".join(rebuilt).rstrip() + "\n"
+    prefix = text.rstrip()
+    block = "## 参考来源\n\n" + "\n".join(lines)
+    if prefix:
+        return f"{prefix}\n\n{block}\n"
+    return f"{block}\n"
 
 
 def _find_reference_heading(lines: list[str]) -> int | None:
@@ -664,12 +733,23 @@ def attach_reference_section(
     *,
     evidence_ids: list[str] | None = None,
     limit: int = 10,
+    policy: str = "auto",
 ) -> str:
-    """在文章末尾生成/补全统一参考来源列表，只使用真实存在且可公开引用的证据 URL。"""
-    text = content or ""
+    """在文章末尾生成/补全统一参考来源列表，只使用真实存在且可公开引用的证据 URL。
+
+    policy="auto"：GitHub 仓库折叠成一条仓库主页链接，其他来源按站点去重（默认）；
+    policy="detailed"：保留证据级条目（文件名 + 行号锚点）。
+    """
+    from mediaflow.markdown.normalizer import strip_inline_reference_lines
+
+    # 正文里模型自写的「参考来源：…」行先删掉，最终只保留文末统一章节
+    text = strip_inline_reference_lines(content or "")
     selected = select_citation_items(store, text, evidence_ids=evidence_ids, limit=limit)
     if not selected:
         return text
+    if (policy or "auto").strip().lower() != "detailed":
+        aggregated = _aggregated_citation_lines(selected, limit=limit)
+        return _write_reference_block(text, aggregated)
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     ref_index = _find_reference_heading(lines)
     if ref_index is not None:

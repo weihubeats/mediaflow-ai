@@ -5,6 +5,13 @@ import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Card";
 import { Dialog } from "@/components/ui/Dialog";
+import {
+  WordModeField,
+  describeWordBudget,
+  resolveWordMode,
+  wordModePayload,
+  type WordMode,
+} from "@/components/generation/WordModeField";
 import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
 import type {
@@ -136,6 +143,9 @@ export function RegenerateRunDialog({
   const [articleType, setArticleType] = useState("");
   const [platform, setPlatform] = useState("wechat");
   const [targetWords, setTargetWords] = useState(1500);
+  const [wordMode, setWordMode] = useState<WordMode>("free");
+  const [wordMin, setWordMin] = useState(1000);
+  const [wordMax, setWordMax] = useState(2000);
   const [targetAudience, setTargetAudience] = useState("");
   const [contentGoal, setContentGoal] = useState("");
   const [tone, setTone] = useState("");
@@ -183,6 +193,9 @@ export function RegenerateRunDialog({
     setArticleType(asString(cfg.article_type, job.article_type || ""));
     setPlatform(asString(cfg.platform, job.platform || "wechat"));
     setTargetWords(asNumber(cfg.target_words, job.target_words || 1500));
+    setWordMode(resolveWordMode(cfg));
+    setWordMin(asNumber(cfg.word_min, 1000));
+    setWordMax(asNumber(cfg.word_max, 2000));
     setTargetAudience(asString(cfg.target_audience, job.target_audience || ""));
     setContentGoal(asString(cfg.content_goal, job.content_goal || ""));
     setTone(asString(cfg.tone, job.tone || ""));
@@ -223,6 +236,9 @@ export function RegenerateRunDialog({
         article_type: asString(cfg.article_type, job.article_type || ""),
         platform: asString(cfg.platform, job.platform || "wechat"),
         target_words: asNumber(cfg.target_words, job.target_words || 1500),
+        word_mode: resolveWordMode(cfg),
+        word_min: asNumber(cfg.word_min, 0) || undefined,
+        word_max: asNumber(cfg.word_max, 0) || undefined,
         target_audience: asString(cfg.target_audience, job.target_audience || ""),
         content_goal: asString(cfg.content_goal, job.content_goal || ""),
         tone: asString(cfg.tone, job.tone || ""),
@@ -252,7 +268,7 @@ export function RegenerateRunDialog({
       platform,
       target_audience: targetAudience,
       content_goal: contentGoal,
-      target_words: targetWords,
+      ...wordModePayload({ mode: wordMode, target: targetWords, min: wordMin, max: wordMax }),
       tone,
       author_profile: {
         enabled: authorEnabled,
@@ -283,6 +299,9 @@ export function RegenerateRunDialog({
     targetAudience,
     contentGoal,
     targetWords,
+    wordMode,
+    wordMin,
+    wordMax,
     tone,
     authorEnabled,
     authorTone,
@@ -345,7 +364,7 @@ export function RegenerateRunDialog({
       const templateConfig: Record<string, unknown> = {
         article_type: articleType,
         platform,
-        target_words: targetWords,
+        ...wordModePayload({ mode: wordMode, target: targetWords, min: wordMin, max: wordMax }),
         target_audience: targetAudience,
         content_goal: contentGoal,
         tone,
@@ -402,6 +421,9 @@ export function RegenerateRunDialog({
     if (cfg.article_type !== undefined) setArticleType(asString(cfg.article_type));
     if (cfg.platform !== undefined) setPlatform(asString(cfg.platform));
     if (cfg.target_words !== undefined) setTargetWords(asNumber(cfg.target_words, targetWords));
+    if (cfg.word_mode !== undefined) setWordMode(resolveWordMode(cfg));
+    if (cfg.word_min !== undefined) setWordMin(asNumber(cfg.word_min, wordMin));
+    if (cfg.word_max !== undefined) setWordMax(asNumber(cfg.word_max, wordMax));
     if (cfg.target_audience !== undefined) setTargetAudience(asString(cfg.target_audience));
     if (cfg.content_goal !== undefined) setContentGoal(asString(cfg.content_goal));
     if (cfg.tone !== undefined) setTone(asString(cfg.tone));
@@ -489,7 +511,9 @@ export function RegenerateRunDialog({
             <div className="grid grid-cols-2 gap-2 text-[11px] text-muted md:grid-cols-4">
               <div>文章类型：{articleTypes.find((item) => item.key === articleType)?.label ?? articleType}</div>
               <div>平台：{PLATFORM_OPTIONS.find((item) => item.value === platform)?.label ?? platform}</div>
-              <div>目标字数：{targetWords} 字</div>
+              <div>
+                字数：{describeWordBudget({ ...asRecord(job.config), word_mode: wordMode, word_min: wordMin, word_max: wordMax }, targetWords, platform)}
+              </div>
               <div>作者风格：{authorEnabled ? "启用" : "未启用"}</div>
             </div>
             <div>
@@ -606,17 +630,16 @@ export function RegenerateRunDialog({
                   ) : null}
                 </Select>
               </div>
-              <div>
-                <label className="mb-1 block font-medium text-muted">目标字数</label>
-                <Input
-                  type="number"
-                  min={300}
-                  max={20000}
-                  value={targetWords}
-                  onChange={(event) => setTargetWords(Number(event.target.value) || 0)}
-                  aria-label="重新生产目标字数"
-                />
-              </div>
+              <WordModeField
+                value={{ mode: wordMode, target: targetWords, min: wordMin, max: wordMax }}
+                platform={platform}
+                onChange={(next) => {
+                  setWordMode(next.mode);
+                  setTargetWords(next.target);
+                  setWordMin(next.min);
+                  setWordMax(next.max);
+                }}
+              />
               <div>
                 <label className="mb-1 block font-medium text-muted">目标读者</label>
                 <Input

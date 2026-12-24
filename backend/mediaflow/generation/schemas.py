@@ -51,6 +51,7 @@ class PipelineStage(StrEnum):
     TITLE_PLANNING = "title_planning"
     ARTICLE_DRAFTING = "article_drafting"
     EDITORIAL_REVISION = "editorial_revision"
+    IMAGE_PLANNING = "image_planning"
     FACTUAL_VALIDATION = "factual_validation"
     STRUCTURAL_VALIDATION = "structural_validation"
     FINAL_QUALITY_GATE = "final_quality_gate"
@@ -71,6 +72,7 @@ STAGE_LABELS: dict[str, str] = {
     "title_planning": "标题规划（多方向候选）",
     "article_drafting": "文章写作",
     "editorial_revision": "编辑修订",
+    "image_planning": "配图规划",
     "factual_validation": "事实质量检查",
     "structural_validation": "结构质量检查",
     "final_quality_gate": "编辑/平台质量审查与发布门禁",
@@ -91,6 +93,8 @@ class AuthorProfile(Artifact):
     self_reference: str = ""
     fixed_opening: str = ""
     fixed_ending: str = ""
+    opening_enabled: bool = True
+    ending_enabled: bool = True
     common_vocabulary: list[str] = Field(default_factory=list)
     sentence_length: str = ""
     paragraph_habit: str = ""
@@ -123,7 +127,15 @@ class TaskConfig(Artifact):
     target_audience: str = ""
     content_goal: str = ""
     target_words: int = 1500
+    # 字数策略：空 = 自由写作（默认）；target/range/platform_limit 需显式启用
+    word_mode: str = ""
+    word_min: int = 0
+    word_max: int = 0
     tone: str = ""
+    # 文章形态档：空 = 按文章类型与目标字数自动推断（quick_take / deep_review）
+    writing_profile: str = ""
+    # 参考资料策略：auto = GitHub 仓库折叠成一条链接；detailed = 证据级条目
+    reference_policy: str = "auto"
     author_profile: AuthorProfile = Field(default_factory=AuthorProfile)
     custom_instruction: str = ""
 
@@ -148,12 +160,35 @@ class TaskConfig(Artifact):
             raise ValueError("target_words 必须在 300-20000 之间")
         return value
 
+    @field_validator("word_mode")
+    @classmethod
+    def _check_word_mode(cls, value: str) -> str:
+        mode = (value or "").strip().lower()
+        if mode not in ("", "free", "target", "range", "platform_limit"):
+            raise ValueError("word_mode 必须是 free/target/range/platform_limit 或留空")
+        return mode
+
+    @field_validator("word_min", "word_max")
+    @classmethod
+    def _check_word_bounds(cls, value: int) -> int:
+        if value < 0 or value > 20000:
+            raise ValueError("word_min/word_max 必须在 0-20000 之间")
+        return value
+
     @field_validator("platform")
     @classmethod
     def _check_platform(cls, value: str) -> str:
         cleaned = (value or "").strip()
         if not cleaned:
             raise ValueError("platform 不能为空")
+        return cleaned
+
+    @field_validator("writing_profile")
+    @classmethod
+    def _check_writing_profile(cls, value: str) -> str:
+        cleaned = (value or "").strip().lower()
+        if cleaned not in ("", "quick_take", "deep_review"):
+            raise ValueError("writing_profile 必须是 quick_take / deep_review 或留空")
         return cleaned
 
     @field_validator("target_audience", "content_goal", "tone", "custom_instruction")
@@ -981,6 +1016,34 @@ class StageOutputMap:
     """stage key -> 输出 Schema。"""
 
 
+class PlannedImage(Artifact):
+    """一张候选配图：来源、角色、匹配章节与是否启用。"""
+
+    image_id: str
+    url: str
+    local_url: str = ""
+    alt: str = ""
+    role: str = "UNKNOWN"
+    confidence: float = 0.0
+    source_path: str = ""
+    source_id: str = ""
+    target_section_id: str = ""
+    target_section_title: str = ""
+    target_section_index: int = 0
+    score: float = 0.0
+    included: bool = True
+    exclusion_reason: str = ""
+
+
+class ImagePlanReport(Artifact):
+    """配图规划结果：确定性筛选与章节匹配，不调用模型。"""
+
+    items: list[PlannedImage] = Field(default_factory=list)
+    included_count: int = 0
+    excluded_count: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
 STAGE_OUTPUT_MODELS: dict[str, type[Artifact]] = {
     "task_config": TaskConfig,
     "source_collection": MaterialCollection,
@@ -992,6 +1055,7 @@ STAGE_OUTPUT_MODELS: dict[str, type[Artifact]] = {
     "title_planning": TitleSet,
     "article_drafting": DraftSections,
     "editorial_revision": RevisionReport,
+    "image_planning": ImagePlanReport,
     "factual_validation": FactualQualityReport,
     "structural_validation": StructuralQualityReport,
     "final_quality_gate": QualityReport,

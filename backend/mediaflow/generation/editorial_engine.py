@@ -27,6 +27,11 @@ from mediaflow.evidence.models import (
     VerificationStatus,
 )
 from mediaflow.generation.fact_ledger import join_blocks, split_blocks
+from mediaflow.generation.paragraph_patch import (
+    apply_paragraph_patch,
+    changed_paragraph_ids,
+    validate_patch_structure,
+)
 from mediaflow.generation.schemas import (
     ClaimAttributionRecord,
     ClaimAttributionReport,
@@ -969,6 +974,8 @@ def _add_qualifier_prefix(block: str, qualifier: str) -> str:
     clean_qualifier = qualifier.strip().rstrip("，,。")
     if not clean_qualifier:
         return block
+    if clean_qualifier.endswith("介绍"):
+        clean_qualifier = f"按{clean_qualifier[:-2].strip()} 的说法"
     # 首句已有来源/引号/列表标记时保持自然
     stripped = block.lstrip()
     if re.match(r"^(?:[-*+]\s|\d+[.)]\s|>|\"|“)", stripped):
@@ -994,10 +1001,22 @@ def refine_source_qualification(
     section_official_introduced = False
     section_caveat_seen = False
     section_last_attribution = ""
+    source_prefix_inserts = 0
+    official_prefix_inserts = 0
     seen_caveats: list[str] = []
     seen_caveat_categories: set[str] = set()
     seen_paragraphs: set[str] = set()
     last_non_table_block = ""
+
+    first_body_block = next(
+        (
+            index
+            for index, raw_block in enumerate(blocks, start=1)
+            if raw_block.strip()
+            and not raw_block.lstrip().startswith(("#", "|", "```", ":::"))
+        ),
+        -1,
+    )
 
     for block_index, raw_block in enumerate(blocks, start=1):
         block = raw_block.strip()
@@ -1144,7 +1163,13 @@ def refine_source_qualification(
             or _THIRD_PARTY_MARK_RE.search(block)
             or _USER_EXPERIENCE_MARK_RE.search(block)
         )
-        if block_official and not section_official_introduced and not has_any_qualifier:
+        if (
+            block_official
+            and block_index != first_body_block
+            and not section_official_introduced
+            and not has_any_qualifier
+            and official_prefix_inserts < 2
+        ):
             prefixed = _add_qualifier_prefix(block, preferred)
             if prefixed != block:
                 changes.append(
@@ -1158,14 +1183,20 @@ def refine_source_qualification(
                 )
                 inserted_qualifiers.append(preferred)
                 block = prefixed
+                official_prefix_inserts += 1
                 section_official_introduced = True
                 section_last_attribution = ATTRIBUTION_OFFICIAL
         elif (
             block_source
+            and block_index != first_body_block
             and section_last_attribution != ATTRIBUTION_SOURCE_VERIFIED
             and not _SOURCE_VERIFIED_MARK_RE.search(block)
+            and source_prefix_inserts < 3
         ):
-            prefixed = _add_qualifier_prefix(block, "源码显示")
+            # 只在全文前 3 次来源切换时补前缀，并轮换说法，避免全篇「源码显示」开头
+            variants = ("源码显示", "从源码看", "源码里能看到", "代码里显示")
+            prefix = variants[source_prefix_inserts % len(variants)]
+            prefixed = _add_qualifier_prefix(block, prefix)
             changes.append(
                 {
                     "type": "source_switch_attribution",
@@ -1175,7 +1206,8 @@ def refine_source_qualification(
                     "reason": "更换为源码/测试来源时重新说明来源",
                 }
             )
-            inserted_qualifiers.append("源码显示")
+            inserted_qualifiers.append(prefix)
+            source_prefix_inserts += 1
             block = prefixed
             section_last_attribution = ATTRIBUTION_SOURCE_VERIFIED
         elif block_third and not _THIRD_PARTY_MARK_RE.search(block):
@@ -1829,6 +1861,9 @@ class ParagraphEditResult:
     changes: list[dict[str, str]] = field(default_factory=list)
     title: str = ""
     applied_count: int = 0
+    # 结构保护结果：rolled_back=True 表示整批 Patch 被拒绝、content 仍是原文
+    rolled_back: bool = False
+    issues: list[dict[str, Any]] = field(default_factory=list)
 
 
 def format_unified_diff(before: str, after: str) -> str:
@@ -2014,6 +2049,75 @@ def _reorder_sections(blocks: list[str], section_order: list[str]) -> list[str]:
     return [block for section in ordered for block in section]
 
 
+def _uses_paragraph_ids(edits: list[Any]) -> bool:
+    """新协议：edits 带 paragraph_id（或 operation），交给安全 Patch 引擎处理。"""
+    return any(
+        isinstance(item, dict)
+        and (
+            str(item.get("paragraph_id") or "").strip()
+            or str(item.get("operation") or "").strip()
+        )
+        for item in edits
+    )
+
+
+def _apply_structured_patch(
+    before: str, payload: dict[str, Any], *, task: str
+) -> ParagraphEditResult:
+    """paragraph_id Patch → 段落 Diff/失败记录，结构失败时 content 保持原文。"""
+    patch = apply_paragraph_patch(before, payload, task=task)
+    diffs: list[RevisionDiff] = []
+    failed: list[RevisionDiff] = []
+    changes: list[dict[str, str]] = []
+    for index, item in enumerate(patch.accepted, start=1):
+        paragraph_id = str(item.get("paragraph_id") or "")
+        location = paragraph_id or str(item.get("position") or f"段落 {index}")
+        diffs.append(
+            _revision_diff(
+                task=task,
+                location=location,
+                paragraph_index=index,
+                action=str(item.get("operation") or "replace"),
+                before=str(item.get("before") or ""),
+                after=str(item.get("after") or ""),
+                accepted=True,
+                reason=str(item.get("reason") or "按段落编辑"),
+            )
+        )
+        changes.append(
+            {
+                "range": location,
+                "location": location,
+                "description": f"按段落编辑（{item.get('operation')}）",
+                "reason": str(item.get("reason") or ""),
+            }
+        )
+    for issue in patch.rejected:
+        location = issue.paragraph_id or issue.location or "段落"
+        failed.append(
+            _revision_diff(
+                task=task,
+                location=location,
+                paragraph_index=0,
+                action=issue.code,
+                before="",
+                after="",
+                accepted=False,
+                reason=issue.message,
+            )
+        )
+    return ParagraphEditResult(
+        content=patch.content,
+        diffs=diffs,
+        failed=failed,
+        changes=changes,
+        title=str(payload.get("title") or "").strip()[:160],
+        applied_count=len(diffs),
+        rolled_back=patch.rolled_back,
+        issues=[issue.to_dict() for issue in patch.issues],
+    )
+
+
 def apply_paragraph_edits(
     before_content: str,
     payload: dict[str, Any],
@@ -2027,6 +2131,8 @@ def apply_paragraph_edits(
     failed: list[RevisionDiff] = []
     changes: list[dict[str, str]] = []
     edits = payload.get("edits")
+    if isinstance(edits, list) and _uses_paragraph_ids(edits):
+        return _apply_structured_patch(before, payload, task=task)
     if isinstance(edits, list) and edits:
         current_blocks = list(blocks)
         for edit_index, raw_edit in enumerate(edits, start=1):
@@ -2316,6 +2422,34 @@ def apply_paragraph_edits(
     if not isinstance(raw_content, str) or not raw_content.strip():
         return ParagraphEditResult(content=before, title="", diffs=[], failed=[], changes=[])
     after = raw_content.strip()
+    edited_ids, deleted_ids = changed_paragraph_ids(before, after)
+    issues = validate_patch_structure(
+        before, after, edited_ids=edited_ids, deleted_ids=deleted_ids
+    )
+    blockers = [item for item in issues if item.severity == "blocker"]
+    if blockers:
+        return ParagraphEditResult(
+            content=before,
+            diffs=[],
+            failed=[
+                _revision_diff(
+                    task=task,
+                    location=item.paragraph_id or "全文",
+                    paragraph_index=0,
+                    action="rejected_structural_change",
+                    before="",
+                    after="",
+                    accepted=False,
+                    reason=f"{item.code}: {item.message}",
+                )
+                for item in blockers
+            ],
+            changes=[],
+            title=str(payload.get("title") or "").strip()[:160],
+            applied_count=0,
+            rolled_back=True,
+            issues=[item.to_dict() for item in blockers],
+        )
     diffs = build_revision_diffs(
         before,
         after,
@@ -2329,6 +2463,7 @@ def apply_paragraph_edits(
         changes=[],
         title=str(payload.get("title") or "").strip()[:160],
         applied_count=len(diffs),
+        issues=[item.to_dict() for item in issues],
     )
 
 

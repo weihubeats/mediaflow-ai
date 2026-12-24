@@ -99,6 +99,7 @@ async def test_openidea_project_recommendation_regression_planning_quality(
             "target_audience": "正在评估是否迁移 IDE 的开发者",
             "content_goal": "让读者判断 OpenIDEA 是否值得尝试，并知道如何快速体验",
             "target_words": 1500,
+            "word_mode": "target",
             "tone": "专业克制",
         },
     )
@@ -286,6 +287,7 @@ async def test_outline_planning_merges_duplicate_sections_and_reports():
                 manual_text=OPENIDEA_MANUAL_TEXT,
                 article_type=ArticleType.PROJECT_RECOMMENDATION,
                 target_words=1200,
+                word_mode="target",
             ),
             "evidence_store": store,
             "research_report": ResearchReport(

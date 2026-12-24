@@ -10,6 +10,7 @@ import {
   History,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Square,
   XCircle,
 } from "lucide-react";
@@ -23,6 +24,7 @@ import { MaterialEvidenceTab } from "@/components/generation/MaterialEvidenceTab
 import { QualityDiagnosisTab } from "@/components/generation/QualityDiagnosisTab";
 import { RegenerateRunDialog } from "@/components/generation/RegenerateRunDialog";
 import { RunOverviewTab } from "@/components/generation/RunOverviewTab";
+import { describeWordBudget } from "@/components/generation/WordModeField";
 import { StageTraceAudit } from "@/components/generation/StageTraceAudit";
 import type {
   EditorIssueFocus,
@@ -715,7 +717,8 @@ export function RunDetailPage() {
                 <span className="truncate text-[10.5px] text-muted">{item.article_type}</span>
               </div>
               <div className="mt-1 truncate font-medium text-foreground">
-                {item.custom_instruction || `目标 ${item.target_words} 字`}
+                {item.custom_instruction ||
+                  describeWordBudget(item.config, item.target_words, item.platform)}
               </div>
               <div className="mt-0.5 truncate text-[10.5px] text-muted">
                 {item.current_stage || "—"} · {formatTime(item.created_at)}
@@ -742,7 +745,7 @@ export function RunDetailPage() {
               <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
                 <span>文章类型：{job.article_type}</span>
                 <span>平台：{job.platform}</span>
-                <span>字数：{job.target_words}</span>
+                <span>字数：{describeWordBudget(job.config, job.target_words, job.platform)}</span>
                 {job.model ? <span>模型：{job.model}</span> : null}
                 {job.provider_name ? <span>供应商：{job.provider_name}</span> : null}
                 {job.retry_count > 0 ? <span>重试次数：{job.retry_count}</span> : null}
@@ -761,6 +764,13 @@ export function RunDetailPage() {
                 <Link to={`/articles/${job.article_id}`}>
                   <Button variant="outline" size="sm">
                     <FileText size={13} /> 打开文章
+                  </Button>
+                </Link>
+              ) : null}
+              {job.article_id ? (
+                <Link to={`/articles/${job.article_id}?panel=full_ai`}>
+                  <Button variant="outline" size="sm">
+                    <Sparkles size={13} /> AI 修改
                   </Button>
                 </Link>
               ) : null}
@@ -881,7 +891,7 @@ export function RunDetailPage() {
             workbenchTab === null) && (
           <Card>
             <CardHeader className="flex items-center justify-between">
-              <CardTitle>15 阶段执行进度</CardTitle>
+              <CardTitle>16 阶段执行进度</CardTitle>
               <span className="text-[11px] text-muted">
                 {job.stages.filter((s) => s.status === "SUCCESS").length}/15 成功
                 {job.total_duration_ms > 0
@@ -1934,7 +1944,7 @@ function StyleTab({ job }: { job: GenerationJobDetail }) {
           </Badge>
           <span>平台：</span>
           <Badge tone="muted">{platform?.label || job.platform || "—"}</Badge>
-          <span>目标字数：{job.target_words}</span>
+          <span>字数：{describeWordBudget(job.config, job.target_words, job.platform)}</span>
         </div>
       </div>
 

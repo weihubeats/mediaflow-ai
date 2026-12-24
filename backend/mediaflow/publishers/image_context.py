@@ -52,19 +52,28 @@ async def build_article_image_context(
         sources = (
             await session.execute(select(Source).where(Source.id.in_(source_ids)))
         ).scalars().all()
+        from sqlalchemy import or_ as sql_or
+
         assets = (
-            await session.execute(select(Asset).where(Asset.source_id.in_(source_ids)))
+            await session.execute(
+                select(Asset).where(
+                    sql_or(Asset.source_id.in_(source_ids), Asset.source_id.is_(None))
+                )
+            )
         ).scalars().all()
 
     assets_by_source: dict[str, list[dict[str, Any]]] = {}
     for asset in assets:
-        assets_by_source.setdefault(asset.source_id, []).append(
-            {
-                "url": asset.url,
-                "relative_path": asset.relative_path,
-                "filename": asset.filename,
-            }
-        )
+        for source_id in source_ids:
+            if asset.source_id in (None, source_id):
+                assets_by_source.setdefault(source_id, []).append(
+                    {
+                        "url": asset.url,
+                        "relative_path": asset.relative_path,
+                        "filename": asset.filename,
+                    }
+                )
+                break
 
     allowed: set[str] = set()
     excluded: set[str] = set()
@@ -116,6 +125,14 @@ async def build_article_image_context(
                 for url in candidates:
                     excluded.add(url)
                     reasons[url] = reason
+    # 同一张原图可能被多次下载成不同 Asset：允许列表里出现任一本地副本时，
+    # 该原图对应的所有本地副本都应视为合法来源。
+    for asset in assets:
+        source_key = normalize_image_url(asset.url)
+        local_key = normalize_image_url(f"/files/{asset.relative_path}")
+        if source_key in allowed and local_key not in excluded:
+            allowed.add(local_key)
+
     ctx.allowed_urls = allowed
     ctx.excluded_urls = excluded
     ctx.excluded_reasons = reasons

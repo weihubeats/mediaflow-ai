@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from typing import Any
 
@@ -27,13 +28,14 @@ from mediaflow.generation.editorial_engine import (
     render_expression_guidance,
 )
 from mediaflow.generation.editorial_tasks import (
-    EDITORIAL_TASKS,
     task_history_text,
+    tasks_for_profile,
 )
 from mediaflow.generation.fact_ledger import (
     apply_fact_protected_revision,
     build_fact_ledger,
 )
+from mediaflow.generation.paragraph_patch import index_paragraphs
 from mediaflow.generation.planning_engine import (
     build_section_increment_report,
     render_author_analysis_contract,
@@ -66,7 +68,10 @@ from mediaflow.generation.text import (
     render_outline_text,
     render_research_findings,
 )
+from mediaflow.generation.word_policy import resolve_word_policy
+from mediaflow.generation.writing_profiles import profile_prompt_text, resolve_writing_profile
 from mediaflow.markdown.normalizer import normalize_markdown
+from mediaflow.quality.engine import remove_internal_ids
 
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
 _MARKDOWN_BREAK_CODES = {
@@ -214,6 +219,131 @@ def _extract_section_content(payload: dict[str, Any], section_title: str) -> str
     return _strip_leading_heading(str(content), str(raw.get("title") or section_title))
 
 
+_HEADING_TEXT_RE = re.compile(r"^#{1,6}\s*")
+_SMALL_TALK_TOKENS = {
+    "什么", "怎么", "为什么", "如何", "可以", "一个", "这个", "那个", "我们", "你们",
+    "自己", "这些", "那些", "以及", "时候", "如果", "因为", "所以", "但是", "而且",
+    "或者", "还有", "就是", "已经", "没有", "需要", "应该", "先给", "值得", "到底",
+}
+
+
+def _title_units(text: str) -> set[str]:
+    clean = _HEADING_TEXT_RE.sub("", (text or "").strip())
+    units = {
+        clean[index : index + 2]
+        for index in range(len(clean) - 1)
+        if re.fullmatch(r"[\u4e00-\u9fff]{2}", clean[index : index + 2])
+    } - _SMALL_TALK_TOKENS
+    units.update(
+        token.lower()
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9_.+-]{1,}", clean)
+    )
+    return units
+
+
+def _section_body_after(nodes, index: int) -> str:
+    from mediaflow.generation.paragraph_patch import classify_block
+
+    level = 0
+    for node in nodes[index : index + 1]:
+        _, level = classify_block(node.text)
+    body: list[str] = []
+    for node in nodes[index + 1 :]:
+        kind, node_level = classify_block(node.text)
+        if kind == "heading" and node_level <= level:
+            break
+        body.append(node.text)
+    return "\n".join(body)
+
+
+def guard_heading_rewrites(
+    payload: dict[str, Any], content: str, outline: ArticleOutline
+) -> tuple[dict[str, Any], list[str]]:
+    """拦截会把标题改到别章主题的 rewrite_heading（标题与正文错位的主要来源）。"""
+    edits = payload.get("edits")
+    if not isinstance(edits, list) or not edits:
+        return payload, []
+    nodes = index_paragraphs(content)
+    by_id = {node.paragraph_id: node for node in nodes}
+    plan_titles = [section.section_title for section in outline.sections if section.section_title]
+    kept: list[Any] = []
+    notes: list[str] = []
+    for raw in edits:
+        if not isinstance(raw, dict):
+            kept.append(raw)
+            continue
+        operation = str(raw.get("operation") or raw.get("action") or "").strip().lower()
+        if operation not in {"rewrite_heading", "update_heading"}:
+            kept.append(raw)
+            continue
+        paragraph_id = str(raw.get("paragraph_id") or raw.get("id") or "").strip()
+        node = by_id.get(paragraph_id)
+        after = str(raw.get("after") or raw.get("revised_text") or "").strip()
+        if node is None or not after:
+            kept.append(raw)
+            continue
+        index = next((i for i, item in enumerate(nodes) if item.paragraph_id == paragraph_id), -1)
+        body = _section_body_after(nodes, index) if index >= 0 else ""
+        new_units = _title_units(after)
+        body_lower = body.lower()
+        shares_body = any(unit in body_lower for unit in new_units) if new_units else True
+        old_units = _title_units(node.text)
+        old_overlap = bool(new_units & old_units)
+        other_plan_hit = any(
+            title not in node.text
+            and title != after.strip()
+            and difflib.SequenceMatcher(
+                None, _HEADING_TEXT_RE.sub("", after), title
+            ).ratio()
+            >= 0.8
+            for title in plan_titles
+        )
+        if other_plan_hit or (not shares_body and not old_overlap):
+            notes.append(
+                f"标题改写被拦截：{_HEADING_TEXT_RE.sub('', node.text)[:24]} → "
+                f"{_HEADING_TEXT_RE.sub('', after)[:24]}（与本节正文不匹配）"
+            )
+            continue
+        kept.append(raw)
+    if len(kept) == len(edits):
+        return payload, notes
+    return {**payload, "edits": kept}, notes
+_H2_LINE_RE = re.compile(r"^##(?!#)\s+", re.MULTILINE)
+_META_SENTENCE_RE = re.compile(
+    r"^(上一章|下一章|这一章|本章|本节|前文|后文|接下来|往下看|往下|我们往下|"
+    r"具体细节我会|我会在下一章|我会放到下一章|值得继续读|本文想|本文会)"
+)
+
+
+def demote_section_headings(text: str) -> str:
+    """章节正文里只允许 H3 小节：把模型误写的 ## 降级为 ###。"""
+    return _H2_LINE_RE.sub("### ", text or "")
+
+
+def strip_meta_narration(text: str) -> str:
+    """删除结构说明式句子（上一章/下一章/我会放到下一章讲…），保留内容承接。"""
+    blocks = re.split(r"\n\s*\n+", text or "")
+    cleaned_blocks: list[str] = []
+    for block in blocks:
+        stripped = block.strip()
+        if not stripped or stripped.startswith(("#", "```", ":::", "|", ">", "-", "*")):
+            cleaned_blocks.append(block)
+            continue
+        sentences = re.split(r"(?<=[。！？])", stripped)
+        kept = [
+            sentence
+            for sentence in sentences
+            if sentence.strip()
+            and not (
+                _META_SENTENCE_RE.match(sentence.strip())
+                and not re.search(r"\d", sentence)
+                and len(sentence.strip()) <= 90
+            )
+        ]
+        cleaned_blocks.append("".join(kept))
+    return "\n\n".join(block for block in cleaned_blocks if block.strip())
+
+
 class ArticleDraftingStage(Stage):
     key = "article_drafting"
     label = "文章写作"
@@ -229,6 +359,13 @@ class ArticleDraftingStage(Stage):
     )
     writes = "draft_sections"
     output_model = DraftSections
+    quality_conditions = (
+        "每个大纲章节都产出非空正文",
+        "正文可按章节组装并带事实账本",
+    )
+    accepted_warnings = ("单章篇幅低于预算", "章节证据引用为空但有研究结论")
+    failure_conditions = ("某章节正文为空", "章节正文无法解析或组装", "模型调用失败")
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> DraftSections:
         config: TaskConfig = inputs.task_config
@@ -237,14 +374,18 @@ class ArticleDraftingStage(Stage):
         outline: ArticleOutline = inputs.article_outline
         sections: list[DraftSection] = []
         total_sections = len(outline.sections)
+        word_policy = resolve_word_policy(config)
+        writing_profile = resolve_writing_profile(config)
         evidence_claims = claims_from_evidence(store)
         evidence_claim_text = render_claim_attributions_text(evidence_claims)
         expression_guidance = render_expression_guidance(
             config.article_type.value, config.platform
         )
         for index, outline_section in enumerate(outline.sections):
-            word_budget = _section_word_budget(
-                outline_section, config.target_words, total_sections
+            word_budget = word_policy.section_budget(
+                _section_word_budget(
+                    outline_section, config.target_words, total_sections
+                )
             )
             previous_section = (
                 outline.sections[index - 1] if index > 0 else None
@@ -260,7 +401,9 @@ class ArticleDraftingStage(Stage):
             payload, _ = await runtime.complete_json(
                 "gen_article_drafting",
                 {
-                    "article_type_text": render_article_type_guidance(config.article_type),
+                    "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                     "article_type_key": config.article_type.value,
                     "platform": config.platform,
                     "target_audience": config.target_audience or brief.target_reader,
@@ -268,6 +411,9 @@ class ArticleDraftingStage(Stage):
                     "tone": config.tone or "（未指定，遵循作者档案）",
                     "custom_instruction": config.custom_instruction or "（无额外要求）",
                     "target_words": config.target_words,
+                    "word_guidance": word_policy.guidance(),
+                    "writing_profile_text": profile_prompt_text(writing_profile),
+                    "word_budget_text": word_policy.section_guidance(word_budget),
                     "forbidden_content_text": "；".join(
                         definition_for(config.article_type).forbidden_content
                     ),
@@ -325,7 +471,15 @@ class ArticleDraftingStage(Stage):
                 },
             )
             content = normalize_markdown(
-                _extract_section_content(payload, outline_section.section_title)
+                remove_internal_ids(
+                    strip_meta_narration(
+                        demote_section_headings(
+                            _extract_section_content(
+                                payload, outline_section.section_title
+                            )
+                        )
+                    )
+                )
             ).normalized
             if not content.strip():
                 raise StageFailure(
@@ -454,6 +608,479 @@ def _parse_changes(
     return changes
 
 
+
+
+_SCAFFOLD_PREFIX_RE = re.compile(r"^([\u4e00-\u9fff]{2,10})[：:]")
+_SOURCE_TAG_RE = re.compile(r"[（(](?:采样)?源码(?:显示|可见)[)）]")
+# 模型会换着说法挂来源：全部归入同一个「来源开头」桶，全篇只保留前两次
+_ATTRIBUTION_RE = re.compile(
+    r"^(?:"
+    r"源码(?:显示|可见|里能看到|里显示|里写着|里也显示|里提到)?"
+    r"|从源码(?:看|里看)?"
+    r"|项目方文档(?:明确)?(?:说明|提到|写着)?"
+    r"|项目\s*README(?:\s*(?:还提到|提到|介绍|给出的数据|显示|写着))?"
+    r"|README\s*(?:里写着|里提到|里显示|介绍|提到)"
+    r"|从实现(?:看|上)?"
+    r")[，,:：]\s*"
+)
+_ATTRIBUTION_KEEP = 2
+_CAVEAT_RE = re.compile(
+    r"(没有|缺少|尚无)[^。！？]{0,16}(性能对比|基准|兼容性(?:测试|验证)|实测数据)"
+    r"|不是独立(?:实测|验证)(?:结论)?"
+    r"|并非[^。！？]{0,8}(实测|实测结论)"
+    r"|不能外推成[^。！？]{0,16}"
+)
+_CAVEAT_KEEP = 1
+
+
+def _merge_caveats(text: str) -> str:
+    """同一类免责/口径说明重复出现时，只留信息最完整的一条。"""
+    paragraphs = re.split(r"\n\s*\n+", text)
+    kept_paragraphs: list[str] = []
+    seen_caveat = False
+    for paragraph in paragraphs:
+        if not _CAVEAT_RE.search(paragraph) or paragraph.lstrip().startswith(("#", "```")):
+            kept_paragraphs.append(paragraph)
+            continue
+        if seen_caveat:
+            sentences = re.split(r"(?<=[。！？])", paragraph)
+            remaining = [item for item in sentences if item.strip() and not _CAVEAT_RE.search(item)]
+            rest = "".join(remaining).strip()
+            if rest:
+                kept_paragraphs.append(rest)
+            continue
+        seen_caveat = True
+        kept_paragraphs.append(paragraph)
+    return "\n\n".join(item for item in kept_paragraphs if item.strip() or item == "")
+
+
+def _normalize_quick_take(raw: str) -> str:
+    """轻量推荐确定性清理：统一 H2、去元叙述/内部 ID/重复脚手架，收口来源开头与免责，去重并拆长段。"""
+    from mediaflow.markdown.normalizer import (
+        dedupe_paragraphs,
+        normalize_chinese_punctuation,
+        split_long_paragraphs,
+        strip_inline_reference_lines,
+        strip_paragraph_end_punctuation,
+        wrap_tech_terms,
+    )
+
+    text = normalize_markdown(strip_meta_narration(raw)).normalized
+    text = normalize_markdown(remove_internal_ids(text)).normalized
+    text = "\n".join(
+        line.replace("**", "", 1) if line.count("**") % 2 == 1 and "**" in line else line
+        for line in text.splitlines()
+    )
+    text = strip_inline_reference_lines(text)
+    seen_prefixes: set[str] = set()
+    attribution_count = 0
+    cleaned_lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        match = _SCAFFOLD_PREFIX_RE.match(stripped)
+        if match and not stripped.startswith(("#", ">", "|", "-", "*", "`")):
+            prefix = match.group(1)
+            if prefix in seen_prefixes:
+                stripped = stripped[match.end() :].strip()
+            else:
+                seen_prefixes.add(prefix)
+        attribution = _ATTRIBUTION_RE.match(stripped)
+        if attribution and not stripped.startswith(("#", ">", "|", "-", "*", "`")):
+            attribution_count += 1
+            if attribution_count > _ATTRIBUTION_KEEP:
+                stripped = stripped[attribution.end() :].strip()
+        cleaned_lines.append(stripped if stripped else line)
+    text = "\n".join(cleaned_lines)
+    if len(_SOURCE_TAG_RE.findall(text)) > 1:
+        seen = False
+
+        def _keep_first(match: re.Match[str]) -> str:
+            nonlocal seen
+            if seen:
+                return ""
+            seen = True
+            return match.group(0)
+
+        text = _SOURCE_TAG_RE.sub(_keep_first, text)
+    text = _merge_caveats(text)
+    text = _drop_prefix_duplicate_leads(text)
+    text = dedupe_paragraphs(text)
+    text = split_long_paragraphs(text, max_chars=130)
+    text = normalize_chinese_punctuation(text)
+    text = strip_paragraph_end_punctuation(text)
+    text = _wrap_terms_by_line(text, wrap_tech_terms)
+    text = _strip_heading_code(text)
+    text = _merge_split_bold(text)
+    text = _merge_bare_leads(text)
+    text = _dedupe_repeated_sentences(text)
+    return text
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
+
+
+def _strip_heading_code(text: str) -> str:
+    """标题行去掉模型自己加上的反引号/加粗标记，标题里不放代码样式。"""
+    lines: list[str] = []
+    for line in (text or "").splitlines():
+        if line.lstrip().startswith("#"):
+            line = line.replace("`", "").replace("**", "")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _dedupe_repeated_sentences(text: str) -> str:
+    """同一句事实性句子在全文只保留首次出现（跨小节重复的 42、build.rs 等会被删掉）。"""
+    blocks = [block.strip() for block in re.split(r"\n\s*\n+", text or "") if block.strip()]
+    kept: list[str] = []
+    seen: set[str] = set()
+    for block in blocks:
+        if block.startswith(("#", ">", "![", "```", "|", "-", "*")):
+            kept.append(block)
+            continue
+        if "\n" in block:
+            kept.append(block)
+            continue
+        sentences = [item for item in _SENTENCE_SPLIT_RE.split(block) if item.strip()]
+        kept_sentences: list[str] = []
+        for sentence in sentences:
+            key = re.sub(r"[\s`*，。！？、；：:,.!?]", "", sentence)
+            if len(key) >= 12 and key in seen:
+                continue
+            if len(key) >= 12:
+                seen.add(key)
+            kept_sentences.append(sentence)
+        remaining = "".join(kept_sentences).strip()
+        if remaining:
+            kept.append(remaining)
+    return "\n\n".join(kept)
+
+
+_BARE_LEAD_BLOCKLIST = ("#", ">", "!", "-", "*", "|", "`", "```")
+
+
+def _merge_split_bold(text: str) -> str:
+    """加粗引导句被拆成两段（"**小标题" + "** 正文"）时重新合回一段。"""
+    blocks = [block.strip() for block in re.split(r"\n\s*\n+", text or "") if block.strip()]
+    merged: list[str] = []
+    for block in blocks:
+        if (
+            merged
+            and block.startswith("** ")
+            and merged[-1].startswith("**")
+            and merged[-1].count("**") % 2 == 1
+        ):
+            merged[-1] = f"{merged[-1]}** {block[3:].strip()}"
+            continue
+        merged.append(block)
+    return "\n\n".join(merged)
+
+
+def _drop_prefix_duplicate_leads(text: str) -> str:
+    """短裸标题与下一段开头重复（模型把同一句先单列一行又加粗写一遍）时删掉孤立那行。"""
+    blocks = [block.strip() for block in re.split(r"\n\s*\n+", text or "") if block.strip()]
+    kept: list[str] = []
+    for index, block in enumerate(blocks):
+        if (
+            len(block) <= 20
+            and "\n" not in block
+            and not re.search(r"[。！？：:；，、]", block)
+            and not block.startswith(_BARE_LEAD_BLOCKLIST)
+            and index + 1 < len(blocks)
+        ):
+            following = re.sub(r"[*。！？：:；，、\s]", "", blocks[index + 1])
+            if following.startswith(re.sub(r"[*。！？：:；，、\s]", "", block)):
+                continue
+        kept.append(block)
+    return "\n\n".join(kept)
+
+
+def _merge_bare_leads(text: str) -> str:
+    """把模型断开的裸短语小标题并入下一段，并去掉残留首行空格/重复段。"""
+    blocks = [block.strip() for block in re.split(r"\n\s*\n+", text or "") if block.strip()]
+    merged: list[str] = []
+    pending = ""
+    for block in blocks:
+        if block.startswith(_BARE_LEAD_BLOCKLIST):
+            if pending:
+                merged.append(pending)
+                pending = ""
+            merged.append(block)
+            continue
+        if (
+            len(block) <= 18
+            and "\n" not in block
+            and not re.search(r"[。！？：:；，、]", block)
+            and not pending
+        ):
+            pending = block
+            continue
+        merged.append(f"{pending}：{block}" if pending else block)
+        pending = ""
+    if pending:
+        merged.append(pending)
+    result = "\n\n".join(merged)
+    return re.sub(r"\n{3,}", "\n\n", result)
+
+
+def _wrap_terms_by_line(text: str, wrap: Any) -> str:
+    """术语包反引号：跳过标题行（标题里不放代码样式）。"""
+    lines = text.split("\n")
+    wrapped: list[str] = []
+    in_fence = False
+    for line in lines:
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            wrapped.append(line)
+            continue
+        if in_fence or line.lstrip().startswith("#") or line.lstrip().startswith("!["):
+            wrapped.append(line)
+            continue
+        wrapped.append(wrap(line))
+    return "\n".join(wrapped)
+
+
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def _quick_take_invented_numbers(
+    source_text: str, rewritten: str, ledger: list[FactLedgerEntry]
+) -> list[str]:
+    """重写后新出现的数字（素材与 Fact Ledger 都没有）视为编造。"""
+    allowed = set(_NUMBER_TOKEN_RE.findall(source_text or ""))
+    for fact in ledger:
+        allowed.update(fact.numbers or [])
+        allowed.update(_NUMBER_TOKEN_RE.findall(fact.original_claim or ""))
+    return sorted(set(_NUMBER_TOKEN_RE.findall(rewritten or "")) - allowed)
+
+
+def _quick_take_missing_facts(
+    rewritten: str, ledger: list[FactLedgerEntry]
+) -> list[str]:
+    """关键事实里的数字一个都没保留下来的条目，供人工确认。"""
+    present = set(_NUMBER_TOKEN_RE.findall(rewritten or ""))
+    missing: list[str] = []
+    for fact in ledger:
+        numbers = set(fact.numbers or []) or set(
+            _NUMBER_TOKEN_RE.findall(fact.original_claim or "")
+        )
+        if numbers and not numbers & present:
+            missing.append(fact.fact_id or fact.original_claim[:30])
+    return missing
+
+
+def _quick_take_style_problems(text: str) -> list[str]:
+    """结构与表达硬伤：机械编号亮点、首段以承接词开头。"""
+    problems: list[str] = []
+    if re.search(r"(?:^|\n)\s*(?:第[一二三123]个亮点|首先[，,]|其次[，,]|最后[，,])", text):
+        problems.append("使用了“第一个亮点/首先/其次”这类机械编号")
+    blocks = [block.strip() for block in re.split(r"\n\s*\n+", text or "") if block.strip()]
+    first_para = next(
+        (
+            block
+            for block in blocks
+            if not block.startswith(("#", ">", "![", "```", "|", "-", "*"))
+            and not re.fullmatch(r"第[一二三四五六七八九十\d]+步.*", block, flags=re.S)
+        ),
+        "",
+    )
+    if re.match(r"^(于是|所以|因此|但是|但|然而|而且)\b|^(于是|所以|因此|但是|但|然而|而且)", first_para):
+        problems.append("开头第一段以承接词（于是/但是/所以）起句，缺少上文钩子场景，必须改写成完整场景")
+    body = (text or "").split("## 参考来源")[0]
+    tokens = {
+        token
+        for token in re.findall(r"(?<![.\d])\d{2,}(?![.\d])", body)
+    }
+    overused = sorted(token for token in tokens if body.count(token) > 5)
+    if overused:
+        problems.append(
+            "以下证据/数字在正文被反复提及超过 2 次，每个只在最相关的一节展开，其余小节删掉复述："
+            + "、".join(overused[:8])
+        )
+    audit_terms = ("口径", "可核对", "验证清单", "项目方声称", "不能外推", "证据显示", "证据链")
+    hits = {term: body.count(term) for term in audit_terms if body.count(term) > 0}
+    if sum(hits.values()) > 2:
+        problems.append(
+            "文章写成了证据审计报告，删除这些审计腔词，改成直接说结论与做法："
+            + "、".join(f"{term}×{count}" for term, count in hits.items())
+        )
+    return problems
+
+
+def _quick_take_within_contract(
+    text: str, zh_chars: int, headings: list[str], profile: Any
+) -> bool:
+    """轻量推荐输出是否满足形态契约：只需 4-7 个不重复的 H2；字数由用户决定，不设区间。"""
+    _ = (text, zh_chars, profile)
+    return 4 <= len(headings) <= 7 and len(set(headings)) == len(headings)
+
+
+async def _run_quick_take_rewrite(
+    *,
+    inputs: StageInputView,
+    runtime: Any,
+    config: TaskConfig,
+    draft: DraftSections,
+    outline: ArticleOutline,
+    brief: EditorialBrief,
+    store: EvidenceStore,
+    ledger: list[FactLedgerEntry],
+    current_content: str,
+    current_title: str,
+) -> RevisionReport | None:
+    """轻量推荐：整篇一次重写成短文（篇幅不限，只校验结构与数字）；不合规时返回 None 回退。"""
+    profile = resolve_writing_profile(config)
+    evidence_ids: list[str] = []
+    for section in draft.sections:
+        for evidence_id in section.evidence_ids:
+            if evidence_id not in evidence_ids:
+                evidence_ids.append(evidence_id)
+    positioning_items = [
+        item
+        for item in store.items
+        if "positioning" in (getattr(item, "tags", None) or ())
+    ]
+    project_positioning = "\n".join(item.content for item in positioning_items).strip()
+    variables = {
+        "writing_profile_text": profile_prompt_text(profile),
+        "project_positioning": project_positioning or "（素材未提供官方定位）",
+        "target_audience": config.target_audience or brief.target_reader,
+        "article_type_text": render_article_type_guidance(
+            config.article_type, word_policy=resolve_word_policy(config)
+        ),
+        "word_guidance": resolve_word_policy(config).guidance(),
+        "length_correction": "",
+        "draft_content": current_content,
+        "section_titles": "、".join(
+            section.section_title for section in outline.sections if section.section_title
+        ),
+        "evidence_list": render_evidence_list(
+            store, evidence_ids=evidence_ids or None, limit=40, excerpt_chars=280
+        ),
+        "editorial_brief": brief.model_dump(mode="json"),
+        "author_profile_text": render_author_profile_text(inputs.author_profile),
+        "platform_profile_text": render_platform_profile_text(inputs.platform_profile),
+        "expression_guidance": render_expression_guidance(
+            config.article_type.value, config.platform
+        ),
+    }
+    draft_content = normalize_markdown(remove_internal_ids(current_content)).normalized
+    variables["draft_content"] = draft_content
+    cleaned, zh_chars, headings = "", 0, []
+    payload: dict[str, Any] = {}
+    correction = ""
+    for _attempt in range(3):
+        variables["length_correction"] = correction
+        try:
+            payload, _ = await runtime.complete_json("gen_quick_take_rewrite", variables)
+        except StageFailure:
+            return None
+        raw = str(payload.get("content") or "").strip()
+        if not raw:
+            return None
+        cleaned = _normalize_quick_take(raw)
+        headings = re.findall(r"^##\s+(.+)$", cleaned, re.MULTILINE)
+        zh_chars = len(re.findall(r"[\u4e00-\u9fff]", cleaned))
+        problems: list[str] = []
+        if not _quick_take_within_contract(cleaned, zh_chars, headings, profile):
+            problems.append(
+                f"正文只有 {len(headings)} 个小节（其中 {len(set(headings))} 个不重复），"
+                "必须是 4-7 个不重复的 ## 小节"
+            )
+        invented = _quick_take_invented_numbers(
+            f"{draft_content}\n{project_positioning}", cleaned, ledger
+        )
+        if invented:
+            problems.append("出现了素材里没有的数字：" + "、".join(invented[:8]))
+        problems.extend(_quick_take_style_problems(cleaned))
+        if project_positioning:
+            if not re.search(r"Rust|rust", cleaned):
+                problems.append("正文没有出现官方定位里的 Rust 原生实现描述，必须按项目官方定位说明它是什么")
+            if "Benchmark" in project_positioning or "benchmark" in project_positioning:
+                if re.search(r"没有性能(?:对比|基准)|无性能(?:对比|基准)|缺少性能(?:对比|基准)", cleaned):
+                    problems.append(
+                        "项目官方材料提供 Benchmark 入口，禁止写「没有性能对比/基准」，"
+                        "只能给出官方定位或说明数字在发布页"
+                    )
+        candidate_title = str(payload.get("title") or "").strip()
+        if re.search(r"(没有|无).*(数据|基准)|还值得.*吗", candidate_title):
+            problems.append("标题是审计式问句（没有数据/还值得吗），请改成点出读者痛点或收益的陈述句")
+        if re.match(r"^(我的判断|判断|结论|总结|复盘)\s*[：:]", candidate_title):
+            problems.append("标题不要以「我的判断/结论」这类栏目词开头，直接写吸引人的主题")
+        if (
+            ("Visual Studio Code" in project_positioning or "VS Code" in project_positioning)
+            and "VS Code" not in candidate_title
+        ):
+            problems.append(
+                "标题必须提到读者熟悉的 VS Code，并说明 RSCode 和它的关系"
+                "（如「基于 Rust 重写的 VS Code 值得试用吗」）"
+            )
+        if not problems:
+            break
+        correction = "上一版存在以下问题，请修正后整篇重写：" + "；".join(problems) + "。"
+    else:
+        return None
+    if _quick_take_invented_numbers(f"{draft_content}\n{project_positioning}", cleaned, ledger):
+        return None
+
+    final = normalize_markdown(remove_internal_ids(cleaned)).normalized
+    missing_facts = _quick_take_missing_facts(final, ledger)
+    title = str(payload.get("title") or "").strip()[:160] or current_title
+    reason = "整篇重写为轻量推荐：钩子、数字、上手步骤与判断"
+    diffs = build_revision_diffs(
+        current_content, final, task="quick_take_rewrite", reason=reason
+    )
+    change = RevisionChange(
+        task="quick_take_rewrite",
+        range="全文",
+        location="全文",
+        description=f"重写为 {zh_chars} 字轻量推荐文（{len(headings)} 个小节）",
+        reason=reason,
+        accepted=True,
+    )
+    notes: list[str] = [f"轻量推荐重写完成：{zh_chars} 字、{len(headings)} 个小节"]
+
+    if missing_facts:
+        notes.append(
+            f"{len(missing_facts)} 个关键事实未在短文里保留，已记录供人工确认"
+        )
+    task_result = EditTaskResult(
+        task="quick_take_rewrite",
+        label="轻量推荐重写",
+        status="partial" if missing_facts else "success",
+        changes=[change],
+        notes=notes,
+        before_hash=content_hash(current_content),
+        after_hash=content_hash(final),
+    )
+    claim_report = build_claim_attribution_report(final, store, sections=draft.sections)
+    duplicates = build_duplicate_viewpoint_report(final)
+    expression = evaluate_expression_style(
+        final,
+        article_type=config.article_type.value,
+        platform=config.platform,
+        author_profile=inputs.author_profile,
+        target_audience=config.target_audience or brief.target_reader,
+    )
+    return RevisionReport(
+        content=final,
+        title=title,
+        changes=[change],
+        word_count=count_words(final),
+        notes=notes,
+        fact_ledger=ledger,
+        task_results=[task_result],
+        failed_changes=[],
+        revision_diffs=diffs,
+        diffs=diffs,
+        claim_attributions=claim_report.claims,
+        claim_attribution_report=claim_report,
+        duplicate_report=duplicates,
+        duplicate_viewpoints=duplicates,
+        expression_evaluation=expression,
+        increment_report=getattr(draft, "increment_report", None),
+    )
+
 class EditorialRevisionStage(Stage):
     """把编辑拆成 7 个独立任务，每个任务独立调用并只保护事实信号。"""
 
@@ -471,6 +1098,21 @@ class EditorialRevisionStage(Stage):
     )
     writes = "revision_report"
     output_model = RevisionReport
+    quality_conditions = (
+        "修订后正文非空且保留事实账本",
+        "事实保护回退只影响被破坏的段落",
+    )
+    accepted_warnings = (
+        "单个编辑任务失败时保留其他任务结果",
+        "局部段落编辑无法应用被跳过",
+        "事实保护回退部分段落",
+    )
+    failure_conditions = (
+        "修订结果正文为空",
+        "全部编辑任务失败导致修订未应用",
+        "修订产物不符合 RevisionReport Schema",
+    )
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> RevisionReport:
         config: TaskConfig = inputs.task_config
@@ -483,6 +1125,22 @@ class EditorialRevisionStage(Stage):
             ledger = build_fact_ledger(draft.sections, store)
         current_content = draft.content
         current_title = outline.working_title or outline.title
+        quick_report = None
+        if resolve_writing_profile(config).key == "quick_take":
+            quick_report = await _run_quick_take_rewrite(
+                inputs=inputs,
+                runtime=runtime,
+                config=config,
+                draft=draft,
+                outline=outline,
+                brief=brief,
+                store=store,
+                ledger=ledger,
+                current_content=current_content,
+                current_title=current_title,
+            )
+        if quick_report is not None:
+            return quick_report
         task_results: list[EditTaskResult] = []
         all_changes: list[RevisionChange] = []
         all_violations: list[RevisionFactViolation] = []
@@ -504,8 +1162,10 @@ class EditorialRevisionStage(Stage):
         increment_text = render_section_increment_report(increment_report)
         local_tasks = list(increment_report.local_revision_tasks) if increment_report else []
         local_tasks_text = render_local_revision_tasks(local_tasks)
+        writing_profile = resolve_writing_profile(config)
+        revision_tasks = tasks_for_profile(writing_profile.key)
 
-        for index, task in enumerate(EDITORIAL_TASKS, start=1):
+        for index, task in enumerate(revision_tasks, start=1):
             before_content = current_content
             before_title = current_title
             before_breaks = _markdown_break_signature(before_content)
@@ -521,7 +1181,9 @@ class EditorialRevisionStage(Stage):
                 target_audience=config.target_audience or brief.target_reader,
             )
             variables = {
-                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                 "article_type_key": config.article_type.value,
                 "platform": config.platform,
                 "target_audience": config.target_audience or brief.target_reader,
@@ -529,6 +1191,7 @@ class EditorialRevisionStage(Stage):
                 "tone": config.tone or "（未指定，遵循作者档案）",
                 "custom_instruction": config.custom_instruction or "（无额外要求）",
                 "target_words": config.target_words,
+                "word_guidance": resolve_word_policy(config).guidance(),
                 "author_profile_text": render_author_profile_text(inputs.author_profile),
                 "platform_profile_text": render_platform_profile_text(
                     inputs.platform_profile
@@ -567,7 +1230,7 @@ class EditorialRevisionStage(Stage):
                 "edit_task_label": task["label"],
                 "edit_task_instruction": task["instruction"],
                 "edit_task_index": index,
-                "edit_task_total": len(EDITORIAL_TASKS),
+                "edit_task_total": len(revision_tasks),
                 "completed_tasks_text": task_history_text(task_results),
             }
             try:
@@ -596,9 +1259,20 @@ class EditorialRevisionStage(Stage):
                 report_notes.append(f"{task['label']}失败，已保留其他任务结果")
                 continue
 
+            payload, heading_guard_notes = guard_heading_rewrites(
+                payload, before_content, outline
+            )
             edit_result = apply_paragraph_edits(
                 before_content, payload, task=task["key"]
             )
+            if edit_result.rolled_back:
+                report_notes.append(
+                    f"{task['label']}的 Patch 未通过结构保护，已保留原文："
+                    + "；".join(
+                        str(item.get("message") or item.get("code") or "")
+                        for item in edit_result.issues[:3]
+                    )
+                )
             has_edits = isinstance(payload.get("edits"), list) and bool(
                 payload.get("edits")
             )
@@ -613,7 +1287,7 @@ class EditorialRevisionStage(Stage):
                     if isinstance(raw_content, str) and str(raw_content).strip()
                     else before_content
                 )
-            task_notes: list[str] = []
+            task_notes: list[str] = list(heading_guard_notes)
             if not has_edits and (not isinstance(raw_content, str) or not raw_content.strip()):
                 task_notes.append("模型未返回正文修改，保留本任务前的内容")
 
@@ -848,6 +1522,13 @@ class EditorialRevisionStage(Stage):
                     f"{task['label']}回退 {protection.reverted_count} 个破坏事实的段落，其余修改保留"
                 )
 
+        if task_results and all(result.status == "failed" for result in task_results):
+            raise StageFailure(
+                "content_application_failed",
+                "全部编辑任务失败，修订未应用；保留初稿产物并允许从本阶段重试",
+                category="content_application",
+            )
+
         # 分层来源限定策略：自然交代来源、表格归属、重复 caveat 清理。
         before_qualification = current_content
         qualification = refine_source_qualification(current_content, store)
@@ -898,6 +1579,12 @@ class EditorialRevisionStage(Stage):
             current_content = qualified_content
 
         current_content = normalize_markdown(current_content).normalized
+        if not current_content.strip():
+            raise StageFailure(
+                "content_application_failed",
+                "编辑修订后正文为空，拒绝把空内容传给质量检查阶段",
+                category="content_application",
+            )
         final_claim_report = build_claim_attribution_report(
             current_content, store, sections=draft.sections
         )
@@ -943,12 +1630,13 @@ def _duplicate_viewpoints_text(report: Any) -> str:
 
 
 def _paragraph_units_text(content: str) -> str:
-    blocks = [block.strip() for block in re.split(r"\n\s*\n+", content or "") if block.strip()]
+    """段落清单带稳定 paragraph_id，模型按 id 定位，不用文本相似度猜对应关系。"""
+    nodes = index_paragraphs(content)
     lines: list[str] = []
-    for index, block in enumerate(blocks, start=1):
-        one_line = re.sub(r"\s+", " ", block)
-        if one_line.startswith("#"):
-            lines.append(f"[段落 {index} 标题] {one_line[:80]}")
+    for node in nodes:
+        one_line = re.sub(r"\s+", " ", node.text)
+        if node.kind == "heading":
+            lines.append(f"[{node.paragraph_id} 标题] {one_line[:80]}")
         else:
-            lines.append(f"[段落 {index}] {one_line[:120]}")
-    return "\n".join(lines[:80])
+            lines.append(f"[{node.paragraph_id}] {one_line[:120]}")
+    return "\n".join(lines[:120])

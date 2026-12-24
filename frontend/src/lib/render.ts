@@ -227,6 +227,20 @@ export interface UseRenderPreviewOptions {
   debounceMs?: number;
 }
 
+/** 预览 HTML（iframe srcDoc）里的本地图片同样要补站点前缀，否则显示为裂图。 */
+export function absolutizeAssetHtml(html: string): string {
+  if (!html) return html;
+  const origin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "";
+  if (!origin) return html;
+  return html.replace(
+    /(<img\b[^>]*?\bsrc=["'])(\/files\/[^"']+)(["'])/g,
+    (_match, head: string, path: string, tail: string) => `${head}${origin}${path}${tail}`,
+  );
+}
+
 interface RenderPreviewSnapshot {
   markdown: string;
   title: string;

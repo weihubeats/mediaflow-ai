@@ -1237,28 +1237,30 @@ def apply_source_expression_revision(
     after = result.content
     changes_raw = list(result.changes)
     # 二次清理 refine 后仍残留的同一来源限定重复：保留首次归属，其余改为自然表达
+    # 同一类限定语轮换多种自然说法，避免把整篇替换成同一句固定短语
     source_replacements = {
-        "项目方声称": "项目方公开资料显示",
-        "项目方宣称": "项目方公开资料显示",
-        "项目方表示": "项目方公开资料显示",
-        "项目方介绍": "项目方公开资料显示",
-        "项目方自述": "项目方公开资料显示",
-        "项目 readme 介绍": "项目 README 还提到",
-        "readme 介绍": "README 还提到",
-        "官方声称": "官方资料显示",
-        "官方介绍": "官方资料还提到",
-        "官方表示": "官方资料还提到",
-        "需要自行验证": "建议按自己的场景核对",
-        "需自行验证": "建议按自己的场景核对",
-        "请自行核实": "建议按自己的场景核对",
-        "仅供参考": "仅作为背景参考",
-        "尚未经过独立实测": "仍缺少独立验证",
-        "尚未独立实测": "仍缺少独立验证",
-        "未经独立实测": "仍缺少独立验证",
-        "未独立验证": "仍缺少独立验证",
+        "项目方声称": ("项目方公开资料显示", "项目方给出的资料显示", "据项目方公开资料"),
+        "项目方宣称": ("项目方公开资料显示", "据项目方公开资料", "项目方给出的资料显示"),
+        "项目方表示": ("项目方公开资料显示", "项目方给出的资料显示"),
+        "项目方介绍": ("项目方公开资料显示", "据项目方公开资料"),
+        "项目方自述": ("项目方公开资料显示", "项目方自述材料里提到"),
+        "项目 readme 介绍": ("项目 README 还提到", "README 里写着", "项目文档中写道"),
+        "readme 介绍": ("README 里写着", "项目文档中写道", "README 还提到"),
+        "官方声称": ("官方资料显示", "官方资料里写道"),
+        "官方介绍": ("官方资料还提到", "官方资料里写道"),
+        "官方表示": ("官方资料显示", "官方资料里写道"),
+        "需要自行验证": ("建议按自己的场景核对", "放到自己的项目里试一遍"),
+        "需自行验证": ("建议按自己的场景核对", "需要在自己的环境里确认"),
+        "请自行核实": ("建议按自己的场景核对", "建议自己核对一遍"),
+        "仅供参考": ("仅作为背景参考", "只当作背景信息"),
+        "尚未经过独立实测": ("仍缺少独立验证", "还没有独立实测"),
+        "尚未独立实测": ("仍缺少独立验证", "还没有独立实测"),
+        "未经独立实测": ("仍缺少独立验证", "没有独立实测支撑"),
+        "未独立验证": ("仍缺少独立验证", "缺少独立验证"),
     }
     residual_changes: list[dict[str, str]] = []
     seen_phrases: set[str] = set()
+    replacement_cursor = 0
     for line_no, line in enumerate(after.splitlines(), start=1):
         if line.lstrip().startswith(("```", "|", ":::")):
             continue
@@ -1269,16 +1271,18 @@ def apply_source_expression_revision(
             if key not in seen_phrases:
                 seen_phrases.add(key)
                 continue
-            replacement = source_replacements.get(key)
-            if not replacement:
+            variants = source_replacements.get(key)
+            if not variants:
                 if "readme" in key:
-                    replacement = "README 还提到"
+                    variants = ("README 里写着", "项目文档中写道", "README 还提到")
                 elif "项目方" in key or "官方" in key:
-                    replacement = "项目方公开资料显示"
+                    variants = ("项目方公开资料显示", "项目方给出的资料显示")
                 elif "自行" in key or "核实" in key:
-                    replacement = "建议按自己的场景核对"
+                    variants = ("建议按自己的场景核对", "建议自己核对一遍")
                 else:
-                    replacement = "仍缺少独立验证"
+                    variants = ("仍缺少独立验证", "还没有独立实测")
+            replacement = variants[replacement_cursor % len(variants)]
+            replacement_cursor += 1
             old_line = after.splitlines()[line_no - 1] if line_no - 1 < len(after.splitlines()) else line
             new_line = old_line.replace(match.group(0), replacement, 1)
             if new_line != old_line:

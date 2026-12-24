@@ -1037,6 +1037,305 @@ class MarkdownNormalizer:
         )
 
 
+_FENCE_LINE_RE = re.compile(r"^(```|~~~)")
+
+
+def repair_unclosed_bold(markdown: str) -> tuple[str, list[tuple[int, str, str]]]:
+    """去掉行内未闭合的加粗标记 **（只删孤立标记，不改动文字）。"""
+    text = (markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    in_fence = False
+    fence_marker = ""
+    repairs: list[tuple[int, str, str]] = []
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if _FENCE_LINE_RE.match(stripped):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif marker == fence_marker:
+                in_fence = False
+            continue
+        if in_fence or line.count("**") % 2 == 0:
+            continue
+        last = line.rfind("**")
+        if last < 0:
+            continue
+        repaired = (line[:last] + line[last + 2 :]).rstrip()
+        repairs.append((index + 1, line, repaired))
+        lines[index] = repaired
+    return "\n".join(lines), repairs
+
+
+_HEADING_ONLY_RE = re.compile(r"^(#{1,6})\s+\S")
+
+
+def repair_empty_sections(markdown: str) -> tuple[str, list[str]]:
+    """删除没有任何正文的空标题（相邻同级标题、或以空标题结尾）。"""
+    from mediaflow.generation.fact_ledger import join_blocks, split_blocks
+
+    blocks = split_blocks(markdown or "")
+    dropped: list[str] = []
+    kept: list[str] = []
+    index = 0
+    while index < len(blocks):
+        block = blocks[index].strip()
+        heading = _HEADING_ONLY_RE.match(block)
+        if heading and "\n" not in block:
+            level = len(heading.group(1))
+            following = blocks[index + 1].strip() if index + 1 < len(blocks) else ""
+            next_heading = _HEADING_ONLY_RE.match(following) if following else None
+            # 只处理「两个同级标题紧挨着」这种明确的空章节；更深标题是合法子章节
+            if (
+                next_heading
+                and "\n" not in following
+                and len(next_heading.group(1)) == level
+            ):
+                dropped.append(block)
+                index += 1
+                continue
+        kept.append(block)
+        index += 1
+    if not dropped:
+        return markdown, []
+    return join_blocks(kept), dropped
+
+
 def normalize_markdown(markdown: str) -> NormalizationResult:
     """便捷函数：规范化 Markdown 并返回完整报告（含变更、问题与行级 Diff）。"""
-    return MarkdownNormalizer().normalize(markdown)
+    repaired_text, repairs = repair_unclosed_bold(markdown)
+    repaired_text, dropped_headings = repair_empty_sections(repaired_text)
+    result = MarkdownNormalizer().normalize(repaired_text)
+    for heading in dropped_headings:
+        result.changes.insert(
+            0,
+            NormalizationChange(
+                kind="empty_section",
+                line=0,
+                before=heading,
+                after="",
+                message="删除没有正文的空标题",
+            ),
+        )
+    for line_no, before, after in repairs:
+        result.changes.insert(
+            0,
+            NormalizationChange(
+                kind="unclosed_bold",
+                line=line_no,
+                before=before,
+                after=after,
+                message="删除未闭合的加粗标记 **，保留原文文字",
+            ),
+        )
+    if repairs or dropped_headings:
+        result.changed = True
+    return result
+
+
+_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+
+
+def _expand_blocks(text: str) -> list[tuple[str, bool]]:
+    """把正文拆成 (内容, 是否受保护) 序列：代码围栏整体作为一个受保护块。"""
+    blocks: list[tuple[str, bool]] = []
+    cursor = 0
+    for match in _FENCE_RE.finditer(text or ""):
+        before = (text or "")[cursor : match.start()]
+        blocks.extend((item, _is_protected_block(item)) for item in _split_plain(before))
+        blocks.append((match.group(0), True))
+        cursor = match.end()
+    blocks.extend((item, _is_protected_block(item)) for item in _split_plain((text or "")[cursor:]))
+    return blocks
+
+
+def _split_plain(text: str) -> list[str]:
+    return [block.strip() for block in re.split(r"\n\s*\n+", text) if block.strip()]
+
+
+def _is_protected_block(block: str) -> bool:
+    stripped = block.lstrip()
+    return (
+        stripped.startswith(("#", ">", "|", "```", ":::", "![", "- ", "* ", "+ "))
+        or re.match(r"^\d+\.\s", stripped) is not None
+    )
+
+
+def find_duplicate_paragraphs(text: str) -> list[str]:
+    """完全重复的正文段落（排除标题、列表、引用、代码块与图片行）。"""
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for block, protected in _expand_blocks(text):
+        if protected:
+            continue
+        key = re.sub(r"\s+", " ", block)
+        if key in seen:
+            duplicates.append(block)
+        else:
+            seen.add(key)
+    return duplicates
+
+
+def dedupe_paragraphs(text: str) -> str:
+    """完全相同的正文段落只保留首次出现；受保护块（代码/列表/图片）不动。"""
+    kept: list[str] = []
+    seen: set[str] = set()
+    for block, protected in _expand_blocks(text):
+        if protected:
+            kept.append(block)
+            continue
+        key = re.sub(r"\s+", " ", block)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(block)
+    result = "\n\n".join(kept)
+    if (text or "").endswith("\n"):
+        result += "\n"
+    return result
+
+
+def split_long_paragraphs(text: str, *, max_chars: int = 130) -> str:
+    """把超长正文段落按句号/问号/叹号拆成多段，代码块、列表、引用、图片不动。"""
+    parts: list[str] = []
+    for block, protected in _expand_blocks(text):
+        if protected or len(block) <= max_chars:
+            parts.append(block)
+            continue
+        sentences = re.split(r"(?<=[。！？])", block)
+        chunks: list[str] = []
+        current = ""
+        for sentence in sentences:
+            if not sentence.strip():
+                continue
+            if current and len(current) + len(sentence) > max_chars:
+                chunks.append(current.strip())
+                current = sentence
+            else:
+                current += sentence
+        if current.strip():
+            chunks.append(current.strip())
+        parts.append("\n\n".join(chunks))
+    result = "\n\n".join(parts)
+    if (text or "").endswith("\n"):
+        result += "\n"
+    return result
+
+
+def strip_inline_reference_lines(text: str) -> str:
+    """删除正文里自写的「参考来源：xxx」行（只删非标题行），统一由章节生成器产出。"""
+    lines = (text or "").splitlines()
+    kept = [
+        line
+        for line in lines
+        if line.lstrip().startswith("#") or not _INLINE_REFERENCE_LINE_RE.match(line)
+    ]
+    return "\n".join(kept)
+
+
+_INLINE_REFERENCE_LINE_RE = re.compile(
+    r"^\s*(?:参考来源|参考链接|参考资料|来源)\s*[：:]\s*\S+"
+)
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def normalize_chinese_punctuation(text: str) -> str:
+    """中文语境里的半角标点转全角；不动代码块、行内代码、URL 与 Markdown 语法。"""
+    parts = re.split(r"(```.*?```|`[^`\n]*`)", text or "", flags=re.DOTALL)
+    out: list[str] = []
+    for part in parts:
+        if part.startswith("```") or (part.startswith("`") and part.endswith("`") and len(part) > 1):
+            out.append(part)
+            continue
+        part = re.sub(r"(?<=[\u4e00-\u9fff]),\s*(?=[\u4e00-\u9fff])", "，", part)
+        part = re.sub(r"(?<=[\u4e00-\u9fff]);\s*(?=[\u4e00-\u9fff])", "；", part)
+        part = re.sub(r"(?<=[\u4e00-\u9fff]):\s*(?=[\u4e00-\u9fff])", "：", part)
+        part = re.sub(r"(?<=[\u4e00-\u9fff])\.(?=\s|$)", "。", part)
+        out.append(part)
+    return "".join(out)
+
+
+def strip_paragraph_end_punctuation(
+    text: str, *, skip_prefixes: tuple[str, ...] = ()
+) -> str:
+    """去掉正文段落结尾的终止标点（。！？!?；;：:，,、.）；保留段内标点与结构块。"""
+    paragraphs = re.split(r"(\n\s*\n+)", text or "")
+    trailing = "。！？!?；;：:，,、."
+    for index, paragraph in enumerate(paragraphs):
+        stripped = paragraph.strip()
+        if not stripped or re.fullmatch(r"\n\s*\n+", paragraph):
+            continue
+        if stripped.startswith(("#", "```", ">", "![", "- ", "* ", "+ ", "|", ":::")):
+            continue
+        if any(stripped.startswith(prefix) for prefix in skip_prefixes if prefix):
+            continue
+        if re.match(r"^\d+\.\s", stripped):
+            continue
+        trimmed = stripped.rstrip(trailing + " ")
+        if trimmed and trimmed != stripped:
+            paragraphs[index] = trimmed
+    return "".join(paragraphs)
+
+
+_TECH_TERMS: tuple[str, ...] = (
+    "VS Code",
+    "Visual Studio Code",
+    "Electron",
+    "JavaScript",
+    "TypeScript",
+    "Rust",
+    "WASM",
+    "WebAssembly",
+    "GPUI",
+    "Node.js",
+    "package.json",
+    "README",
+    "JSON",
+    "CLI",
+    "API",
+    "CI/CD",
+    "CI",
+    "PR",
+    "WSL",
+    "macOS",
+    "Windows",
+    "Linux",
+    "x64",
+    "HTTP",
+    "SQLite",
+    "Markdown",
+)
+
+
+def _stash(store: list[str], value: str) -> str:
+    store.append(value)
+    return f"\x00{len(store) - 1}\x00"
+
+
+def wrap_tech_terms(text: str, *, terms: tuple[str, ...] = _TECH_TERMS) -> str:
+    """把未包裹的英文专业词改成行内代码；跳过代码块、既有行内代码、链接与 URL。"""
+    parts = re.split(r"(```.*?```|`[^`\n]*`)", text or "", flags=re.DOTALL)
+    out: list[str] = []
+    for part in parts:
+        if part.startswith("```") or (
+            part.startswith("`") and part.endswith("`") and len(part) > 1
+        ):
+            out.append(part)
+            continue
+        out.append(_wrap_segment(part, terms))
+    return "".join(out)
+
+
+def _wrap_segment(part: str, terms: tuple[str, ...]) -> str:
+    protected: list[str] = []
+    working = re.sub(
+        r"\]\([^)]+\)|https?://[^\s)]+",
+        lambda match: _stash(protected, match.group(0)),
+        part,
+    )
+    for term in sorted(terms, key=len, reverse=True):
+        pattern = re.compile(rf"(?<![A-Za-z0-9_`]){re.escape(term)}(?![A-Za-z0-9_`])")
+        working = pattern.sub(f"`{term}`", working)
+    return re.sub(r"\x00(\d+)\x00", lambda m: protected[int(m.group(1))], working)

@@ -268,7 +268,7 @@ describe("重新生产配置体验", () => {
     });
 
     expect(screen.getByLabelText("重新生产文章类型")).toHaveValue("project_recommendation");
-    expect(screen.getByLabelText("重新生产目标字数")).toHaveValue(1500);
+    expect(screen.getByLabelText("字数模式")).toHaveValue("free");
     expect(screen.getByLabelText("口语化程度")).toHaveValue("高：像资深开发者面对面讲解");
 
     expect(await screen.findByText(/不是简单润色/)).toBeInTheDocument();
@@ -288,7 +288,7 @@ describe("重新生产配置体验", () => {
         template_id: "builtin-wechat-project-recommendation",
         article_type: "project_recommendation",
         platform: "wechat",
-        target_words: 1500,
+        word_mode: "free",
         author_profile: {
           enabled: true,
           colloquial_level: "高：像资深开发者面对面讲解",
@@ -380,7 +380,7 @@ describe("重新生产配置体验", () => {
         name: "我的模板",
         config: {
           article_type: "deep_analysis",
-          target_words: 3000,
+          word_mode: "free",
           platform: "wechat",
         },
       });

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from typing import Any
 
 from mediaflow.evidence.models import EvidenceStore
 
@@ -134,25 +135,144 @@ def strip_json_fences(text: str) -> str:
     return raw.strip()
 
 
+def _normalize_brand_line(line: str) -> str:
+    """比较品牌句时忽略引用符号、结尾标点、空行与多余空格。"""
+    cleaned = (line or "").strip().lstrip(">").strip()
+    return re.sub(r"[\s。！!，,；;：:、~～]+$", "", cleaned)
+
+
+def _find_brand_line(lines: list[str], target: str) -> int | None:
+    expected = _normalize_brand_line(target)
+    if not expected:
+        return None
+    for index, line in enumerate(lines):
+        if _normalize_brand_line(line) == expected:
+            return index
+    return None
+
+
+def _is_opening_variant(line: str, opening: str) -> bool:
+    """模型换措辞重写的开场白（例如加括号、改写后半句）：含同一个人设与关注话术就删掉。"""
+    normalized = _normalize_brand_line(line)
+    if not normalized or normalized == _normalize_brand_line(opening):
+        return False
+    keywords = re.findall(r"[\u4e00-\u9fff]{2,6}", opening)
+    if not keywords:
+        return False
+    return ("关注" in normalized or "点赞" in normalized) and any(
+        word in normalized for word in keywords
+    )
+
+
+def _opening_line(opening: str) -> str:
+    return opening if opening.lstrip().startswith(">") else f"> {opening}"
+
+
+def _ensure_heading_after_opening(lines: list[str], opening_index: int) -> list[str]:
+    """开场白引用块之后必须紧跟标题：若后面是导语段落，把它挪到第一个 ## 标题之下。"""
+    probe = opening_index + 1
+    while probe < len(lines) and not lines[probe].strip():
+        probe += 1
+    if probe >= len(lines) or lines[probe].lstrip().startswith("#"):
+        return lines
+    heading_index = next(
+        (
+            index
+            for index in range(probe, len(lines))
+            if lines[index].lstrip().startswith("#")
+        ),
+        None,
+    )
+    if heading_index is None:
+        return lines
+    lead_blocks = [line.strip() for line in lines[probe:heading_index] if line.strip()]
+    if not lead_blocks:
+        return lines
+    lead: list[str] = []
+    for block in lead_blocks:
+        lead.extend([block, ""])
+    rest = lines[heading_index + 1 :]
+    return (
+        lines[: opening_index + 1]
+        + ["", lines[heading_index], ""]
+        + lead
+        + rest
+    )
+
+
 def apply_fixed_brand(content: str, author_profile) -> str:
-    """作者档案启用时，固定开场/结尾按确定性规则落到终稿，幂等不重复。"""
+    """作者档案启用时，固定开场/结尾按确定性规则落到终稿，幂等不重复。
+
+    开场白以引用块（>）写在全文最前面，紧随其后是第一个标题；模型若已写过相近的开场
+    会被替换或删除，避免出现两句“大家好，这里是…”。
+    """
     if author_profile is None or not getattr(author_profile, "enabled", False):
         return content
     text = content or ""
-    opening = str(getattr(author_profile, "fixed_opening", "") or "").strip()
-    ending = str(getattr(author_profile, "fixed_ending", "") or "").strip()
-    if opening and not text.lstrip().startswith(opening):
-        lines = text.splitlines()
-        heading_index = next(
-            (index for index, line in enumerate(lines) if line.strip().startswith("#")),
-            0,
-        )
-        if lines and lines[heading_index].strip().startswith("#"):
-            insert_at = heading_index + 1
-            lines[insert_at:insert_at] = ["", opening, ""]
+    opening = (
+        str(getattr(author_profile, "fixed_opening", "") or "").strip()
+        if getattr(author_profile, "opening_enabled", True)
+        else ""
+    )
+    ending = (
+        str(getattr(author_profile, "fixed_ending", "") or "").strip()
+        if getattr(author_profile, "ending_enabled", True)
+        else ""
+    )
+    if opening:
+        canonical = _opening_line(opening)
+        lines = [
+            line for line in text.splitlines() if not _is_opening_variant(line, opening)
+        ]
+        duplicate_indexes = [
+            index
+            for index, line in enumerate(lines)
+            if _normalize_brand_line(line) == _normalize_brand_line(opening)
+        ]
+        if duplicate_indexes:
+            first = duplicate_indexes[0]
+            lines[first] = canonical
+            for index in reversed(duplicate_indexes[1:]):
+                lines.pop(index)
+            lines = _ensure_heading_after_opening(lines, first)
             text = "\n".join(lines)
         else:
-            text = f"{opening}\n\n{text}"
-    if ending and not text.rstrip().endswith(ending):
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            text = "\n".join([canonical, "", *lines])
+            lines = text.splitlines()
+            lines = _ensure_heading_after_opening(lines, 0)
+            text = "\n".join(lines)
+    if ending and _find_brand_line(text.splitlines(), ending) is None:
         text = f"{text.rstrip()}\n\n{ending}"
     return text
+
+
+def brand_report(content: str, author_profile) -> dict[str, Any]:
+    """固定开场/结尾是否真的落到了终稿（供门禁与记录展示，不修改正文）。"""
+    if author_profile is None or not getattr(author_profile, "enabled", False):
+        return {"enabled": False, "opening": "", "opening_applied": False, "ending_applied": False}
+    lines = [(line or "").strip() for line in (content or "").splitlines()]
+    opening = (
+        str(getattr(author_profile, "fixed_opening", "") or "").strip()
+        if getattr(author_profile, "opening_enabled", True)
+        else ""
+    )
+    ending = (
+        str(getattr(author_profile, "fixed_ending", "") or "").strip()
+        if getattr(author_profile, "ending_enabled", True)
+        else ""
+    )
+    opening_mentions = 0
+    if opening:
+        expected = _normalize_brand_line(opening)
+        opening_mentions = sum(
+            1 for line in lines if _normalize_brand_line(line) == expected
+        )
+    return {
+        "enabled": True,
+        "opening": opening,
+        "opening_applied": bool(opening) and _find_brand_line(lines, opening) is not None,
+        "opening_mentions": opening_mentions,
+        "ending_applied": bool(ending) and _find_brand_line(lines, ending) is not None,
+    }

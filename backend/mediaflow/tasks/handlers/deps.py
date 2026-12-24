@@ -6,7 +6,7 @@ Container 只声明 handler 需要的属性；tests 可以塞一个简化容器�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from mediaflow.core.errors import MediaflowError
 from mediaflow.storage.base import StorageProvider
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 class HandlerContainer(Protocol):
     storage: StorageProvider
+    session_factory: Any
     trending_service: TrendingService
     settings_service: SettingsService
     task_service: TaskService

@@ -8,6 +8,8 @@ export interface AuthorProfileSettings {
   self_reference: string;
   fixed_opening: string;
   fixed_ending: string;
+  opening_enabled: boolean;
+  ending_enabled: boolean;
   common_vocabulary: string[];
   sentence_length: string;
   paragraph_habit: string;
@@ -23,8 +25,10 @@ export const DEFAULT_AUTHOR_PROFILE: AuthorProfileSettings = {
   enabled: true,
   tone: "",
   self_reference: "我（与读者交流时用“你”）",
-  fixed_opening: "",
+  fixed_opening: "大家好，这里是**小奏技术**，觉得文章不错可以点个赞和关注",
   fixed_ending: "",
+  opening_enabled: true,
+  ending_enabled: true,
   common_vocabulary: [],
   sentence_length: "短句为主，每句 15-25 字，避免连续长句",
   paragraph_habit: "短段落：每段 1-3 句，手机一屏能读完",
@@ -71,6 +75,10 @@ export function normalizeAuthorProfile(raw: unknown): AuthorProfileSettings {
   out.common_vocabulary = toList(data.common_vocabulary, DEFAULT_AUTHOR_PROFILE.common_vocabulary);
   out.taboos = toList(data.taboos, DEFAULT_AUTHOR_PROFILE.taboos);
   out.enabled = typeof data.enabled === "boolean" ? data.enabled : true;
+  out.opening_enabled =
+    typeof data.opening_enabled === "boolean" ? data.opening_enabled : true;
+  out.ending_enabled =
+    typeof data.ending_enabled === "boolean" ? data.ending_enabled : true;
   return out;
 }
 
@@ -90,7 +98,7 @@ const FIELDS: Array<{
   { key: "name", label: "作者名", placeholder: "署名/笔名" },
   { key: "tone", label: "语气", placeholder: "如：务实克制、像同事聊天" },
   { key: "self_reference", label: "自称方式", placeholder: "如：我 / 笔者 / 我们" },
-  { key: "fixed_opening", label: "固定开场", placeholder: "可选：固定的开场句或开场方式" },
+  { key: "fixed_opening", label: "固定开场（每篇首段固定）", placeholder: "如：大家好，这里是……" },
   { key: "fixed_ending", label: "固定结尾", placeholder: "可选：固定的结尾句或签名" },
   { key: "sentence_length", label: "句子长度", placeholder: "如：短句为主，每句 15-25 字" },
   { key: "paragraph_habit", label: "段落习惯", placeholder: "如：短段落，每段 1-3 句" },
@@ -130,6 +138,23 @@ export function AuthorProfilePanel({
         />
         <span>启用作者档案（只影响表达方式，不改变文章类型、内容结构、证据和平台排版）</span>
       </label>
+
+      <div className="flex flex-wrap items-center gap-4 text-[12.5px]">
+        <label className="flex items-center gap-2">
+          <Checkbox
+            checked={value.opening_enabled}
+            onChange={(e) => update("opening_enabled", e.target.checked)}
+          />
+          <span>每篇固定插入开场白</span>
+        </label>
+        <label className="flex items-center gap-2">
+          <Checkbox
+            checked={value.ending_enabled}
+            onChange={(e) => update("ending_enabled", e.target.checked)}
+          />
+          <span>每篇固定插入结尾/签名</span>
+        </label>
+      </div>
 
       <div className="grid gap-2.5 sm:grid-cols-2">
         {FIELDS.map(({ key, label, placeholder }) => (

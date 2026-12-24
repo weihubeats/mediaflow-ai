@@ -129,9 +129,10 @@ def assign_issue_ids(issues: list[QualityIssue]) -> list[QualityIssue]:
 
 
 def _task_action(issue: QualityIssue) -> str:
+    if issue.code == "internal_id_leak":
+        # 内部 ID 泄漏无论来自事实层还是结构层，都走确定性删除
+        return "remove_internal_ids"
     if issue.category == "factual":
-        if issue.code == "internal_id_leak":
-            return "remove_internal_ids"
         if issue.code in _MODEL_FIXABLE_FACTUAL:
             return "fix_factual_claims"
         return "verify_factual_numbers"

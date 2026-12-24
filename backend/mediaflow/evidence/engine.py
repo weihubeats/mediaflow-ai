@@ -141,6 +141,62 @@ class EvidenceEngine:
 
     # ---- README / 文档 ----
 
+
+    def add_project_positioning(self, bundle: MaterialBundle, *, collected_at: str) -> None:
+        """项目官方定位：把 source 标题/描述/README 首屏与统计数字作为高位证据置顶。"""
+        import re as _re
+
+        readme = bundle.markdown_content or bundle.content or ""
+        lines: list[str] = []
+        title, description = bundle.title.strip(), bundle.description.strip()
+        if title:
+            lines.append(f"项目名称：{title}")
+        if description:
+            lines.append(f"官方一句话描述：{description}")
+        image_alt = _re.search(r"<img[^>]+alt=[\"']([^\"']+)[\"']", readme, _re.IGNORECASE)
+        if image_alt and image_alt.group(1).strip():
+            lines.append(f"README 横幅定位：{image_alt.group(1).strip()}")
+        for pattern in (
+            r"[^\n]{0,80}(?:rebuilt in Rust|rewritten in Rust)[^\n]{0,80}",
+            r"[^\n]{0,80}Use your VS Code[^\n]{0,120}",
+            r"[^\n]{0,80}implements the VS Code[^\n]{0,120}",
+            r"[^\n]{0,80}\d{1,3}(?:,\d{3})+\s+downloads[^\n]{0,80}",
+            r"[^\n]{0,80}Compare[^\n]{0,120}(?:benchmark|release notes)[^\n]{0,80}",
+            r"[^\n]{0,80}https?://(?:www\.)?(?!github\.com)[a-z0-9.-]+\.[a-z]{2,}[^\n]{0,40}",
+        ):
+            for match in _re.findall(pattern, readme, _re.IGNORECASE)[:3]:
+                cleaned = _re.sub(r"\s+", " ", str(match)).strip()
+                if cleaned and cleaned not in lines:
+                    lines.append(cleaned)
+        site = (bundle.metadata or {}).get("official_website")
+        if isinstance(site, dict) and site.get("url"):
+            lines.append(f"官网：{site.get('url')}")
+            if site.get("title"):
+                lines.append(f"官网标题：{site.get('title')}")
+            if site.get("description"):
+                lines.append(f"官网描述：{site.get('description')}")
+            excerpt = str(site.get("text_excerpt") or "").strip()
+            if excerpt:
+                lines.append(f"官网正文摘录：{excerpt[:1200]}")
+        if not lines:
+            return
+        content = "\n".join(lines)
+        self._add(
+            source_id=bundle.source_id,
+            source_type=bundle.source_type,
+            source_url=bundle.url,
+            file_path="README.md",
+            commit_sha=bundle.commit_sha,
+            content=content,
+            claim=f"项目官方定位：{description or title}",
+            evidence_type=EvidenceType.OFFICIAL_CLAIM,
+            confidence=0.75,
+            verification_status=VerificationStatus.UNVERIFIED,
+            collected_at=collected_at,
+            tags=("positioning", "readme", "official"),
+            metadata={"positioning": True, "branch": bundle.branch},
+        )
+
     def add_readme_claims(
         self,
         claims: list[ReadmeClaim] | ReadmeExtraction,
@@ -378,6 +434,7 @@ class EvidenceEngine:
         collected_at = bundle.collected_at or utc_iso()
         is_repo = bool(bundle.files) or bool(bundle.repository)
         if is_repo:
+            self.add_project_positioning(bundle, collected_at=collected_at)
             self.add_repository_files(bundle, collected_at=collected_at)
             readme_text = bundle.markdown_content or bundle.content
             if readme_text.strip():

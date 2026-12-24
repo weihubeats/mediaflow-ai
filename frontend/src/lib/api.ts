@@ -549,7 +549,7 @@ export const api = {
     ),
   deleteSource: (id: string) => del(`/api/v1/sources/${id}`),
 
-  // 生成中心（新 15 阶段 Pipeline）
+  // 生成中心（新 16 阶段 Pipeline）
   articleTypeCatalog: () =>
     get<import("./types").ArticleTypeCatalog>("/api/v1/article-types"),
   generationCatalog: () =>

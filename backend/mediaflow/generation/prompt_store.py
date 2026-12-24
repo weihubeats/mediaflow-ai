@@ -69,6 +69,11 @@ PROMPT_TEMPLATE_META: dict[str, dict[str, Any]] = {
         "name": "编辑修订",
         "description": "按编辑标准与生效风格修订初稿，保持事实与章节完整性。",
     },
+    "gen_quick_take_rewrite": {
+        "stage_key": "editorial_revision",
+        "name": "轻量推荐重写",
+        "description": "把初稿整篇重写为轻量推荐文（钩子+数字+步骤+判断，篇幅不做限制）。",
+    },
     "gen_factual_validation": {
         "stage_key": "factual_validation",
         "name": "事实质量检查",

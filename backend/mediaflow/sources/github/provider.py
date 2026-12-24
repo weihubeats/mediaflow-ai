@@ -41,6 +41,7 @@ from mediaflow.sources.github.sampler import (
     summarize_sampling,
 )
 from mediaflow.sources.github.urls import GitHubTarget, parse_github_url
+from mediaflow.sources.ssrf import SafeHttpClient
 from mediaflow.sources.urls import normalize_url
 
 logger = logging.getLogger(__name__)
@@ -314,6 +315,10 @@ class GitHubProvider(SourceProvider):
         code_blocks = _extract_code_blocks(readme_text)
         readme_line_count = readme_text.count("\n") + 1 if readme_text else 0
 
+        official_site, site_warnings = await self._fetch_official_site(
+            repo.get("homepage"), readme_text
+        )
+        warnings.extend(site_warnings)
         return SourceDocument(
             source_type=self.source_type,
             original_url=url,
@@ -347,6 +352,7 @@ class GitHubProvider(SourceProvider):
                 "sampling_summary": summary,
                 "collection_diagnostics": summary,
                 "analysis": analysis,
+                "official_website": official_site,
                 "markdown_sections": readme_section_dicts_for_meta,
                 "material_filter": {
                     "strategy": "auto",
@@ -357,6 +363,29 @@ class GitHubProvider(SourceProvider):
             fetch_status="fetched",
             warnings=warnings,
         )
+
+    async def _fetch_official_site(
+        self, homepage: object, readme_text: str
+    ) -> tuple[dict | None, list[str]]:
+        """仓库有官网时抓取首页内容作为补充分析材料（失败只告警，不影响仓库抓取）。"""
+        candidate = _official_site_url(homepage, readme_text)
+        if not candidate:
+            return None, []
+        try:
+            async with SafeHttpClient(timeout_seconds=12, max_bytes=2 * 1024 * 1024) as client:
+                response = await client.get(candidate)
+            html = response.text
+        except Exception as exc:  # noqa: BLE001
+            return None, [f"官网抓取失败（{candidate}）：{exc}"]
+        title, description, text = _parse_site_html(html)
+        if not text and not description:
+            return None, [f"官网内容为空（{candidate}）"]
+        return {
+            "url": candidate,
+            "title": title,
+            "description": description,
+            "text_excerpt": text[:4000],
+        }, []
 
     async def _fetch_subtree(self, url: str, normalized: str, target: GitHubTarget,
                              options: dict) -> SourceDocument:
@@ -666,3 +695,61 @@ def _compose_content(repo: dict, readme_text: str) -> str:
     if readme_text:
         parts.append(readme_text)
     return "\n\n".join(parts)
+
+
+_OFFICIAL_SITE_SKIP_HOSTS = (
+    "github.com",
+    "raw.githubusercontent.com",
+    "twitter.com",
+    "x.com",
+    "discord.gg",
+    "discord.com",
+    "youtube.com",
+    "linkedin.com",
+    "opencollective.com",
+    "patreon.com",
+)
+
+
+def _official_site_url(homepage: object, readme_text: str) -> str | None:
+    import re as _re
+
+    def usable(value: str) -> bool:
+        value = value.strip()
+        if not value.startswith(("http://", "https://")):
+            return False
+        host = value.split("://", 1)[1].split("/", 1)[0].lower()
+        if any(host == skip or host.endswith("." + skip) for skip in _OFFICIAL_SITE_SKIP_HOSTS):
+            return False
+        return True
+
+    if isinstance(homepage, str) and usable(homepage):
+        return homepage.strip()
+    for match in _re.findall(r"https?://[^\s)\]\"'<>]+", readme_text or ""):
+        cleaned = match.rstrip(".,;:)")
+        if usable(cleaned):
+            return cleaned
+    return None
+
+
+def _parse_site_html(html: str) -> tuple[str, str, str]:
+    import html as _html
+    import re as _re
+
+    title_match = _re.search(r"<title[^>]*>(.*?)</title>", html, _re.IGNORECASE | _re.DOTALL)
+    title = _html.unescape(_re.sub(r"\s+", " ", title_match.group(1))).strip() if title_match else ""
+    description = ""
+    for pattern in (
+        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+    ):
+        found = _re.search(pattern, html, _re.IGNORECASE)
+        if found:
+            description = _html.unescape(found.group(1)).strip()
+            break
+    body = _re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", html)
+    body = _re.sub(r"(?s)<[^>]+>", " ", body)
+    body = _html.unescape(body)
+    lines = [_re.sub(r"\s+", " ", line).strip() for line in body.splitlines()]
+    text = "\n".join(line for line in lines if line)
+    return title, description, text

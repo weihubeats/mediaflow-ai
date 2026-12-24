@@ -68,6 +68,7 @@ from mediaflow.generation.titles import (
     TitleSetError,
     build_title_set,
 )
+from mediaflow.generation.word_policy import resolve_word_policy
 from mediaflow.research import (
     ARTICLE_TYPE_RESEARCH_AREAS,
     build_research_citations,
@@ -641,6 +642,13 @@ class ResearchAnalysisStage(Stage):
     reads = ("task_config", "evidence_store")
     writes = "research_report"
     output_model = ResearchReport
+    quality_conditions = (
+        "研究结论只引用确定性事实并标注 heuristic",
+        "无源码证据时明确降级而不是伪造分析",
+    )
+    accepted_warnings = ("研究状态 degraded", "部分研究维度缺少证据")
+    failure_conditions = ("研究输出不符合 ResearchReport Schema",)
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> ResearchReport:
         config: TaskConfig = inputs.task_config
@@ -768,7 +776,9 @@ class ResearchAnalysisStage(Stage):
         payload, _ = await runtime.complete_json(
             "gen_research_analysis",
             {
-                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                 "article_type_key": config.article_type.value,
                 "target_audience": config.target_audience or definition.target_reader,
                 "content_goal": config.content_goal or "（未指定）",
@@ -940,6 +950,13 @@ class AnglePlanningStage(Stage):
     reads = ("task_config", "evidence_store", "research_report")
     writes = "angle_plan"
     output_model = AnglePlan
+    quality_conditions = (
+        "角度与文章类型/读者目标一致",
+        "关键证据引用来自 evidence_store",
+    )
+    accepted_warnings = ("素材不足时保留保守角度",)
+    failure_conditions = ("角度输出不符合 AnglePlan Schema", "缺少可引用的核心证据")
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> AnglePlan:
         config: TaskConfig = inputs.task_config
@@ -949,13 +966,16 @@ class AnglePlanningStage(Stage):
         payload, _ = await runtime.complete_json(
             "gen_angle_planning",
             {
-                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                 "article_type_key": config.article_type.value,
                 "target_audience": config.target_audience or definition.target_reader,
                 "content_goal": config.content_goal or "（未指定）",
                 "tone": config.tone or "（未指定，遵循作者档案）",
                 "custom_instruction": config.custom_instruction or "（无额外要求）",
                 "target_words": config.target_words,
+                "word_guidance": resolve_word_policy(config).guidance(),
                 "platform": config.platform,
                 "research_findings": render_research_findings(report),
                 "evidence_digest": render_evidence_digest(store, limit=24),
@@ -1023,6 +1043,13 @@ class EditorialBriefStage(Stage):
     reads = ("task_config", "evidence_store", "research_report", "angle_plan")
     writes = "editorial_brief"
     output_model = EditorialBrief
+    quality_conditions = (
+        "Brief 含核心信息、角度、读者价值与必须标注的声称",
+        "项目方声称不得升级为已验证事实",
+    )
+    accepted_warnings = ("项目方声称待验证", "部分章节缺少成本/限制条件")
+    failure_conditions = ("Brief 不满足 EditorialBrief Schema", "Brief 缺少核心信息且无法修订")
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> EditorialBrief:
         config: TaskConfig = inputs.task_config
@@ -1033,12 +1060,15 @@ class EditorialBriefStage(Stage):
         payload, _ = await runtime.complete_json(
             "gen_editorial_brief",
             {
-                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                 "target_audience": config.target_audience or angle.target_reader,
                 "content_goal": config.content_goal or angle.publishing_purpose,
                 "tone": config.tone or "（未指定，遵循作者档案）",
                 "custom_instruction": config.custom_instruction or "（无额外要求）",
                 "target_words": config.target_words,
+                "word_guidance": resolve_word_policy(config).guidance(),
                 "platform": config.platform,
                 "angle_plan": angle.model_dump(mode="json"),
                 "planning_strategy_text": render_planning_strategy(config.article_type),
@@ -1286,6 +1316,13 @@ class OutlineGenerationStage(Stage):
     reads = ("task_config", "evidence_store", "research_report", "editorial_brief")
     writes = "article_outline"
     output_model = ArticleOutline
+    quality_conditions = (
+        "大纲至少包含 2 个有效章节",
+        "章节带 section_role 且覆盖文章类型必需角色",
+    )
+    accepted_warnings = ("章节顺序调整后提示渐进性问题", "建议补充可选的案例章节")
+    failure_conditions = ("大纲缺少 sections 数组", "有效章节不足", "缺少文章类型必需章节")
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> ArticleOutline:
         config: TaskConfig = inputs.task_config
@@ -1295,7 +1332,9 @@ class OutlineGenerationStage(Stage):
         payload, _ = await runtime.complete_json(
             "gen_outline_generation",
             {
-                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                 "article_type_key": config.article_type.value,
                 "recommended_structure_text": recommended_structure_text(config.article_type),
                 "required_sections_text": required_sections_text(config.article_type),
@@ -1303,6 +1342,7 @@ class OutlineGenerationStage(Stage):
                 "content_goal": config.content_goal or brief.desired_reader_action,
                 "custom_instruction": config.custom_instruction or "（无额外要求）",
                 "target_words": config.target_words,
+                "word_guidance": resolve_word_policy(config).guidance(),
                 "platform": config.platform,
                 "editorial_brief": brief.model_dump(mode="json"),
                 "planning_strategy_text": render_planning_strategy(config.article_type),
@@ -1374,9 +1414,14 @@ class OutlineGenerationStage(Stage):
             )
         if len(cleaned) < 2:
             raise StageFailure("invalid_outline", "大纲至少需要 2 个有效章节")
-        targets = _normalize_targets(
-            [item["estimated_words"] for item in cleaned], config.target_words
-        )
+        policy = resolve_word_policy(config)
+        raw_targets = [item["estimated_words"] for item in cleaned]
+        if policy.enforced:
+            targets = _normalize_targets(raw_targets, policy.target or config.target_words)
+        else:
+            targets = [
+                int(value) if str(value).strip().isdigit() else 0 for value in raw_targets
+            ]
         sections = [
             OutlineSection(
                 id=f"sec-{idx}",
@@ -1415,6 +1460,7 @@ class OutlineGenerationStage(Stage):
             brief,
             config.article_type,
             known_evidence_ids=known_ids,
+            normalize_budget=policy.enforced,
         )
         validate_outline_structure(outline, config.article_type)
         return outline
@@ -1451,6 +1497,13 @@ class TitlePlanningStage(Stage):
     )
     writes = "title_plan_set"
     output_model = TitleSet
+    quality_conditions = (
+        "标题候选数量满足最小要求且方向互不重复",
+        "候选标题不与正文事实冲突",
+    )
+    accepted_warnings = ("部分候选标题相似度偏高已被合并",)
+    failure_conditions = ("标题候选不符合 TitleSet Schema", "候选数量不足且无法补齐")
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> TitleSet:
         config: TaskConfig = inputs.task_config
@@ -1462,7 +1515,9 @@ class TitlePlanningStage(Stage):
         payload, record = await runtime.complete_json(
             "gen_title_planning",
             {
-                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                 "article_type_key": config.article_type.value,
                 "target_audience": config.target_audience or brief.target_reader,
                 "content_goal": config.content_goal or brief.desired_reader_action,
@@ -1519,6 +1574,13 @@ class TitleFinalizationStage(Stage):
     )
     writes = "title_set"
     output_model = TitleSet
+    quality_conditions = (
+        "定稿标题与最终正文一致且可回退",
+        "保留至少 6 个候选并给出推荐顺序",
+    )
+    accepted_warnings = ("部分候选因与正文冲突被删除", "用户已手动选择标题")
+    failure_conditions = ("标题定稿输出不符合 TitleSet Schema", "候选无法对应最终正文")
+    failure_disposition = "retry_stage"
 
     async def run(self, inputs: StageInputView, runtime: Any) -> TitleSet:
         config: TaskConfig = inputs.task_config
@@ -1536,7 +1598,9 @@ class TitleFinalizationStage(Stage):
         payload, record = await runtime.complete_json(
             "gen_title_finalization",
             {
-                "article_type_text": render_article_type_guidance(config.article_type),
+                "article_type_text": render_article_type_guidance(
+                    config.article_type, word_policy=resolve_word_policy(config)
+                ),
                 "article_type_key": config.article_type.value,
                 "target_audience": config.target_audience or brief.target_reader,
                 "content_goal": config.content_goal or brief.desired_reader_action,

@@ -200,7 +200,7 @@ def _outline_inputs(target_words: int = 1000) -> StageInputView:
 
 
 def test_stage_sequence_catalog_and_schema_binding():
-    assert len(STAGE_SEQUENCE) == 15
+    assert len(STAGE_SEQUENCE) == 16
     assert STAGE_SEQUENCE[0] == "task_config"
     assert STAGE_SEQUENCE[-1] == "publishing"
     assert set(STAGE_SEQUENCE) == set(STAGE_OUTPUT_MODELS)
@@ -675,8 +675,23 @@ async def test_outline_stage_normalizes_sections_and_targets():
     assert first.key_message == "现有方案太慢"
     assert first.writing_direction == "从真实场景切入"
     assert first.evidence_ids == ["ev-0001"]  # 伪造证据被过滤
+    # 默认自由写作：不把章节预算归一到目标字数，total_target_words 不再被强制
     assert sum(s.estimated_words for s in outline.sections) == 1000
-    assert outline.total_target_words == 1000
+    assert outline.total_target_words == 0
+
+    # 显式启用目标字数时才归一到目标（柔性约束仍然可用）
+    target_inputs = _outline_inputs(1000)
+    target_inputs = StageInputView(
+        {
+            **target_inputs.as_dict(),
+            "task_config": TaskConfig(
+                manual_text="素材", target_words=1000, word_mode="target"
+            ),
+        }
+    )
+    targeted = await OutlineGenerationStage().run(target_inputs, runtime)
+    assert targeted.total_target_words == 1000
+    assert sum(s.estimated_words for s in targeted.sections) == 1000
 
 
 async def test_outline_stage_rejects_invalid_output():
@@ -1002,6 +1017,7 @@ async def test_prompt_store_catalog_render_and_versioning(app):
         "gen_title_planning",
         "gen_article_drafting",
         "gen_editorial_revision",
+        "gen_quick_take_rewrite",
         "gen_factual_validation",
         "gen_title_finalization",
         "gen_editorial_quality",

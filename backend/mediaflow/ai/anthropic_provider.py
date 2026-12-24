@@ -5,7 +5,8 @@ from __future__ import annotations
 import httpx
 
 from mediaflow.ai.base import AIProvider, GenerateRequest, GenerateResult
-from mediaflow.core.errors import ExternalServiceError
+from mediaflow.ai.json_reliability import ModelCapabilities, capabilities_for
+from mediaflow.core.errors import ExternalServiceError, ProviderTransientError
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 API_VERSION = "2023-06-01"
@@ -34,6 +35,13 @@ class AnthropicProvider(AIProvider):
     def model(self) -> str:
         return self._model
 
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def capabilities(self) -> ModelCapabilities:
+        return capabilities_for(self.name, self._model, base_url=self._base_url)
+
     async def generate(self, request: GenerateRequest) -> GenerateResult:
         body: dict = {
             "model": self._model,
@@ -56,14 +64,19 @@ class AnthropicProvider(AIProvider):
                     f"{self._base_url}/v1/messages", headers=headers, json=body
                 )
         except httpx.HTTPError as exc:
-            raise ExternalServiceError(f"anthropic 请求失败: {exc}") from exc
+            raise ProviderTransientError(f"anthropic 请求失败: {exc}") from exc
 
         if resp.status_code >= 400:
             try:
                 detail = resp.json().get("error", {}).get("message", resp.text[:300])
             except Exception:  # noqa: BLE001
                 detail = resp.text[:300]
-            raise ExternalServiceError(f"anthropic 返回 {resp.status_code}: {detail}")
+            error_cls = (
+                ProviderTransientError
+                if resp.status_code in {408, 409, 425, 429} or resp.status_code >= 500
+                else ExternalServiceError
+            )
+            raise error_cls(f"anthropic 返回 {resp.status_code}: {detail}")
 
         data = resp.json()
         blocks = data.get("content") or []
@@ -76,7 +89,12 @@ class AnthropicProvider(AIProvider):
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),
             finish_reason=data.get("stop_reason"),
-            raw={"usage": usage},
+            raw={
+                "usage": usage,
+                "finish_reason": data.get("stop_reason"),
+                # Anthropic 用 stop_reason=max_tokens 表达输出被截断
+                "truncated": data.get("stop_reason") == "max_tokens",
+            },
         )
 
     async def health_check(self) -> dict:

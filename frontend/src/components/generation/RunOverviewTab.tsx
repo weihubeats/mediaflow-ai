@@ -8,6 +8,7 @@ import type {
   GenerationJobDetail,
   ValidationReportData,
 } from "@/lib/types";
+import { resolveWordMode } from "@/components/generation/WordModeField";
 import { cn, formatDuration } from "@/lib/utils";
 import type { RunWorkbenchTab } from "./workbenchTypes";
 
@@ -117,6 +118,7 @@ export function RunOverviewTab({
   const qualityTone = validationTone(qualityStatus);
   const title = findTitle(job, articleDetail);
   const actualWords = findActualWords(job, articleDetail);
+  const wordMode = resolveWordMode(job.config);
   const articleTypeLabel = ARTICLE_TYPE_LABELS[job.article_type] ?? job.article_type;
   const platformLabel = PLATFORM_LABELS[job.platform] ?? job.platform;
   const duration =
@@ -156,14 +158,19 @@ export function RunOverviewTab({
       hint: platformLabel !== job.platform ? job.platform : undefined,
     },
     {
-      label: "目标字数 / 实际字数",
-      value: `${job.target_words ?? "—"} 字 / ${actualWords || "—"} 字`,
+      label: wordMode === "free" ? "实际字数（自由写作）" : "目标字数 / 实际字数",
+      value:
+        wordMode === "free"
+          ? `${actualWords || "—"} 字`
+          : `${job.target_words ?? "—"} 字 / ${actualWords || "—"} 字`,
       hint:
-        actualWords && job.target_words
-          ? actualWords >= job.target_words
-            ? `已超目标 ${actualWords - job.target_words} 字`
-            : `距目标还差 ${job.target_words - actualWords} 字`
-          : undefined,
+        wordMode === "free"
+          ? "未启用字数约束：篇幅由内容决定"
+          : actualWords && job.target_words
+            ? actualWords >= job.target_words
+              ? `已超目标 ${actualWords - job.target_words} 字`
+              : `距目标还差 ${job.target_words - actualWords} 字`
+            : undefined,
     },
     {
       label: "质量状态",
@@ -220,6 +227,30 @@ export function RunOverviewTab({
           </Button>
         </div>
       </div>
+
+      {qualityStatus === "BLOCKED" ? (
+        <div className="rounded-md border border-danger/30 bg-danger-bg/50 px-3 py-2">
+          <div className="text-[12px] font-semibold text-danger">
+            质量门禁未通过：这篇草稿不能直接发布
+          </div>
+          <div className="mt-1 text-[11.5px] text-foreground">
+            {validation?.blockers?.length
+              ? `阻断 ${validation.blockers.length} 项：${validation.blockers
+                  .slice(0, 3)
+                  .map((item) => item.message)
+                  .join("；")}`
+              : "存在阻断级质量问题（结构错位、重复标题、事实不匹配等），请先修复或重新生成。"}
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            className="mt-2"
+            onClick={() => onOpenTab("quality")}
+          >
+            处理阻断项
+          </Button>
+        </div>
+      ) : null}
 
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
         {metrics.map((metric) => {

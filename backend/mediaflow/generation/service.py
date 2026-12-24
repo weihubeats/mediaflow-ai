@@ -1,4 +1,4 @@
-"""生成任务服务：创建/查询/取消/重试/重新生产 15 阶段生成任务。
+"""生成任务服务：创建/查询/取消/重试/重新生产 16 阶段生成任务。
 
 所有方法使用独立短事务；AI 调用发生在 Worker 内的 GenerationOrchestrator，
 不在任何数据库事务中执行。
@@ -26,6 +26,7 @@ from mediaflow.generation.article_types import (
     default_words_for,
     resolve_article_type,
 )
+from mediaflow.generation.contracts import is_retryable_failure
 from mediaflow.generation.creation import (
     REGEN_MODE_INHERIT,
     REGEN_MODE_RECONFIGURE,
@@ -44,6 +45,11 @@ from mediaflow.generation.models import (
     JOB_PENDING,
     JOB_RUNNING,
     JOB_SUCCEEDED,
+    STAGE_FAILED,
+    STAGE_RETRYING,
+    STAGE_RUNNING,
+    STAGE_SUCCEEDED_WITH_WARNINGS,
+    STAGE_SUCCESS,
     GenerationJob,
     GenerationStageRun,
 )
@@ -146,6 +152,15 @@ def _iso(value) -> str | None:  # noqa: ANN001
     return value.strftime("%Y-%m-%dT%H:%M:%SZ") if value else None
 
 
+def _optional_words(value: Any) -> int:
+    """字数上下限：缺省/非法值都按 0（未设置）处理，不引入额外配置体系。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if 0 <= parsed <= 20000 else 0
+
+
 def build_task_config(body: dict[str, Any] | None) -> TaskConfig:
     """把 API 请求体规范化为强类型 TaskConfig；非法字段直接拒绝。"""
     data = dict(body or {})
@@ -208,7 +223,12 @@ def build_task_config(body: dict[str, Any] | None) -> TaskConfig:
         "target_audience": str(data.get("target_audience") or "").strip(),
         "content_goal": str(data.get("content_goal") or "").strip(),
         "target_words": target_words,
+        "word_mode": str(data.get("word_mode") or "").strip().lower(),
+        "word_min": _optional_words(data.get("word_min")),
+        "word_max": _optional_words(data.get("word_max")),
         "tone": str(data.get("tone") or "").strip(),
+        "writing_profile": str(data.get("writing_profile") or "").strip().lower(),
+        "reference_policy": str(data.get("reference_policy") or "auto").strip().lower(),
         "author_profile": author_profile,
         "custom_instruction": str(data.get("custom_instruction") or "").strip(),
         "model": model,
@@ -297,7 +317,10 @@ class GenerationService:
             if author_profile_has_content(config.author_profile)
             else base
         )
-        return config.model_copy(update={"author_profile": profile})
+        merged_config = config.model_copy(update={"author_profile": profile})
+        from mediaflow.generation.writing_profiles import apply_writing_profile
+
+        return apply_writing_profile(merged_config)
 
     # ---- 创建 ----
 
@@ -356,6 +379,7 @@ class GenerationService:
             prompt_store=PromptStore(self._factory),
             old_job=old_job,
             template=template,
+            session_factory=self._factory,
         )
 
     async def _persist_new_job(
@@ -434,6 +458,7 @@ class GenerationService:
         data["artifacts"] = dict(job.artifacts or {})
         data["stage_runs"] = [serialize_stage_run(row) for row in rows]
         data["stages"] = self._stage_summaries(rows)
+        data["recovery"] = self._recovery_summary(data["stages"], job)
         artifacts = dict(job.artifacts or {})
         data["title_plan_set"] = (
             artifacts.get("title_plan_set") or artifacts.get("title_planning")
@@ -441,6 +466,16 @@ class GenerationService:
         data["title_set"] = artifacts.get("title_set") or artifacts.get("title_finalization")
         validation = artifacts.get("final_quality_gate")
         data["validation"] = validation if isinstance(validation, dict) else None
+        report = validation if isinstance(validation, dict) else {}
+        data["quality"] = {
+            "status": str(report.get("status") or ""),
+            "summary": str(report.get("summary") or ""),
+            "blockers": list(report.get("blockers") or []),
+            "warnings": list(report.get("warnings") or []),
+            "suggestions": list(report.get("suggestions") or []),
+            "unresolved_issue_ids": list(report.get("unresolved_issue_ids") or []),
+            "manual_required_issue_ids": list(report.get("manual_required_issue_ids") or []),
+        }
         data["final_article"] = artifacts.get("final_article")
         data["style"] = {
             "article_type": job.article_type,
@@ -517,6 +552,43 @@ class GenerationService:
                 }
             )
         return out
+
+    @staticmethod
+    def _recovery_summary(
+        stages: list[dict[str, Any]], job: GenerationJob
+    ) -> dict[str, Any]:
+        """从阶段状态推导可恢复位置：已完成阶段跳过，失败阶段作为续跑起点。"""
+        completed = [
+            item["key"]
+            for item in stages
+            if item["status"] in (STAGE_SUCCESS, STAGE_SUCCEEDED_WITH_WARNINGS)
+        ]
+        failed = next((item for item in stages if item["status"] == STAGE_FAILED), None)
+        if failed is None and job.status in (JOB_FAILED, JOB_CANCELLED):
+            # 服务中断/取消时阶段行可能停在 RUNNING/RETRYING：它就是续跑起点。
+            failed = next(
+                (
+                    item
+                    for item in stages
+                    if item["status"] in (STAGE_RUNNING, STAGE_RETRYING)
+                ),
+                None,
+            )
+        contract = (failed or {}).get("quality_contract") or {}
+        resumable = job.status in (JOB_FAILED, JOB_CANCELLED) and failed is not None
+        error_code = str(
+            (failed or {}).get("error_code") or (job.error_code if resumable else "") or ""
+        )
+        retryable = resumable and is_retryable_failure(error_code)
+        return {
+            "completed_stages": completed,
+            "pending_stages": [item["key"] for item in stages if item["status"] == "PENDING"],
+            "failed_stage": failed["key"] if failed else "",
+            "failed_error_code": error_code,
+            "resume_from": failed["key"] if resumable else "",
+            "failure_disposition": str(contract.get("failure_disposition") or ""),
+            "retryable": retryable,
+        }
 
     async def list_jobs(
         self,
@@ -602,6 +674,20 @@ class GenerationService:
                 row.updated_at = utcnow()
                 await session.commit()
         return {"job": await self.get_job(job_id), "task_id": task.id}
+
+    async def retry_stage(self, job_id: str, stage_key: str) -> dict[str, Any]:
+        """阶段级重试：只从指定阶段继续，前置成功阶段不重跑。"""
+        if stage_key not in STAGE_SEQUENCE:
+            raise ValidationError(f"未知阶段: {stage_key}")
+        async with self._factory() as session:
+            job = await session.get(GenerationJob, job_id)
+            if job is None:
+                raise NotFoundError(f"生成任务不存在: {job_id}")
+            if job.status not in (JOB_FAILED, JOB_CANCELLED):
+                raise InvalidStateError(
+                    f"仅失败或已取消的生成任务可重试阶段（当前 {job.status}）"
+                )
+        return await self.retry_job(job_id, from_stage=stage_key)
 
     @staticmethod
     def _clear_artifacts_from(raw: dict[str, Any], from_stage: str) -> dict[str, Any]:
@@ -752,7 +838,6 @@ class GenerationService:
         from mediaflow.evidence import EvidenceStore as _EvidenceStore
         from mediaflow.generation.models import (
             STAGE_FAILED,
-            STAGE_RUNNING,
             STAGE_SUCCESS,
         )
         from mediaflow.generation.profiles import (
@@ -828,7 +913,7 @@ class GenerationService:
                 job_id=job_id,
                 stage_key="title_finalization",
                 attempt=attempt,
-                status=STAGE_RUNNING,
+                status=STAGE_RETRYING if attempt > 1 else STAGE_RUNNING,
                 input_snapshot=variables,
                 started_at=started_at,
             )

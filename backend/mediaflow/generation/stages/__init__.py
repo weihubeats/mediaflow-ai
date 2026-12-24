@@ -1,8 +1,9 @@
-"""15 阶段实现注册表（顺序固定，Schema 显式绑定）。"""
+"""16 阶段实现注册表（顺序固定，Schema 显式绑定）。"""
 
 from __future__ import annotations
 
 from mediaflow.generation.contracts import Stage
+from mediaflow.generation.stages.images import ImagePlanningStage
 from mediaflow.generation.stages.inputs import (
     EvidenceExtractionStage,
     SourceCollectionStage,
@@ -38,6 +39,7 @@ STAGE_CLASSES: tuple[type[Stage], ...] = (
     TitlePlanningStage,
     ArticleDraftingStage,
     EditorialRevisionStage,
+    ImagePlanningStage,
     FactualValidationStage,
     StructuralValidationStage,
     FinalQualityGateStage,
@@ -58,6 +60,7 @@ def stage_catalog() -> list[dict[str, object]]:
             "reads": list(stage.reads),
             "writes": stage.writes,
             "output_schema": stage.output_model.__name__,
+            "quality_contract": stage.contract().to_dict(),
         }
         for stage in build_stages()
     ]

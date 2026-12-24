@@ -87,3 +87,38 @@ def task_history_text(task_results: list[Any]) -> str:
         )
         lines.append(f"- {label or task}（{task}）：{status}")
     return "\n".join(lines)
+
+
+QUICK_TAKE_TASKS: tuple[dict[str, str], ...] = (
+    {
+        "key": "structure_cohesion",
+        "label": "结构收束",
+        "instruction": (
+            "全文通读后收束结构：合并内容重复或只有一句话的小节，删除“上一章/下一章/本章/我会放到"
+            "下一章讲/往下看”这类结构说明句，让每个小节都有独立信息量；不得删除数字、事实与来源归属，"
+            "不得新增事实。只用 edits 提交需要修改的段落。"
+        ),
+    },
+    {
+        "key": "density_language",
+        "label": "密度与语言",
+        "instruction": (
+            "把每个段落压到 1-2 句、优先短句；删除堆叠的来源限定（同一来源只保留首次交代）、"
+            "模板化转折与审稿口吻，改用具体事实、动作与判断；不得改变数字、单位、比较对象与结论强度。"
+        ),
+    },
+    {
+        "key": "title_hook",
+        "label": "标题与开头结尾",
+        "instruction": (
+            "只优化文章标题、第一段与最后一段：标题具体有信息量、不做标题党；开头三行内给出读者痛点"
+            "与本文要回答的问题；结尾给出明确判断与适用边界。不得改写正文小节标题，不得新增事实。"
+        ),
+    },
+)
+
+
+def tasks_for_profile(profile_key: str) -> tuple[dict[str, str], ...]:
+    if (profile_key or "").strip().lower() == "quick_take":
+        return QUICK_TAKE_TASKS
+    return EDITORIAL_TASKS

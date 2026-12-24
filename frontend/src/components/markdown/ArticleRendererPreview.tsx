@@ -4,6 +4,7 @@ import { MarkdownQualityPanel } from "@/components/markdown/MarkdownQualityPanel
 import { ErrorState, Spinner } from "@/components/ui/Card";
 import { DEFAULT_RENDER_PREVIEW_DEBOUNCE_MS, useRenderPreview } from "@/lib/render";
 import type { RenderPreviewResult } from "@/lib/types";
+import { absolutizeAssetHtml } from "@/lib/render";
 import { cn } from "@/lib/utils";
 import type { PreviewViewport } from "@/stores/render";
 
@@ -58,7 +59,7 @@ export function RenderDocumentFrame({
           <iframe
             data-testid={`${testId}-iframe`}
             title={title ?? "公众号阅读效果预览"}
-            srcDoc={html}
+            srcDoc={absolutizeAssetHtml(html)}
             sandbox=""
             className="min-h-0 w-full flex-1 bg-white"
           />
@@ -84,7 +85,7 @@ export function RenderDocumentFrame({
       <iframe
         data-testid={`${testId}-iframe`}
         title={title ?? "文章预览"}
-        srcDoc={html}
+        srcDoc={absolutizeAssetHtml(html)}
         sandbox=""
         className={cn("w-full bg-white", fill ? "min-h-0 flex-1" : "h-[34rem]")}
       />

@@ -6,6 +6,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { Badge, Card, CardContent, CardHeader, CardTitle, EmptyState, Spinner } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Select } from "@/components/ui/Input";
+import { describeWordBudget } from "@/components/generation/WordModeField";
 import { api } from "@/lib/api";
 import type { ParagraphDiffOp, RunComparison, RunComparisonMetric } from "@/lib/types";
 import { cn, formatTime } from "@/lib/utils";
@@ -42,7 +43,11 @@ function metricValue(metric: RunComparisonMetric, side: "left" | "right"): strin
   if (metric.key === "title") return String(value || "（无标题）");
   if (metric.key === "length") {
     const data = (raw ?? {}) as Record<string, unknown>;
-    return `${data.word_count ?? value} 字（目标 ${data.target_words ?? "—"}）`;
+    const budget = describeWordBudget(
+      { word_mode: data.word_mode, word_min: data.word_min, word_max: data.word_max },
+      Number(data.target_words) || 0,
+    );
+    return `${data.word_count ?? value} 字（${budget}）`;
   }
   if (metric.key === "section_structure") {
     const data = (raw ?? {}) as Record<string, unknown>;

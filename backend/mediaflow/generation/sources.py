@@ -27,6 +27,48 @@ from mediaflow.models.source import SOURCE_FETCHED, Source
 _MATERIAL_FILE_FIELDS = set(MaterialFile.model_fields)
 
 
+def source_sampling_files(source: Source) -> list[dict[str, Any]]:
+    analysis = source.analysis if isinstance(source.analysis, dict) else {}
+    sampling = analysis.get("sampling") if isinstance(analysis.get("sampling"), dict) else {}
+    raw = sampling.get("files") if isinstance(sampling.get("files"), list) else []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def sampling_is_stale(raw_files: list[dict[str, Any]]) -> bool:
+    """采集记录声称读过内容、却没有留下任何正文：属于旧格式/损坏的素材。
+
+    旧版本只把 path/chars 写进 analysis.sampling.files，文件内容丢失；这类素材
+    进入管线后所有文件都会被判定为 skipped，证据只剩 README，生成出来的文章
+    没有任何源码级事实。这里显式识别，交给上层重新抓取或直接阻断。
+    """
+    claimed = [
+        item
+        for item in raw_files
+        if int(item.get("chars") or item.get("kept_chars") or 0) > 0
+        and not str(item.get("content") or "").strip()
+    ]
+    if not claimed:
+        return False
+    usable = [
+        item
+        for item in raw_files
+        if str(item.get("content") or "").strip()
+    ]
+    return not usable
+
+
+async def _refresh_stale_source(
+    session_factory: async_sessionmaker[AsyncSession],
+    source_id: str,
+) -> Source | None:
+    from mediaflow.services.source_service import refresh_source_inline
+
+    try:
+        return await refresh_source_inline(session_factory, source_id)
+    except Exception:  # noqa: BLE001 - 重抓失败交给调用方给出可读阻断
+        return None
+
+
 def material_file_from_record(raw: Any) -> MaterialFile | None:
     """把采集记录（analysis.sampling.files 项）规范化为 MaterialFile。"""
     if not isinstance(raw, dict):
@@ -166,6 +208,23 @@ async def load_material_collection(
             if source is None:
                 raise StageFailure("source_not_found", f"素材不存在: {source_id}")
             metadata = source.metadata_json if isinstance(source.metadata_json, dict) else {}
+            if sampling_is_stale(source_sampling_files(source)):
+                refreshed = await _refresh_stale_source(session_factory, source.id)
+                if refreshed is not None:
+                    source = refreshed
+                    metadata = (
+                        source.metadata_json
+                        if isinstance(source.metadata_json, dict)
+                        else {}
+                    )
+            if sampling_is_stale(source_sampling_files(source)):
+                raise StageFailure(
+                    "material_stale",
+                    (
+                        f"素材「{source.title or source.url or source_id}」的采样记录缺少文件正文"
+                        "（旧格式），无法提供源码级证据。请先重新抓取该素材再生成。"
+                    ),
+                )
             bundle = _bundle_from_source(source, metadata)
             has_body = bool(
                 (source.content or "").strip()

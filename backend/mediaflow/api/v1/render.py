@@ -50,6 +50,26 @@ async def catalog(request: Request) -> dict:
     return data
 
 
+def _absolutize_preview_assets(payload: dict, base_url: str) -> None:
+    """把预览 HTML 里的 /files/ 本地图片改成绝对地址，iframe srcDoc 才能加载。"""
+    import re
+
+    base = (base_url or "").rstrip("/")
+    pattern = re.compile(r"""(<img\b[^>]*?\bsrc=["'])(/files/[^"']+)(["'])""")
+    image_count = 0
+    for key in ("preview_html", "platform_html", "html"):
+        html = payload.get(key)
+        if not isinstance(html, str) or not html:
+            continue
+        if key == "preview_html":
+            image_count = len(re.findall(r"<img\b", html))
+        if base:
+            payload[key] = pattern.sub(
+                lambda m: f"{m.group(1)}{base}{m.group(2)}{m.group(3)}", html
+            )
+    payload["media_report"] = {"image_count": image_count, "has_local_files": image_count > 0}
+
+
 @router.post("/preview")
 async def preview(request: Request, body: dict) -> dict:
     """把 Markdown 渲染为统一产物：预览 HTML / 平台 HTML / 纯文本 / 原文。
@@ -133,6 +153,7 @@ async def preview(request: Request, body: dict) -> dict:
     if await request.is_disconnected():
         return {}
     payload = result.to_dict()
+    _absolutize_preview_assets(payload, str(request.base_url))
     reference_report = payload.get("reference_report") or {}
     reference_blockers = int(reference_report.get("blockers") or 0)
     reference_warnings = int(reference_report.get("warnings") or 0)

@@ -161,6 +161,7 @@ REQUIRED_PROMPT_KEYS: tuple[str, ...] = (
     "gen_title_planning",
     "gen_article_drafting",
     "gen_editorial_revision",
+    "gen_quick_take_rewrite",
     "gen_factual_validation",
     "gen_editorial_quality",
     "gen_platform_quality",
@@ -453,6 +454,7 @@ async def build_preflight(
     prompt_store: Any | None = None,
     old_job: Any | None = None,
     template: dict[str, Any] | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict[str, Any]:
     """创作配置预检：只报告 warning/建议，不静默修改配置。"""
     checks: list[dict[str, Any]] = []
@@ -596,12 +598,23 @@ async def build_preflight(
                 "建议补充更多来源或更详细的项目说明。",
             )
         else:
-            add_check(
-                "material",
-                "素材是否足够",
-                "pass",
-                "已选择素材：" + "、".join(material_parts),
-            )
+            stale_titles = await _stale_source_titles(config, session_factory)
+            if stale_titles:
+                add_check(
+                    "material",
+                    "素材是否足够",
+                    "error",
+                    "素材采样记录缺少文件正文（旧格式），生成时会自动重抓或阻断："
+                    + "、".join(stale_titles[:3]),
+                    "在素材中心对来源点击「重新抓取」，或删除后重新添加该来源。",
+                )
+            else:
+                add_check(
+                    "material",
+                    "素材是否足够",
+                    "pass",
+                    "已选择素材：" + "、".join(material_parts),
+                )
 
     # 4) 证据覆盖
     evidence_count = _evidence_count(old_job)
@@ -1118,6 +1131,27 @@ class CreationTemplateService:
             created_at=row.created_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.created_at else None,
             updated_at=row.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ") if row.updated_at else None,
         )
+
+
+async def _stale_source_titles(
+    config: TaskConfig,
+    session_factory: async_sessionmaker[AsyncSession] | None,
+) -> list[str]:
+    """预检：来源采样记录是否只剩元数据（旧格式，缺少文件正文）。"""
+    if not config.source_ids or session_factory is None:
+        return []
+    from mediaflow.generation.sources import sampling_is_stale, source_sampling_files
+    from mediaflow.models.source import Source
+
+    async with session_factory() as session:
+        rows = (
+            await session.execute(select(Source).where(Source.id.in_(config.source_ids)))
+        ).scalars().all()
+    return [
+        row.title or row.url or row.id
+        for row in rows
+        if sampling_is_stale(source_sampling_files(row))
+    ]
 
 
 async def build_defaults_snapshot(

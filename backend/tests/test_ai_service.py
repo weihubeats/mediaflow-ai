@@ -122,7 +122,7 @@ async def test_providers_endpoint(client):
     body = resp.json()
     names = [p["name"] for p in body["providers"]]
     assert {"mock", "openai", "anthropic", "openai_compatible"} <= set(names)
-    assert set(body["modes"]) == {"create", "polish", "continue"}
+    assert set(body["modes"]) == {"create", "polish", "continue", "edit"}
 
 
 async def test_mock_provider_test_endpoint(client):

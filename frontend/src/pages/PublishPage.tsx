@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { RenderDocumentFrame } from "@/components/markdown/ArticleRendererPreview";
+import { absolutizeAssetHtml } from "@/lib/render";
 import { MarkdownQualityPanel } from "@/components/markdown/MarkdownQualityPanel";
 import { Button } from "@/components/ui/Button";
 import { PublishRequestsPanel } from "@/components/publish/PublishRequestsPanel";
@@ -555,7 +556,7 @@ export function PublishPage() {
         return (
           <iframe
             title="HTML 导出预览"
-            srcDoc={detail.html}
+            srcDoc={absolutizeAssetHtml(detail.html)}
             sandbox=""
             className="h-[30rem] w-full rounded-lg border border-border bg-white"
           />
