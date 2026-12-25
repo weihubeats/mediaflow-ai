@@ -15,7 +15,12 @@ from mediaflow.generation.editorial_engine import (
     render_claim_attributions_text,
     render_expression_guidance,
 )
-from mediaflow.generation.fact_ledger import apply_fact_protected_revision
+from mediaflow.generation.fact_ledger import (
+    _token_overlap,
+    apply_fact_protected_revision,
+    join_blocks,
+    split_blocks,
+)
 from mediaflow.generation.profiles import (
     render_article_type_guidance,
     render_platform_profile_text,
@@ -235,6 +240,144 @@ def _evidence_mentions(tokens: list[str], store: EvidenceStore | None) -> list[s
     return [token for token in tokens if token.lower() in haystack]
 
 
+# ---- 硬事实核验：数字、标识符、路径必须逐字出现在证据里 ----
+
+# 通用技术名词不作为「可核验硬 token」，否则任何句子都会因为出现 VS/Rust/API 被判成「需确认」
+_GENERIC_HARD_TOKENS = {
+    "vs",
+    "vs code",
+    "vscode",
+    "api",
+    "rust",
+    "json",
+    "yaml",
+    "toml",
+    "readme",
+    "http",
+    "https",
+    "url",
+    "css",
+    "html",
+    "js",
+    "ts",
+    "tsx",
+    "jsx",
+    "macos",
+    "linux",
+    "windows",
+    "github",
+    "npm",
+    "git",
+    "cli",
+    "ui",
+    "ux",
+    "ai",
+    "wasm",
+    "microsoft",
+    "zed",
+    "editor",
+    "markdown",
+    "svg",
+    "png",
+    "license",
+    "ci",
+    "benchmark",
+    "gpu",
+    "cpu",
+    "mb",
+    "gb",
+    "ms",
+    "vsix",
+    "ide",
+    "sdk",
+    "llm",
+    "gpt",
+    "mcp",
+    "javascript",
+    "typescript",
+    "python",
+    "node",
+    "bun",
+    "ios",
+    "appimage",
+    "deb",
+    "rpm",
+    "flatpak",
+    "snap",
+    "nix",
+}
+
+_HARD_NUMBER_RE = re.compile(r"\$?\d[\d,]*(?:\.\d+)*")
+_HARD_IDENT_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9]*(?:[._/-][A-Za-z0-9]+)+"  # 路径 / 包名 / 点分标识符
+    r"|[a-z]+[A-Z][A-Za-z0-9]*"  # 驼峰：rscodeWasm / anchorSelect
+    r"|[A-Z]{2,}[A-Za-z0-9]*"  # 全大写缩写：GPUI / VSIX
+)
+_BACKTICK_TOKEN_RE = re.compile(r"`([^`\s]{2,80})`")
+
+
+def _hard_claim_tokens(text: str) -> list[str]:
+    """提取必须逐字可核对的硬 token：数字（含版本号/金额）、标识符、路径。
+
+    命令、整句反引号短语不在此列——它们允许等价改写，不作为事实错误依据。
+    """
+    body = text or ""
+    tokens: list[str] = []
+    for token in _HARD_NUMBER_RE.findall(body):
+        tokens.append(token.strip())
+    for token in _HARD_IDENT_RE.findall(body):
+        tokens.append(token.strip())
+    for token in _BACKTICK_TOKEN_RE.findall(body):
+        if re.search(r"\d", token) or re.search(r"[._/-]", token) or re.search(r"[A-Z]", token[1:]):
+            tokens.append(token.strip())
+    result: list[str] = []
+    for token in tokens:
+        if len(token) < 2:
+            continue
+        if token.lower() in _GENERIC_HARD_TOKENS:
+            continue
+        # 纯年份/纯小数版本号之外的短数字仍保留（如 42、419），单个数字无意义
+        if token.isdigit() and len(token) < 2:
+            continue
+        if token not in result:
+            result.append(token)
+    return result
+
+
+def _normalize_presence(text: str) -> str:
+    """逐字核验的归一化：忽略空白与千分位逗号、大小写。"""
+    return re.sub(r"[\s,，、]+", "", text or "").lower()
+
+
+def _claim_evidence_scope(store: EvidenceStore | None, evidence_ids: list[str]) -> list[Any]:
+    if store is None:
+        return []
+    if evidence_ids:
+        by_id = store.by_id()
+        scoped = [by_id[eid] for eid in evidence_ids if eid in by_id]
+        if scoped:
+            return scoped
+    return list(store.items)
+
+
+def _missing_hard_tokens(
+    tokens: list[str],
+    store: EvidenceStore | None,
+    evidence_ids: list[str] | None = None,
+) -> list[str]:
+    if not tokens or store is None:
+        return []
+    scope = _claim_evidence_scope(store, evidence_ids or [])
+    haystack = _normalize_presence(
+        "\n".join(f"{item.claim}\n{item.content}" for item in scope)
+    )
+    missing: list[str] = []
+    for token in tokens:
+        if _normalize_presence(token) not in haystack:
+            missing.append(token)
+    return missing
+
+
 def _claim_issues(
     claims: list[QualityClaim], store: EvidenceStore | None = None
 ) -> list[QualityIssue]:
@@ -256,48 +399,218 @@ def _claim_issues(
                 )
             )
             continue
-        tokens = _claim_key_tokens(claim.text)
-        if tokens:
-            hits = _evidence_mentions(tokens, store)
-            enough = len(hits) >= max(2, (len(tokens) + 1) // 2) or (
-                len(tokens) == 1 and hits
-            )
-            if enough:
-                issues.append(
-                    QualityIssue(
-                        category="factual",
-                        code="claim_needs_confirmation",
-                        severity="warning",
-                        location="正文",
-                        message=(
-                            f"证据中出现相关标识（{'、'.join(hits[:3])}），"
-                            f"表述范围需人工确认：{claim.text[:100]}"
-                        ),
-                        fix_suggestion="对照证据原文确认该表述的范围与强度，必要时补上限定词",
-                        excerpt=claim.text[:200],
-                        revision_status="manual_required",
-                    )
+        hard_tokens = _hard_claim_tokens(claim.text)
+        missing = _missing_hard_tokens(hard_tokens, store, list(claim.evidence_ids or []))
+        if missing:
+            # 数字/标识符/路径在证据里找不到 → 直接判定无依据，可自动修复（删除或改写该句）
+            issues.append(
+                QualityIssue(
+                    category="factual",
+                    code="unsupported_claim",
+                    severity="blocker",
+                    location="正文",
+                    message=(
+                        f"陈述含证据中不存在的数字/标识符（{'、'.join(missing[:3])}）："
+                        f"{claim.text[:100]}"
+                    ),
+                    fix_suggestion=(
+                        "删除证据里不存在的数字/标识符，或整句改写成证据支持的事实；无法确认就删掉该句"
+                    ),
+                    excerpt=claim.text[:200],
+                    revision_status="open",
                 )
-                continue
+            )
+            continue
+        if store is not None and hard_tokens and claim.status == "unsupported":
+            # 硬 token 都能在证据里找到，但模型认为推断越界 → 保守交人工确认
+            issues.append(
+                QualityIssue(
+                    category="factual",
+                    code="claim_needs_confirmation",
+                    severity="warning",
+                    location="正文",
+                    message=f"证据中出现相关标识，表述范围需人工确认：{claim.text[:100]}",
+                    fix_suggestion="对照证据原文确认该表述的范围与强度，必要时补上限定词",
+                    excerpt=claim.text[:200],
+                    revision_status="manual_required",
+                )
+            )
+            continue
+        if store is not None and hard_tokens:
+            issues.append(
+                QualityIssue(
+                    category="factual",
+                    code="overclaimed_claim",
+                    severity="warning",
+                    location="正文",
+                    message=(
+                        "表述超出证据范围（官方声明/推断不能写成实测或普遍结论）："
+                        f"{claim.text[:100]}"
+                    ),
+                    fix_suggestion="补上来源限定（如「按项目 README」）或降级为推断，不要写成实测/普遍结论",
+                    excerpt=claim.text[:200],
+                    revision_status="open",
+                )
+            )
+            continue
+        # 没有可逐字核对的硬 token（或没有证据库）时按模型结论保守处理
         code = "unsupported_claim" if claim.status == "unsupported" else "overclaimed_claim"
-        message = (
-            f"陈述缺少证据支持：{claim.text[:100]}"
-            if claim.status == "unsupported"
-            else f"表述超出证据范围（官方声明/推断不能写成实测或普遍结论）：{claim.text[:100]}"
-        )
         issues.append(
             QualityIssue(
                 category="factual",
                 code=code,
                 severity="blocker",
                 location="正文",
-                message=message,
+                message=(
+                    f"陈述缺少证据支持：{claim.text[:100]}"
+                    if claim.status == "unsupported"
+                    else f"表述超出证据范围（官方声明/推断不能写成实测或普遍结论）：{claim.text[:100]}"
+                ),
                 fix_suggestion="补充证据或把表述降级为「项目方声称/可能/待验证」；无法确认则删除",
                 excerpt=claim.text[:200],
                 revision_status="open",
             )
         )
     return issues
+
+
+_META_DISCOURSE_RE = re.compile(
+    r"读完你(?:就)?(?:能|可以|会|应当|应该)"
+    r"|往下看|值得继续读"
+)
+_H2_LINE_RE = re.compile(r"^##\s+")
+_SUBJECT_NAME_RE = re.compile(r"项目名称[：:]\s*([^\n]+)")
+_GENERIC_SUBJECT_NAMES = {"app", "demo", "src", "code", "project", "readme", "example", "test"}
+
+
+def _meta_discourse_phrases(text: str) -> list[str]:
+    """元话语/大纲腔片段：向读者解释文章结构而不是陈述内容。"""
+    return sorted({match.group(0) for match in _META_DISCOURSE_RE.finditer(text or "")})
+
+
+def _opening_subject_names(store: EvidenceStore | None) -> list[str]:
+    """从项目定位证据里取文章对象名（如 rokartur/rscode → rscode），取不到则跳过检查。"""
+    names: list[str] = []
+    if store is None:
+        return names
+    for item in store.items:
+        meta = item.metadata or {}
+        if not (meta.get("positioning") or "positioning" in (item.tags or ())):
+            continue
+        for match in _SUBJECT_NAME_RE.finditer(item.content or ""):
+            raw = match.group(1).strip()
+            for candidate in (raw, raw.rsplit("/", 1)[-1]):
+                cleaned = re.sub(r"\s+", "", candidate).lower()
+                if (
+                    len(cleaned) >= 3
+                    and cleaned not in _GENERIC_SUBJECT_NAMES
+                    and candidate.strip() not in names
+                ):
+                    names.append(candidate.strip())
+    return names
+
+
+def _first_section_text(content: str) -> str:
+    """首个 H2 小节的正文（去掉作者引导语引用块与标题行）。"""
+    collected: list[str] = []
+    seen_heading = False
+    for line in (content or "").splitlines():
+        if _H2_LINE_RE.match(line):
+            if seen_heading:
+                break
+            seen_heading = True
+            continue
+        stripped = line.strip()
+        if stripped.startswith(">") or stripped.startswith("#"):
+            continue
+        collected.append(line)
+    return "\n".join(collected).strip()
+
+
+def _opening_subject_issues(content: str, store: EvidenceStore | None) -> list[QualityIssue]:
+    """开篇第一节必须出现文章对象名，否则读者看完第一屏不知道文章在介绍什么。"""
+    names = _opening_subject_names(store)
+    if not names:
+        return []
+    first_section = _first_section_text(content)
+    if not first_section:
+        return []
+    haystack = re.sub(r"\s+", "", first_section).lower()
+    if any(re.sub(r"\s+", "", name).lower() in haystack for name in names):
+        return []
+    display = "、".join(names[:2])
+    return [
+        QualityIssue(
+            category="editorial",
+            code="opening_subject_missing",
+            severity="warning",
+            location="开头",
+            message=(
+                f"开篇第一节没有出现文章对象（{display}），读者看完第一节不知道文章在介绍什么，"
+                "后文的「它」也没有指代对象"
+            ),
+            fix_suggestion=(
+                "在第一节点名对象（项目/产品名），并用一句自然的话说明本文要回答什么，"
+                "不要只在第二节才出现对象名"
+            ),
+            excerpt=first_section[:200],
+            revision_status="open",
+        )
+    ]
+
+
+def _meta_discourse_issues(content: str) -> list[QualityIssue]:
+    """正文出现「读完你能判断/本文/这一节/后文」等元话语或大纲腔。"""
+    phrases = _meta_discourse_phrases(content)
+    if not phrases:
+        return []
+    excerpt = ""
+    for block in split_blocks(content):
+        if _meta_discourse_phrases(block):
+            excerpt = block.strip()[:200]
+            break
+    return [
+        QualityIssue(
+            category="editorial",
+            code="meta_discourse",
+            severity="suggestion",
+            location="正文",
+            message=(
+                f"出现元话语/大纲腔表达（{'、'.join(phrases[:3])}），"
+                "像在向读者解释文章结构而不是陈述内容"
+            ),
+            fix_suggestion=(
+                "删除「读完你能判断/往下看/值得继续读」这类说明文句子，"
+                "改成直接陈述内容或具体判断"
+            ),
+            excerpt=excerpt,
+            revision_status="open",
+        )
+    ]
+
+
+def _revert_introduced_meta_paragraphs(before: str, candidate: str) -> tuple[str, int]:
+    """修订中新引入的元话语段落回退到原文（没有对应原文段落则删除该新增段）。"""
+    before_phrases = set(_meta_discourse_phrases(before))
+    before_blocks = split_blocks(before)
+    result: list[str] = []
+    reverted = 0
+    for block in split_blocks(candidate):
+        introduced = [
+            phrase
+            for phrase in _meta_discourse_phrases(block)
+            if phrase not in before_phrases
+        ]
+        if not introduced:
+            result.append(block)
+            continue
+        match = max(before_blocks, key=lambda item: _token_overlap(block, item), default="")
+        if match and _token_overlap(block, match) > 0:
+            result.append(match)
+        reverted += 1
+    if not reverted:
+        return candidate, 0
+    return join_blocks(result), reverted
 
 
 class FactualValidationStage(Stage):
@@ -332,7 +645,8 @@ class FactualValidationStage(Stage):
             "gen_factual_validation",
             {
                 "article_content": revision.content,
-                "evidence_list": render_evidence_list(store, limit=60, excerpt_chars=280),
+                # 事实校验需要看到证据原文，截断太短会把证据里存在的标识符误判成编造
+                "evidence_list": render_evidence_list(store, limit=80, excerpt_chars=900),
                 "claims_to_label": "；".join(brief.claims_to_label) or "（无）",
                 "custom_instruction": config.custom_instruction or "（无额外要求）",
             },
@@ -593,7 +907,7 @@ class FinalQualityGateStage(Stage):
             "editorial_brief": brief.model_dump(mode="json"),
             "outline": outline.model_dump(mode="json") if outline is not None else {},
             "outline_text": "",
-            "evidence_digest": render_evidence_list(store, limit=30, excerpt_chars=180),
+            "evidence_digest": render_evidence_list(store, limit=36, excerpt_chars=420),
             "fact_ledger": [item.model_dump(mode="json") for item in revision.fact_ledger],
             "fact_ledger_text": _fact_ledger_text(revision),
             "claim_attributions": [
@@ -662,6 +976,8 @@ class FinalQualityGateStage(Stage):
             structural.issues
         ) + list(platform_issues) + list(review_errors) + list(
             initial_actionability.issues
+        ) + list(_opening_subject_issues(content, store)) + list(
+            _meta_discourse_issues(content)
         )
         initial_assessment = evaluate_editorial_dimensions(
             content,
@@ -1112,11 +1428,9 @@ class FinalQualityGateStage(Stage):
             ]
 
         # 3）模型局部修订循环：每个问题最多 2 次；只接受目标段落修改并保护事实
-        model_actions = (
-            set()
-            if resolve_writing_profile(config).key == "quick_take"
-            else {"fix_factual_claims", "revise_editorial", "revise_platform"}
-        )
+        # 自动修订对所有形态开启：质量门只报告不修复等于白审（quick_take 也曾被整体关闭）。
+        # 每个问题最多 2 轮，改后复检；字数在 free 模式下不受限。
+        model_actions = {"fix_factual_claims", "revise_editorial", "revise_platform"}
         fresh_issue_ids: set[str] = set()
 
         def add_fresh_issue(issue: QualityIssue) -> None:
@@ -1222,7 +1536,10 @@ class FinalQualityGateStage(Stage):
                     list(revision.fact_ledger),
                     task=task.action,
                 )
-                accepted_content = normalize_markdown(protection.content).normalized
+                meta_cleaned, meta_reverted = _revert_introduced_meta_paragraphs(
+                    before, protection.content
+                )
+                accepted_content = normalize_markdown(meta_cleaned).normalized
                 regression = _structure_regression(content, accepted_content)
                 if regression:
                     register_attempts(
@@ -1262,10 +1579,13 @@ class FinalQualityGateStage(Stage):
                     for item in task_issues
                     if issue_present(item, current_diag)
                 }
-                note = (
-                    f"已回退 {protection.reverted_count} 个破坏事实的段落"
-                    if protection.reverted_count
-                    else ("已按目标段落局部修订" if changed else "")
+                note_parts: list[str] = []
+                if protection.reverted_count:
+                    note_parts.append(f"已回退 {protection.reverted_count} 个破坏事实的段落")
+                if meta_reverted:
+                    note_parts.append(f"已回退 {meta_reverted} 个引入元话语的段落")
+                note = "；".join(note_parts) or (
+                    "已按目标段落局部修订" if changed else ""
                 )
                 rejected = next(
                     (
@@ -1322,7 +1642,18 @@ class FinalQualityGateStage(Stage):
         )
         all_issues = _merge_rechecked_issues(
             all_issues,
-            [("factual", rechecked_factual.issues), ("structural", rechecked_structural.issues)],
+            [
+                ("factual", rechecked_factual.issues),
+                ("structural", rechecked_structural.issues),
+                # 修订后复检开场对象与元话语：修复中丢失对象名或塞进「读完你能判断」都要重新暴露
+                (
+                    "editorial",
+                    [
+                        *_opening_subject_issues(content, store),
+                        *_meta_discourse_issues(content),
+                    ],
+                ),
+            ],
         )
 
         # 文章形态：轻量推荐不把“表述范围需确认”当作阻断，只提示；并做形态达成度检查

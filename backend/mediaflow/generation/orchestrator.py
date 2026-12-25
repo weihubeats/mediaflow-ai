@@ -296,12 +296,19 @@ class GenerationOrchestrator:
             config.platform,
             raw_platforms if isinstance(raw_platforms, dict) else None,
         )
-        learned_rules: list[str] = []
+        learned_rules: list[Any] = []
         try:
             from mediaflow.services.style_learning_service import StyleLearningService
 
-            learned_rules = await StyleLearningService(self._factory).approved_rule_texts()
-        except Exception:  # noqa: BLE001 范文规则表缺失/不可读不阻断生成
+            service = StyleLearningService(self._factory)
+            learned_rules = list(await service.approved_rule_texts())
+            learned_rules.extend(
+                await service.learned_rule_context(
+                    article_type=config.article_type.value,
+                    platform=config.platform,
+                )
+            )
+        except Exception:  # noqa: BLE001 范文/学习规则表缺失或不可读不阻断生成
             learned_rules = []
         resolution = resolve_style(
             config,

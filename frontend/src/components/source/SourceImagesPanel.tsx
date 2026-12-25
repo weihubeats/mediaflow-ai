@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
+import { HoverImagePreview } from "@/components/ui/HoverImagePreview";
 import { api, ApiError } from "@/lib/api";
 import type { ImagePreference, ImageRole, SourceImageMeta } from "@/lib/types";
 
@@ -85,7 +86,17 @@ export function SourceImagesPanel({ sourceId }: { sourceId: string }) {
       <div key={image.image_id} className="overflow-hidden rounded-md border border-border">
         <div className="flex h-28 items-center justify-center bg-muted-bg">
           {preview ? (
-            <img src={preview} alt={image.alt || "来源图片"} className="max-h-full max-w-full object-contain" />
+            <HoverImagePreview
+              src={preview}
+              alt={image.alt || "来源图片"}
+              filename={preview.startsWith("/files/") ? preview.split("/").pop() : undefined}
+              width={image.width}
+              height={image.height}
+              downloadable={preview.startsWith("/files/")}
+              className="flex h-full w-full cursor-zoom-in items-center justify-center"
+            >
+              <img src={preview} alt={image.alt || "来源图片"} className="max-h-full max-w-full object-contain" />
+            </HoverImagePreview>
           ) : (
             <CloudDownload size={20} className="text-muted" />
           )}

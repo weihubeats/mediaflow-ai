@@ -786,3 +786,60 @@ def test_parse_analysis_normalizes_angles_and_title_whitespace():
     ]
     assert parsed["titles"] == ["标题一", "标题二"]
     assert parsed["relevance_score"] == 0.8
+
+
+def test_github_parser_reads_current_markup():
+    from mediaflow.trending.providers import parse_github_trending
+
+    markup = """
+    <article class="Box-row">
+      <a href="/login?return_to=%2Ffoo%2Fbar">Star</a>
+      <h2 class="h3 lh-condensed"><a href="/foo/bar">foo / bar</a></h2>
+      <p class="col-9 color-fg-muted my-1">A &amp; B toolkit</p>
+      <span itemprop="programmingLanguage">Python</span>
+      <a href="/foo/bar/stargazers"><svg></svg> 17,471</a>
+      <span class="d-inline-block float-sm-right"><svg></svg> 361 stars today</span>
+    </article>
+    """
+    items = parse_github_trending(markup)
+    assert len(items) == 1
+    assert items[0].url == "https://github.com/foo/bar"
+    assert items[0].metric == 361
+    assert items[0].summary == "A & B toolkit"
+    assert items[0].source_metadata["total_stars"] == 17471
+    assert items[0].source_metadata["stars_today"] == 361
+    assert items[0].source_metadata["programming_language"] == "Python"
+
+
+async def test_explore_collects_single_topic_without_generating_article(client, monkeypatch):
+    from mediaflow.services import trending_service as tmod
+    from mediaflow.trending.providers import TopicDraft
+
+    url = "https://example.com/explore-topic"
+    body = "这是一段可以被单独探索采集并沉淀为素材的热点原文。" * 12
+    created = await client.post("/api/v1/sources", json={"url": url, "title": "探索原文", "content": body})
+    assert created.status_code == 200
+
+    class ExploreSource:
+        name = "explore_src"
+        label = "Explore"
+
+        async def fetch(self, *, limit):  # noqa: ANN001, ARG002
+            return [TopicDraft(title="探索原文", url=url, metric=5, summary="线索")]
+
+    monkeypatch.setitem(tmod.SOURCE_REGISTRY, "explore_src", ExploreSource)
+    await wait_task(client, (await client.post("/api/v1/trending/collect", json={"source": "explore_src"})).json()["id"])
+    topic = (await client.get("/api/v1/trending?source=explore_src")).json()["items"][0]
+    assert topic["source_metadata"] == {}
+
+    task = await wait_task(
+        client,
+        (await client.post(f"/api/v1/trending/{topic['id']}/explore")).json()["id"],
+        timeout=20,
+    )
+    assert task["status"] == "SUCCESS"
+    assert task["result"]["source_id"] == created.json()["id"]
+    assert task["result"]["ready_for_article"] is True
+    updated = (await client.get("/api/v1/trending?source=explore_src")).json()["items"][0]
+    assert updated["source_metadata"]["explored_source_id"] == created.json()["id"]
+    assert (await client.get("/api/v1/generation/jobs")).json()["total"] == 0

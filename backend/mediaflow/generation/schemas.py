@@ -243,6 +243,7 @@ class StyleResolution(Artifact):
     conflicts: list[StyleConflict] = Field(default_factory=list)
     effective: dict[str, str] = Field(default_factory=dict)
     learned_rules: list[str] = Field(default_factory=list)
+    learned_rule_details: list[dict[str, Any]] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     article_type_key: str = ""
     article_type_label: str = ""
@@ -463,6 +464,8 @@ class OutlineSection(Artifact):
     index: int
     section_title: str
     section_role: str
+    # 章节在全文中的分量：core / supporting / optional；决定篇幅与取舍，不改变结构校验
+    importance: str = "supporting"
     reader_question: str
     key_message: str = ""
     core_message: str = ""

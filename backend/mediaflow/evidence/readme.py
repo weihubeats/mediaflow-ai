@@ -25,6 +25,10 @@ _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _LIST_RE = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])\s+(.*)$")
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_IMAGE_ALT_RE = re.compile(r"!\[([^\]]{8,300})\]\(([^)\s]+)")
+_HTML_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_HTML_ALT_ATTR_RE = re.compile(r"\balt\s*=\s*[\"']([^\"']{8,300})[\"']", re.IGNORECASE)
+_HTML_SRC_ATTR_RE = re.compile(r"\bsrc\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 _MD_WRAPPED_IMAGE_LINK_RE = re.compile(r"\[\s*!\[[^\]]*\]\([^)]*\)\s*\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _HTML_IMG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
@@ -335,6 +339,36 @@ def _parse_table_rows(lines: list[tuple[int, str]]) -> tuple[list[str], list[tup
     return header, rows
 
 
+def _extract_image_alt_metrics(lines: list[str], add_claim: Any) -> None:
+    """把带数字的图片 alt 作为指标声明收进证据（覆盖率、成本、翻译进度等）。"""
+    current_section = ""
+    for index, raw_line in enumerate(lines, start=1):
+        heading = _HEADING_RE.match(raw_line)
+        if heading:
+            current_section = _clean_inline_text(heading.group(2))[0]
+            continue
+        if not raw_line.strip() or _FENCE_RE.match(raw_line):
+            continue
+        alts: list[tuple[str, str]] = []
+        for alt, url in _MD_IMAGE_ALT_RE.findall(raw_line):
+            alts.append((alt, url))
+        for tag in _HTML_IMG_TAG_RE.findall(raw_line):
+            alt_match = _HTML_ALT_ATTR_RE.search(tag)
+            src_match = _HTML_SRC_ATTR_RE.search(tag)
+            if alt_match:
+                alts.append((alt_match.group(1), src_match.group(1) if src_match else ""))
+        for alt, url in alts:
+            cleaned = re.sub(r"\s+", " ", html.unescape(alt or "")).strip()
+            if len(cleaned) < 10 or not re.search(r"\d", cleaned):
+                continue
+            add_claim(
+                cleaned,
+                (index, index),
+                kind="metric",
+                metadata={"image_alt": True, "image_url": url, "section": current_section},
+            )
+
+
 def extract_readme(markdown: str, *, limit: int = 80) -> ReadmeExtraction:
     """解析 README 并提取结构化官方声明（自然语言句子 + 指标表格行）。"""
     raw = markdown or ""
@@ -557,6 +591,10 @@ def extract_readme(markdown: str, *, limit: int = 80) -> ReadmeExtraction:
         result.skipped_code_lines += 1
     flush_all()
 
+    # 图片 alt 里的指标（覆盖率、成本、翻译进度等）常是 README 最有信息量的数字，
+    # 段落清洗会把图片整体去掉，这里单独把带数字的 alt 作为指标声明收进证据。
+    _extract_image_alt_metrics(lines, add_claim)
+
     seen: set[str] = set()
     claims: list[ReadmeClaim] = []
     for text, line_range, sec, kind, has_metrics, metadata in pending_sentences:
@@ -564,11 +602,12 @@ def extract_readme(markdown: str, *, limit: int = 80) -> ReadmeExtraction:
         if not key or key in seen:
             continue
         seen.add(key)
+        claim_section = str(metadata.get("section") or sec or "")
         claims.append(
             ReadmeClaim(
                 text=text,
                 line_range=line_range,
-                section=sec,
+                section=claim_section,
                 kind=kind,
                 has_metrics=has_metrics,
                 metadata=metadata,

@@ -333,7 +333,7 @@ export function ArticleBodyEditorTab({
                 <span className="text-[10.5px] text-muted">随正文输入实时更新</span>
               </div>
               <div className="max-h-[26rem] overflow-y-auto rounded border border-border bg-white p-3">
-                <MarkdownPreview content={content} />
+                <MarkdownPreview content={content} branded />
               </div>
             </section>
           ) : null}

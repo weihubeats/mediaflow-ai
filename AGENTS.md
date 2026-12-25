@@ -7,6 +7,8 @@
 
 ```bash
 scripts/start.sh | stop.sh | restart.sh | status.sh
+scripts/restart.sh --force            # 一键重启后端 + 强制重建前端（调试推荐）
+scripts/build_frontend.sh [--force]   # 仅重建 frontend/dist（start/restart 在源码比产物新时也会自动重建）
 cd backend  && .venv/bin/python -m pytest tests/ -q        # 全部离线
             && .venv/bin/ruff check mediaflow tests
 cd frontend && npm run test && npx tsc -b && npm run build

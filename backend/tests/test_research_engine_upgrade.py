@@ -162,11 +162,13 @@ def _inputs(store: EvidenceStore, article_type: ArticleType) -> StageInputView:
 
 
 def _item(store: EvidenceStore, evidence_type: EvidenceType, file_path: str) -> EvidenceItem:
-    return next(
+    matches = [
         item
         for item in store.items
         if item.evidence_type == evidence_type and item.file_path == file_path
-    )
+    ]
+    # 项目定位条目是合成的首屏摘要（没有真实行号），这里优先取带行号锚点的真实声明条目
+    return next((item for item in matches if item.line_range), matches[0])
 
 
 async def test_readme_claims_never_upgrade_to_source_verification():

@@ -78,7 +78,7 @@ async def _create_theme(client, **overrides) -> dict:
 async def test_builtin_themes_are_readonly_and_can_be_duplicated(client):
     listing = (await client.get("/api/v1/themes")).json()
     builtin_keys = [item["key"] for item in listing["themes"] if item["builtin"]]
-    assert builtin_keys == ["default", "clean", "serif", "magazine", "minimal"]
+    assert builtin_keys == ["default", "clean", "serif", "magazine", "minimal", "brand"]
     assert listing["themes"][0]["tokens"]["body_font_size"] == "16px"
 
     # 内置主题不可修改、不可删除；恢复内置主题幂等返回原始样式

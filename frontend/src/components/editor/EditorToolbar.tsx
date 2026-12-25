@@ -20,6 +20,7 @@ import { useState } from "react";
 
 import { Spinner } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
+import { HoverImagePreview, ImageDownloadButton } from "@/components/ui/HoverImagePreview";
 import { Input, Select } from "@/components/ui/Input";
 import type { EditorCommands } from "@/editor/codemirror";
 import { api, ApiError } from "@/lib/api";
@@ -263,30 +264,46 @@ export function EditorToolbar({
               </div>
               <div className="flex gap-2 overflow-x-auto pb-1">
                 {assets.data.items.slice(0, 12).map((asset) => (
-                  <button
+                  <div
                     key={asset.id}
-                    type="button"
-                    onClick={() => {
-                      getCommands()?.insertImage(
-                        asset.file_url,
-                        imgAlt.trim() || asset.filename,
-                      );
-                      setActivePopover(null);
-                    }}
-                    className="group flex w-24 shrink-0 cursor-pointer flex-col overflow-hidden rounded border border-border bg-muted-bg/40 hover:border-primary"
-                    title={`插入 ${asset.relative_path}`}
+                    className="group relative flex w-24 shrink-0 flex-col overflow-hidden rounded border border-border bg-muted-bg/40 hover:border-primary"
                   >
-                    <div className="flex h-14 w-full items-center justify-center bg-white">
-                      <img
+                    <ImageDownloadButton
+                      src={asset.file_url}
+                      filename={asset.filename}
+                      className="absolute right-0.5 top-0.5 z-10 h-6 w-6 rounded bg-white/90"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        getCommands()?.insertImage(
+                          asset.file_url,
+                          imgAlt.trim() || asset.filename,
+                        );
+                        setActivePopover(null);
+                      }}
+                      className="flex cursor-pointer flex-col text-left"
+                      title={`插入 ${asset.relative_path}`}
+                    >
+                      <HoverImagePreview
                         src={asset.file_url}
                         alt={asset.filename}
-                        className="max-h-full max-w-full object-contain"
-                      />
-                    </div>
-                    <span className="truncate px-1 py-0.5 text-[10px] text-muted group-hover:text-primary">
-                      {asset.filename}
-                    </span>
-                  </button>
+                        filename={asset.filename}
+                        width={asset.width}
+                        height={asset.height}
+                        className="flex h-14 w-full items-center justify-center bg-white"
+                      >
+                        <img
+                          src={asset.file_url}
+                          alt={asset.filename}
+                          className="max-h-full max-w-full object-contain"
+                        />
+                      </HoverImagePreview>
+                      <span className="truncate px-1 py-0.5 text-[10px] text-muted group-hover:text-primary">
+                        {asset.filename}
+                      </span>
+                    </button>
+                  </div>
                 ))}
               </div>
             </div>

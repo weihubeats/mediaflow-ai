@@ -80,16 +80,41 @@ ensure_venv() {
     fi
 }
 
+# 前端源码/配置是否比 dist/index.html 新（或产物不存在）→ 需要重建
+frontend_stale() {
+    [ -f "$FRONTEND_DIR/dist/index.html" ] || return 0
+    local newer
+    newer="$(find "$FRONTEND_DIR/src" \
+        "$FRONTEND_DIR/index.html" \
+        "$FRONTEND_DIR/package.json" \
+        "$FRONTEND_DIR/vite.config.ts" \
+        "$FRONTEND_DIR/tsconfig.json" \
+        -newer "$FRONTEND_DIR/dist/index.html" -print 2>/dev/null | head -n 1)"
+    [ -n "$newer" ]
+}
+
+# build_frontend [--force]：产物不存在、源码有更新或显式 --force 时才构建
 build_frontend() {
-    if [ ! -f "$FRONTEND_DIR/dist/index.html" ]; then
-        if ! command -v npm >/dev/null 2>&1; then
-            err "前端未构建且未安装 Node.js/npm（需 Node >= ${NODE_MIN}）"
-            err "安装 Node 后重试，或仅使用 API：$BASE_URL/api/v1/health"
-            return 1
-        fi
-        log "构建前端产物（首次约 1 分钟）…"
-        (cd "$FRONTEND_DIR" && (npm install --no-fund --no-audit || npm install --no-fund --no-audit --cache /tmp/npm-cache-mediaflow) >/dev/null 2>&1) || return 1
-        (cd "$FRONTEND_DIR" && npm run build) >/dev/null 2>&1 || { err "前端构建失败"; return 1; }
+    local force="${1:-}"
+    if [ "$force" != "--force" ] && ! frontend_stale; then
+        return 0
     fi
-    return 0
+    if ! command -v npm >/dev/null 2>&1; then
+        err "前端需要构建但未安装 Node.js/npm（需 Node >= ${NODE_MIN}）"
+        err "安装 Node 后重试，或仅使用 API：$BASE_URL/api/v1/health"
+        return 1
+    fi
+    if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
+        log "安装前端依赖…"
+        (cd "$FRONTEND_DIR" && (npm install --no-fund --no-audit || npm install --no-fund --no-audit --cache /tmp/npm-cache-mediaflow) >/dev/null 2>&1) || return 1
+    fi
+    mkdir -p "$DATA_HOME/logs"
+    local build_log="$DATA_HOME/logs/frontend_build.log"
+    log "构建前端产物（tsc + vite build）…"
+    if (cd "$FRONTEND_DIR" && npm run build) >"$build_log" 2>&1; then
+        return 0
+    fi
+    err "前端构建失败，日志尾部（完整日志：$build_log）："
+    tail -30 "$build_log" >&2
+    return 1
 }

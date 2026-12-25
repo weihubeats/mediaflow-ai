@@ -134,6 +134,8 @@ class AssetItem(BaseModel):
     id: str
     article_id: str | None
     source_id: str | None
+    category: str = "manual"  # auto=生成自动采集；manual=主动下载
+    content_hash: str | None = None
     url: str
     relative_path: str
     filename: str
@@ -149,6 +151,7 @@ class AssetItem(BaseModel):
 class AssetDownloadRequest(BaseModel):
     url: str
     article_id: str | None = None
+    source_id: str | None = None
     referer: str | None = None
 
 
@@ -200,7 +203,8 @@ class TopicItem(BaseModel):
 
 class AIGenerateRequest(BaseModel):
     article_id: str
-    instruction: str = Field(min_length=1, max_length=4000)
+    # optimize 模式可不填额外要求，直接按内置优化规则处理整篇；其余模式由 service 校验非空
+    instruction: str = Field(default="", max_length=4000)
     mode: str = "create"
     timeout_seconds: int = 300
 

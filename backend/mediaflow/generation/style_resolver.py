@@ -384,23 +384,222 @@ def _instruction_vs_platform_conflicts(
     return conflicts, overrides
 
 
+def _normalize_learned_entries(
+    learned_rules: list[Any] | None,
+    *,
+    article_type_key: str,
+    platform_key: str,
+) -> list[dict[str, Any]]:
+    """把范文规则字符串与结构化学习规则统一为可诊断条目，并按文章类型/平台过滤。"""
+    entries: list[dict[str, Any]] = []
+    for index, item in enumerate(learned_rules or []):
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            entries.append(
+                {
+                    "id": f"text-{index}",
+                    "text": text,
+                    "field": "",
+                    "category": "",
+                    "label": "",
+                    "confidence": None,
+                    "sample_count": None,
+                    "source_samples": [],
+                    "article_type": "",
+                    "platform": "",
+                    "structured": False,
+                }
+            )
+            continue
+        if not isinstance(item, dict):
+            text = str(getattr(item, "learned_rule", "") or getattr(item, "rule", "") or "").strip()
+            if text:
+                entries.append(
+                    {
+                        "id": str(getattr(item, "id", f"obj-{index}")),
+                        "text": text,
+                        "field": str(getattr(item, "field", "") or ""),
+                        "category": str(getattr(item, "category", "") or ""),
+                        "label": str(getattr(item, "label", "") or ""),
+                        "confidence": getattr(item, "confidence", None),
+                        "sample_count": getattr(item, "sample_count", None),
+                        "source_samples": list(getattr(item, "source_samples", []) or []),
+                        "article_type": str(getattr(item, "article_type", "") or ""),
+                        "platform": str(getattr(item, "platform", "") or ""),
+                        "structured": True,
+                    }
+                )
+            continue
+        text = str(
+            item.get("learned_rule")
+            or item.get("rule")
+            or item.get("text")
+            or ""
+        ).strip()
+        if not text:
+            continue
+        rule_type = str(item.get("article_type") or "").strip()
+        rule_platform = str(item.get("platform") or "").strip()
+        if rule_type and article_type_key and rule_type != article_type_key:
+            continue
+        if rule_platform and platform_key and rule_platform != platform_key:
+            continue
+        entries.append(
+            {
+                "id": str(item.get("id") or f"rule-{index}"),
+                "text": text,
+                "field": str(item.get("field") or "").strip(),
+                "category": str(item.get("category") or "").strip(),
+                "label": str(item.get("label") or "").strip(),
+                "confidence": item.get("confidence"),
+                "sample_count": item.get("sample_count"),
+                "source_samples": list(item.get("source_samples") or []),
+                "article_type": rule_type,
+                "platform": rule_platform,
+                "rule_value": item.get("rule_value"),
+                "structured": True,
+            }
+        )
+    # 同字段按作用域具体度 + 置信度去重（文章类型精确匹配 > 全局）
+    best_by_field: dict[str, int] = {}
+    for idx, entry in enumerate(entries):
+        field = entry.get("field") or ""
+        if not entry.get("structured") or not field:
+            continue
+        score = (1 if entry.get("article_type") else 0) + (
+            0.5 if entry.get("platform") else 0
+        ) + float(entry.get("confidence") or 0) / 1000.0
+        current = best_by_field.get(field)
+        if current is None:
+            best_by_field[field] = idx
+            continue
+        current_score = (
+            (1 if entries[current].get("article_type") else 0)
+            + (0.5 if entries[current].get("platform") else 0)
+            + float(entries[current].get("confidence") or 0) / 1000.0
+        )
+        if score > current_score:
+            best_by_field[field] = idx
+    keep_indexes = {
+        idx
+        for idx, entry in enumerate(entries)
+        if not entry.get("structured")
+        or not entry.get("field")
+        or best_by_field.get(entry.get("field") or "") == idx
+    }
+    return [entry for idx, entry in enumerate(entries) if idx in keep_indexes]
+
+
+def _learned_entry_text_value(entry: dict[str, Any]) -> str:
+    value = entry.get("rule_value")
+    if isinstance(value, list):
+        value_text = "、".join(str(item) for item in value)
+    else:
+        value_text = str(value or "")
+    return f"{entry.get('text') or ''}\n{value_text}"
+
+
+def _instruction_vs_learned_conflicts(
+    config: TaskConfig, entries: list[dict[str, Any]]
+) -> tuple[list[StyleConflict], dict[str, str], set[int]]:
+    """本次显式指令优先于自动学习的作者风格：冲突规则显式记录并排除注入。"""
+    conflicts: list[StyleConflict] = []
+    overrides: dict[str, str] = {}
+    excluded: set[int] = set()
+    instruction = (config.custom_instruction or "").strip()
+    tone = (config.tone or "").strip()
+    if not instruction and not tone:
+        return conflicts, overrides, excluded
+    combined = "\n".join(part for part in (instruction, tone) if part)
+
+    for idx, entry in enumerate(entries):
+        if not entry.get("structured"):
+            continue
+        field = str(entry.get("field") or "")
+        text = _learned_entry_text_value(entry)
+        label = str(entry.get("label") or field or "自动学习规则")
+        winner_field = ""
+        reason = ""
+        if field == "emoji_usage":
+            if _contains_any(combined, _EMOJI_LOW) and _contains_any(text, _EMOJI_HIGH):
+                winner_field, reason = "emoji_usage", "本次指令要求限制/关闭 Emoji，覆盖历史常用 Emoji 习惯"
+            elif _contains_any(combined, _EMOJI_HIGH) and _contains_any(text, _EMOJI_LOW):
+                winner_field, reason = "emoji_usage", "本次指令要求更多 Emoji，覆盖历史克制/不用 Emoji 习惯"
+        elif field == "colloquial_level":
+            if _contains_any(combined, _FORMAL) and _contains_any(text, _COLLOQUIAL):
+                winner_field, reason = "colloquial_level", "本次指令要求更正式，覆盖历史口语化习惯"
+            elif _contains_any(combined, _COLLOQUIAL) and _contains_any(text, _FORMAL):
+                winner_field, reason = "colloquial_level", "本次指令要求更口语，覆盖历史正式书面习惯"
+        elif field == "paragraph_habit":
+            if _contains_any(combined, _LONG_PARAGRAPH) and _contains_any(text, _SHORT_PARAGRAPH):
+                winner_field, reason = "paragraph_habit", "本次指令要求长段落，覆盖历史短段落习惯"
+            elif _contains_any(combined, _SHORT_PARAGRAPH) and _contains_any(text, _LONG_PARAGRAPH):
+                winner_field, reason = "paragraph_habit", "本次指令要求短段落，覆盖历史长段落习惯"
+        elif field == "self_reference":
+            if _contains_any(combined, _FIRST_PERSON) and _contains_any(text, _SECOND_PERSON):
+                winner_field, reason = "self_reference", "本次指令要求第一人称，覆盖历史自称习惯"
+        elif field == "section_organization":
+            if _contains_any(combined, _NO_HEADING) and "小标题" in text and "不使用小标题" not in text:
+                winner_field, reason = "heading_rule", "本次指令要求取消小标题，覆盖历史章节组织习惯"
+        if not winner_field:
+            continue
+        excluded.add(idx)
+        overrides[winner_field] = combined.strip()
+        conflicts.append(
+            _conflict(
+                field=winner_field,
+                higher_layer="custom_instruction",
+                lower_layer="learned_style",
+                higher_value=combined.strip(),
+                lower_value=str(entry.get("text") or ""),
+                winner="custom_instruction",
+                resolution="按本次显式指令执行，排除该条自动学习规则，不修改长期作者档案",
+                message=f"本次显式指令与自动学习规则（{label}）冲突：{reason}",
+            )
+        )
+    return conflicts, overrides, excluded
+
+
 def resolve_style(
     config: TaskConfig,
     author_profile: AuthorProfile,
     platform_profile: PlatformProfile,
     *,
     article_type: Any | None = None,
-    learned_rules: list[str] | None = None,
+    learned_rules: list[Any] | None = None,
 ) -> StyleResolution:
     """解析生效风格与冲突诊断；不修改任何原始档案。"""
     conflicts: list[StyleConflict] = []
     overrides: dict[str, str] = {}
+
+    type_key = getattr(article_type, "value", str(article_type or ""))
+    if type_key:
+        try:
+            from mediaflow.generation.article_types import definition_for
+
+            definition = definition_for(article_type)
+            type_key = definition.key.value
+        except Exception:  # noqa: BLE001
+            pass
+    entries = _normalize_learned_entries(
+        learned_rules,
+        article_type_key=type_key,
+        platform_key=(platform_profile.key or config.platform or ""),
+    )
 
     instruction_conflicts, instruction_overrides = _author_vs_instruction_conflicts(
         config, author_profile
     )
     conflicts.extend(instruction_conflicts)
     overrides.update(instruction_overrides)
+
+    learned_conflicts, learned_overrides, excluded_entries = _instruction_vs_learned_conflicts(
+        config, entries
+    )
+    conflicts.extend(learned_conflicts)
+    overrides.update(learned_overrides)
 
     author_conflicts, author_overrides = _author_vs_platform_conflicts(
         author_profile, platform_profile
@@ -414,6 +613,9 @@ def resolve_style(
     conflicts.extend(platform_conflicts)
     # 用户显式指令优先于作者风格，再优先于平台规范；后写入的更高优先级覆盖低优先级
     overrides.update(platform_overrides)
+    # 显式指令对自动学习规则的裁决保持最高优先级
+    if learned_overrides:
+        overrides.update(learned_overrides)
 
     effective: dict[str, str] = {
         "tone": author_profile.tone,
@@ -435,12 +637,30 @@ def resolve_style(
     }
     effective.update(overrides)
 
-    rules = [str(item).strip() for item in (learned_rules or []) if str(item).strip()]
+    kept_entries = [entry for idx, entry in enumerate(entries) if idx not in excluded_entries]
+    rules = [str(entry.get("text") or "").strip() for entry in kept_entries if str(entry.get("text") or "").strip()]
+    details = [
+        {
+            "id": entry.get("id"),
+            "learned_rule": entry.get("text"),
+            "field": entry.get("field"),
+            "category": entry.get("category"),
+            "confidence": entry.get("confidence"),
+            "sample_count": entry.get("sample_count"),
+            "source_samples": entry.get("source_samples") or [],
+            "article_type": entry.get("article_type") or "",
+            "platform": entry.get("platform") or "",
+        }
+        for entry in kept_entries
+        if entry.get("structured")
+    ]
     notes: list[str] = []
     if not author_profile.enabled:
         notes.append("作者档案未启用：本次按用户显式指令、平台规范与事实约束执行")
     if rules:
-        notes.append("已批准范文规则作为作者风格补充；与显式作者字段冲突时以显式作者字段为准")
+        notes.append("已批准范文/人工终稿学习规则作为作者风格补充；与显式作者字段或本次显式指令冲突时以更高优先级为准")
+    if learned_conflicts:
+        notes.append("本次显式指令覆盖了部分自动学习规则，已在冲突诊断中记录并排除对应规则注入")
     notes.append("文章类型只参与内容结构和深度，不覆盖作者口吻与平台排版")
 
     summary = (
@@ -449,7 +669,6 @@ def resolve_style(
     )
     if conflicts:
         summary += "（均已按优先级显式裁决）"
-    type_key = getattr(article_type, "value", str(article_type or ""))
     type_label = ""
     if type_key:
         try:
@@ -465,6 +684,7 @@ def resolve_style(
         conflicts=conflicts,
         effective=effective,
         learned_rules=rules,
+        learned_rule_details=details,
         notes=notes,
         article_type_key=type_key,
         article_type_label=type_label,

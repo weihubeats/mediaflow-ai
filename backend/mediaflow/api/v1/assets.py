@@ -22,6 +22,8 @@ def asset_to_item(asset, file_url: str) -> AssetItem:  # noqa: ANN001
         id=asset.id,
         article_id=asset.article_id,
         source_id=asset.source_id,
+        category=asset.category,
+        content_hash=asset.content_hash,
         url=asset.url,
         relative_path=asset.relative_path,
         filename=asset.filename,
@@ -40,7 +42,11 @@ async def download_image(body: AssetDownloadRequest, request: Request) -> TaskIt
     """创建图片下载任务（异步执行）。"""
     container = get_container(request)
     task = await container.asset_service.enqueue_download(
-        body.url, article_id=body.article_id, referer=body.referer
+        body.url,
+        article_id=body.article_id,
+        source_id=body.source_id,
+        referer=body.referer,
+        category="manual",
     )
     return task_to_item(task)
 
@@ -50,12 +56,13 @@ async def list_assets(
     request: Request,
     article_id: str | None = Query(default=None),
     source_id: str | None = Query(default=None),
+    category: str | None = Query(default=None, pattern="^(auto|manual)$"),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
     container = get_container(request)
     items, total = await container.asset_service.list(
-        article_id=article_id, source_id=source_id, limit=limit, offset=offset
+        article_id=article_id, source_id=source_id, category=category, limit=limit, offset=offset
     )
     return {
         "items": [asset_to_item(a, container.asset_service.file_url(a)) for a in items],

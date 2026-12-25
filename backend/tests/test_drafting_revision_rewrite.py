@@ -202,7 +202,19 @@ async def test_drafting_is_per_section_and_revision_runs_seven_tasks(
         assert section["context"] == variables["section_context"]
         assert section["previous_section"] == variables["previous_section"]
         assert section["next_section"] == variables["next_section"]
-        assert section["fact_ids"]
+        # fact_ids 与事实账本按 section_id 严格对应：有事实条目的章节必须回填，
+        # 没有数字/来源限定等事实信号的章节（如纯定位描述）允许为空。
+        expected_fact_ids = [
+            entry["fact_id"]
+            for entry in draft["fact_ledger"]
+            if entry["section_id"] == section["id"]
+        ]
+        assert section["fact_ids"] == expected_fact_ids
+
+    assert any(section["fact_ids"] for section in draft["sections"])
+    assert {entry["fact_id"] for entry in draft["fact_ledger"]} == {
+        fact_id for section in draft["sections"] for fact_id in section["fact_ids"]
+    }
 
     for entry in draft["fact_ledger"]:
         for field in (

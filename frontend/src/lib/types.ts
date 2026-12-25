@@ -207,6 +207,8 @@ export interface AssetItem {
   id: string;
   article_id: string | null;
   source_id: string | null;
+  category: "auto" | "manual";
+  content_hash: string | null;
   url: string;
   relative_path: string;
   filename: string;
@@ -3607,6 +3609,17 @@ export interface StyleResolution {
   conflicts: StyleConflict[];
   effective: Record<string, string>;
   learned_rules: string[];
+  learned_rule_details?: Array<{
+    id: string | null;
+    learned_rule: string;
+    field: string;
+    category: string;
+    confidence: number | null;
+    sample_count: number | null;
+    source_samples: string[];
+    article_type: string;
+    platform: string;
+  }>;
   notes: string[];
   article_type_key: string;
   article_type_label: string;
@@ -4487,4 +4500,102 @@ export interface StyleProfilesResponse {
   author_profile_schema: Record<string, unknown>;
   platform_profiles: Record<string, Record<string, unknown>>;
   effective_preview: StyleResolution;
+}
+
+export interface StyleLearningSampleData {
+  id: string;
+  article_id: string | null;
+  run_id: string | null;
+  article_type: string;
+  platform: string;
+  ai_title: string;
+  final_title: string;
+  ai_content: string;
+  final_content: string;
+  diff: {
+    changed?: boolean;
+    ai_char_count?: number;
+    final_char_count?: number;
+    char_delta?: number;
+    added_paragraphs?: number;
+    removed_paragraphs?: number;
+    modified_paragraphs?: Array<{ ai: string; final: string }>;
+    unified_diff?: string;
+    summary?: string;
+  };
+  analysis: {
+    edited_dimensions?: string[];
+    final_values?: Record<string, unknown>;
+    summary?: string;
+    [key: string]: unknown;
+  };
+  confirmed: boolean;
+  confirmed_at: string | null;
+  modified_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  analysis_summary?: {
+    analyzed_samples: number;
+    proposed: number;
+    updated: number;
+  };
+}
+
+export interface StyleLearningSampleListResponse {
+  items: StyleLearningSampleData[];
+  total: number;
+}
+
+export interface LearnedStyleRuleData {
+  id: string;
+  learned_rule: string;
+  rule?: string;
+  field: string;
+  category: string;
+  label: string;
+  article_type: string;
+  platform: string;
+  rule_value: unknown;
+  description: string;
+  evidence: string;
+  confidence: number;
+  sample_count: number;
+  source_samples: string[];
+  status: "proposed" | "approved" | "disabled" | string;
+  manually_edited: boolean;
+  approved_at: string | null;
+  disabled_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  profile_updates?: { applied: string[]; skipped: string[] };
+  source_sample_details?: StyleLearningSampleData[];
+  versions?: LearnedStyleRuleVersionData[];
+}
+
+export interface LearnedStyleRuleVersionData {
+  id: string;
+  rule_id: string;
+  version: number;
+  action: string;
+  note: string;
+  created_by: string;
+  created_at: string | null;
+  snapshot: Record<string, unknown>;
+  learned_rule?: string;
+  status?: string;
+  confidence?: number;
+  sample_count?: number;
+  source_samples?: string[];
+}
+
+export interface LearnedStyleRuleListResponse {
+  items: LearnedStyleRuleData[];
+  total: number;
+}
+
+export interface LearnedStyleRuleVersionListResponse {
+  rule_id: string;
+  items: LearnedStyleRuleVersionData[];
+  versions: LearnedStyleRuleVersionData[];
+  total: number;
 }

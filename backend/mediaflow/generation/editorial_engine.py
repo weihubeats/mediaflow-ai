@@ -1310,11 +1310,26 @@ class _TextUnit:
     index: int
 
 
+_REFERENCE_SECTION_RE = re.compile(
+    r"^\s*(?:参考来源|参考资料|参考链接|延伸阅读|references?|sources?)\s*$", re.IGNORECASE
+)
+_MD_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_BARE_URL_RE = re.compile(r"https?://\S+")
+
+
+def _visible_text(text: str) -> str:
+    """去掉链接/URL 后剩下的可见文字，用于判断一段是不是「纯链接/出处行」。"""
+    cleaned = _MD_LINK_TEXT_RE.sub(r"\1", text or "")
+    cleaned = _BARE_URL_RE.sub(" ", cleaned)
+    return re.sub(r"[\s\W_]+", "", cleaned)
+
+
 def _content_units(content: str) -> list[_TextUnit]:
     units: list[_TextUnit] = []
     section = "正文"
     paragraph_index = 0
     sequence = 0
+    skip_section = False
     for block in split_blocks(content):
         clean = block.strip()
         if not clean:
@@ -1323,11 +1338,15 @@ def _content_units(content: str) -> list[_TextUnit]:
         heading = re.match(r"^#{1,6}\s+(.+)$", first_line)
         if heading:
             section = heading.group(1).strip()
+            skip_section = bool(_REFERENCE_SECTION_RE.match(section))
             paragraph_index = 0
             lines = clean.splitlines()
             if len(lines) <= 1:
                 continue
             clean = "\n".join(lines[1:]).strip()
+        if skip_section:
+            # 参考来源/链接区是程序生成的固定格式，不算重复观点
+            continue
         if clean.startswith("```") or clean.startswith("~~~") or clean.startswith(":::"):
             continue
         if _is_table_block(clean):
@@ -1336,6 +1355,9 @@ def _content_units(content: str) -> list[_TextUnit]:
         paragraph_index += 1
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", clean) if p.strip()]
         for paragraph in paragraphs:
+            if len(_visible_text(paragraph)) < 8:
+                # 纯 URL/出处行（如「项目地址：https://…」）不参与重复检测
+                continue
             sequence += 1
             units.append(
                 _TextUnit(

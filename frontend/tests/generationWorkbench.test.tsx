@@ -340,6 +340,11 @@ describe("创作中心：新建生成任务", () => {
       "/studio",
     );
 
+    const stepTitles = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+    expect(stepTitles.slice(0, 2)).toEqual([
+      expect.stringContaining("素材来源"),
+      expect.stringContaining("写作定位"),
+    ]);
     const sourceTitle = await screen.findByText("演示仓库");
     const sourceLabel = sourceTitle.closest("label");
     expect(sourceLabel).not.toBeNull();
@@ -379,6 +384,114 @@ describe("创作中心：新建生成任务", () => {
       });
     });
     expect(await screen.findByText("RUN_ROUTE:job-new")).toBeInTheDocument();
+  });
+
+  it("创作要求标签可点击加入与移除，素材可搜索、全选与按已选过滤", async () => {
+    stubFetch((url) => {
+      if (url.pathname === "/api/v1/generation/stages") return jsonResponse(CATALOG);
+      if (url.pathname === "/api/v1/generation/templates") return jsonResponse({ items: [] });
+      if (url.pathname === "/api/v1/generation/jobs") return jsonResponse({ items: [], total: 0 });
+      if (url.pathname === "/api/v1/sources") {
+        return jsonResponse({
+          items: [
+            {
+              id: "src-1",
+              url: "https://github.com/demo/alpha",
+              source_type: "github",
+              title: "Alpha 项目",
+              fetch_status: "FETCHED",
+            },
+            {
+              id: "src-2",
+              url: "https://example.com/beta",
+              source_type: "blog",
+              title: "Beta 文章",
+              fetch_status: "FETCHED",
+            },
+          ],
+          total: 2,
+        });
+      }
+      return undefined;
+    });
+
+    renderApp(
+      <Routes>
+        <Route path="/studio" element={<StudioPage />} />
+      </Routes>,
+      "/studio",
+    );
+
+    const chip = screen.getByRole("button", { name: /面向一线后端工程师，开头直接给结论/ });
+    fireEvent.click(chip);
+    expect(screen.getByLabelText("创作要求")).toHaveValue("面向一线后端工程师，开头直接给结论");
+    expect(chip).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(chip);
+    expect(screen.getByLabelText("创作要求")).toHaveValue("");
+    expect(chip).toHaveAttribute("aria-pressed", "false");
+
+    await screen.findByText("Alpha 项目");
+    fireEvent.change(screen.getByLabelText("搜索已采集素材"), {
+      target: { value: "beta" },
+    });
+    expect(screen.queryByText("Alpha 项目")).not.toBeInTheDocument();
+    expect(screen.getByText("Beta 文章")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("搜索已采集素材"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "全选" }));
+    expect(screen.getByText("已选 2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "已选" }));
+    expect(screen.getByRole("button", { name: "清空已选" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "清空已选" }));
+    expect(screen.getByText("还没有勾选素材")).toBeInTheDocument();
+  });
+
+  it("手动素材按 15 字阈值实时反馈就绪状态并控制提交", async () => {
+    const calls = stubFetch((url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/v1/generation/stages") return jsonResponse(CATALOG);
+      if (url.pathname === "/api/v1/generation/templates") return jsonResponse({ items: [] });
+      if (url.pathname === "/api/v1/generation/jobs" && method === "GET") {
+        return jsonResponse({ items: [], total: 0 });
+      }
+      if (url.pathname === "/api/v1/generation/jobs" && method === "POST") {
+        return jsonResponse({ job: { id: "job-manual" }, task_id: "task-manual" });
+      }
+      if (url.pathname === "/api/v1/sources") return jsonResponse({ items: [], total: 0 });
+      return undefined;
+    });
+
+    renderApp(
+      <Routes>
+        <Route path="/studio" element={<StudioPage />} />
+      </Routes>,
+      "/studio",
+    );
+
+    const submit = screen.getByRole("button", { name: /创建生成任务/ });
+    expect(submit).toBeDisabled();
+    expect(screen.getByText("还需 15 字")).toBeInTheDocument();
+
+    const textarea = screen.getByLabelText("手动素材正文");
+    fireEvent.change(textarea, { target: { value: "太短了" } });
+    expect(screen.getByText("还需 12 字")).toBeInTheDocument();
+    expect(submit).toBeDisabled();
+
+    const manualText = "这是一段超过十五个字的手动参考资料正文内容用于生成测试";
+    fireEvent.change(textarea, { target: { value: manualText } });
+    expect(screen.getByText("已就绪")).toBeInTheDocument();
+    expect(submit).toBeEnabled();
+
+    fireEvent.click(submit);
+    await waitFor(() => {
+      const post = calls.find(
+        (call) => call.method === "POST" && call.path === "/api/v1/generation/jobs",
+      );
+      expect(post?.body).toMatchObject({ manual_text: manualText, source_ids: [] });
+    });
   });
 });
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -41,7 +42,8 @@ AI_MODE_CREATE = "create"    # 按指令从头创作，替换正文
 AI_MODE_POLISH = "polish"    # 润色改写现有正文
 AI_MODE_CONTINUE = "continue"  # 在现有正文后继续写
 AI_MODE_EDIT = "edit"          # 按用户指令修改现有正文，保留未要求改动的部分
-AI_MODES = (AI_MODE_CREATE, AI_MODE_POLISH, AI_MODE_CONTINUE, AI_MODE_EDIT)
+AI_MODE_OPTIMIZE = "optimize"  # 把整篇文章交给 AI 做整体优化，保留事实与图片
+AI_MODES = (AI_MODE_CREATE, AI_MODE_POLISH, AI_MODE_CONTINUE, AI_MODE_EDIT, AI_MODE_OPTIMIZE)
 
 _SYSTEM_PROMPT = (
     "你是专业的中文自媒体写作助手。输出 Markdown 格式正文（含小标题），"
@@ -108,7 +110,60 @@ _MODE_PROMPTS = {
         "不要输出解释或修改说明。只输出完整 Markdown 正文。\n\n"
         "修改要求：\n{instruction}\n\n现有正文：\n{content}\n"
     ),
+    AI_MODE_OPTIMIZE: (
+        "下面是一篇已经生成的完整文章。请把整篇文章交给 AI 做整体优化，"
+        "直接输出优化后的完整 Markdown 正文（保留标题层级与本地图片链接）。\n\n"
+        "优化要求：\n"
+        "1. 开头第一段就点名文章对象并说明本文要回答什么，不要先用无关场景铺垫；\n"
+        "2. 减少技术分析与参数堆砌，按读者决策价值分配篇幅，合并跨章节重复观点；\n"
+        "3. 语言自然口语化、有信息增量，不要「读完你能判断」「往下看」「本文/这一节/后文」"
+        "等元话语或大纲腔；\n"
+        "4. 结尾给出明确、可记住的判断或建议，不要空泛收束；\n"
+        "5. 严格保留原文中所有数字、版本号、金额、路径、命令、代码块、专有名词与"
+        "图片 Markdown（![...](/files/...)），不新增原文之外的新事实，不改图片语义；\n"
+        "6. 不要输出优化说明、对照表或与正文无关的解释，只输出完整 Markdown 正文。\n\n"
+        "额外优化要求（可为空）：\n{instruction}\n\n"
+        "文章标题：{title}\n\n完整正文：\n{content}\n"
+    ),
 }
+
+_LOCAL_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((/files/[^)\s]+)(?:\s+\"[^\"]*\")?\)")
+
+
+def _optimize_max_tokens(content: str) -> int:
+    """整篇优化要输出完整正文，按原文长度放大输出预算，避免长文被截断。"""
+    return min(12000, max(4096, int(len(content or "") * 1.6)))
+
+
+def _preserve_local_images(original: str, optimized: str) -> tuple[str, int]:
+    """确定性保全原文里的本地图片 Markdown；模型漏掉时补回尾部，避免文章丢图。"""
+    seen: set[str] = set()
+    missing: list[str] = []
+    for match in _LOCAL_IMAGE_RE.finditer(original or ""):
+        url = match.group(1)
+        if url in seen:
+            continue
+        seen.add(url)
+        if url not in (optimized or ""):
+            missing.append(match.group(0))
+    if not missing:
+        return optimized, 0
+    return (optimized or "").rstrip() + "\n\n" + "\n\n".join(missing) + "\n", len(missing)
+
+
+def _dropped_fact_tokens(original: str, optimized: str) -> list[str]:
+    """检测优化后消失的数字/标识符/路径，作为质量提醒写进任务结果。"""
+    from mediaflow.generation.stages.validation import (
+        _hard_claim_tokens,
+        _normalize_presence,
+    )
+
+    haystack = _normalize_presence(optimized)
+    return [
+        token
+        for token in _hard_claim_tokens(original)
+        if _normalize_presence(token) not in haystack
+    ][:20]
 
 
 class AIService:
@@ -139,7 +194,7 @@ class AIService:
         """创建 AI 生成任务（异步执行，前端轮询任务进度）。"""
         if mode not in AI_MODES:
             raise ExternalServiceError(f"未知生成模式: {mode}")
-        if not instruction.strip():
+        if mode != AI_MODE_OPTIMIZE and not instruction.strip():
             raise ExternalServiceError("写作要求不能为空")
         await _load_article(self._factory, article_id)  # 校验文章存在
         return await self._tasks.create(
@@ -457,35 +512,72 @@ async def ai_generate_handler(ctx: TaskContext) -> dict:
     mode = ctx.payload.get("mode", AI_MODE_CREATE)
     instruction = ctx.payload.get("instruction", "")
     template = _MODE_PROMPTS[mode]
-    prompt = template.format(instruction=instruction, content=article.content or "（空）")
-    if mode == AI_MODE_CREATE:
-        prompt += f"\n文章标题：{article.title}\n"
+    original_content = article.content or ""
+    if mode == AI_MODE_OPTIMIZE:
+        prompt = template.format(
+            instruction=instruction,
+            content=original_content or "（空）",
+            title=article.title or "",
+        )
+        max_tokens = _optimize_max_tokens(original_content)
+    else:
+        prompt = template.format(instruction=instruction, content=original_content or "（空）")
+        if mode == AI_MODE_CREATE:
+            prompt += f"\n文章标题：{article.title}\n"
+        max_tokens = 4096
 
     # 关键：Provider 调用（长请求）期间不打开任何数据库会话/事务
     await ctx.set_progress(30.0, "AI 生成中…")
     result = await provider.generate(
-        GenerateRequest(prompt=prompt, system=_SYSTEM_PROMPT, max_tokens=4096)
+        GenerateRequest(prompt=prompt, system=_SYSTEM_PROMPT, max_tokens=max_tokens)
     )
     ctx.check_cancel()
+
+    result_text = result.text
+    restored_images = 0
+    dropped_fact_tokens: list[str] = []
+    if mode == AI_MODE_OPTIMIZE:
+        result_text, restored_images = _preserve_local_images(original_content, result_text)
+        dropped_fact_tokens = _dropped_fact_tokens(original_content, result_text)
+        if restored_images:
+            await ctx.log(f"已自动补回优化中丢失的 {restored_images} 张本地图片")
+        if dropped_fact_tokens:
+            await ctx.log(
+                f"提醒：优化后可能遗漏 {len(dropped_fact_tokens)} 个硬事实 token："
+                f"{', '.join(dropped_fact_tokens[:10])}"
+            )
 
     await ctx.set_progress(85.0, "生成完成，保存正文与版本")
     article_service = ArticleService(ctx.session_factory)
     if mode == AI_MODE_CONTINUE:
-        new_content = (article.content or "") + "\n\n" + result.text
+        new_content = original_content + "\n\n" + result_text
         await article_service.update(article.id, content=new_content)
     else:
-        await article_service.update(article.id, content=result.text)
-    note = f"AI 修改（{mode}）" if mode == AI_MODE_EDIT else f"AI 生成（{mode}）"
+        await article_service.update(article.id, content=result_text)
+    note = (
+        "AI 优化全文" if mode == AI_MODE_OPTIMIZE
+        else f"AI 修改（{mode}）" if mode == AI_MODE_EDIT
+        else f"AI 生成（{mode}）"
+    )
     version = await article_service.save_version(
         article.id, note=note, source=VERSION_SOURCE_AI
     )
     await ctx.log(
-        f"生成完成：{len(result.text)} 字符，保存为版本 v{version.version_no}"
+        f"生成完成：{len(result_text)} 字符，保存为版本 v{version.version_no}"
         f"（provider={result.provider}, model={result.model}）"
     )
     return {
         "provider": result.provider,
         "model": result.model,
         "version_no": version.version_no,
-        "content_length": len(result.text),
+        "content_length": len(result_text),
+        **(
+            {
+                "mode": mode,
+                "restored_images": restored_images,
+                "dropped_fact_tokens": dropped_fact_tokens,
+            }
+            if mode == AI_MODE_OPTIMIZE
+            else {}
+        ),
     }

@@ -35,6 +35,9 @@ _MANUAL_FACTUAL = {
     "unverified_number",
     "number_unit_mismatch",
 }
+# 会驱动模型改写正文的动作：suggestion 级问题只提示，不交给模型改稿，
+# 否则模型会为了「修复读者价值」在正文里塞进「读完你能判断……」这类大纲腔。
+_MODEL_FIX_ACTIONS = {"fix_factual_claims", "revise_editorial", "revise_platform"}
 
 
 def normalize_model_issues(
@@ -158,6 +161,9 @@ def build_fix_tasks(issues: list[QualityIssue]) -> tuple[list[QualityIssue], lis
     buckets: dict[tuple[str, str], list[QualityIssue]] = {}
     for issue in issues:
         action = _task_action(issue)
+        # suggestion 只作提示：不创建模型改稿任务，保持 revision_status=ignored 不进入待确认
+        if issue.severity == "suggestion" and action in _MODEL_FIX_ACTIONS:
+            continue
         buckets.setdefault((issue.category, action), []).append(issue)
 
     tasks: list[QualityFixTask] = []
@@ -179,6 +185,12 @@ def build_fix_tasks(issues: list[QualityIssue]) -> tuple[list[QualityIssue], lis
 
     updated_issues = []
     for issue in issues:
+        if (
+            issue.severity == "suggestion"
+            and _task_action(issue) in _MODEL_FIX_ACTIONS
+        ):
+            updated_issues.append(issue.model_copy(update={"revision_status": "ignored"}))
+            continue
         task = task_by_issue.get(issue.issue_id)
         if task is None:
             updated_issues.append(issue)

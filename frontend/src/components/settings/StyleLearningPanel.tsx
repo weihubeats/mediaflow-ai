@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/Button";
 import { Card, CardContent, CardHeader, CardTitle, EmptyState, Spinner } from "@/components/ui/Card";
 import { Input, Select, Textarea } from "@/components/ui/Input";
 import { api, ApiError } from "@/lib/api";
+import { AuthorStyleLearningPanel } from "@/components/settings/AuthorStyleLearningPanel";
 import type {
   StyleCompareResult,
   StyleReferenceData,
@@ -396,6 +397,8 @@ export function StyleLearningPanel() {
           导入范文后只提取结构化风格特征并生成规则提案；必须人工批准后才会作为作者侧补充规则进入 Prompt，范文原文不会直接塞进每次 Prompt。
         </div>
       </div>
+
+      <AuthorStyleLearningPanel />
 
       <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
         <div className="space-y-3">

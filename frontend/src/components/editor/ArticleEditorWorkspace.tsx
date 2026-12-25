@@ -32,6 +32,7 @@ import { Button } from "@/components/ui/Button";
 import { Card, Spinner } from "@/components/ui/Card";
 import { DiffViewer } from "@/components/ui/DiffViewer";
 import { Drawer, SegmentedTabs } from "@/components/ui/Drawer";
+import { AiOptimizeDialog } from "@/components/editor/AiOptimizeDialog";
 import { Checkbox, Input, Select, Textarea } from "@/components/ui/Input";
 import {
   createMarkdownEditor,
@@ -67,7 +68,7 @@ interface ConflictState {
   reason: string;
 }
 
-type FullAiMode = "edit" | "create" | "polish" | "continue";
+type FullAiMode = "edit" | "create" | "polish" | "continue" | "optimize";
 
 export const ArticleEditorWorkspace = forwardRef<
   ArticleEditorHandle,
@@ -111,6 +112,7 @@ export const ArticleEditorWorkspace = forwardRef<
 
   // 全文 AI 辅助（非阻塞抽屉）
   const [fullAiMode, setFullAiMode] = useState<FullAiMode>("edit");
+  const [optimizeOpen, setOptimizeOpen] = useState(false);
   const [fullAiInstruction, setFullAiInstruction] = useState("");
   const [fullAiStatus, setFullAiStatus] = useState<{
     progress: number;
@@ -538,6 +540,14 @@ export const ArticleEditorWorkspace = forwardRef<
             </Button>
             <Button
               size="sm"
+              title="把整篇文章交给 AI 整体优化（保留事实与图片，自动保存新版本）"
+              className="h-7 px-2 text-[11.5px]"
+              onClick={() => setOptimizeOpen(true)}
+            >
+              <Sparkles size={13} /> AI 优化全文
+            </Button>
+            <Button
+              size="sm"
               variant="ghost"
               title="历史版本与版本 Diff"
               className={cn(
@@ -727,6 +737,7 @@ export const ArticleEditorWorkspace = forwardRef<
                   disabled={aiRunning}
                 >
                   <option value="edit">按指令修改全文（保留未改动内容）</option>
+                  <option value="optimize">AI 优化全文（整篇优化，保留事实与图片）</option>
                   <option value="polish">全文润色（保持结构与事实）</option>
                   <option value="continue">全文续写（在末尾继续展开）</option>
                   <option value="create">按指令重写初稿（自动保存旧版本）</option>
@@ -756,7 +767,7 @@ export const ArticleEditorWorkspace = forwardRef<
                 )}
                 <Button
                   size="sm"
-                  disabled={!fullAiInstruction.trim() || aiRunning}
+                  disabled={(!fullAiInstruction.trim() && fullAiMode !== "optimize") || aiRunning}
                   onClick={() => {
                     setFullAiStatus({ progress: 5, message: "任务排队中…", status: "PENDING" });
                     fullAiMutation.mutate();
@@ -787,6 +798,34 @@ export const ArticleEditorWorkspace = forwardRef<
         )}
 
       </Drawer>
+
+      <AiOptimizeDialog
+        open={optimizeOpen}
+        onClose={() => setOptimizeOpen(false)}
+        articleId={articleId}
+        title={title}
+        contentLength={content.length}
+        onEnsureSaved={async () => {
+          if (dirtyRef.current) await performSave({ silent: true });
+        }}
+        onCompleted={async (result) => {
+          const fresh = await api.getArticle(articleId);
+          queryClient.invalidateQueries({ queryKey: ["versions", articleId] });
+          if (dirtyRef.current) {
+            setConflict({
+              remote: fresh,
+              reason: "AI 优化已完成，但你在等待期间编辑了正文！请核对后再决定是否采用。",
+            });
+            pushToast({
+              tone: "warning",
+              title: "AI 优化完成（已保护未保存编辑）",
+              description: `新版本 v${result.version_no ?? fresh.current_version_no}，请在顶部横幅选择采用方式`,
+            });
+          } else {
+            applySyncedArticle(fresh, `AI 优化已同步 v${fresh.current_version_no}`);
+          }
+        }}
+      />
 
       {/* 隐藏式 Card 引用保活以对齐样式 */}
       <Card className="hidden" />

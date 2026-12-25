@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,10 @@ class Theme:
     callout_title_color: str = "#1f2937"
     is_custom: bool = False
     base_theme: str = ""
+    # 公众号品牌版式：编号章节标题 / 作者名片栏 / 品牌分隔线 / 文末关注卡
+    brand_layout: bool = False
+    brand_label: str = "小奏技术"
+    brand_mark: str = "奏"
 
 
 _SYSTEM_FONT = (
@@ -179,6 +183,34 @@ THEMES: dict[str, Theme] = {
         canvas_bg="#ffffff",
         max_width="680px",
         heading_style="plain",
+    ),
+    "brand": Theme(
+        key="brand",
+        label="小奏技术 · 公众号",
+        description="专属品牌版式：编号章节标题、作者名片栏、品牌分隔线与文末关注卡",
+        font_family=_SYSTEM_FONT,
+        heading_font=_SYSTEM_FONT,
+        text_color="#333333",
+        heading_color="#0f172a",
+        accent="#1d4ed8",
+        link_color="#1d4ed8",
+        quote_bg="#eff6ff",
+        quote_color="#334155",
+        code_bg="#f1f5f9",
+        code_color="#be123c",
+        line_height="1.9",
+        letter_spacing="0.5px",
+        align="justify",
+        radius="8px",
+        shadow="none",
+        page_bg="#f3f6fb",
+        canvas_bg="#ffffff",
+        max_width="720px",
+        heading_style="bar",
+        quote_border_color="#1d4ed8",
+        brand_layout=True,
+        brand_label="小奏技术",
+        brand_mark="奏",
     ),
 }
 
@@ -818,6 +850,9 @@ def custom_theme_from_tokens(
         callout_title_color=clean["callout_title_color"],
         is_custom=True,
         base_theme=base.key,
+        brand_layout=base.brand_layout,
+        brand_label=base.brand_label,
+        brand_mark=base.brand_mark,
     )
 
 
@@ -829,6 +864,9 @@ def theme_snapshot(theme: Theme) -> dict[str, object]:
         "builtin": not theme.is_custom,
         "base_theme": theme.base_theme or ("" if theme.is_custom else theme.key),
         "tokens": theme_to_tokens(theme),
+        "brand_layout": theme.brand_layout,
+        "brand_label": theme.brand_label,
+        "brand_mark": theme.brand_mark,
     }
 
 
@@ -855,7 +893,12 @@ def theme_from_snapshot(snapshot: object) -> Theme | None:
         # 内置主题快照保持内置身份，避免重复包一层自定义样式
         if key in THEMES:
             return THEMES[key]
-        return theme
+        return replace(
+            theme,
+            brand_layout=bool(snapshot.get("brand_layout", theme.brand_layout)),
+            brand_label=str(snapshot.get("brand_label") or theme.brand_label),
+            brand_mark=str(snapshot.get("brand_mark") or theme.brand_mark),
+        )
     if key in THEMES:
         return THEMES[key]
     return None

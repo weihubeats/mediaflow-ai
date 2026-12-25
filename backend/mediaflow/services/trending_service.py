@@ -44,6 +44,7 @@ from mediaflow.trending.providers import (
 TASK_TYPE_TRENDING_COLLECT = "trending_collect"
 TASK_TYPE_TRENDING_ANALYZE = "trending_analyze"
 TASK_TYPE_TRENDING_COMPOSE = "trending_compose"
+TASK_TYPE_TRENDING_EXPLORE = "trending_explore"
 
 NEWS_SOURCES = ("hackernews", "v2ex", "rss", "custom_rss", "reddit", "producthunt", "x")
 MIN_ARTICLE_CHARS = 280
@@ -187,6 +188,13 @@ class TrendingService:
             TASK_TYPE_TRENDING_COMPOSE, {"topic_id": topic_id}, timeout_seconds=240, dedup=True
         )
 
+    async def enqueue_explore(self, topic_id: str) -> object:
+        """单独采集某条热点的原文并沉淀为素材，不触发生成管线。"""
+        await self._require(topic_id)
+        return await self._tasks.create(
+            TASK_TYPE_TRENDING_EXPLORE, {"topic_id": topic_id}, timeout_seconds=240, dedup=True
+        )
+
     async def retry_collect(self, task_id: str) -> object:
         """只允许重试热点采集任务，沿用任务系统的重试语义。"""
         task = await self._tasks.get(task_id)
@@ -311,6 +319,60 @@ class TrendingService:
             await session.commit()
         return analysis
 
+    async def explore(self, topic_id: str) -> dict:
+        """单独探索采集一条热点：抓原文入库为 Source，回写关联信息。"""
+        from mediaflow.tasks.handlers.deps import get_services
+
+        async with self._factory() as session:
+            topic = await self._get(session, topic_id)
+            topic_url = topic.url
+            title = topic.title
+            source_name = topic.source
+        if not topic_url.startswith(("http://", "https://")):
+            raise ValidationError("这条热点没有可采集的原文链接")
+
+        services = get_services()
+        fetched = await services.source_service.enqueue_fetch(topic_url)
+        source = fetched["source"]
+        if not fetched["reused"] or source.fetch_status != SOURCE_FETCHED:
+            task_id = fetched.get("task_id")
+            if not task_id:
+                raise ValidationError("来源采集任务没有创建成功")
+            finished = await self._wait_task(str(task_id), timeout=200)
+            if finished.status != TASK_SUCCESS:
+                raise ValidationError(f"原文采集失败：{finished.last_error or finished.status}")
+            source = await services.source_service.get(source.id)
+
+        body = (source.markdown_content or source.content or "").strip()
+        if source.fetch_status != SOURCE_FETCHED:
+            reason = getattr(source, "error_message", None) or "需要手动补齐原文"
+            raise ValidationError(f"原文采集未完成：{reason}")
+
+        async with self._factory() as session:
+            topic = await self._get(session, topic_id)
+            meta = dict(_loads(topic.source_metadata, {}) or {})
+            if not isinstance(meta, dict):
+                meta = {}
+            meta.update(
+                {
+                    "explored_source_id": source.id,
+                    "explored_content_chars": len(body),
+                    "explored_at": utcnow().isoformat(),
+                }
+            )
+            topic.source_metadata = json.dumps(meta, ensure_ascii=False)
+            topic.updated_at = utcnow()
+            await session.commit()
+        return {
+            "topic_id": topic_id,
+            "source_id": source.id,
+            "title": title,
+            "source": source_name,
+            "content_chars": len(body),
+            "ready_for_article": len(body) >= MIN_ARTICLE_CHARS,
+            "reused": bool(fetched.get("reused")),
+        }
+
     async def compose(self, topic_id: str) -> dict:
         """先采集来源全文，正文足够才进入创作管线。标题和摘要不能单独成文。"""
         from mediaflow.tasks.handlers.deps import get_services
@@ -332,7 +394,7 @@ class TrendingService:
             task_id = fetched.get("task_id")
             if not task_id:
                 raise ValidationError("来源采集任务没有创建成功")
-            finished = await self._wait_task(str(task_id), timeout=90)
+            finished = await self._wait_task(str(task_id), timeout=180)
             if finished.status != TASK_SUCCESS:
                 raise ValidationError(f"来源采集失败：{finished.last_error or finished.status}")
             source = await services.source_service.get(source.id)
@@ -579,6 +641,22 @@ async def trending_compose_handler(ctx: TaskContext) -> dict:
         await ctx.log(f"热点转文章失败：{exc}", "ERROR")
         raise
     await ctx.log(f"已基于 {result['content_chars']} 字原文生成文章，run={result['run_id']}")
+    return result
+
+
+@task_handler(TASK_TYPE_TRENDING_EXPLORE)
+async def trending_explore_handler(ctx: TaskContext) -> dict:
+    topic_id = str(ctx.payload.get("topic_id") or "")
+    await ctx.set_progress(10, "采集该热点的原文")
+    try:
+        result = await _service(ctx).explore(topic_id)
+    except Exception as exc:
+        await ctx.log(f"单条热点探索采集失败：{exc}", "ERROR")
+        raise
+    await ctx.log(
+        f"已采集原文 {result['content_chars']} 字，素材 source={result['source_id']}"
+        + ("（可用于生成文章）" if result["ready_for_article"] else "（正文偏短，建议补充素材）")
+    )
     return result
 
 

@@ -675,8 +675,8 @@ async def test_outline_stage_normalizes_sections_and_targets():
     assert first.key_message == "现有方案太慢"
     assert first.writing_direction == "从真实场景切入"
     assert first.evidence_ids == ["ev-0001"]  # 伪造证据被过滤
-    # 默认自由写作：不把章节预算归一到目标字数，total_target_words 不再被强制
-    assert sum(s.estimated_words for s in outline.sections) == 1000
+    # 默认自由写作：不预设每节字数预算（未指定字数时预算清零，避免每节均摊）
+    assert sum(s.estimated_words for s in outline.sections) == 0
     assert outline.total_target_words == 0
 
     # 显式启用目标字数时才归一到目标（柔性约束仍然可用）

@@ -361,10 +361,11 @@ export const api = {
     ),
   deleteArticleTag: (id: string) =>
     del<{ deleted: string }>(`/api/v1/article-tags/${encodeURIComponent(id)}`),
-  saveVersion: (id: string, note?: string, source?: string) => {
+  saveVersion: (id: string, note?: string, source?: string, confirmStyleSample?: boolean) => {
     const search = new URLSearchParams();
     if (note) search.set("note", note);
     if (source) search.set("source", source);
+    if (confirmStyleSample) search.set("confirm_style_sample", "true");
     const suffix = search.toString() ? `?${search.toString()}` : "";
     return post<import("./types").VersionItem>(`/api/v1/articles/${id}/versions${suffix}`);
   },
@@ -381,10 +382,16 @@ export const api = {
     ),
 
   // assets
-  listAssets: (params: { article_id?: string; source_id?: string; limit?: number } = {}) => {
+  listAssets: (params: {
+    article_id?: string;
+    source_id?: string;
+    category?: "auto" | "manual";
+    limit?: number;
+  } = {}) => {
     const search = new URLSearchParams();
     if (params.article_id) search.set("article_id", params.article_id);
     if (params.source_id) search.set("source_id", params.source_id);
+    if (params.category) search.set("category", params.category);
     search.set("limit", String(params.limit ?? 100));
     return get<import("./types").PagedResponse<import("./types").AssetItem>>(
       `/api/v1/assets?${search.toString()}`,
@@ -507,6 +514,8 @@ export const api = {
     post<import("./types").TaskItem>(`/api/v1/trending/${topicId}/analyze`),
   composeTrending: (topicId: string) =>
     post<import("./types").TaskItem>(`/api/v1/trending/${topicId}/compose`),
+  exploreTrending: (topicId: string) =>
+    post<import("./types").TaskItem>(`/api/v1/trending/${topicId}/explore`),
 
   // settings
   getSettings: () => get<Record<string, unknown>>("/api/v1/settings"),
@@ -806,4 +815,105 @@ export const api = {
     del<{ deleted: boolean; id: string }>(`/api/v1/style/rules/${encodeURIComponent(id)}`),
   getStyleProfiles: () =>
     get<import("./types").StyleProfilesResponse>("/api/v1/style/profiles"),
+
+  // Author Style Learning：人工终稿样本与学习规则
+  listStyleLearningSamples: (
+    params: {
+      confirmed?: boolean;
+      article_id?: string;
+      article_type?: string;
+      platform?: string;
+    } = {},
+  ) => {
+    const search = new URLSearchParams();
+    if (params.confirmed !== undefined) search.set("confirmed", String(params.confirmed));
+    if (params.article_id) search.set("article_id", params.article_id);
+    if (params.article_type) search.set("article_type", params.article_type);
+    if (params.platform) search.set("platform", params.platform);
+    const q = search.toString();
+    return get<import("./types").StyleLearningSampleListResponse>(
+      `/api/v1/style/learning/samples${q ? `?${q}` : ""}`,
+    );
+  },
+  createStyleLearningSample: (body: {
+    article_id?: string;
+    run_id?: string;
+    ai_title?: string;
+    final_title?: string;
+    ai_content?: string;
+    final_content?: string;
+    article_type?: string;
+    platform?: string;
+    confirmed?: boolean;
+    modified_at?: string;
+  }) => post<import("./types").StyleLearningSampleData>("/api/v1/style/learning/samples", body),
+  getStyleLearningSample: (id: string) =>
+    get<import("./types").StyleLearningSampleData>(
+      `/api/v1/style/learning/samples/${encodeURIComponent(id)}`,
+    ),
+  confirmStyleLearningSample: (id: string) =>
+    post<import("./types").StyleLearningSampleData>(
+      `/api/v1/style/learning/samples/${encodeURIComponent(id)}/confirm`,
+    ),
+  deleteStyleLearningSample: (id: string) =>
+    del<{ deleted: boolean; id: string }>(
+      `/api/v1/style/learning/samples/${encodeURIComponent(id)}`,
+    ),
+  analyzeStyleLearning: () =>
+    post<{ analyzed_samples: number; proposed: number; updated: number }>(
+      "/api/v1/style/learning/analyze",
+    ),
+  listLearnedStyleRules: (
+    params: {
+      status?: string;
+      category?: string;
+      article_type?: string;
+      platform?: string;
+      min_confidence?: number;
+    } = {},
+  ) => {
+    const search = new URLSearchParams();
+    if (params.status) search.set("status", params.status);
+    if (params.category) search.set("category", params.category);
+    if (params.article_type !== undefined) search.set("article_type", params.article_type);
+    if (params.platform !== undefined) search.set("platform", params.platform);
+    if (params.min_confidence !== undefined) {
+      search.set("min_confidence", String(params.min_confidence));
+    }
+    const q = search.toString();
+    return get<import("./types").LearnedStyleRuleListResponse>(
+      `/api/v1/style/learning/rules${q ? `?${q}` : ""}`,
+    );
+  },
+  getLearnedStyleRule: (id: string) =>
+    get<import("./types").LearnedStyleRuleData>(
+      `/api/v1/style/learning/rules/${encodeURIComponent(id)}`,
+    ),
+  updateLearnedStyleRule: (id: string, body: Record<string, unknown>) =>
+    patch<import("./types").LearnedStyleRuleData>(
+      `/api/v1/style/learning/rules/${encodeURIComponent(id)}`,
+      body,
+    ),
+  approveLearnedStyleRule: (id: string, body: Record<string, unknown> = {}) =>
+    post<import("./types").LearnedStyleRuleData>(
+      `/api/v1/style/learning/rules/${encodeURIComponent(id)}/approve`,
+      body,
+    ),
+  disableLearnedStyleRule: (id: string, body: Record<string, unknown> = {}) =>
+    post<import("./types").LearnedStyleRuleData>(
+      `/api/v1/style/learning/rules/${encodeURIComponent(id)}/disable`,
+      body,
+    ),
+  deleteLearnedStyleRule: (id: string) =>
+    del<{ deleted: boolean; id: string }>(
+      `/api/v1/style/learning/rules/${encodeURIComponent(id)}`,
+    ),
+  listLearnedStyleRuleVersions: (id: string) =>
+    get<import("./types").LearnedStyleRuleVersionListResponse>(
+      `/api/v1/style/learning/rules/${encodeURIComponent(id)}/versions`,
+    ),
+  listLearnedStyleRuleSamples: (id: string) =>
+    get<import("./types").StyleLearningSampleListResponse>(
+      `/api/v1/style/learning/rules/${encodeURIComponent(id)}/samples`,
+    ),
 };

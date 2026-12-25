@@ -159,4 +159,98 @@ describe("Prompt 06 热点探索页面", () => {
       expect(body.status).toBe("new");
     });
   });
+
+  it("enables a disabled source in place and explores a single topic into materials", async () => {
+    let explored = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      let body: unknown = {};
+      if (url.includes("/api/v1/trending/sources")) {
+        body = [
+          {
+            name: "github",
+            label: "GitHub Trending",
+            group: "github",
+            configurable: false,
+            enabled: explored,
+          },
+        ];
+      } else if (url.includes("/api/v1/trending?")) {
+        body = {
+          items: [
+            {
+              ...topic,
+              source_metadata: explored
+                ? { explored_source_id: "src-1", explored_content_chars: 1200 }
+                : {},
+            },
+          ],
+          total: 1,
+          limit: 80,
+          offset: 0,
+        };
+      } else if (url.includes("/api/v1/tasks?")) {
+        body = { items: [], total: 0, limit: 12, offset: 0 };
+      } else if (url.includes("/api/v1/settings") && method === "GET") {
+        body = { trending: { sources: ["hackernews", "demo"] } };
+      } else if (url.includes("/api/v1/settings/trending") && method === "PUT") {
+        body = JSON.parse(String(init?.body ?? "{}"));
+      } else if (url.includes("/api/v1/trending/topic-1/explore")) {
+        explored = true;
+        body = {
+          id: "task-explore",
+          type: "trending_explore",
+          payload: { topic_id: "topic-1" },
+          status: "SUCCESS",
+          priority: 1,
+          progress: 100,
+          attempts: 1,
+          max_attempts: 3,
+          timeout_seconds: 180,
+          result: { source_id: "src-1", content_chars: 1200 },
+        };
+      } else if (url.includes("/api/v1/tasks/task-explore")) {
+        body = {
+          id: "task-explore",
+          type: "trending_explore",
+          payload: { topic_id: "topic-1" },
+          status: "SUCCESS",
+          priority: 1,
+          progress: 100,
+          attempts: 1,
+          max_attempts: 3,
+          timeout_seconds: 180,
+          result: { source_id: "src-1", content_chars: 1200 },
+        };
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPage();
+    await screen.findByText("acme/local-first-kit");
+
+    fireEvent.click(screen.getByRole("button", { name: /GitHub Trending · 启用/ }));
+    await waitFor(() => {
+      const putCall = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PUT");
+      expect(putCall).toBeTruthy();
+      const payload = JSON.parse(String((putCall?.[1] as RequestInit).body)) as { sources: string[] };
+      expect(payload.sources).toContain("github");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /单独探索采集/ }));
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([callUrl, init]) =>
+          String(callUrl).includes("/api/v1/trending/topic-1/explore") &&
+          (init as RequestInit | undefined)?.method === "POST",
+        ),
+      ).toBe(true);
+      expect(screen.getByRole("link", { name: /查看素材 \(1200 字\)/ })).toBeInTheDocument();
+    });
+  });
 });

@@ -1770,6 +1770,9 @@ def issue_outcome_status(issue: QualityIssue) -> str:
         return "fixed"
     if issue.revision_status == "manual_required":
         return "manual_required"
+    if issue.revision_status in {"ignored", "confirmed"}:
+        # suggestion 级问题只提示不自动改稿，outcome 不应显示成未解决
+        return issue.revision_status
     return "unresolved"
 
 

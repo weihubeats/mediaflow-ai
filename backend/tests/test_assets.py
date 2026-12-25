@@ -360,3 +360,152 @@ async def test_download_task_cancel_cleans_up_file_and_asset(
 
     assert (await client.get("/api/v1/assets")).json()["total"] == 0
     assert _stored_files(app.state.container.storage) == []
+
+
+# ---------------------------------------------------------------------------
+# 资产分类（auto / manual）、按项目分目录与内容哈希去重
+# ---------------------------------------------------------------------------
+
+
+async def test_manual_download_is_classified_and_content_addressed(client, image_http_server):
+    """主动下载：manual 分类、独立目录、记录内容哈希，可按分类过滤。"""
+    resp = await client.post("/api/v1/assets/download", json={
+        "url": f"{image_http_server.url}/img.png",
+    })
+    task = await wait_task(client, resp.json()["id"])
+    assert task["status"] == "SUCCESS", task
+    path = task["result"]["relative_path"]
+    assert path.startswith("images/manual/")
+
+    manual = (await client.get("/api/v1/assets", params={"category": "manual"})).json()
+    auto = (await client.get("/api/v1/assets", params={"category": "auto"})).json()
+    assert manual["total"] == 1 and auto["total"] == 0
+    asset = manual["items"][0]
+    assert asset["category"] == "manual"
+    assert asset["content_hash"] and len(asset["content_hash"]) == 64
+
+
+async def test_dedup_same_url_and_same_content_different_url(client, image_http_server):
+    """同 URL 与不同 URL 但字节相同，均只保留一份资产与一份文件。"""
+    first = await wait_task(client, (await client.post(
+        "/api/v1/assets/download", json={"url": f"{image_http_server.url}/img.png"}
+    )).json()["id"])
+    assert first["status"] == "SUCCESS"
+    first_path = first["result"]["relative_path"]
+
+    # 同 URL 再下载：直接复用，不发第二次请求
+    before = len(image_http_server.requests)
+    second = await wait_task(client, (await client.post(
+        "/api/v1/assets/download", json={"url": f"{image_http_server.url}/img.png"}
+    )).json()["id"])
+    assert second["status"] == "SUCCESS"
+    assert second["result"]["deduplicated"] is True
+    assert second["result"]["relative_path"] == first_path
+    assert len(image_http_server.requests) == before
+
+    # 不同 URL、相同图片字节：按内容哈希去重
+    third = await wait_task(client, (await client.post(
+        "/api/v1/assets/download", json={"url": f"{image_http_server.url}/img2.png"}
+    )).json()["id"])
+    assert third["status"] == "SUCCESS"
+    assert third["result"]["deduplicated"] is True
+    assert third["result"]["relative_path"] == first_path
+
+    assets = (await client.get("/api/v1/assets")).json()
+    assert assets["total"] == 1
+
+
+async def test_auto_assets_split_by_project_and_dedup_across_projects(app, client, image_http_server):
+    """自动采集按 source_id 分项目目录；同内容跨项目仍只存一份。"""
+    import io
+
+    from PIL import Image
+
+    from mediaflow.services.asset_service import download_and_save_image, persist_asset
+
+    storage = app.state.container.storage
+    factory = app.state.container.session_factory
+    alpha = (await client.post("/api/v1/sources", json={
+        "url": "https://example.com/alpha", "title": "Alpha", "content": "alpha",
+    })).json()["id"]
+    beta = (await client.post("/api/v1/sources", json={
+        "url": "https://example.com/beta", "title": "Beta", "content": "beta",
+    })).json()["id"]
+    other = Image.new("RGB", (32, 24), color=(200, 30, 60))
+    buf = io.BytesIO()
+    other.save(buf, format="PNG")
+    image_http_server.routes["/other.png"] = {"body": buf.getvalue(), "ctype": "image/png"}
+
+    for url, source_id in (
+        (f"{image_http_server.url}/img.png", alpha),
+        (f"{image_http_server.url}/other.png", beta),
+    ):
+        saved = await download_and_save_image(
+            url, storage=storage, session_factory=factory,
+            category="auto", source_id=source_id,
+        )
+        asset = await persist_asset(
+            saved, factory, source_id=source_id, category="auto"
+        )
+        assert asset.relative_path.startswith(f"images/auto/{source_id}/")
+        assert asset.category == "auto" and asset.content_hash
+
+    # 同内容换项目再采一次：复用已有资产，不新增文件/记录
+    saved_dup = await download_and_save_image(
+        f"{image_http_server.url}/img3.png", storage=storage,
+        session_factory=factory, category="auto", source_id=beta,
+    )
+    assert saved_dup.existing_asset is not None
+    asset_dup = await persist_asset(
+        saved_dup, factory, source_id=beta, category="auto"
+    )
+    assert asset_dup.relative_path.startswith(f"images/auto/{alpha}/")
+
+    auto = (await client.get("/api/v1/assets", params={"category": "auto"})).json()
+    manual = (await client.get("/api/v1/assets", params={"category": "manual"})).json()
+    assert auto["total"] == 2 and manual["total"] == 0
+    assert len(_stored_files(storage)) == 2
+
+
+async def test_source_fetch_images_are_auto_not_manual(app, client, image_http_server, monkeypatch):
+    """项目来源采集下载的图片归入「自动采集」，不污染「主动下载」分类。"""
+    import asyncio
+
+    import mediaflow.services.source_service as source_module
+    from mediaflow.sources.base import SourceDocument, SourceImage
+
+    class FakeProvider:
+        _progress_hook = None
+
+        async def fetch(self, target_url, options=None):
+            return SourceDocument(
+                source_type="github",
+                original_url=target_url,
+                normalized_url=target_url,
+                title="Demo Repo",
+                content="demo",
+                images=[SourceImage(url=f"{image_http_server.url}/img.png")],
+            )
+
+    monkeypatch.setattr(source_module, "build_provider", lambda *_a, **_kw: FakeProvider())
+
+    resp = await client.post("/api/v1/sources/fetch", json={
+        "url": "https://github.com/demo/sample",
+    })
+    assert resp.status_code == 200, resp.text
+    source_id = resp.json()["source"]["id"]
+    fetch_task = await wait_task(client, resp.json()["task"]["id"], timeout=30)
+    assert fetch_task["status"] == "SUCCESS", fetch_task
+    assert fetch_task["result"]["images_enqueued"] == 1
+
+    assets = {"total": 0, "items": []}
+    for _ in range(100):
+        assets = (await client.get("/api/v1/assets")).json()
+        if assets["total"] > 0:
+            break
+        await asyncio.sleep(0.05)
+    assert assets["total"] == 1
+    asset = assets["items"][0]
+    assert asset["category"] == "auto"
+    assert asset["relative_path"].startswith(f"images/auto/{source_id}/")
+    assert (await client.get("/api/v1/assets", params={"category": "manual"})).json()["total"] == 0

@@ -79,6 +79,28 @@ export function VersionHistoryPanel({
       pushToast({ tone: "danger", title: "存版本失败", description: (err as ApiError).message }),
   });
 
+  const saveFinalDraft = useMutation({
+    mutationFn: async () => {
+      if (hasUnsavedEdits) await onEnsureSaved();
+      return api.saveVersion(articleId, note.trim() || "确认终稿", "final_draft", true);
+    },
+    onSuccess: (ver) => {
+      setNote("");
+      setSelectedVerNo(ver.version_no);
+      queryClient.invalidateQueries({ queryKey: ["versions", articleId] });
+      queryClient.invalidateQueries({ queryKey: ["article", articleId] });
+      queryClient.invalidateQueries({ queryKey: ["style-learning-samples"] });
+      queryClient.invalidateQueries({ queryKey: ["learned-style-rules"] });
+      pushToast({
+        tone: "success",
+        title: `已确认终稿 v${ver.version_no}`,
+        description: "已记录 AI 原稿与人工终稿差异，并作为作者风格学习样本",
+      });
+    },
+    onError: (err) =>
+      pushToast({ tone: "danger", title: "确认终稿失败", description: (err as ApiError).message }),
+  });
+
   const restore = useMutation({
     mutationFn: (versionNo: number) => api.restoreVersion(articleId, versionNo),
     onSuccess: (restored, versionNo) => {
@@ -115,6 +137,15 @@ export function VersionHistoryPanel({
         />
         <Button size="sm" onClick={() => saveSnapshot.mutate()} disabled={saveSnapshot.isPending}>
           <Save size={13} /> 存为新版本
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => saveFinalDraft.mutate()}
+          disabled={saveFinalDraft.isPending}
+          title="保存为人工确认终稿，并记录为作者风格学习样本"
+        >
+          <Save size={13} /> 确认终稿
         </Button>
       </div>
 

@@ -64,7 +64,7 @@ export function normalizeTrendingSettings(raw: unknown): TrendingSettings {
     typeof value === "number" && Number.isFinite(value) ? value : fallback;
   const sources = Array.isArray(obj.sources)
     ? obj.sources.filter((item): item is string => typeof item === "string")
-    : ["hackernews", "v2ex", "demo"];
+    : ["github", "hackernews", "v2ex", "demo"];
   const reddit = (obj.reddit && typeof obj.reddit === "object" ? obj.reddit : {}) as Record<
     string,
     unknown

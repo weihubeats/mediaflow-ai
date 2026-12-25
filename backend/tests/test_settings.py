@@ -8,7 +8,7 @@ async def test_defaults(client):
     assert resp.status_code == 200
     settings = resp.json()
     assert settings["ai"]["provider"] == "mock"
-    assert settings["trending"]["sources"] == ["hackernews", "v2ex", "demo"]
+    assert settings["trending"]["sources"] == ["github", "hackernews", "v2ex", "demo"]
     assert settings["backup"]["retention"] == 10
 
 

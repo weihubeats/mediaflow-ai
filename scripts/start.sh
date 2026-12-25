@@ -1,9 +1,21 @@
 #!/usr/bin/env bash
 # 启动 MediaFlow AI（后端 + 前端静态托管，唯一入口）
-# 用法：scripts/start.sh [--foreground]
+# 用法：scripts/start.sh [--foreground] [--force]
+#   --foreground：前台运行（Ctrl-C 停止）
+#   --force：强制重建前端产物后再启动
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/common.sh
+
+FOREGROUND=0
+FORCE=0
+for arg in "$@"; do
+    case "$arg" in
+        --foreground) FOREGROUND=1 ;;
+        --force) FORCE=1 ;;
+        *) err "未知参数：$arg"; err "用法：$0 [--foreground] [--force]"; exit 1 ;;
+    esac
+done
 
 ensure_dirs
 
@@ -20,11 +32,16 @@ if port_in_use; then
 fi
 
 ensure_venv
-build_frontend || log "（跳过前端，仅提供 API）"
+if [ "$FORCE" = 1 ]; then
+    build_frontend --force || { err "强制重建前端失败，已中止启动"; exit 1; }
+else
+    build_frontend || log "（跳过前端，仅提供 API）"
+fi
 
 PYTHON="$VENV_DIR/bin/python"
 
-if [ "${1:-}" = "--foreground" ]; then
+if [ "$FOREGROUND" = 1 ]; then
+    echo $$ >"$PID_FILE"   # exec 后 PID 不变，status/stop 也能识别前台进程
     log "前台启动：${BASE_URL}（Ctrl-C 停止）"
     exec "$PYTHON" -m mediaflow
 fi

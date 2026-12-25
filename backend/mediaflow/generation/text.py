@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from mediaflow.evidence.models import EvidenceStore
+from mediaflow.evidence.ranking import key_decision_facts, rank_evidence_items, rank_store
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -35,12 +36,16 @@ def render_evidence_list(
     limit: int = 80,
     excerpt_chars: int = 360,
 ) -> str:
-    """把证据转成提示词可读清单：带 ID/证据类型/核验状态/定位，模型只能引用这些 ID。"""
+    """把证据转成提示词可读清单：带 ID/证据类型/核验状态/定位，模型只能引用这些 ID。
+
+    清单按「读者决策相关度」排序而不是抽取顺序：同样只给 N 条时，先给渠道、排除项、
+    覆盖率、成本、安装命令这些事实，而不是构建脚本与 CI 配置。
+    """
     items = store.items
     if evidence_ids is not None:
         wanted = set(evidence_ids)
         items = [item for item in items if item.evidence_id in wanted]
-    selected = items[:limit]
+    selected = rank_evidence_items(list(items), limit=limit)
     if not selected:
         return "（当前没有可用证据）"
     lines: list[str] = []
@@ -104,21 +109,44 @@ def render_research_findings(report, *, include_claims: bool = True) -> str:
     return "\n".join(lines) or "（没有已验证的源码发现，按证据清单与任务要求写作，不要编造实现细节）"
 
 
+def _digest_text(item, chars: int) -> str:
+    """摘要文本：项目定位条目展示 README 首屏原文（含下载量/基准入口），其余展示 claim。"""
+    if (item.metadata or {}).get("positioning"):
+        return _clip(item.content, max(chars * 3, chars))
+    return _clip(item.claim, chars)
+
+
 def render_evidence_digest(store: EvidenceStore, limit: int = 12, chars: int = 160) -> str:
+    """按决策相关度排序的证据摘要（不再按抽取顺序截断）。"""
     lines: list[str] = []
-    for item in store.items[:limit]:
+    for item in rank_store(store, limit=limit):
         lines.append(
             f"- [{item.evidence_id}] {item.evidence_type.value}/{item.verification_status.value}: "
-            f"{_clip(item.claim, chars)}"
+            f"{_digest_text(item, chars)}"
         )
     return "\n".join(lines) or "（无素材证据）"
+
+
+def render_key_facts(store: EvidenceStore, *, limit: int = 8, chars: int = 180) -> str:
+    """全篇最值得写进文章的决策事实清单：供写作/改写阶段兜底，避免只写源码细节。"""
+    facts = key_decision_facts(store, limit=limit)
+    if not facts:
+        return "（无）"
+    lines: list[str] = []
+    for item in facts:
+        lines.append(
+            f"- [{item.evidence_id}] ({item.evidence_type.value}/{item.verification_status.value}) "
+            f"{_digest_text(item, chars)}"
+        )
+    return "\n".join(lines)
 
 
 def render_outline_text(outline) -> str:
     lines = [f"标题：{getattr(outline, 'working_title', '') or outline.title}"]
     for section in outline.sections:
+        budget = f"，约 {section.estimated_words} 字" if section.estimated_words else ""
         lines.append(
-            f"{section.index}. {section.section_title}（{section.section_role}，约 {section.estimated_words} 字）\n"
+            f"{section.index}. {section.section_title}（{section.section_role}{budget}）\n"
             f"   读者问题：{section.reader_question}\n"
             f"   核心信息：{section.key_message}\n"
             f"   写作方向：{section.writing_direction}\n"

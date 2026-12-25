@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from mediaflow.markdown.ast import parse_markdown_ast
@@ -65,6 +65,9 @@ class Block:
     rows: list[list[str]] = field(default_factory=list)
     variant: str = ""  # 结构化块类型：important/opinion/info/warning/takeaway
     children: list[Block] = field(default_factory=list)
+    # 公众号品牌版式的展示角色与章节序号（纯渲染装饰，不改写正文文本）
+    brand_role: str = ""
+    brand_index: int = 0
 
 
 @dataclass
@@ -539,6 +542,10 @@ def render_blocks_html(
         mode, (_WECHAT_STYLES, _WECHAT_PRE_CODE_STYLE)
     )
     styles = themed_styles(base_styles, mode, theme) if inline_mode else base_styles
+    t = resolve_theme(theme)
+    brand_layout = t.brand_layout
+    brand_label = t.brand_label
+    brand_mark = t.brand_mark
     parts: list[str] = []
 
     def styled(tag: str, attrs_extra: str = "") -> str:
@@ -559,6 +566,18 @@ def render_blocks_html(
 
     reference_mode = False
     for block in blocks:
+        if brand_layout and block.brand_role:
+            rendered = _render_brand_block(
+                block,
+                mode=mode,
+                styles=styles,
+                brand_label=brand_label,
+                brand_mark=brand_mark,
+                accent=t.accent,
+            )
+            if rendered:
+                parts.append(rendered)
+            continue
         if block.kind == "heading":
             reference_mode = (
                 block.level in (2, 3, 4)
@@ -720,11 +739,123 @@ def render_blocks_html(
     return "\n".join(parts)
 
 
+_BRAND_AUTHOR_MARKERS = ("大家好，这里是", "点个赞和关注", "欢迎关注", "这里是**")
+
+
+def decorate_brand_blocks(
+    blocks: list[Block], *, brand_label: str = "小奏技术"
+) -> list[Block]:
+    """为品牌版式添加纯展示性结构：章节编号、作者名片栏、品牌分隔线与文末关注卡。
+
+    不改动任何正文文本、事实、图片或链接；只在块级别附加展示角色，
+    使得预览 HTML 与公众号导出 HTML 共用同一份装饰结果。
+    """
+    decorated: list[Block] = []
+    section_no = 0
+    author_seen = False
+    for block in blocks:
+        if block.kind == "heading" and block.level == 2:
+            section_no += 1
+            decorated.append(
+                replace(block, brand_role="section_heading", brand_index=section_no)
+            )
+        elif block.kind == "heading" and block.level == 3:
+            decorated.append(replace(block, brand_role="sub_heading"))
+        elif (
+            not author_seen
+            and block.kind == "quote"
+            and any(marker in block.text for marker in _BRAND_AUTHOR_MARKERS)
+        ):
+            author_seen = True
+            decorated.append(replace(block, brand_role="author_bar"))
+            decorated.append(Block(kind="hr", brand_role="brand_divider"))
+        else:
+            decorated.append(block)
+    if decorated and decorated[-1].brand_role != "ending_card":
+        decorated.append(Block(kind="paragraph", brand_role="ending_card", text=brand_label))
+    return decorated
+
+
+def _render_brand_block(
+    block: Block,
+    *,
+    mode: str,
+    styles: dict[str, str],
+    brand_label: str,
+    brand_mark: str,
+    accent: str,
+) -> str:
+    """把品牌展示块渲染为公众号内联样式（通用预览文档同源，保证所见即所得）。"""
+    role = block.brand_role
+    if role == "section_heading":
+        inner = inline_html(block.text)
+        return (
+            '<section data-mf-brand="section" style="margin:34px 0 16px;padding:0;">'
+            f'<span style="display:inline-block;background:{accent};color:#ffffff;font-size:13px;'
+            'font-weight:700;line-height:1;padding:5px 8px;border-radius:4px;margin-right:10px;'
+            f'vertical-align:2px;">{block.brand_index:02d}</span>'
+            f'<span style="font-size:19px;font-weight:700;color:#0f172a;line-height:1.5;">{inner}</span>'
+            '<div style="height:1px;background:#dbeafe;margin:12px 0 0;"></div>'
+            f'<div style="height:2px;width:44px;background:{accent};margin:-2px 0 0;"></div>'
+            "</section>"
+        )
+    if role == "sub_heading":
+        inner = inline_html(block.text)
+        return (
+            f'<h3{_inline_style("h3", styles=styles)}>'
+            f'<span style="display:inline-block;width:4px;height:16px;background:{accent};'
+            f'border-radius:2px;margin-right:8px;vertical-align:-2px;"></span>{inner}</h3>'
+        )
+    if role == "author_bar":
+        inner_md: ParsedMarkdown | None = block.items[0] if block.items else None
+        # 作者栏内部不套用正文的默认 p 边距/颜色，继承名片栏自身样式
+        inner_html = (
+            render_blocks_html(inner_md.blocks, mode="document")
+            if isinstance(inner_md, ParsedMarkdown)
+            else inline_html(block.text)
+        )
+        return (
+            '<section data-mf-brand="author" style="margin:0 0 12px;padding:12px 14px;'
+            f'background:#eff6ff;border-left:4px solid {accent};border-radius:6px;overflow:hidden;">'
+            '<div style="display:flex;align-items:center;">'
+            f'<span style="display:inline-block;flex:none;width:34px;height:34px;line-height:34px;'
+            f'text-align:center;border-radius:50%;background:{accent};color:#ffffff;'
+            f'font-size:15px;font-weight:700;margin-right:11px;">'
+            f"{html_lib.escape(brand_mark or brand_label[:1])}</span>"
+            '<div style="flex:1;font-size:14px;line-height:1.7;color:#334155;">'
+            f"{inner_html}</div></div></section>"
+        )
+    if role == "brand_divider":
+        return (
+            '<section data-mf-brand="divider" style="text-align:center;margin:22px 0 18px;'
+            f'color:{accent};font-size:12px;letter-spacing:6px;opacity:.55;">◆ ◆ ◆</section>'
+        )
+    if role == "ending_card":
+        safe_label = html_lib.escape(brand_label or "小奏技术")
+        return (
+            '<section data-mf-brand="ending" style="margin:34px 0 6px;padding:18px 16px;'
+            'background:#eff6ff;border:1px solid #dbeafe;border-radius:8px;text-align:center;">'
+            f'<p style="margin:0 0 6px;font-size:15px;font-weight:700;color:{accent};'
+            f'letter-spacing:1px;">{safe_label}</p>'
+            '<p style="margin:0;font-size:13px;line-height:1.8;color:#64748b;">'
+            "觉得文章有用，欢迎点赞、在看与关注<br>持续分享工具实测与效率工作流</p>"
+            f'<div style="height:2px;width:40px;background:{accent};margin:12px auto 0;"></div>'
+            "</section>"
+        )
+    return ""
+
+
 def render_wechat_html(
     markdown: str, *, image_map: dict[str, str] | None = None, theme: Theme | str = DEFAULT_THEME
 ) -> str:
     parsed = parse_markdown(markdown)
-    inner = render_blocks_html(parsed.blocks, mode="wechat", image_map=image_map, theme=theme)
+    t = resolve_theme(theme)
+    blocks = (
+        decorate_brand_blocks(parsed.blocks, brand_label=t.brand_label)
+        if t.brand_layout
+        else parsed.blocks
+    )
+    inner = render_blocks_html(blocks, mode="wechat", image_map=image_map, theme=theme)
     styles = themed_styles(_WECHAT_STYLES, "wechat", theme)
     return (
         f'<section id="mediaflow-wechat-content"'
@@ -761,8 +892,14 @@ def render_standalone_html(
     theme: Theme | str = DEFAULT_THEME,
 ) -> str:
     parsed = parse_markdown(markdown)
-    theme_key = resolve_theme(theme).key
-    body = render_blocks_html(parsed.blocks, mode="document", image_map=image_map)
+    t = resolve_theme(theme)
+    theme_key = t.key
+    blocks = (
+        decorate_brand_blocks(parsed.blocks, brand_label=t.brand_label)
+        if t.brand_layout
+        else parsed.blocks
+    )
+    body = render_blocks_html(blocks, mode="document", image_map=image_map, theme=t)
     safe_title = html_lib.escape(title or "未命名文章")
     extra_css = theme_doc_css(theme)
     theme_css = f"<style>\n{extra_css}\n</style>\n" if extra_css else ""
@@ -835,6 +972,14 @@ def render_preview_document(
             f".mf-wp pre{{background:{t.code_bg};color:{t.code_color};border-radius:{t.code_border_radius};}}\n"
             f"{extra_blocks}"
         )
+    brand_title_css = ""
+    if t.brand_layout:
+        brand_title_css = (
+            f"\n.mf-title{{padding:0 0 14px;margin:0 0 24px;border-bottom:1px solid #dbeafe;"
+            f"font-size:23px;letter-spacing:.5px;}}\n"
+            f".mf-title::after{{content:'';display:block;width:48px;height:3px;"
+            f"background:{t.accent};margin:12px auto -15px;}}\n"
+        )
     css = f"""
 *{{box-sizing:border-box}}
 html,body{{margin:0;padding:0;background:{t.page_bg};}}
@@ -845,7 +990,7 @@ background:{t.canvas_bg};min-height:100vh;}}
 color:{t.heading_color};margin:0 0 20px;text-align:center;}}
 .mf-plain{{white-space:pre-wrap;word-break:break-word;font-family:{t.font_family};
 font-size:15px;line-height:1.9;color:{t.text_color};margin:0;}}
-{wp_css}{custom_theme_css}
+{brand_title_css}{wp_css}{custom_theme_css}
 """.strip()
     return (
         "<!DOCTYPE html>\n"

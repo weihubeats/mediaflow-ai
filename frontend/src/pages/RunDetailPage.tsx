@@ -23,6 +23,7 @@ import { ArticleBodyEditorTab } from "@/components/generation/ArticleBodyEditorT
 import { MaterialEvidenceTab } from "@/components/generation/MaterialEvidenceTab";
 import { QualityDiagnosisTab } from "@/components/generation/QualityDiagnosisTab";
 import { RegenerateRunDialog } from "@/components/generation/RegenerateRunDialog";
+import { AiOptimizeDialog } from "@/components/editor/AiOptimizeDialog";
 import { RunOverviewTab } from "@/components/generation/RunOverviewTab";
 import { describeWordBudget } from "@/components/generation/WordModeField";
 import { StageTraceAudit } from "@/components/generation/StageTraceAudit";
@@ -187,6 +188,7 @@ export function RunDetailPage() {
   const [retryOpen, setRetryOpen] = useState(false);
   const [retryFromStage, setRetryFromStage] = useState("");
   const [regenOpen, setRegenOpen] = useState(false);
+  const [optimizeOpen, setOptimizeOpen] = useState(false);
 
   const [editorContent, setEditorContent] = useState("");
   const [editorBaseline, setEditorBaseline] = useState("");
@@ -773,6 +775,11 @@ export function RunDetailPage() {
                     <Sparkles size={13} /> AI 修改
                   </Button>
                 </Link>
+              ) : null}
+              {job.article_id && !running ? (
+                <Button size="sm" onClick={() => setOptimizeOpen(true)}>
+                  <Sparkles size={13} /> AI 优化全文
+                </Button>
               ) : null}
               {running ? (
                 <Button
@@ -1387,7 +1394,7 @@ export function RunDetailPage() {
                       </div>
                     ) : null}
                     <div className="rounded-lg border border-border bg-white p-4">
-                      <MarkdownPreview content={finalArticle.content} />
+                      <MarkdownPreview content={finalArticle.content} branded />
                     </div>
                   </div>
                 ) : (
@@ -1440,6 +1447,29 @@ export function RunDetailPage() {
           </div>
         </div>
       </Dialog>
+
+      {/* 整篇 AI 优化弹窗 */}
+      {job?.article_id ? (
+        <AiOptimizeDialog
+          open={optimizeOpen}
+          onClose={() => setOptimizeOpen(false)}
+          articleId={job.article_id}
+          title={articleQuery.data?.title || editorTitle || finalArticle?.title}
+          contentLength={(editorContent || articleQuery.data?.content || "").length}
+          onEnsureSaved={async () => {
+            if (editorDirtyRef.current) {
+              await saveEditorMutation.mutateAsync({
+                content: editorContentRef.current,
+                silent: true,
+              });
+            }
+          }}
+          onCompleted={async () => {
+            await queryClient.invalidateQueries({ queryKey: ["article", job.article_id] });
+            await queryClient.invalidateQueries({ queryKey: ["generation-job", runId] });
+          }}
+        />
+      ) : null}
 
       {/* 重新生产弹窗 */}
       {job ? (

@@ -122,7 +122,7 @@ async def test_providers_endpoint(client):
     body = resp.json()
     names = [p["name"] for p in body["providers"]]
     assert {"mock", "openai", "anthropic", "openai_compatible"} <= set(names)
-    assert set(body["modes"]) == {"create", "polish", "continue", "edit"}
+    assert set(body["modes"]) == {"create", "polish", "continue", "edit", "optimize"}
 
 
 async def test_mock_provider_test_endpoint(client):
@@ -130,6 +130,83 @@ async def test_mock_provider_test_endpoint(client):
     resp = await client.post("/api/v1/ai/test")
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
+
+
+async def test_ai_optimize_whole_article_preserves_images_and_reports_dropped_facts(
+    client, probe_provider
+):
+    """整篇优化：空指令可提交，标题与全文入 Prompt，丢图自动补回，硬事实缺失给出提醒。"""
+    from tests.conftest import wait_task
+
+    original = (
+        "## RSCode 是什么\n\nRSCode 覆盖 7309/7866 测试。\n\n"
+        "![编辑器](/files/images/auto/rscode/2026/12/abc.png)\n\n"
+        "## 值不值得试\n\n结尾建议。"
+    )
+    created = await client.post("/api/v1/articles", json={
+        "title": "把 VS Code 重写在 Rust 里", "content": original,
+    })
+    aid = created.json()["id"]
+
+    class OptimizingProvider(AIProvider):
+        name = "optimizing-probe"
+
+        def __init__(self):
+            self.request = None
+
+        @property
+        def model(self) -> str:
+            return "optimizing-1"
+
+        async def generate(self, request: GenerateRequest) -> GenerateResult:
+            self.request = request
+            # 模拟模型漏掉图片与一个数字
+            return GenerateResult(
+                text="## 开场\n\nRSCode 是为了让配置跟着人走。\n\n## 结论\n\n值得试。",
+                model="optimizing-1", provider=self.name,
+            )
+
+        async def health_check(self) -> dict:
+            return {"ok": True}
+
+    provider = OptimizingProvider()
+    import mediaflow.services.ai_service as ai_module
+
+    original_build = ai_module.build_provider
+    ai_module.build_provider = lambda config=None: provider
+    try:
+        resp = await client.post("/api/v1/ai/generate", json={
+            "article_id": aid, "instruction": "", "mode": "optimize",
+        })
+        assert resp.status_code == 200, resp.text
+        task = await wait_task(client, resp.json()["id"])
+    finally:
+        ai_module.build_provider = original_build
+
+    assert task["status"] == "SUCCESS", task
+    assert provider.request is not None
+    assert "把 VS Code 重写在 Rust 里" in provider.request.prompt
+    assert "7309/7866" in provider.request.prompt
+    assert "结尾建议" in provider.request.prompt
+    assert provider.request.max_tokens >= 4096
+
+    result = task["result"]
+    assert result["mode"] == "optimize"
+    assert result["restored_images"] == 1
+    assert {"7309", "7866"} <= set(result["dropped_fact_tokens"])
+
+    detail = (await client.get(f"/api/v1/articles/{aid}")).json()
+    assert "![编辑器](/files/images/auto/rscode/2026/12/abc.png)" in detail["content"]
+    versions = (await client.get(f"/api/v1/articles/{aid}/versions")).json()
+    assert versions[0]["note"] == "AI 优化全文"
+
+
+def test_optimize_budget_scales_with_article_length():
+    from mediaflow.services.ai_service import _optimize_max_tokens
+
+    assert _optimize_max_tokens("短") == 4096
+    assert _optimize_max_tokens("字" * 6000) > 4096
+    assert _optimize_max_tokens("字" * 100000) == 12000
 
 
 async def test_openai_style_provider_error_surface():

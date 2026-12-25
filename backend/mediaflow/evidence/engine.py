@@ -188,7 +188,7 @@ class EvidenceEngine:
             file_path="README.md",
             commit_sha=bundle.commit_sha,
             content=content,
-            claim=f"项目官方定位：{description or title}",
+            claim=f"项目方声称（官方定位）：{description or title}",
             evidence_type=EvidenceType.OFFICIAL_CLAIM,
             confidence=0.75,
             verification_status=VerificationStatus.UNVERIFIED,

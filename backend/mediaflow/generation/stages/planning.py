@@ -1287,6 +1287,26 @@ def _normalize_section_role(raw_role: Any, article_type: ArticleType) -> str:
     return role[:40] or "custom"
 
 
+def _normalize_importance(raw: Any) -> str:
+    """章节分量归一化：core / supporting / optional，其余默认 supporting。"""
+    value = str(raw or "").strip().lower()
+    aliases = {
+        "核心": "core",
+        "主要": "core",
+        "重点": "core",
+        "main": "core",
+        "primary": "core",
+        "支撑": "supporting",
+        "辅助": "supporting",
+        "次要": "optional",
+        "可选": "optional",
+        "optional": "optional",
+        "nice_to_have": "optional",
+    }
+    value = aliases.get(value, value)
+    return value if value in {"core", "supporting", "optional"} else "supporting"
+
+
 def _infer_role_from_title(title: str, article_type: ArticleType) -> str:
     definition = definition_for(article_type)
     allowed = {item.role for item in definition.recommended_structure}
@@ -1392,6 +1412,7 @@ class OutlineGenerationStage(Stage):
                 {
                     "section_title": section_title[:80],
                     "section_role": section_role,
+                    "importance": _normalize_importance(raw.get("importance")),
                     "reader_question": reader_question[:200],
                     "key_message": key_message[:300],
                     "core_message": key_message[:300],
@@ -1419,9 +1440,8 @@ class OutlineGenerationStage(Stage):
         if policy.enforced:
             targets = _normalize_targets(raw_targets, policy.target or config.target_words)
         else:
-            targets = [
-                int(value) if str(value).strip().isdigit() else 0 for value in raw_targets
-            ]
+            # 未指定字数时不预设每节预算：字数由内容需要决定，避免「每节均摊」导致轻重不分
+            targets = [0] * len(cleaned)
         sections = [
             OutlineSection(
                 id=f"sec-{idx}",
@@ -1429,6 +1449,7 @@ class OutlineGenerationStage(Stage):
                 index=idx,
                 section_title=item["section_title"],
                 section_role=item["section_role"],
+                importance=item["importance"],
                 reader_question=item["reader_question"],
                 key_message=item["key_message"],
                 core_message=item["core_message"],

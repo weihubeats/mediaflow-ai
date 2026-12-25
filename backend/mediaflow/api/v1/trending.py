@@ -128,6 +128,14 @@ async def analyze_topic(topic_id: str, request: Request) -> TaskItem:
     return task_to_item(task)  # type: ignore[arg-type]
 
 
+@router.post("/{topic_id}/explore")
+async def explore_topic(topic_id: str, request: Request) -> TaskItem:
+    """单独采集这条热点的原文并保存为素材（不生成文章）。"""
+    container = get_container(request)
+    task = await container.trending_service.enqueue_explore(topic_id)
+    return task_to_item(task)  # type: ignore[arg-type]
+
+
 @router.post("/{topic_id}/compose")
 async def compose_topic(topic_id: str, request: Request) -> TaskItem:
     """采集原文并进入创作管线。正文不足时任务失败，不会只拿标题生成文章。"""

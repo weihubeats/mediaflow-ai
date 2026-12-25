@@ -325,6 +325,9 @@ async def save_version(
     request: Request,
     note: str | None = None,
     source: str = Query(default="manual", description="版本来源：manual/ai/deai/final_draft"),
+    confirm_style_sample: bool = Query(
+        default=False, description="final_draft 时是否同时确认作为作者风格学习样本"
+    ),
 ) -> VersionItem:
     container = get_container(request)
     from mediaflow.models.article import VERSION_SOURCE_AI, VERSION_SOURCE_DEAI, VERSION_SOURCE_MANUAL
@@ -333,6 +336,22 @@ async def save_version(
     if source not in allowed:
         raise ValidationError(f"非法版本来源: {source}（允许 {'/'.join(sorted(allowed))}）")
     version = await container.article_service.save_version(article_id, note=note, source=source)
+    if source == "final_draft":
+        # 保存人工终稿时记录风格学习样本；只有显式确认后才作为高权重学习样本参与规则推导
+        try:
+            from mediaflow.services.style_learning_service import StyleLearningService
+
+            await StyleLearningService(container.session_factory).create_learning_sample(
+                {
+                    "article_id": article_id,
+                    "final_content": version.content,
+                    "final_title": version.title,
+                    "modified_at": version.created_at,
+                    "confirmed": bool(confirm_style_sample),
+                }
+            )
+        except Exception:  # noqa: BLE001 样本记录失败不阻断版本保存
+            pass
     return version_to_item(version)
 
 

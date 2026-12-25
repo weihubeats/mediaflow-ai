@@ -453,7 +453,9 @@ async def source_fetch_handler(ctx: TaskContext) -> dict:
         )
         for image in document.images[:10]:
             try:
-                task = await asset_service.enqueue_download(image.url, source_id=source_id)
+                task = await asset_service.enqueue_download(
+                    image.url, source_id=source_id, category="auto"
+                )
                 downloaded += 1
                 await ctx.log(f"图片下载已入队: {image.url[:80]} (task={task.id[:8]})")
             except Exception as exc:  # noqa: BLE001 单图失败不阻断

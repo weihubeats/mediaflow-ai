@@ -412,8 +412,12 @@ def fill_section_editorial_plan(
     total: int,
     previous: OutlineSection | None = None,
     known_evidence_ids: set[str] | None = None,
+    default_budget: bool = True,
 ) -> dict[str, Any]:
-    """把模型章节补齐为完整结构化章节编辑计划；已有值优先保留。"""
+    """把模型章节补齐为完整结构化章节编辑计划；已有值优先保留。
+
+    default_budget=False（未指定字数）时不注入 80/1500 之类的默认字数预算。
+    """
     data = raw.model_dump(mode="json") if isinstance(raw, OutlineSection) else dict(raw)
     title = str(data.get("section_title") or data.get("title") or "").strip()[:80]
     if not title:
@@ -471,7 +475,7 @@ def fill_section_editorial_plan(
         expected_words = max(0, int(estimated or 0))
     except (TypeError, ValueError):
         expected_words = 0
-    if expected_words <= 0:
+    if expected_words <= 0 and default_budget:
         expected_words = max(80, 1500 // max(1, total))
     return {
         "id": str(data.get("id") or data.get("section_id") or f"sec-{position}"),
@@ -644,6 +648,7 @@ def _replan_section_role(
     brief: EditorialBrief,
     position: int,
     total: int,
+    default_budget: bool = True,
 ) -> OutlineSection:
     definition = definition_for(article_type)
     blueprint = next(
@@ -665,13 +670,15 @@ def _replan_section_role(
             "must_include": [message],
             "must_avoid": section.must_avoid,
             "author_analysis": section.author_analysis,
-            "estimated_words": section.expected_word_budget or max(80, 1500 // max(1, total)),
+            "estimated_words": section.expected_word_budget
+            or (max(80, 1500 // max(1, total)) if default_budget else 0),
         },
         article_type=article_type,
         brief=brief,
         position=position,
         total=total,
         previous=None,
+        default_budget=default_budget,
     )
     return _section_from_dict(data)
 
@@ -708,6 +715,8 @@ def _repair_dependencies(
     sections: list[OutlineSection],
     article_type: ArticleType | str,
     brief: EditorialBrief,
+    *,
+    default_budget: bool = True,
 ) -> list[OutlineSection]:
     repaired: list[OutlineSection] = []
     for index, section in enumerate(sections):
@@ -719,6 +728,7 @@ def _repair_dependencies(
             position=index + 1,
             total=len(sections),
             previous=previous,
+            default_budget=default_budget,
         )
         if previous is not None:
             dependency = data["previous_section_dependency"]
@@ -1024,6 +1034,7 @@ def plan_outline_progressively(
             total=len(outline.sections),
             previous=sections[-1] if sections else None,
             known_evidence_ids=known_evidence_ids,
+            default_budget=normalize_budget,
         )
         sections.append(_section_from_dict(data))
 
@@ -1063,6 +1074,7 @@ def plan_outline_progressively(
                         brief=brief,
                         position=right_index + 1,
                         total=len(sections),
+                        default_budget=normalize_budget,
                     )
                     replanned_ids.append(right.id or right.section_id)
                 changed = True
@@ -1131,12 +1143,15 @@ def plan_outline_progressively(
                 total=len(sections),
                 previous=sections[-2] if len(sections) > 1 else None,
                 known_evidence_ids=known_evidence_ids,
+                default_budget=normalize_budget,
             )
             sections[-1] = _section_from_dict(data)
             replanned_ids.append(last.id or last.section_id)
 
     sections = _reindex(sections)
-    sections = _repair_dependencies(sections, article_type, brief)
+    sections = _repair_dependencies(
+        sections, article_type, brief, default_budget=normalize_budget
+    )
     if normalize_budget:
         sections = _normalize_budgets(sections, total_target)
     updated = outline.model_copy(

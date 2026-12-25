@@ -70,10 +70,13 @@ scripts/start.sh          # 首次运行会自动创建 venv、装依赖、构�
 其他命令：
 
 ```bash
-scripts/status.sh         # 状态 + 数据统计
-scripts/stop.sh           # 停止（优雅退出，任务状态不伪造，重启后自动恢复）
-scripts/restart.sh        # 重启
-scripts/start.sh --foreground   # 前台运行（调试用）
+scripts/status.sh                  # 状态 + 数据统计
+scripts/stop.sh                    # 停止（优雅退出，任务状态不伪造，重启后自动恢复）
+scripts/restart.sh                 # 一键重启后端 + 按需重建前端
+scripts/restart.sh --force         # 一键重启后端 + 强制重建前端（调试推荐）
+scripts/build_frontend.sh          # 仅重建 frontend/dist（源码比产物新时）
+scripts/build_frontend.sh --force  # 强制重建前端（--force 为可选参数，不要输入方括号）
+scripts/start.sh --foreground      # 前台运行（调试用）
 ```
 
 ## 数据目录

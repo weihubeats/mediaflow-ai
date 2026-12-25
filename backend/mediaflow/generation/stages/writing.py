@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from mediaflow.evidence import EvidenceStore
+from mediaflow.evidence.ranking import key_decision_facts
 from mediaflow.generation.article_types import (
     definition_for,
     render_article_type_guidance,
@@ -65,6 +66,7 @@ from mediaflow.generation.text import (
     content_hash,
     count_words,
     render_evidence_list,
+    render_key_facts,
     render_outline_text,
     render_research_findings,
 )
@@ -381,6 +383,7 @@ class ArticleDraftingStage(Stage):
         expression_guidance = render_expression_guidance(
             config.article_type.value, config.platform
         )
+        key_facts_text = render_key_facts(store, limit=6, chars=160)
         for index, outline_section in enumerate(outline.sections):
             word_budget = word_policy.section_budget(
                 _section_word_budget(
@@ -462,6 +465,7 @@ class ArticleDraftingStage(Stage):
                         limit=30,
                         excerpt_chars=420,
                     ),
+                    "key_facts_text": key_facts_text,
                     "claim_attributions": [
                         item.model_dump(mode="json") for item in evidence_claims
                     ],
@@ -935,12 +939,21 @@ async def _run_quick_take_rewrite(
         for evidence_id in section.evidence_ids:
             if evidence_id not in evidence_ids:
                 evidence_ids.append(evidence_id)
+    # 决策事实（渠道、排除项、覆盖率、成本、安装命令）无论大纲是否引用都要进入重写视野
+    key_fact_items = key_decision_facts(store, limit=8)
+    for item in key_fact_items:
+        if item.evidence_id not in evidence_ids:
+            evidence_ids.append(item.evidence_id)
     positioning_items = [
         item
         for item in store.items
         if "positioning" in (getattr(item, "tags", None) or ())
     ]
     project_positioning = "\n".join(item.content for item in positioning_items).strip()
+    evidence_list_text = render_evidence_list(
+        store, evidence_ids=evidence_ids or None, limit=40, excerpt_chars=280
+    )
+    key_facts_text = render_key_facts(store, limit=8, chars=170)
     variables = {
         "writing_profile_text": profile_prompt_text(profile),
         "project_positioning": project_positioning or "（素材未提供官方定位）",
@@ -954,9 +967,8 @@ async def _run_quick_take_rewrite(
         "section_titles": "、".join(
             section.section_title for section in outline.sections if section.section_title
         ),
-        "evidence_list": render_evidence_list(
-            store, evidence_ids=evidence_ids or None, limit=40, excerpt_chars=280
-        ),
+        "evidence_list": evidence_list_text,
+        "key_facts_text": key_facts_text,
         "editorial_brief": brief.model_dump(mode="json"),
         "author_profile_text": render_author_profile_text(inputs.author_profile),
         "platform_profile_text": render_platform_profile_text(inputs.platform_profile),
@@ -988,7 +1000,9 @@ async def _run_quick_take_rewrite(
                 "必须是 4-7 个不重复的 ## 小节"
             )
         invented = _quick_take_invented_numbers(
-            f"{draft_content}\n{project_positioning}", cleaned, ledger
+            f"{draft_content}\n{project_positioning}\n{key_facts_text}\n{evidence_list_text}",
+            cleaned,
+            ledger,
         )
         if invented:
             problems.append("出现了素材里没有的数字：" + "、".join(invented[:8]))
@@ -1020,7 +1034,11 @@ async def _run_quick_take_rewrite(
         correction = "上一版存在以下问题，请修正后整篇重写：" + "；".join(problems) + "。"
     else:
         return None
-    if _quick_take_invented_numbers(f"{draft_content}\n{project_positioning}", cleaned, ledger):
+    if _quick_take_invented_numbers(
+        f"{draft_content}\n{project_positioning}\n{key_facts_text}\n{evidence_list_text}",
+        cleaned,
+        ledger,
+    ):
         return None
 
     final = normalize_markdown(remove_internal_ids(cleaned)).normalized

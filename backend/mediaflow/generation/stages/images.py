@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
@@ -99,20 +100,57 @@ def _as_number(value: Any) -> int | None:
     return number if number > 0 else None
 
 
+_RETRYABLE_HTTP_RE = re.compile(r"HTTP\s+(?:429|5\d\d)|Backend\.max_conn", re.IGNORECASE)
+_RETRY_DELAYS = (0.3, 1.0)
+
+
+def _is_retryable_download_error(exc: Exception) -> bool:
+    """只有瞬时网络/5xx 才退避重试；404、非法图片等永久错误立即失败。"""
+    import httpx
+
+    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    return bool(_RETRYABLE_HTTP_RE.search(str(exc)))
+
+
+async def _cached_asset_url(services: Any, url: str) -> str:
+    """同一 URL 曾成功本地化且文件仍存在时直接复用，避免外部 CDN 抖动导致丢图。"""
+    from mediaflow.services.asset_service import find_reusable_asset
+
+    asset = await find_reusable_asset(
+        services.session_factory, services.storage, url=url
+    )
+    return f"/files/{asset.relative_path}" if asset is not None else ""
+
+
 async def localize_image(
     url: str, *, referer: str = "", source_id: str = ""
 ) -> tuple[str, str]:
-    """下载到本地存储并登记 Asset，返回 (local_url, error)。失败返回 ("", 原因)。"""
-    from mediaflow.services.asset_service import download_and_save_image, persist_asset
+    """下载到本地存储并登记 Asset，返回 (local_url, error)。失败返回 ("", 原因)。
+
+    先复用同 URL 的已缓存 Asset（仅校验存储对象是否存在，不碰本地文件系统）；
+    缓存未命中时下载，5xx/429/网络超时按退避重试，其他错误不重试。
+    """
+    from mediaflow.services.asset_service import (
+        discard_saved_image,
+        download_and_save_image,
+        persist_asset,
+    )
     from mediaflow.tasks.handlers.deps import get_services
 
     services = get_services()
+    cached = await _cached_asset_url(services, url)
+    if cached:
+        return cached, ""
     last_error = ""
-    for _attempt in range(2):
+    for attempt in range(3):
         try:
             saved = await download_and_save_image(
                 url,
                 storage=services.storage,
+                session_factory=services.session_factory,
+                category="auto",
+                source_id=source_id or None,
                 referer=referer or None,
                 max_bytes=5 * 1024 * 1024,
                 timeout_seconds=20.0,
@@ -121,10 +159,20 @@ async def localize_image(
                 saved,
                 services.session_factory,
                 source_id=source_id or None,
+                category="auto",
             )
+            if asset.relative_path != saved.relative_path:
+                await discard_saved_image(saved, services.storage)
             return f"/files/{asset.relative_path}", ""
         except Exception as exc:  # noqa: BLE001 单张失败只剔除该图
             last_error = f"{type(exc).__name__}: {exc}"
+            if attempt >= len(_RETRY_DELAYS) or not _is_retryable_download_error(exc):
+                break
+            await asyncio.sleep(_RETRY_DELAYS[attempt])
+    # 重试期间其他任务可能已成功缓存同一 URL，失败前再查一次
+    cached = await _cached_asset_url(services, url)
+    if cached:
+        return cached, ""
     return "", last_error[:300]
 
 
@@ -295,6 +343,9 @@ def _exclusion_reason(
 ) -> str:
     if _is_promotional(alt, source_path, url):
         return "推广/社群二维码类图片"
+    if role == "HERO":
+        # 项目横幅/logo 是封面素材，不是正文截图，不占正文配图位
+        return "项目横幅/封面图不占正文配图位"
     if url.lower().endswith(".svg") and role not in {"DIAGRAM", "ARCHITECTURE"}:
         return "SVG 徽章/统计图不适合正文配图"
     if url.lower().endswith(".svg") and _is_promotional(alt, url):
@@ -383,9 +434,11 @@ def insert_planned_images(content: str, plan: ImagePlanReport | None) -> str:
         insert_at = end
         while insert_at > index + 1 and not lines[insert_at - 1].strip():
             insert_at -= 1
-        alt = item.alt.replace("[", "(").replace("]", ")")
+        alt = item.alt.replace("[", "(").replace("]", ")").strip()
         if not alt:
-            alt = "项目界面预览"
+            # 不再用「项目界面预览」这种与实际图片无关的兜底文案
+            section = (item.target_section_title or "").strip()
+            alt = f"{section} 相关配图" if section else "项目配图"
         lines[insert_at:insert_at] = ["", f"![{alt}]({item.local_url})"]
     return "\n".join(lines)
 

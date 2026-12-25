@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -205,31 +206,51 @@ class GitHubTrendingSource(TrendingSource):
             return parse_github_trending(response.text, limit=limit)
 
 
-def parse_github_trending(html: str, *, limit: int = 15) -> list[TopicDraft]:
-    blocks = re.findall(r'<article[^>]*class="[^"]*Box-row[^"]*"[^>]*>.*?</article>', html, flags=re.S)
+def _int_from_text(text: str) -> int | None:
+    match = re.search(r"(\d[\d,]*)", text)
+    return int(match.group(1).replace(",", "")) if match else None
+
+
+def parse_github_trending(html_text: str, *, limit: int = 15) -> list[TopicDraft]:
+    blocks = re.findall(r'<article[^>]*class="[^"]*Box-row[^"]*"[^>]*>.*?</article>', html_text, flags=re.S)
     drafts: list[TopicDraft] = []
     for block in blocks:
-        href = re.search(r'href="(/[^"/]+/[^"/]+)"', block)
+        heading = re.search(r"<h2[^>]*>(.*?)</h2>", block, flags=re.S)
+        href = re.search(
+            r'href="(/[^"/]+/[^"/]+)"',
+            heading.group(1) if heading else block,
+        )
         if href is None:
             continue
         path = href.group(1)
         title = path.strip("/")
-        desc_match = re.search(r"<p[^>]*>(.*?)</p>", block, flags=re.S)
+        # GitHub 的 Star 按钮 SVG 内也有 <p>，描述段落用 col-9 精确匹配，并保留旧格式兜底
+        desc_match = re.search(r'<p[^>]*class="[^"]*col-9[^"]*"[^>]*>(.*?)</p>', block, flags=re.S) or re.search(
+            r"<p[^>]*>(.*?)</p>", block, flags=re.S
+        )
         description = re.sub(r"<[^>]+>", "", desc_match.group(1) if desc_match else "")
-        description = re.sub(r"\s+", " ", description).strip()
-        stars_match = re.search(r"/stargazers[^>]*>\s*([0-9][0-9,]*)", block)
-        stars = int(stars_match.group(1).replace(",", "")) if stars_match else None
+        description = html.unescape(re.sub(r"\s+", " ", description)).strip()
+        # GitHub 页面结构：stargazers 链接里含 SVG，数字在 </svg> 之后、</a> 之前
+        stars_match = re.search(r'href="[^"]*/stargazers"[^>]*>(.*?)</a>', block, flags=re.S)
+        total_stars = _int_from_text(re.sub(r"<[^>]+>", "", stars_match.group(1))) if stars_match else None
+        if total_stars is None:
+            legacy = re.search(r"/stargazers[^>]*>\s*([0-9][0-9,]*)", block)
+            total_stars = int(legacy.group(1).replace(",", "")) if legacy else None
+        today_match = re.search(r"([\d,]+)\s+stars?\s+today", block, flags=re.I)
+        stars_today = int(today_match.group(1).replace(",", "")) if today_match else None
         language_match = re.search(r'itemprop="programmingLanguage"[^>]*>([^<]+)', block)
         drafts.append(
             _draft(
                 title=title,
                 url=f"https://github.com{path}",
-                metric=stars,
+                metric=stars_today if stars_today is not None else total_stars,
                 summary=description or None,
                 language="en",
                 category="opensource",
                 metadata={
-                    "programming_language": (language_match.group(1).strip() if language_match else ""),
+                    "programming_language": html.unescape(language_match.group(1).strip()) if language_match else "",
+                    "total_stars": total_stars,
+                    "stars_today": stars_today,
                     "category_origin": "heuristic",
                 },
             )

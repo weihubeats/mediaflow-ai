@@ -114,7 +114,9 @@ async def style_profiles(request: Request) -> dict:
     raw_platforms = await container.settings_service.get(SETTING_PLATFORM_PROFILES)
     author = profile_from_settings(raw_author if isinstance(raw_author, dict) else None)
     platform = platform_profile_for("wechat", raw_platforms if isinstance(raw_platforms, dict) else None)
-    learned = await _service(request).approved_rule_texts()
+    service = _service(request)
+    learned: list[object] = list(await service.approved_rule_texts())
+    learned.extend(await service.learned_rule_context(platform="wechat"))
     resolution = resolve_style(
         TaskConfig(manual_text="预览"),
         author,
@@ -128,3 +130,108 @@ async def style_profiles(request: Request) -> dict:
         "platform_profiles": DEFAULT_PLATFORM_PROFILES,
         "effective_preview": resolution.model_dump(mode="json"),
     }
+
+
+# ---- 作者风格学习：人工终稿样本与学习规则 ----
+
+
+@router.get("/learning/samples")
+async def list_learning_samples(
+    request: Request,
+    confirmed: bool | None = Query(default=None),
+    article_id: str | None = Query(default=None),
+    article_type: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+) -> dict:
+    return await _service(request).list_learning_samples(
+        confirmed=confirmed,
+        article_id=article_id,
+        article_type=article_type,
+        platform=platform,
+    )
+
+
+@router.post("/learning/samples")
+async def create_learning_sample(request: Request, body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise ValidationError("请求体必须是对象")
+    return await _service(request).create_learning_sample(body)
+
+
+@router.get("/learning/samples/{sample_id}")
+async def get_learning_sample(sample_id: str, request: Request) -> dict:
+    return await _service(request).get_learning_sample(sample_id)
+
+
+@router.post("/learning/samples/{sample_id}/confirm")
+async def confirm_learning_sample(sample_id: str, request: Request) -> dict:
+    return await _service(request).confirm_learning_sample(sample_id)
+
+
+@router.delete("/learning/samples/{sample_id}")
+async def delete_learning_sample(sample_id: str, request: Request) -> dict:
+    return await _service(request).delete_learning_sample(sample_id)
+
+
+@router.post("/learning/analyze")
+async def analyze_learning_samples(request: Request) -> dict:
+    return await _service(request).analyze_confirmed_samples()
+
+
+@router.get("/learning/rules")
+async def list_learned_rules(
+    request: Request,
+    status: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    article_type: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    min_confidence: float | None = Query(default=None),
+) -> dict:
+    return await _service(request).list_learned_rules(
+        status=status,
+        category=category,
+        article_type=article_type,
+        platform=platform,
+        min_confidence=min_confidence,
+    )
+
+
+@router.get("/learning/rules/{rule_id}")
+async def get_learned_rule(rule_id: str, request: Request) -> dict:
+    return await _service(request).get_learned_rule(rule_id)
+
+
+@router.patch("/learning/rules/{rule_id}")
+async def update_learned_rule(rule_id: str, request: Request, body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise ValidationError("请求体必须是对象")
+    return await _service(request).update_learned_rule(rule_id, body)
+
+
+@router.post("/learning/rules/{rule_id}/approve")
+async def approve_learned_rule(rule_id: str, request: Request, body: dict | None = None) -> dict:
+    return await _service(request).approve_learned_rule(
+        rule_id, body if isinstance(body, dict) else None
+    )
+
+
+@router.post("/learning/rules/{rule_id}/disable")
+async def disable_learned_rule(rule_id: str, request: Request, body: dict | None = None) -> dict:
+    return await _service(request).disable_learned_rule(
+        rule_id, body if isinstance(body, dict) else None
+    )
+
+
+@router.delete("/learning/rules/{rule_id}")
+async def delete_learned_rule(rule_id: str, request: Request) -> dict:
+    return await _service(request).delete_learned_rule(rule_id)
+
+
+@router.get("/learning/rules/{rule_id}/versions")
+async def list_learned_rule_versions(rule_id: str, request: Request) -> dict:
+    return await _service(request).list_learned_rule_versions(rule_id)
+
+
+@router.get("/learning/rules/{rule_id}/samples")
+async def list_learned_rule_samples(rule_id: str, request: Request) -> dict:
+    return await _service(request).list_learned_rule_samples(rule_id)

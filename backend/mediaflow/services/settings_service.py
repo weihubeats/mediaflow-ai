@@ -67,7 +67,7 @@ DEFAULT_SETTINGS: dict[str, dict] = {
     },
     SETTING_TRENDING: {
         "enabled": True,
-        "sources": ["hackernews", "v2ex", "demo"],
+        "sources": ["github", "hackernews", "v2ex", "demo"],
         "max_per_source": 15,
         "schedule_interval_minutes": 180,  # 0 表示关闭定时采集
         "rss_feeds": [],

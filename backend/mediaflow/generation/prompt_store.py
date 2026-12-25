@@ -141,6 +141,11 @@ PROMPT_VARIABLE_META: dict[str, dict[str, Any]] = {
     "research_findings": {"label": "研究发现", "description": "ResearchAnalysisStage 的发现与未知项", "sample": "（无研究发现）"},
     "evidence_digest": {"label": "证据摘要", "description": "证据清单摘要，用于规划与 Brief", "sample": "（无证据）"},
     "evidence_list": {"label": "证据清单", "description": "带 evidence_id 的证据正文，用于写作与核查", "sample": "（无证据）"},
+    "key_facts_text": {
+        "label": "决策事实卡",
+        "description": "按读者决策相关度排序的关键事实（渠道、排除项、覆盖率、成本、安装命令等）",
+        "sample": "（无）",
+    },
     "angle_plan": {"label": "选题角度 JSON", "description": "AnglePlan 结构化产物", "sample": {}},
     "editorial_brief": {"label": "编辑 Brief JSON", "description": "EditorialBrief 结构化产物", "sample": {}},
     "section_id": {"label": "章节 ID", "description": "当前生成章节的 outline section id", "sample": "sec-1"},
