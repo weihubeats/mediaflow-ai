@@ -116,10 +116,16 @@ def _digest_text(item, chars: int) -> str:
     return _clip(item.claim, chars)
 
 
-def render_evidence_digest(store: EvidenceStore, limit: int = 12, chars: int = 160) -> str:
-    """按决策相关度排序的证据摘要（不再按抽取顺序截断）。"""
+def render_evidence_digest(
+    store: EvidenceStore,
+    limit: int = 12,
+    chars: int = 160,
+    *,
+    min_source_verified: int = 0,
+) -> str:
+    """按决策相关度排序的证据摘要（可强制保留源码验证证据，不再按抽取顺序截断）。"""
     lines: list[str] = []
-    for item in rank_store(store, limit=limit):
+    for item in rank_store(store, limit=limit, min_source_verified=min_source_verified):
         lines.append(
             f"- [{item.evidence_id}] {item.evidence_type.value}/{item.verification_status.value}: "
             f"{_digest_text(item, chars)}"

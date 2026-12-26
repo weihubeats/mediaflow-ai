@@ -612,6 +612,7 @@ describe("SettingsPage 发布平台凭证", () => {
     );
 
     renderPage(<SettingsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "发布平台凭证" }));
     expect(await screen.findByText("发布平台凭证（发布中心）")).toBeInTheDocument();
     expect(screen.getByText(/凭证保存在本地数据库 settings 表/)).toBeInTheDocument();
 

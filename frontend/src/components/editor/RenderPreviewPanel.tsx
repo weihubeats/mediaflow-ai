@@ -85,62 +85,57 @@ export function EditorRenderPreviewPanel({
     <div className={cn("flex h-full min-h-0 flex-col bg-background/40", className)}>
       <div
         data-testid="editor-render-toolbar"
-        className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border bg-white px-3 py-1.5 text-[11px]"
+        title="预览配置只影响显示，不会修改正文"
+        className="flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-border bg-white px-2.5 py-1 text-[11px] whitespace-nowrap"
       >
-        <span className="inline-flex items-center gap-1 font-medium text-muted">
-          <Eye size={12} /> 实时预览
-        </span>
+        <Eye size={13} className="shrink-0 text-muted" aria-hidden />
 
-        <label className="inline-flex items-center gap-1 text-muted">
-          平台
-          <Select
-            aria-label="目标平台"
-            className="!h-7 !w-auto !text-[11px]"
-            value={platform}
-            onChange={(e) => setPlatform(e.target.value)}
-          >
-            {platforms.map((item) => (
-              <option key={item.platform} value={item.platform}>
-                {item.label}
-              </option>
-            ))}
-          </Select>
-        </label>
+        <Select
+          aria-label="目标平台"
+          className="!h-6 !w-auto !text-[11px]"
+          value={platform}
+          onChange={(e) => setPlatform(e.target.value)}
+        >
+          {platforms.map((item) => (
+            <option key={item.platform} value={item.platform}>
+              {item.label}
+            </option>
+          ))}
+        </Select>
 
-        <label className="inline-flex items-center gap-1 text-muted">
-          主题
-          <Select
-            aria-label="排版主题"
-            className="!h-7 !w-auto !text-[11px]"
-            value={theme ?? ""}
-            onChange={(e) => setTheme(e.target.value || null)}
-          >
-            <option value="">跟随默认（{defaultThemeLabel}）</option>
-            <optgroup label="内置主题">
+        <Select
+          aria-label="排版主题"
+          className="!h-6 !w-auto max-w-[11rem] !text-[11px]"
+          value={theme ?? ""}
+          onChange={(e) => setTheme(e.target.value || null)}
+        >
+          <option value="">跟随默认（{defaultThemeLabel}）</option>
+          <optgroup label="内置主题">
+            {themes
+              .filter((item) => item.builtin !== false)
+              .map((item) => (
+                <option key={item.key} value={item.key}>
+                  {item.label}
+                </option>
+              ))}
+          </optgroup>
+          {themes.some((item) => item.builtin === false) && (
+            <optgroup label="自定义主题">
               {themes
-                .filter((item) => item.builtin !== false)
+                .filter((item) => item.builtin === false)
                 .map((item) => (
                   <option key={item.key} value={item.key}>
                     {item.label}
                   </option>
                 ))}
             </optgroup>
-            {themes.some((item) => item.builtin === false) && (
-              <optgroup label="自定义主题">
-                {themes
-                  .filter((item) => item.builtin === false)
-                  .map((item) => (
-                    <option key={item.key} value={item.key}>
-                      {item.label}
-                    </option>
-                  ))}
-              </optgroup>
-            )}
-          </Select>
-        </label>
+          )}
+        </Select>
+
+        <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
 
         <div
-          className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-muted-bg/40 p-0.5"
+          className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-muted-bg/40 p-0.5"
           role="group"
           aria-label="阅读宽度"
         >
@@ -175,39 +170,37 @@ export function EditorRenderPreviewPanel({
         <Button
           size="sm"
           variant={wechatReading ? "default" : "outline"}
-          className="h-7 px-2 text-[11px]"
+          className="h-6 shrink-0 px-1.5 text-[11px]"
+          aria-label="公众号阅读效果"
           aria-pressed={wechatReading}
-          title="按公众号阅读场景预览（内联样式 + 375px 窄屏）"
+          title="公众号阅读效果（内联样式 + 375px 窄屏）"
           onClick={activateWechatReading}
         >
-          公众号阅读效果
+          公众号视图
         </Button>
 
         <Button
           size="sm"
           variant="ghost"
-          className="h-7 px-2 text-[11px]"
+          className="h-6 shrink-0 px-1.5 text-[11px]"
+          aria-label="恢复默认主题"
           title="恢复默认主题（作者品牌默认 / 目录默认主题）"
           onClick={() => setTheme(null)}
           disabled={theme === null}
         >
-          <RotateCcw size={11} /> 恢复默认主题
+          <RotateCcw size={12} />
         </Button>
 
         <Button
           size="sm"
-          variant="outline"
-          className="h-7 px-2 text-[11px]"
+          variant="ghost"
+          className="h-6 shrink-0 px-1.5 text-[11px]"
           aria-label="放大预览"
           title="全屏放大预览（按 Esc 退出）"
           onClick={() => setExpanded(true)}
         >
-          <Maximize2 size={11} /> 放大
+          <Maximize2 size={12} />
         </Button>
-
-        <span className="ml-auto hidden text-[10px] text-muted xl:inline">
-          预览配置只影响显示，不会修改正文
-        </span>
       </div>
 
       <ArticleRendererPreview
@@ -222,6 +215,7 @@ export function EditorRenderPreviewPanel({
         debounceMs={debounceMs}
         fill
         testId="render-preview"
+        qualityDefaultOpen={false}
         className="min-h-0 flex-1"
       />
     </div>
@@ -263,7 +257,7 @@ export function EditorRenderPreviewPanel({
               themeFingerprint={selectedThemeOption?.updated_at ?? null}
               articleType={articleType}
               articleId={articleId}
-                    viewport={viewport}
+              viewport={viewport}
               debounceMs={debounceMs}
               fill
               expanded

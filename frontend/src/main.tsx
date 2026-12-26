@@ -8,6 +8,7 @@ import { AppLayout } from "@/components/layout/AppLayout";
 import { ArticleEditorPage } from "@/pages/ArticleEditorPage";
 import { ArticlesPage } from "@/pages/ArticlesPage";
 import { AssetsPage } from "@/pages/AssetsPage";
+import { BriefComposePage } from "@/pages/BriefComposePage";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { PublishPage } from "@/pages/PublishPage";
 import { PromptsPage } from "@/pages/PromptsPage";
@@ -39,6 +40,7 @@ createRoot(document.getElementById("root")!).render(
             <Route index element={<DashboardPage />} />
             <Route path="/articles" element={<ArticlesPage />} />
             <Route path="/articles/:id" element={<ArticleEditorPage />} />
+            <Route path="/briefs" element={<BriefComposePage />} />
             <Route path="/studio" element={<StudioPage />} />
             <Route path="/studio/runs/:runId" element={<RunDetailPage />} />
             <Route path="/studio/compare" element={<RunComparePage />} />

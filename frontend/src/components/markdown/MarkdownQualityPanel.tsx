@@ -102,7 +102,7 @@ export function MarkdownQualityPanel({
       data-testid="markdown-quality-panel"
       data-open={open ? "true" : "false"}
       className={cn(
-        "rounded-lg border border-border bg-white text-[11px] text-foreground",
+        "@container flex min-h-0 flex-col rounded-lg border border-border bg-white text-[11px] text-foreground",
         className,
       )}
     >
@@ -110,27 +110,35 @@ export function MarkdownQualityPanel({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
-        className="flex w-full cursor-pointer flex-wrap items-center gap-2 border-b border-border bg-slate-50 px-3 py-2 text-left"
+        className="flex w-full shrink-0 cursor-pointer flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-border bg-slate-50 px-3 py-1.5 text-left whitespace-nowrap"
       >
-        <span className="font-semibold">Markdown 质量检查</span>
-        <Badge tone={layoutErrors.length ? "danger" : "success"}>
+        <span className="shrink-0 font-semibold">质量检查</span>
+        <Badge tone={layoutErrors.length ? "danger" : "success"} className="shrink-0 px-1.5 text-[10px]">
           排版错误 {layoutErrors.length + unclosedBlocks.length}
         </Badge>
-        <Badge tone={imageErrors.length || blockedImages.length ? "warning" : "success"}>
+        <Badge
+          tone={imageErrors.length || blockedImages.length ? "warning" : "success"}
+          className="shrink-0 px-1.5 text-[10px]"
+        >
           图片异常 {imageErrors.length + blockedImages.length}
         </Badge>
-        <Badge tone="muted">标题 {structure?.headings.length ?? 0}</Badge>
+        <Badge tone="muted" className="shrink-0 px-1.5 text-[10px]">
+          标题 {structure?.headings.length ?? 0}
+        </Badge>
         {normalization?.changed ? (
-          <Badge tone="info">规范化 {normalization.changes.length} 处</Badge>
+          <Badge tone="info" className="shrink-0 px-1.5 text-[10px]">
+            规范化 {normalization.changes.length} 处
+          </Badge>
         ) : null}
-        <span className="ml-auto text-muted">{open ? "收起" : "展开"}</span>
+        <span className="ml-auto shrink-0 pl-2 text-muted">{open ? "收起" : "展开"}</span>
       </button>
 
       {open && (
-        <div className="space-y-3 p-3">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
           <SegmentedTabs
             value={tab}
             onChange={setTab}
+            className="max-w-full flex-nowrap overflow-x-auto"
             options={[
               { value: "issues", label: "校验提示" },
               { value: "source", label: "Markdown 源码" },
@@ -140,7 +148,7 @@ export function MarkdownQualityPanel({
           />
 
           {tab === "issues" && (
-            <div className="grid gap-3 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 @[32rem]:grid-cols-2 @[56rem]:grid-cols-3">
               <div data-testid="markdown-layout-errors" className="space-y-1">
                 <div className="font-semibold text-slate-700">排版错误</div>
                 {layoutErrors.length || unclosedBlocks.length ? (
@@ -176,7 +184,7 @@ export function MarkdownQualityPanel({
               <div data-testid="markdown-heading-outline" className="space-y-1">
                 <div className="font-semibold text-slate-700">标题结构</div>
                 {structure?.headings.length ? (
-                  <ul className="space-y-0.5">
+                  <ul className="max-h-48 space-y-0.5 overflow-y-auto pr-1">
                     {structure.headings.map((heading, index) => (
                       <li key={`${heading.line}-${index}`} className="text-slate-600">
                         <span className="mr-1 font-mono text-muted">H{heading.level}</span>

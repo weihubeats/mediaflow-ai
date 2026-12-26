@@ -48,6 +48,8 @@ AI_MODES = (AI_MODE_CREATE, AI_MODE_POLISH, AI_MODE_CONTINUE, AI_MODE_EDIT, AI_M
 _SYSTEM_PROMPT = (
     "你是专业的中文自媒体写作助手。输出 Markdown 格式正文（含小标题），"
     "风格自然口语化、有信息量，避免空洞套话；不要输出与写作无关的解释。"
+    "正文中的英文专业名词、项目名、竞品名、技术栈、命令、文件路径与标识符"
+    "一律用反引号包成行内代码；标题行不加反引号，数字与单位不加反引号。"
 )
 
 def _collect_secrets(config: dict | None) -> list[str]:
@@ -120,7 +122,9 @@ _MODE_PROMPTS = {
         "等元话语或大纲腔；\n"
         "4. 结尾给出明确、可记住的判断或建议，不要空泛收束；\n"
         "5. 严格保留原文中所有数字、版本号、金额、路径、命令、代码块、专有名词与"
-        "图片 Markdown（![...](/files/...)），不新增原文之外的新事实，不改图片语义；\n"
+        "图片 Markdown（![...](/files/...)），不新增原文之外的新事实，不改图片语义；"
+        "正文中的英文专业名词、项目名、竞品名、技术栈、命令、路径与标识符一律用反引号"
+        "包成行内代码，标题行不加反引号，数字与单位不加反引号；\n"
         "6. 不要输出优化说明、对照表或与正文无关的解释，只输出完整 Markdown 正文。\n\n"
         "额外优化要求（可为空）：\n{instruction}\n\n"
         "文章标题：{title}\n\n完整正文：\n{content}\n"
@@ -546,6 +550,17 @@ async def ai_generate_handler(ctx: TaskContext) -> dict:
                 f"提醒：优化后可能遗漏 {len(dropped_fact_tokens)} 个硬事实 token："
                 f"{', '.join(dropped_fact_tokens[:10])}"
             )
+
+    # 与生成管线落稿一致：正文英文专名统一包成行内代码，标题保持裸名
+    from mediaflow.generation.tech_terms import (
+        collect_terms_from_texts,
+        wrap_document_terms,
+    )
+
+    result_text = wrap_document_terms(
+        result_text,
+        terms=collect_terms_from_texts([article.title or "", result_text]),
+    )
 
     await ctx.set_progress(85.0, "生成完成，保存正文与版本")
     article_service = ArticleService(ctx.session_factory)

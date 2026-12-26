@@ -11,6 +11,7 @@ import {
   PanelLeftOpen,
   Send,
   Settings,
+  Sparkles,
   WandSparkles,
 } from "lucide-react";
 import { Link, NavLink, Outlet } from "react-router-dom";
@@ -23,6 +24,7 @@ import { useUiStore } from "@/stores/ui";
 export const NAV_ITEMS = [
   { to: "/", label: "工作台", icon: LayoutDashboard, end: true },
   { to: "/articles", label: "文章管理", icon: FileText },
+  { to: "/briefs", label: "指令出稿", icon: Sparkles },
   { to: "/studio", label: "创作中心", icon: WandSparkles },
   { to: "/sources", label: "素材中心", icon: FolderKanban },
   { to: "/trending", label: "热点探索", icon: Compass },

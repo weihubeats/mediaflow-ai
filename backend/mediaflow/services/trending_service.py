@@ -45,6 +45,7 @@ TASK_TYPE_TRENDING_COLLECT = "trending_collect"
 TASK_TYPE_TRENDING_ANALYZE = "trending_analyze"
 TASK_TYPE_TRENDING_COMPOSE = "trending_compose"
 TASK_TYPE_TRENDING_EXPLORE = "trending_explore"
+TASK_TYPE_TRENDING_SUMMARIZE = "trending_summarize_zh"
 
 NEWS_SOURCES = ("hackernews", "v2ex", "rss", "custom_rss", "reddit", "producthunt", "x")
 MIN_ARTICLE_CHARS = 280
@@ -195,6 +196,21 @@ class TrendingService:
             TASK_TYPE_TRENDING_EXPLORE, {"topic_id": topic_id}, timeout_seconds=240, dedup=True
         )
 
+    async def enqueue_summarize(
+        self,
+        topic_ids: list[str] | None = None,
+        *,
+        force: bool = False,
+        limit: int = 40,
+    ) -> object:
+        """为采集摘要生成中文简介/翻译；topic_ids 为空时补全全部缺失项。"""
+        return await self._tasks.create(
+            TASK_TYPE_TRENDING_SUMMARIZE,
+            {"topic_ids": topic_ids or [], "force": force, "limit": limit},
+            timeout_seconds=240,
+            dedup=True,
+        )
+
     async def retry_collect(self, task_id: str) -> object:
         """只允许重试热点采集任务，沿用任务系统的重试语义。"""
         task = await self._tasks.get(task_id)
@@ -212,6 +228,7 @@ class TrendingService:
             bind(config, twitter=twitter)
         items = await source.fetch(limit=limit)
         inserted = duplicates = similar = 0
+        new_topic_ids: list[str] = []
         now = utcnow()
         async with self._factory() as session:
             repo = SqlAlchemyTopicRepository(session)
@@ -253,6 +270,7 @@ class TrendingService:
                 await repo.add(row)
                 existing.append(row)
                 inserted += 1
+                new_topic_ids.append(row.id)
             await session.commit()
         return {
             "source": source.name,
@@ -260,6 +278,7 @@ class TrendingService:
             "inserted": inserted,
             "duplicates": duplicates,
             "similar": similar,
+            "new_topic_ids": new_topic_ids,
         }
 
     async def analyze(self, topic_id: str) -> dict:
@@ -313,11 +332,86 @@ class TrendingService:
         async with self._factory() as session:
             topic = await self._get(session, topic_id)
             topic.ai_summary = str(parsed["summary_zh"])[:2000]
+            if not topic.summary_zh:
+                topic.summary_zh = str(parsed["summary_zh"])[:600]
             topic.ai_analysis = json.dumps(analysis, ensure_ascii=False)
             topic.relevance_score = float(parsed["relevance_score"])
             topic.updated_at = utcnow()
             await session.commit()
         return analysis
+
+    async def summarize_zh(
+        self,
+        topic_ids: list[str] | None = None,
+        *,
+        force: bool = False,
+        limit: int = 40,
+        on_progress=None,  # noqa: ANN001
+    ) -> dict:
+        """把采集到的来源摘要翻译/归纳为中文简介；AI 调用期间不持有事务。"""
+        async with self._factory() as session:
+            stmt = select(TrendingTopic).order_by(TrendingTopic.collected_at.desc())
+            if topic_ids:
+                stmt = stmt.where(TrendingTopic.id.in_(topic_ids[:100]))
+            if not force:
+                stmt = stmt.where(TrendingTopic.summary_zh.is_(None))
+            rows = (await session.execute(stmt.limit(max(1, min(limit, 100))))).scalars().all()
+            snapshots = [
+                {
+                    "id": row.id,
+                    "title": row.title,
+                    "summary": row.summary or "",
+                    "source": row.source,
+                    "metric": row.metric,
+                }
+                for row in rows
+                if (row.summary or "").strip() or (row.title or "").strip()
+            ]
+        if not snapshots:
+            return {"processed": 0, "updated": 0, "failed": 0}
+
+        ai_config = await self._settings.get("ai")
+        provider = build_provider(ai_config)
+        updates: list[tuple[str, str]] = []
+        failed = 0
+        for index, snap in enumerate(snapshots, start=1):
+            content = "\n".join(
+                part
+                for part in (
+                    snap["summary"],
+                    f"来源：{snap['source']}",
+                    f"热度指标：{snap['metric']}" if snap["metric"] is not None else "",
+                )
+                if part
+            )
+            rendered = await self._prompts.render(
+                "gen_trending_summary_zh", {"title": snap["title"], "content": content}
+            )
+            try:
+                result = await provider.generate(
+                    GenerateRequest(prompt=rendered.text, max_tokens=500, temperature=0.2)
+                )
+                summary_zh = _parse_summary_zh(result.text)
+            except Exception:  # noqa: BLE001 单条翻译失败不拖垮整批
+                failed += 1
+            else:
+                updates.append((snap["id"], summary_zh))
+            if on_progress is not None:
+                await on_progress(index, len(snapshots))
+
+        if updates:
+            async with self._factory() as session:
+                id_map = dict(updates)
+                rows = (
+                    await session.execute(
+                        select(TrendingTopic).where(TrendingTopic.id.in_(list(id_map)))
+                    )
+                ).scalars().all()
+                for row in rows:
+                    row.summary_zh = id_map[row.id]
+                    row.updated_at = utcnow()
+                await session.commit()
+        return {"processed": len(snapshots), "updated": len(updates), "failed": failed}
 
     async def explore(self, topic_id: str) -> dict:
         """单独探索采集一条热点：抓原文入库为 Source，回写关联信息。"""
@@ -529,6 +623,23 @@ class TrendingService:
         topic.updated_at = now
 
 
+def _parse_summary_zh(raw: str) -> str:
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end <= start:
+        raise ValidationError("热点中文简介没有返回 JSON")
+    try:
+        data = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise ValidationError("热点中文简介 JSON 无法解析") from exc
+    if not isinstance(data, dict):
+        raise ValidationError("热点中文简介格式不正确")
+    summary = str(data.get("summary_zh") or "").strip()[:600]
+    if not summary:
+        raise ValidationError("热点中文简介缺少 summary_zh")
+    return summary
+
+
 def _parse_analysis(raw: str) -> dict:
     start = raw.find("{")
     end = raw.rfind("}")
@@ -593,6 +704,7 @@ async def trending_collect_handler(ctx: TaskContext) -> dict:
     await ctx.set_progress(5.0, f"开始采集 {len(sources)} 个来源")
     results: list[dict] = []
     errors: list[str] = []
+    new_topic_ids: list[str] = []
     for index, name in enumerate(sources):
         ctx.check_cancel()
         base = 5 + index * (90 / len(sources))
@@ -600,6 +712,7 @@ async def trending_collect_handler(ctx: TaskContext) -> dict:
         try:
             stat = await _service(ctx).collect(name, limit=max_per_source)
             results.append(stat)
+            new_topic_ids.extend(stat.pop("new_topic_ids", []))
             await ctx.log(
                 f"{name}: 拉取 {stat['fetched']} 条，新增 {stat['inserted']}，"
                 f"重复 {stat['duplicates']}（其中相似标题 {stat['similar']}）"
@@ -615,7 +728,27 @@ async def trending_collect_handler(ctx: TaskContext) -> dict:
         raise ValidationError("全部来源采集失败：" + "；".join(errors))
     if errors:
         await ctx.log("部分来源失败：" + "；".join(errors), "WARN")
-    return {"results": results, "errors": errors}
+
+    summary_stat = {"processed": 0, "updated": 0, "failed": 0}
+    if new_topic_ids:
+        await ctx.set_progress(95.0, f"生成 {len(new_topic_ids)} 条中文简介…")
+
+        async def _progress(done: int, total: int) -> None:
+            await ctx.set_progress(95.0 + 4.0 * done / max(total, 1), f"中文简介 {done}/{total}")
+
+        try:
+            summary_stat = await _service(ctx).summarize_zh(
+                new_topic_ids, on_progress=_progress
+            )
+            await ctx.log(
+                f"中文简介完成：处理 {summary_stat['processed']} 条，"
+                f"更新 {summary_stat['updated']} 条，失败 {summary_stat['failed']} 条"
+            )
+        except TaskCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 AI 失败不回滚已采集的热点
+            await ctx.log(f"中文简介生成失败（不影响采集）：{exc}", "WARN")
+    return {"results": results, "errors": errors, "summary_zh": summary_stat}
 
 
 @task_handler(TASK_TYPE_TRENDING_ANALYZE)
@@ -629,6 +762,30 @@ async def trending_analyze_handler(ctx: TaskContext) -> dict:
         raise
     await ctx.log("AI 分析完成。推断内容已与来源原文分开保存。")
     return {"topic_id": topic_id, "summary": analysis["inference"]["summary_zh"]}
+
+
+@task_handler(TASK_TYPE_TRENDING_SUMMARIZE)
+async def trending_summarize_handler(ctx: TaskContext) -> dict:
+    topic_ids = ctx.payload.get("topic_ids") or None
+    force = bool(ctx.payload.get("force"))
+    limit = int(ctx.payload.get("limit") or 40)
+    await ctx.set_progress(5, "准备生成中文简介")
+
+    async def _progress(done: int, total: int) -> None:
+        await ctx.set_progress(5 + 90 * done / max(total, 1), f"中文简介 {done}/{total}")
+
+    try:
+        result = await _service(ctx).summarize_zh(
+            topic_ids, force=force, limit=limit, on_progress=_progress
+        )
+    except Exception as exc:
+        await ctx.log(f"中文简介生成失败：{exc}", "ERROR")
+        raise
+    await ctx.log(
+        f"中文简介完成：处理 {result['processed']} 条，更新 {result['updated']} 条，"
+        f"失败 {result['failed']} 条"
+    )
+    return result
 
 
 @task_handler(TASK_TYPE_TRENDING_COMPOSE)

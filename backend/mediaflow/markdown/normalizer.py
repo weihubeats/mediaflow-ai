@@ -1279,16 +1279,13 @@ def strip_paragraph_end_punctuation(
     return "".join(paragraphs)
 
 
+# 跨项目通用的技术术语/语言/平台/文件格式；具体项目名与竞品名由调用方按当前素材动态传入
 _TECH_TERMS: tuple[str, ...] = (
-    "VS Code",
-    "Visual Studio Code",
-    "Electron",
     "JavaScript",
     "TypeScript",
     "Rust",
     "WASM",
     "WebAssembly",
-    "GPUI",
     "Node.js",
     "package.json",
     "README",
@@ -1314,8 +1311,90 @@ def _stash(store: list[str], value: str) -> str:
     return f"\x00{len(store) - 1}\x00"
 
 
-def wrap_tech_terms(text: str, *, terms: tuple[str, ...] = _TECH_TERMS) -> str:
-    """把未包裹的英文专业词改成行内代码；跳过代码块、既有行内代码、链接与 URL。"""
+_TERM_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "AI",
+        "App",
+        "Apps",
+        "OS",
+        "MB",
+        "GB",
+        "KB",
+        "TB",
+        "PB",
+        "ms",
+        "USD",
+        "CNY",
+        "RMB",
+        "The",
+        "This",
+        "That",
+        "These",
+        "Those",
+        "And",
+        "Or",
+        "For",
+        "With",
+        "From",
+        "Into",
+        "Note",
+        "Free",
+        "Pro",
+        "Max",
+        "Mini",
+        "Lite",
+        "Plus",
+        "Home",
+        "Page",
+        "Read",
+        "More",
+        "See",
+        "New",
+        "One",
+        "Two",
+        "Three",
+        "Yes",
+        "No",
+        "OK",
+        "Mac",
+        "Win",
+        "X",
+        "Y",
+        "Z",
+    }
+)
+
+# PascalCase / CamelCase 与英文缩写（含多词专名与产品名，不预先限定具体项目）
+_PROPER_TERM_RE = re.compile(
+    r"(?<![A-Za-z0-9_`])"
+    r"(?:[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*(?:[ \-][A-Z][A-Za-z0-9]*)*"
+    r"|[A-Z][A-Z0-9]{1,5}(?:[ \-][A-Z][A-Za-z0-9]*)*)"
+    r"(?![A-Za-z0-9_`])"
+)
+# 带连字符/点号的复合标识符（版本号、文件名），整体包裹不拆分
+_COMPOUND_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_`])[A-Za-z][A-Za-z0-9_]*(?:[-.][A-Za-z0-9_*]+)+(?![A-Za-z0-9_`])"
+)
+# 仓库 slug / 路径（左侧含小写或数字），避免把并列专名误判为路径
+_PATH_SLUG_RE = re.compile(
+    r"(?<![A-Za-z0-9_`])[A-Za-z0-9_.-]*[a-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+(?![A-Za-z0-9_`])"
+)
+_LINK_OR_URL_RE = re.compile(
+    r"!?\[[^\]]*\]\([^)]+\)|https?://[^\s)]+"
+)
+
+
+def wrap_tech_terms(
+    text: str,
+    *,
+    terms: tuple[str, ...] = _TECH_TERMS,
+    include_generic: bool = True,
+) -> str:
+    """把未包裹的英文专业词改成行内代码；跳过代码块、既有行内代码、链接与 URL。
+
+    除固定技术词表外，默认识别 PascalCase/CamelCase 专名与英文缩写，并可传入
+    本次文章动态提取的项目名/竞品名（terms）；标题行由调用方按行跳过。
+    """
     parts = re.split(r"(```.*?```|`[^`\n]*`)", text or "", flags=re.DOTALL)
     out: list[str] = []
     for part in parts:
@@ -1324,18 +1403,32 @@ def wrap_tech_terms(text: str, *, terms: tuple[str, ...] = _TECH_TERMS) -> str:
         ):
             out.append(part)
             continue
-        out.append(_wrap_segment(part, terms))
+        out.append(_wrap_segment(part, terms, include_generic=include_generic))
     return "".join(out)
 
 
-def _wrap_segment(part: str, terms: tuple[str, ...]) -> str:
+def _wrap_segment(part: str, terms: tuple[str, ...], *, include_generic: bool) -> str:
     protected: list[str] = []
-    working = re.sub(
-        r"\]\([^)]+\)|https?://[^\s)]+",
+    working = _LINK_OR_URL_RE.sub(
         lambda match: _stash(protected, match.group(0)),
         part,
     )
-    for term in sorted(terms, key=len, reverse=True):
+    if include_generic:
+        # 复合标识符与仓库 slug 要整体包裹，避免后续按词切碎
+        working = _PATH_SLUG_RE.sub(lambda match: f"`{match.group(0)}`", working)
+        working = _COMPOUND_ID_RE.sub(lambda match: f"`{match.group(0)}`", working)
+    for term in sorted(set(terms), key=len, reverse=True):
+        if not term or not term[0].isascii():
+            continue
         pattern = re.compile(rf"(?<![A-Za-z0-9_`]){re.escape(term)}(?![A-Za-z0-9_`])")
-        working = pattern.sub(f"`{term}`", working)
+        working = pattern.sub(lambda match, value=term: f"`{value}`", working)
+    if include_generic:
+        working = _PROPER_TERM_RE.sub(
+            lambda match: (
+                match.group(0)
+                if match.group(0) in _TERM_STOPWORDS
+                else f"`{match.group(0)}`"
+            ),
+            working,
+        )
     return re.sub(r"\x00(\d+)\x00", lambda m: protected[int(m.group(1))], working)

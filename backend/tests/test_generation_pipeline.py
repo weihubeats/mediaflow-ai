@@ -561,7 +561,7 @@ async def test_list_jobs_filters_and_prompt_api(client, scripted_provider):
     # Prompt 管理 API：只允许 gen_*，保存后版本提升
     prompt_list = (await client.get("/api/v1/prompts")).json()
     keys = {item["key"] for item in prompt_list["items"]}
-    assert len(keys) == 16 and all(key.startswith("gen_") for key in keys)
+    assert len(keys) == 17 and all(key.startswith("gen_") for key in keys)
     detail = (await client.get("/api/v1/prompts/gen_titles")).json()
     assert detail["key"] == "gen_titles" and detail["content"]
     saved = await client.put(

@@ -359,6 +359,7 @@ class GenerationOrchestrator:
                         evidence_ids.append(evidence_id)
         from mediaflow.generation.stages.images import insert_planned_images
         from mediaflow.generation.stages.writing import _normalize_quick_take
+        from mediaflow.generation.tech_terms import collect_tech_terms, wrap_document_terms
         from mediaflow.generation.text import brand_report
         from mediaflow.generation.writing_profiles import resolve_writing_profile
 
@@ -369,6 +370,10 @@ class GenerationOrchestrator:
         ):
             # 终稿最后一道确定性保险：质量修复可能再塞回重复段落或来源开头
             base_content = _normalize_quick_take(base_content)
+        # 统一落稿前的确定性术语包裹：项目名/竞品名/技术栈一律行内代码，标题保持裸名
+        base_content = wrap_document_terms(
+            base_content, terms=collect_tech_terms(state)
+        )
         with_images = insert_planned_images(base_content, state.image_plan)
         branded = self._apply_fixed_brand(with_images, state)
         content = normalize_markdown(branded).normalized

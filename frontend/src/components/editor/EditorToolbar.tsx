@@ -291,6 +291,7 @@ export function EditorToolbar({
                         filename={asset.filename}
                         width={asset.width}
                         height={asset.height}
+                        pinOnClick={false}
                         className="flex h-14 w-full items-center justify-center bg-white"
                       >
                         <img

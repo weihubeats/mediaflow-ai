@@ -32,6 +32,7 @@ def _topic_to_item(topic) -> TopicItem:  # noqa: ANN001
         url=topic.url,
         metric=topic.metric,
         summary=topic.summary,
+        summary_zh=topic.summary_zh,
         bookmarked=bool(topic.bookmarked),
         category=topic.category or "other",
         language=topic.language or "",
@@ -119,6 +120,22 @@ async def update_status(topic_id: str, request: Request, body: dict) -> TopicIte
         category=(body or {}).get("category"),
     )
     return _topic_to_item(topic)
+
+
+@router.post("/summarize")
+async def summarize_topics(request: Request, body: dict | None = None) -> TaskItem:
+    """为采集摘要生成中文简介/翻译；可指定 topic_ids，或补全全部缺失项。"""
+    container = get_container(request)
+    payload = body or {}
+    topic_ids = payload.get("topic_ids") or []
+    if not isinstance(topic_ids, list):
+        raise ValidationError("topic_ids 必须是数组")
+    task = await container.trending_service.enqueue_summarize(
+        [str(item) for item in topic_ids],
+        force=bool(payload.get("force")),
+        limit=int(payload.get("limit") or 40),
+    )
+    return task_to_item(task)  # type: ignore[arg-type]
 
 
 @router.post("/{topic_id}/analyze")

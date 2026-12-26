@@ -276,6 +276,7 @@ export interface TopicItem {
   url: string;
   metric: number | null;
   summary: string | null;
+  summary_zh: string | null;
   bookmarked: boolean;
   category: string;
   language: string;
@@ -4598,4 +4599,97 @@ export interface LearnedStyleRuleVersionListResponse {
   items: LearnedStyleRuleVersionData[];
   versions: LearnedStyleRuleVersionData[];
   total: number;
+}
+
+// ---- 指令直达出稿（Brief-to-WeChat） ----
+
+export interface BriefMaterialData {
+  kind: "text" | "url";
+  role: "primary" | "reaction" | "fact" | "quote";
+  content: string;
+  url: string;
+  label: string;
+  context_hint: string;
+}
+
+export interface BriefStyleReferenceData {
+  url: string;
+  title: string;
+  content: string;
+}
+
+export interface BriefIntentData {
+  platform: string;
+  article_type: string;
+  title_count: number;
+  title_count_explicit?: boolean;
+  deliverables: string[];
+  goal_text: string;
+}
+
+export interface BriefDefaultsData {
+  style_reference_id: string;
+  style_reference_url: string;
+  style_title: string;
+  style_features: Record<string, unknown>;
+  title_count: number;
+  platform: string;
+  has_style_anchor: boolean;
+}
+
+export interface ParsedBriefData {
+  intent: BriefIntentData;
+  materials: BriefMaterialData[];
+  style_reference: BriefStyleReferenceData | null;
+  warnings: string[];
+}
+
+export interface BriefTitleCandidate {
+  id: string;
+  title: string;
+  category?: string;
+  formula?: string;
+  explanation?: string;
+  score?: number;
+  recommended?: boolean;
+  selected?: boolean;
+  risk_flags?: string[];
+}
+
+export interface BriefResultData {
+  article_id: string;
+  job_id: string;
+  title: string;
+  titles: BriefTitleCandidate[];
+  title_count: number;
+  markdown: string;
+  preview_html: string;
+  wechat_html: string;
+  plain_text: string;
+  copy_guard: {
+    article_version_no: number | null;
+    article_updated_at: string | null;
+    reference_status: string | null;
+    publishable: boolean | null;
+  };
+  quality: Record<string, unknown>;
+  warnings: string[];
+}
+
+export interface BriefData {
+  id: string;
+  status: "draft" | "queued" | "running" | "succeeded" | "failed";
+  raw_instruction: string;
+  parsed: ParsedBriefData;
+  source_ids: string[];
+  style_reference_id: string | null;
+  style_features: Record<string, unknown>;
+  warnings: string[];
+  result: BriefResultData;
+  task_id: string | null;
+  job_id: string | null;
+  article_id: string | null;
+  error_message: string | null;
+  created_at: string | null;
+  updated_at: string | null;
 }

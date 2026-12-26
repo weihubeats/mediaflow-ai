@@ -36,6 +36,8 @@ describe("Prompt 07 前端轮询", () => {
       await vi.advanceTimersByTimeAsync(10);
     });
     expect(screen.getByText(/0 张/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls[0][0]).toContain("category=manual");
+    expect(screen.getByRole("button", { name: "主动下载" })).toHaveClass("bg-primary");
     const initialCalls = fetchMock.mock.calls.length;
     expect(initialCalls).toBe(1);
 

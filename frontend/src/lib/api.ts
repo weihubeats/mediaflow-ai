@@ -58,6 +58,27 @@ const del = <T>(path: string) => request<T>(path, { method: "DELETE" });
 export const api = {
   // health / system / publish
   health: () => get<{ status: string; version: string }>("/api/v1/health"),
+
+  // 指令直达出稿（Brief-to-WeChat）
+  parseBrief: (raw_instruction: string) =>
+    post<import("./types").ParsedBriefData>("/api/v1/briefs/parse", { raw_instruction }),
+  createBrief: (raw_instruction: string, auto_start = true) =>
+    post<import("./types").BriefData>("/api/v1/briefs", { raw_instruction, auto_start }),
+  getBrief: (id: string) =>
+    get<import("./types").BriefData>(`/api/v1/briefs/${encodeURIComponent(id)}`),
+  getBriefDefaults: () => get<import("./types").BriefDefaultsData>("/api/v1/briefs/defaults"),
+  saveBriefDefaults: (body: {
+    style_reference_id?: string;
+    style_reference_url?: string;
+    title_count?: number;
+    platform?: string;
+    clear_style_anchor?: boolean;
+  }) => put<import("./types").BriefDefaultsData>("/api/v1/briefs/defaults", body),
+  startBrief: (id: string, parsed?: import("./types").ParsedBriefData) =>
+    post<import("./types").BriefData>(
+      `/api/v1/briefs/${encodeURIComponent(id)}/start`,
+      parsed ? { parsed } : {},
+    ),
   systemInfo: () => get<import("./types").SystemInfo>("/api/v1/system/info"),
   createBackup: () => post<{ filename: string; integrity: string }>("/api/v1/system/backup"),
   listBackups: () => get<import("./types").BackupInfo[]>("/api/v1/system/backups"),
@@ -516,6 +537,11 @@ export const api = {
     post<import("./types").TaskItem>(`/api/v1/trending/${topicId}/compose`),
   exploreTrending: (topicId: string) =>
     post<import("./types").TaskItem>(`/api/v1/trending/${topicId}/explore`),
+  summarizeTrending: (topicIds?: string[], force?: boolean) =>
+    post<import("./types").TaskItem>("/api/v1/trending/summarize", {
+      topic_ids: topicIds ?? [],
+      force: Boolean(force),
+    }),
 
   // settings
   getSettings: () => get<Record<string, unknown>>("/api/v1/settings"),

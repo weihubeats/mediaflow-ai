@@ -242,11 +242,9 @@ def _evidence_mentions(tokens: list[str], store: EvidenceStore | None) -> list[s
 
 # ---- 硬事实核验：数字、标识符、路径必须逐字出现在证据里 ----
 
-# 通用技术名词不作为「可核验硬 token」，否则任何句子都会因为出现 VS/Rust/API 被判成「需确认」
+# 通用技术名词（语言/协议/平台/文件格式/通用缩写）不作为「可核验硬 token」，
+# 否则任何句子都会因为出现通用技术词被判成「需确认」；具体产品名不在此白名单
 _GENERIC_HARD_TOKENS = {
-    "vs",
-    "vs code",
-    "vscode",
     "api",
     "rust",
     "json",
@@ -273,8 +271,6 @@ _GENERIC_HARD_TOKENS = {
     "ux",
     "ai",
     "wasm",
-    "microsoft",
-    "zed",
     "editor",
     "markdown",
     "svg",
@@ -287,31 +283,24 @@ _GENERIC_HARD_TOKENS = {
     "mb",
     "gb",
     "ms",
-    "vsix",
     "ide",
     "sdk",
     "llm",
-    "gpt",
     "mcp",
     "javascript",
     "typescript",
     "python",
     "node",
-    "bun",
     "ios",
-    "appimage",
     "deb",
     "rpm",
-    "flatpak",
-    "snap",
-    "nix",
 }
 
 _HARD_NUMBER_RE = re.compile(r"\$?\d[\d,]*(?:\.\d+)*")
 _HARD_IDENT_RE = re.compile(
-    r"[A-Za-z][A-Za-z0-9]*(?:[._/-][A-Za-z0-9]+)+"  # 路径 / 包名 / 点分标识符
-    r"|[a-z]+[A-Z][A-Za-z0-9]*"  # 驼峰：rscodeWasm / anchorSelect
-    r"|[A-Z]{2,}[A-Za-z0-9]*"  # 全大写缩写：GPUI / VSIX
+    r"\b[A-Za-z][A-Za-z0-9]*(?:[._/-][A-Za-z0-9]+)+\b"  # 路径 / 包名 / 点分标识符
+    r"|\b[a-z]+[A-Z][A-Za-z0-9]*\b"  # 驼峰标识符（词边界避免把 TypeScript 截成 ypeScript）
+    r"|\b[A-Z]{2,}[A-Za-z0-9]*\b"  # 全大写缩写（如 API / SDK / CLI 等通用技术缩写）
 )
 _BACKTICK_TOKEN_RE = re.compile(r"`([^`\s]{2,80})`")
 
@@ -489,7 +478,7 @@ def _meta_discourse_phrases(text: str) -> list[str]:
 
 
 def _opening_subject_names(store: EvidenceStore | None) -> list[str]:
-    """从项目定位证据里取文章对象名（如 rokartur/rscode → rscode），取不到则跳过检查。"""
+    """从项目定位证据里取文章对象名（如 owner/repo → repo），取不到则跳过检查。"""
     names: list[str] = []
     if store is None:
         return names
@@ -1277,10 +1266,15 @@ class FinalQualityGateStage(Stage):
                 in {"quality_source_qualification_repetition", "quality_repeated_disclaimer"}
             )
         ]
-        if source_targets and resolve_writing_profile(config).key != "quick_take":
+        if source_targets:
             before = content
+            # 轻量推荐对来源限定有严格上限，自动修订只允许删减机械重复，
+            # 不允许向假设场景/判断段落新注入「按项目 README 的说法」这类前缀
             fixed_content, changes = apply_source_expression_revision(
-                content, store, issues=source_targets
+                content,
+                store,
+                issues=source_targets,
+                allow_inserts=resolve_writing_profile(config).key != "quick_take",
             )
             changed = fixed_content != before
             if changed:
@@ -1333,7 +1327,7 @@ class FinalQualityGateStage(Stage):
                 "quality_paraphrased_paragraph",
             }
         ]
-        if duplicate_targets and resolve_writing_profile(config).key != "quick_take":
+        if duplicate_targets:
             before = content
             duplicate_report = current_diag["duplicates"]
             fixed_content, _changes = apply_duplicate_viewpoint_revision(
@@ -1658,6 +1652,15 @@ class FinalQualityGateStage(Stage):
 
         # 文章形态：轻量推荐不把“表述范围需确认”当作阻断，只提示；并做形态达成度检查
         writing_profile = resolve_writing_profile(config)
+        if writing_profile.key == "quick_take":
+            # 与 publishing 阶段使用同一终稿确定性规范化，避免门禁基于旧文本
+            # 误判来源限定/章节形态（例如 publishing 会收口多余的来源开头）
+            from mediaflow.generation.stages.writing import _normalize_quick_take
+
+            normalized_final = _normalize_quick_take(content)
+            if normalized_final != content:
+                content = normalized_final
+                current_diag = refresh_diagnostics(content)
         if not writing_profile.gate_strict_factual:
             soften = {
                 "overclaimed_claim",
@@ -1670,6 +1673,8 @@ class FinalQualityGateStage(Stage):
                 else issue
                 for issue in all_issues
             ]
+        # 形态硬阈值：轻量推荐的结构与来源限定不达标必须阻断，字数仍由用户决定、不参与阻断
+        profile_hard_keys = {"sections", "source_qualifiers"}
         for check in (
             profile_checks(
                 content,
@@ -1679,11 +1684,12 @@ class FinalQualityGateStage(Stage):
             if writing_profile.key == "quick_take"
             else []
         ):
+            is_hard = check["key"] in profile_hard_keys
             all_issues.append(
                 QualityIssue(
                     category="editorial",
                     code=f"profile_{check['key']}",
-                    severity="warning",
+                    severity="blocker" if is_hard else "warning",
                     location="全文",
                     message=check["message"],
                     fix_suggestion="按文章形态要求调整篇幅、章节数、段落密度或必备要素",

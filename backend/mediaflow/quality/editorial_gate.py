@@ -73,10 +73,10 @@ _READER_VALUE_MARKERS = re.compile(
     r"行动|直接给你|结论"
 )
 _TECH_MARKERS = re.compile(
-    r"Rust|Python|TypeScript|JavaScript|Java|Go\b|C\+\+|Tauri|架构|模块|源码|"
+    r"Rust|Python|TypeScript|JavaScript|Java|Go\b|C\+\+|架构|模块|源码|"
     r"实现|机制|调用|接口|API|算法|索引|向量|性能|内存|启动|并发|部署|插件|"
     r"Benchmark|基准|测试|缓存|数据库|协议|运行时|编译|SDK|CLI|工作流|"
-    r"扩展点|IDE|HNSW|延迟|吞吐|线程|进程",
+    r"扩展点|IDE|延迟|吞吐|线程|进程",
     re.IGNORECASE,
 )
 _TUTORIAL_PREREQ_RE = re.compile(r"前置|准备|环境|版本|依赖|要求|需要先|Prerequisite|Requirements", re.IGNORECASE)
@@ -1226,6 +1226,7 @@ def apply_source_expression_revision(
     store: EvidenceStore | None,
     *,
     issues: list[QualityIssue] | None = None,
+    allow_inserts: bool = True,
 ) -> tuple[str, list[dict[str, str]]]:
     """只处理来源表达重复：保留首次自然来源与全部数字；返回局部变更列表。"""
     if issues is None:
@@ -1233,7 +1234,7 @@ def apply_source_expression_revision(
     if not issues:
         return content, []
     before = content
-    result = refine_source_qualification(content, store)
+    result = refine_source_qualification(content, store, allow_inserts=allow_inserts)
     after = result.content
     changes_raw = list(result.changes)
     # 二次清理 refine 后仍残留的同一来源限定重复：保留首次归属，其余改为自然表达

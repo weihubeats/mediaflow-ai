@@ -495,6 +495,7 @@ class MockProvider(AIProvider):
             "gen_quality_fix": self._quality_fix,
             "gen_paragraph_assist": self._paragraph_assist,
             "gen_trending_analyze": self._trending,
+            "gen_trending_summary_zh": self._trending_summary_zh,
             "gen_titles": self._titles,
         }.get(stage)
         if handler is not None:
@@ -960,7 +961,7 @@ class MockProvider(AIProvider):
                 for match in re.finditer(
                     r"(?:brew\s+install|npm\s+(?:install|i)|pnpm\s+(?:install|add)|"
                     r"yarn\s+add|pip(?:3)?\s+install|cargo\s+install|go\s+install|"
-                    r"git\s+clone|openidea(?:-plugin)?\s+\S+)[^\n，。；;]*",
+                    r"git\s+clone)[^\n，。；;]*",
                     line,
                 ):
                     command = match.group(0).strip()
@@ -1412,6 +1413,18 @@ class MockProvider(AIProvider):
         if start >= 0 and end > start:
             return prompt[start + len("<<<TEXT>>>") : end].strip()
         return "（Mock 段落处理结果）"
+
+    def _trending_summary_zh(self, prompt: str) -> str:
+        title = _line_value(prompt, "素材标题", "热点素材")
+        return json.dumps(
+            {
+                "summary_zh": (
+                    f"「{title}」的中文简介：根据来源简介归纳，"
+                    "保留原有项目名与数字，具体细节请核对来源原文。"
+                )
+            },
+            ensure_ascii=False,
+        )
 
     def _trending(self, prompt: str) -> str:
         title = _line_value(prompt, "素材标题", "热点素材")

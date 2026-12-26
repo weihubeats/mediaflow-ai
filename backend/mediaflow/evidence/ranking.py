@@ -1,24 +1,43 @@
 """证据相关性排序：把「读者决策相关」的事实排到前面。
 
 背景：证据按抽取顺序排列（源码文件在前、README 声明在后），而大纲/改写等阶段
-只取前 N 条摘要，导致模型只能看到 build.rs、CI 配置、patch 这类仓库杂活，
-看不到扩展市场渠道、排除清单、覆盖率、成本、安装命令这些真正决定
+只取前 N 条摘要，导致模型只能看到构建脚本、CI 配置、补丁这类仓库杂活，
+看不到获取渠道、排除清单、量化指标、成本、安装命令这些真正决定
 「值不值得试」的事实。
 
 本模块只做确定性打分，不改 evidence_id，也不删除任何证据；调用方按得分取 top-N。
+所有信号均为跨项目通用的类别/模式，不绑定任何具体项目、产品名或仓库路径。
 """
 
 from __future__ import annotations
 
 import re
 
-from mediaflow.evidence.models import EvidenceItem, EvidenceStore, EvidenceType
+from mediaflow.evidence.models import EvidenceItem, EvidenceStore, EvidenceType, VerificationStatus
+
+_SOURCE_EVIDENCE_TYPES = {
+    EvidenceType.SOURCE_IMPLEMENTATION,
+    EvidenceType.TEST_EVIDENCE,
+    EvidenceType.BENCHMARK_EVIDENCE,
+}
+_SOURCE_VERIFIED_STATUSES = {VerificationStatus.VERIFIED, VerificationStatus.PARTIAL}
+
+
+def is_source_verified(item: EvidenceItem) -> bool:
+    """判定一条证据是否为源码/测试验证过的实现事实。"""
+    if (item.metadata or {}).get("source_verified") is True:
+        return True
+    return (
+        item.evidence_type in _SOURCE_EVIDENCE_TYPES
+        and item.verification_status in _SOURCE_VERIFIED_STATUSES
+    )
+
 
 # 与读者决策直接相关的信号（命中加分）
 _DECISION_SIGNALS: tuple[tuple[re.Pattern[str], float], ...] = (
     (re.compile(r"\b(?:install|download|brew|curl|npm|pnpm|pip|docker|winget|scoop)\b", re.I), 6.0),
     (re.compile(r"下载|安装|上手|快速开始|快速体验|getting started|quick ?start", re.I), 6.0),
-    (re.compile(r"\bopen ?vsx\b|marketplace|gallery|extension host|扩展市场|插件市场|应用商店", re.I), 6.0),
+    (re.compile(r"\b(?:marketplace|registry|distribution|channel)\b|获取渠道|分发渠道|扩展市场|插件市场|应用商店", re.I), 6.0),
     (
         re.compile(
             r"left out|not supported|out of scope|unsupported|known limitation|limitation|caveat|"
@@ -45,7 +64,6 @@ _DECISION_SIGNALS: tuple[tuple[re.Pattern[str], float], ...] = (
         ),
         4.0,
     ),
-    (re.compile(r"\bvs ?code\b|\bzed\b|\bcursor\b|\bneovim\b|\bjetbrains\b|\bsublime\b", re.I), 2.0),
     (re.compile(r"macOS|Windows|Linux|ARM64|x64|Apple Silicon|平台支持", re.I), 1.8),
     (re.compile(r"license|apache|MIT|开源协议|免费|sponsor|赞助|定价", re.I), 1.5),
     (re.compile(r"release notes|releases/latest|changelog|发布说明|更新日志", re.I), 4.0),
@@ -57,15 +75,14 @@ _LOW_VALUE_PATH_SIGNALS: tuple[tuple[re.Pattern[str], float], ...] = (
     (re.compile(r"(^|/)(?:\.github|\.agents|\.gitlab|\.vscode)/", re.I), -7.0),
     (
         re.compile(
-            r"build\.rs|package-app|package-linux|package-windows|embed_(?:windows_)?resources|"
-            r"embed_info_plist|render_app_icons|info\.plist|\.icns\b|\.ico\b|"
-            r"readme-banner|readme-editor",
+            r"(?:^|/)build\.[a-z]+$|packag(?:e|ing)[_-]|embed[_-]|app[_-]?icon|"
+            r"info\.plist|\.icns\b|\.ico\b|banner|readme[_-]editor",
             re.I,
         ),
         -8.0,
     ),
     (re.compile(r"\.patch$|\.diff$|labeler|issue_template|pull_request_template|code_of_conduct", re.I), -6.0),
-    (re.compile(r"port/ledger/units/|port/plans/|port/results/|port/tools/|port/patches/", re.I), -5.0),
+    (re.compile(r"(?:^|/)(?:port|ports|vendor|generated)/", re.I), -5.0),
     (re.compile(r"skills?/|workflows?/|profiles?/|prompts?/|/agents/", re.I), -6.0),
     (re.compile(r"licen[cs]e|notice\.txt|thirdparty", re.I), -4.0),
     (re.compile(r"agents\.md|claude\.md|copilot-instructions|\.cursorrules|release_template", re.I), -9.0),
@@ -75,15 +92,13 @@ _LOW_VALUE_PATH_SIGNALS: tuple[tuple[re.Pattern[str], float], ...] = (
 # README 章节/主题类低价值信号（用于 official_claim 文本）
 _LOW_VALUE_TEXT_SIGNALS: tuple[re.Pattern[str], ...] = (
     re.compile(r"localize|i18n|语言包生成|翻译资源", re.I),
-    re.compile(r"info\.plist|\.icns|图标渲染|资源嵌入|code ?sign|签名", re.I),
-    re.compile(r"xcode|ictool|打包脚本|构建脚本|构建流程|编译期", re.I),
+    re.compile(r"图标渲染|资源嵌入|code ?sign|签名|打包脚本|构建脚本|构建流程|编译期", re.I),
     re.compile(r"贡献指南|contributing|行为准则|code of conduct|安全策略|security\.md", re.I),
     re.compile(r"赞助商|sponsor|二维码|交流群|关注公众号", re.I),
     # 安装流程里的细碎步骤：知道「能装」就够了，不需要把每一步写进文章
     re.compile(
-        r"in the download directory|run the matching command|requires curl|verify a windows download|"
-        r"links to the latest download|shows download progress|sha-?256|webkitgtk|appimage|flatpak|"
-        r"portable zip|\.deb\b|\.rpm\b|smart ?screen|winget|scoop|nix\b",
+        r"in the download directory|run the matching command|verify a .* download|"
+        r"shows download progress|sha-?256|\.deb\b|\.rpm\b|portable zip",
         re.I,
     ),
 )
@@ -175,8 +190,9 @@ def rank_store(
     *,
     limit: int | None = None,
     official_share: float = 0.75,
+    min_source_verified: int = 0,
 ) -> list[EvidenceItem]:
-    """按相关度取证据；限制官方声明占比，保证仍有少量源码/测试证据在场。"""
+    """按相关度取证据；限制官方声明占比，并保证至少 min_source_verified 条源码验证证据在场。"""
     ranked = rank_evidence_items(list(store.items))
     if limit is None or limit >= len(ranked):
         return ranked[:limit] if limit is not None else ranked
@@ -190,9 +206,19 @@ def rank_store(
     picked: list[EvidenceItem] = []
     deferred: list[EvidenceItem] = []
     official_count = 0
+    if min_source_verified > 0:
+        # 先在排序后的序列中预留高位源码验证证据，避免 top-N 摘要全是 README 自述
+        for item in ranked:
+            if len(picked) >= min(min_source_verified, limit):
+                break
+            if is_source_verified(item):
+                picked.append(item)
+    picked_ids = {item.evidence_id for item in picked}
     for item in ranked:
         if len(picked) >= limit:
             break
+        if item.evidence_id in picked_ids:
+            continue
         if item.evidence_type == EvidenceType.OFFICIAL_CLAIM:
             if official_count >= max_official:
                 deferred.append(item)

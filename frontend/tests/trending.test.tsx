@@ -12,6 +12,7 @@ const topic = {
   url: "https://github.com/acme/local-first-kit",
   metric: 1234,
   summary: "A local-first toolkit",
+  summary_zh: "本地优先工具包，帮助开发者在离线场景下管理本地数据。",
   bookmarked: false,
   category: "opensource",
   language: "en",
@@ -98,7 +99,8 @@ describe("Prompt 06 热点探索页面", () => {
     expect(screen.getAllByText("开源项目").length).toBeGreaterThan(0);
     expect(screen.getByText(/热度 78/)).toBeInTheDocument();
     expect(screen.getByText(/原始指标 1234/)).toBeInTheDocument();
-    expect(screen.getByText(/AI 摘要（推断）：中文摘要（模型推断）/)).toBeInTheDocument();
+    expect(screen.getByText(/本地优先工具包，帮助开发者在离线场景下管理本地数据/)).toBeInTheDocument();
+    expect(screen.getByText(/来源原文：A local-first toolkit/)).toBeInTheDocument();
     expect(screen.getByText(/推荐创作角度：解读 acme\/local-first-kit/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /查看 AI 分析/ }));
@@ -251,6 +253,78 @@ describe("Prompt 06 热点探索页面", () => {
         ),
       ).toBe(true);
       expect(screen.getByRole("link", { name: /查看素材 \(1200 字\)/ })).toBeInTheDocument();
+    });
+  });
+});
+
+describe("热点中文简介入口", () => {
+  it("shows per-card Chinese summary action for topics without one and calls summarize API", async () => {
+    const rawTopic = {
+      ...topic,
+      summary_zh: null,
+      ai_summary: null,
+      ai_analysis: null,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      let body: unknown = {};
+      if (url.includes("/api/v1/trending/sources")) {
+        body = [];
+      } else if (url.includes("/api/v1/trending?")) {
+        body = { items: [rawTopic], total: 1, limit: 80, offset: 0 };
+      } else if (url.includes("/api/v1/tasks?")) {
+        body = { items: [], total: 0, limit: 12, offset: 0 };
+      } else if (url.includes("/api/v1/trending/summarize") && method === "POST") {
+        body = {
+          id: "task-zh",
+          type: "trending_summarize_zh",
+          payload: { topic_ids: ["topic-1"] },
+          status: "SUCCESS",
+          priority: 1,
+          progress: 100,
+          attempts: 1,
+          max_attempts: 3,
+          timeout_seconds: 240,
+          result: { processed: 1, updated: 1, failed: 0 },
+        };
+      } else if (url.includes("/api/v1/tasks/task-zh")) {
+        body = {
+          id: "task-zh",
+          type: "trending_summarize_zh",
+          payload: { topic_ids: ["topic-1"] },
+          status: "SUCCESS",
+          priority: 1,
+          progress: 100,
+          attempts: 1,
+          max_attempts: 3,
+          timeout_seconds: 240,
+          result: { processed: 1, updated: 1, failed: 0 },
+        };
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPage();
+    expect(await screen.findByText(/来源摘要：A local-first toolkit/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /AI 中文简介/ }));
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([callUrl, callInit]) =>
+        String(callUrl).includes("/api/v1/trending/summarize") &&
+        (callInit as RequestInit | undefined)?.method === "POST",
+      );
+      expect(call).toBeTruthy();
+      expect(JSON.parse(String((call?.[1] as RequestInit).body))).toEqual({
+        topic_ids: ["topic-1"],
+        force: false,
+      });
+      expect(
+        fetchMock.mock.calls.some(([callUrl]) => String(callUrl).includes("/api/v1/tasks/task-zh")),
+      ).toBe(true);
     });
   });
 });

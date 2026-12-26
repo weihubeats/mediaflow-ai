@@ -10,14 +10,16 @@ afterEach(() => {
 });
 
 describe("HoverImagePreview", () => {
-  it("悬停后自动放大显示原图，并支持 1:1 切换与移出关闭", () => {
+  it("悬停后按原图比例居中放大，支持 1:1 切换与移出关闭", () => {
     vi.useFakeTimers();
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
     render(
       <HoverImagePreview
         src="/files/images/auto/proj/demo.png"
         filename="demo.png"
-        width={1600}
-        height={900}
+        width={374}
+        height={680}
       >
         <img src="/files/images/auto/proj/demo.png" alt="缩略图" />
       </HoverImagePreview>,
@@ -31,13 +33,45 @@ describe("HoverImagePreview", () => {
     const original = screen.getByTestId("hover-image-preview-img");
     expect(preview).toBeInTheDocument();
     expect(original).toHaveAttribute("src", "/files/images/auto/proj/demo.png");
-    expect(screen.getByText("demo.png · 1600×900")).toBeInTheDocument();
+    expect(screen.getByText("demo.png · 374×680")).toBeInTheDocument();
+
+    // 竖图应保持原比例并完整落在视口内，不再出现大片空白或被裁切
+    const style = preview.style;
+    const stage = original.parentElement;
+    expect(stage).not.toBeNull();
+    const stageHeight = Number.parseInt(stage!.style.height, 10);
+    const width = Number.parseInt(style.width, 10);
+    const top = Number.parseInt(style.top, 10);
+    expect(Math.abs(width / stageHeight - 374 / 680)).toBeLessThan(0.02);
+    expect(top).toBeGreaterThanOrEqual(20);
+    expect(top + stageHeight + 44 + 28).toBeLessThanOrEqual(780);
 
     fireEvent.click(screen.getByRole("button", { name: /1:1/ }));
     expect(original.style.maxWidth).toBe("none");
 
     fireEvent.mouseLeave(trigger);
-    act(() => vi.advanceTimersByTime(200));
+    act(() => vi.advanceTimersByTime(400));
+    expect(screen.queryByRole("dialog", { name: "原图预览" })).not.toBeInTheDocument();
+  });
+
+  it("点击缩略图可固定预览，Esc 与关闭按钮可退出", () => {
+    vi.useFakeTimers();
+    render(
+      <HoverImagePreview src="/files/images/manual/2026/12/fixed.png" filename="fixed.png">
+        <img src="/files/images/manual/2026/12/fixed.png" alt="缩略图" />
+      </HoverImagePreview>,
+    );
+
+    const trigger = screen.getByTestId("hover-image-trigger");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "原图预览" })).toBeInTheDocument();
+    expect(screen.getByText(/已固定/)).toBeInTheDocument();
+
+    fireEvent.mouseLeave(trigger);
+    act(() => vi.advanceTimersByTime(500));
+    expect(screen.getByRole("dialog", { name: "原图预览" })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "原图预览" })).not.toBeInTheDocument();
   });
 

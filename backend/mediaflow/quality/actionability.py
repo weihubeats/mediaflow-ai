@@ -62,7 +62,6 @@ _COMMAND_VERBS = {
     "winget", "scoop", "choco", "curl", "wget", "git", "docker", "podman", "make",
     "cmake", "python", "python3", "node", "npx", "deno", "uv", "poetry", "open",
     "code", "vim", "cd", "mkdir", "cp", "mv", "rm", "export", "set", "source",
-    "openidea-plugin", "openidea",
 }
 _INSTALL_RE = re.compile(
     r"(?:^|\s)(?:brew\s+install|brew\s+install\s+--cask|npm\s+(?:install|i)\b|"
@@ -75,12 +74,12 @@ _INSTALL_RE = re.compile(
 _START_RE = re.compile(
     r"(?:^|\s)(?:npm\s+(?:run\s+)?(?:dev|start)|pnpm\s+(?:dev|start)|yarn\s+(?:dev|start)|"
     r"cargo\s+run|go\s+run\b|python(?:3)?\s+[^\s]+\.py|node\s+[^\s]+\.js|"
-    r"uvicorn\s+[^\s]+|docker\s+run\b|\.\/[\w./-]+|openidea(?:-plugin)?\s+[^\n]+)",
+    r"uvicorn\s+[^\s]+|docker\s+run\b|\.\/[\w./-]+)",
     re.IGNORECASE,
 )
 _CONFIG_RE = re.compile(
     r"(?:^|\s)(?:export\s+[A-Z_][A-Z0-9_]*=|git\s+config\b|npm\s+config\s+set\b|"
-    r"pip\s+config\s+set\b|openidea-plugin\s+config\b)",
+    r"pip\s+config\s+set\b)",
     re.IGNORECASE,
 )
 _URL_RE = re.compile(r"https?://[^\s)）>,，。；;\"']+")

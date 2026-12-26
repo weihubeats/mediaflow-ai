@@ -144,6 +144,7 @@ describe("SettingsPage 外部服务配置 UI", () => {
     const calls = stubFetch();
     renderPage();
 
+    fireEvent.click(await screen.findByRole("button", { name: "外部服务与采集凭证" }));
     expect(
       await screen.findByText("公共数据源优先，缺失凭证才需自行配置"),
     ).toBeInTheDocument();
@@ -212,6 +213,7 @@ describe("SettingsPage 外部服务配置 UI", () => {
   it("发布平台凭证以卡片切换，未配置平台提示不会假装发布", async () => {
     const calls = stubFetch();
     renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "发布平台凭证" }));
     await screen.findByText("发布平台凭证（发布中心）");
     expect(screen.getByText("尚未配置真实发布平台")).toBeInTheDocument();
     expect(screen.getByText("仅手动导出")).toBeInTheDocument();

@@ -38,6 +38,37 @@ cd frontend && npm run test && npx tsc -b && npm run build
   `await session.commit()`，忘记提交会导致「看似成功、会话关闭即回滚」
   （SettingsService 踩过）。
 
+## 通用文章生成规范（最高优先级，禁止指定项目编码）
+
+MediaFlow AI 是**通用**的自媒体文章生成工具，不是为任何一个具体项目/仓库定制的生成器。
+所有生产代码（Python、`.j2` Prompt、前端、规则表、词表、证据排序、质量门禁、解析正则）
+**禁止出现按具体项目编写的逻辑或预期**：
+
+- **禁止写死具体项目名、产品名、公司名、仓库 slug、特定文件路径、特定口号或特定项目的示例句**
+  （包括用于「正例/反例」的 Prompt 示例、定位校验期望词、证据排序加分/扣分正则、术语白名单）。
+- **禁止在校验里要求文章必须出现某个语言/框架/工具/基准名**：对象名、定位关键术语、
+  命令、数字、证据引用一律从当次任务的 `task_config` / `EvidenceStore` /
+  `Source.document.metadata` / `project_positioning` **动态派生**，并只做通用契约校验
+  （点名文章对象、不否认素材自带的基准入口、4-7 个 H2、来源限定次数、数字可核对等）。
+- **允许保留的静态词表仅限跨项目通用技术名词**：编程语言、协议、平台、文件格式、
+  通用技术缩写（如 `API`/`CLI`/`README`）。具体产品名、竞品名与项目专属词必须走
+  `generation/tech_terms.py` 的 `collect_terms_from_texts` 动态收集。
+- **通用化判据**：规则对任意题材（工具、库、协议、产品、概念、资讯）都成立；
+  把测试 fixture 换成另一个完全不同领域的项目时，无需改动任何生产代码也应得到同等质量的输出。
+- **测试可以用具体项目名做 fixture**，但断言只能验证通用行为与动态派生结果，
+  不得要求生产代码内置识别某个具体项目；`tests/test_generic_generation.py` 负责
+  扫描生产 Prompt 与代码中的具体项目名硬编码回归。
+- 字数由用户策略决定（`generation/word_policy.py` 默认自由写作），**不得把字数纳入
+  通用形态硬阈值**；硬阈值只针对结构与来源限定这类跨项目契约。
+- **门禁必须基于终稿文本判定**：`final_quality_gate` 内先执行与 `publishing` 相同的
+  `_normalize_quick_take` 确定性收口，否则门禁会对已被后续阶段修正的文本作出过期
+  `BLOCKED`；来源表达自然化在来源限定受限形态下必须 `allow_inserts=False`，只删减
+  机械重复，禁止向假设场景/判断段落注入「按项目 README 的说法」这类前缀。
+- **改研究/证据选择器前先确认调用链**：管线实际调用 `research/engine.py` 的
+  `select_research_modules`（与 `sources/github/research.py` 的同名函数不同），
+  核心源码目录保底与源码证据保底必须落在真实生效的函数和 `gen_quick_take_rewrite`
+  的证据视野里，否则文章只会转述 README。
+
 ## 前端约定
 
 - `@/*` 指向 `src/*`，新增目录无需改配置（alias 已在 vite.config.ts）。

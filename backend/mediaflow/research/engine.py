@@ -37,6 +37,25 @@ _RAW_PATH_RE = re.compile(
 )
 _REFERENCE_HEADINGS = ("参考来源", "参考资料", "参考链接")
 _HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)\s*#*\s*$")
+# 核心源码目录与辅助目录的通用判定（禁止写死任何具体项目名或仓库布局）
+_CORE_SOURCE_DIR_RE = re.compile(
+    r"(?:^|/)(?:src|lib|app|pkg|core|internal|packages|crates|modules|runtime|engine|"
+    r"compiler|validator|client|server)(?:/|$)",
+    re.IGNORECASE,
+)
+_AUXILIARY_DIR_RE = re.compile(
+    r"(?:^|/)(?:examples?|demo|demos|tests?|spec|docs?|site|website|scripts?|tools?|"
+    r"\.github|notebooks?|experimental|benchmarks?|fixtures?|assets?|static|config|configs)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_core_source_module(key: str) -> bool:
+    """判定模块是否承载项目核心实现，而非示例/文档/工具脚本等辅助目录。"""
+    normalized = (key or "").strip().strip("/")
+    if not normalized or _AUXILIARY_DIR_RE.search(normalized):
+        return False
+    return bool(_CORE_SOURCE_DIR_RE.search(normalized))
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -129,11 +148,24 @@ def select_research_modules(
             score += min(1.0, candidate["source_count"] * 0.2)
         if candidate["test_count"] or candidate["benchmark_count"]:
             score += 0.2
+        if _is_core_source_module(str(candidate["key"])):
+            # 核心实现模块提供可核对的机制证据，避免文章只能转述 README
+            score += 1.2
         ranked.append((score, str(candidate["key"]), candidate))
-    if topic_tokens and any(score > 0 for score, _key, _item in ranked):
-        ranked = [entry for entry in ranked if entry[0] > 0]
-    ranked.sort(key=lambda entry: (-entry[0], -len(entry[2]["files"]), entry[1]))
-    return [key for _score, key, _item in ranked[: max(1, strategy.module_budget)]]
+    all_ranked = sorted(
+        ranked, key=lambda entry: (-entry[0], -len(entry[2]["files"]), entry[1])
+    )
+    selected_entries = all_ranked
+    if topic_tokens and any(entry[0] > 0 for entry in all_ranked):
+        selected_entries = [entry for entry in all_ranked if entry[0] > 0]
+    budget = max(1, strategy.module_budget)
+    selected = [key for _score, key, _item in selected_entries[:budget]]
+    if not any(_is_core_source_module(key) for key in selected):
+        for _score, key, _item in all_ranked:
+            if _is_core_source_module(key):
+                selected[-1] = key
+                break
+    return selected
 
 
 def _candidate_paths_for_tasks(

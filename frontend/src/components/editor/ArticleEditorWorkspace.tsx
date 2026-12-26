@@ -524,7 +524,7 @@ export const ArticleEditorWorkspace = forwardRef<
               )}
               onClick={() => setDrawerTab((t) => (t === "paragraph" ? null : "paragraph"))}
             >
-              <Sparkles size={13} /> AI 辅助
+              <Sparkles size={13} /> 段落精修
             </Button>
             <Button
               size="sm"
@@ -536,7 +536,7 @@ export const ArticleEditorWorkspace = forwardRef<
               )}
               onClick={() => setDrawerTab((t) => (t === "full_ai" ? null : "full_ai"))}
             >
-              <Sparkles size={13} /> AI 修改
+              <Sparkles size={13} /> 指令改稿
             </Button>
             <Button
               size="sm"

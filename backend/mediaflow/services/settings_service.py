@@ -35,6 +35,8 @@ SETTING_PRICING = "pricing"
 SETTING_THEMES = "custom_themes"
 # 主题作用域分配：global default_theme + platform/article_type/article overrides
 SETTING_THEME_ASSIGNMENTS = "theme_assignments"
+# 指令出稿默认配置：默认风格锚（范文画像）+ 标题数量等复用偏好
+SETTING_BRIEF_DEFAULTS = "brief_defaults"
 # 调度器内部状态：故意不放进 KNOWN_KEYS，避免出现在设置 API 或被用户覆盖
 SCHEDULER_STATE_KEY = "__scheduler_state"
 KNOWN_KEYS = (
@@ -50,6 +52,7 @@ KNOWN_KEYS = (
     SETTING_PLATFORM_PROFILES,
     SETTING_THEME_ASSIGNMENTS,
     SETTING_THEMES,
+    SETTING_BRIEF_DEFAULTS,
 )
 
 DEFAULT_SETTINGS: dict[str, dict] = {
@@ -134,6 +137,15 @@ DEFAULT_SETTINGS: dict[str, dict] = {
     },
     # 自定义排版主题（安全 JSON token，内置主题不在此存储、不可覆盖）
     SETTING_THEMES: {"themes": []},
+    # 指令出稿默认配置：只影响「指令出稿」，不自动改全局风格规则
+    SETTING_BRIEF_DEFAULTS: {
+        "style_reference_id": "",
+        "style_reference_url": "",
+        "style_title": "",
+        "style_features": {},
+        "title_count": 5,
+        "platform": "wechat",
+    },
 }
 
 # 哪些字段是密钥（API 返回前脱敏）

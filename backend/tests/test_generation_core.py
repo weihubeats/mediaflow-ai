@@ -1025,6 +1025,7 @@ async def test_prompt_store_catalog_render_and_versioning(app):
         "gen_quality_fix",
         "gen_paragraph_assist",
         "gen_trending_analyze",
+        "gen_trending_summary_zh",
         "gen_titles",
     }
     assert all(item["key"].startswith("gen_") for item in catalog)

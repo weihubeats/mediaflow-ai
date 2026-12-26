@@ -35,7 +35,7 @@ _FTS_SUFFIXES = ("_fts", "_fts_data", "_fts_index", "_fts_content", "_fts_docsiz
 _EXTRA_TABLES = {"alembic_version"}
 
 # 启动即被读写的关键表，缺一即视为迁移不完整
-_CRITICAL_TABLES = {"settings", "tasks", "generation_runs", "pipeline_stage_runs", "articles", "sources", "assets"}
+_CRITICAL_TABLES = {"settings", "tasks", "generation_jobs", "generation_stage_runs", "articles", "sources", "assets", "briefs"}
 
 
 def fail(msg: str) -> None:

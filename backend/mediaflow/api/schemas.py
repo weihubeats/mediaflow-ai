@@ -188,6 +188,7 @@ class TopicItem(BaseModel):
     url: str
     metric: int | None
     summary: str | None
+    summary_zh: str | None = None
     bookmarked: bool = False
     category: str = "other"
     language: str = ""

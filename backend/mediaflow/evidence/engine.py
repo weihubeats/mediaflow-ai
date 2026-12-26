@@ -156,10 +156,25 @@ class EvidenceEngine:
         image_alt = _re.search(r"<img[^>]+alt=[\"']([^\"']+)[\"']", readme, _re.IGNORECASE)
         if image_alt and image_alt.group(1).strip():
             lines.append(f"README 横幅定位：{image_alt.group(1).strip()}")
+        # 通用首屏定位句：从 README 开头抽取标语/主张句，不预设任何具体项目名称或技术栈
+        headline_count = 0
+        for line in readme.splitlines()[:40]:
+            stripped = line.strip()
+            if not stripped or _re.match(r"^(?:!\[|\[!\[|<|```|\||[-*+]\s|\d+\.\s)", stripped):
+                continue
+            if "http://" in stripped or "https://" in stripped or "shields.io" in stripped:
+                continue
+            candidate = _re.sub(r"[#>*_`]+", " ", stripped)
+            candidate = _re.sub(r"\s+", " ", candidate).strip()
+            if len(candidate) < 12 or len(candidate) > 180:
+                continue
+            if candidate in lines:
+                continue
+            lines.append(candidate)
+            headline_count += 1
+            if headline_count >= 3:
+                break
         for pattern in (
-            r"[^\n]{0,80}(?:rebuilt in Rust|rewritten in Rust)[^\n]{0,80}",
-            r"[^\n]{0,80}Use your VS Code[^\n]{0,120}",
-            r"[^\n]{0,80}implements the VS Code[^\n]{0,120}",
             r"[^\n]{0,80}\d{1,3}(?:,\d{3})+\s+downloads[^\n]{0,80}",
             r"[^\n]{0,80}Compare[^\n]{0,120}(?:benchmark|release notes)[^\n]{0,80}",
             r"[^\n]{0,80}https?://(?:www\.)?(?!github\.com)[a-z0-9.-]+\.[a-z]{2,}[^\n]{0,40}",

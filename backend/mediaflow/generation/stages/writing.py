@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from mediaflow.evidence import EvidenceStore
-from mediaflow.evidence.ranking import key_decision_facts
+from mediaflow.evidence.ranking import is_source_verified, key_decision_facts, rank_store
 from mediaflow.generation.article_types import (
     definition_for,
     render_article_type_guidance,
@@ -71,7 +71,11 @@ from mediaflow.generation.text import (
     render_research_findings,
 )
 from mediaflow.generation.word_policy import resolve_word_policy
-from mediaflow.generation.writing_profiles import profile_prompt_text, resolve_writing_profile
+from mediaflow.generation.writing_profiles import (
+    profile_checks,
+    profile_prompt_text,
+    resolve_writing_profile,
+)
 from mediaflow.markdown.normalizer import normalize_markdown
 from mediaflow.quality.engine import remove_internal_ids
 
@@ -734,7 +738,7 @@ def _strip_heading_code(text: str) -> str:
 
 
 def _dedupe_repeated_sentences(text: str) -> str:
-    """同一句事实性句子在全文只保留首次出现（跨小节重复的 42、build.rs 等会被删掉）。"""
+    """同一句事实性句子在全文只保留首次出现（跨小节重复的数字、文件路径等会被删掉）。"""
     blocks = [block.strip() for block in re.split(r"\n\s*\n+", text or "") if block.strip()]
     kept: list[str] = []
     seen: set[str] = set()
@@ -898,7 +902,7 @@ def _quick_take_style_problems(text: str) -> list[str]:
     overused = sorted(token for token in tokens if body.count(token) > 5)
     if overused:
         problems.append(
-            "以下证据/数字在正文被反复提及超过 2 次，每个只在最相关的一节展开，其余小节删掉复述："
+            "以下证据/数字在正文被反复提及超过 5 次，每个只在最相关的一节展开，其余小节删掉复述："
             + "、".join(overused[:8])
         )
     audit_terms = ("口径", "可核对", "验证清单", "项目方声称", "不能外推", "证据显示", "证据链")
@@ -917,6 +921,27 @@ def _quick_take_within_contract(
     """轻量推荐输出是否满足形态契约：只需 4-7 个不重复的 H2；字数由用户决定，不设区间。"""
     _ = (text, zh_chars, profile)
     return 4 <= len(headings) <= 7 and len(set(headings)) == len(headings)
+
+
+def _quick_take_positioning_problems(project_positioning: str, content: str) -> list[str]:
+    """通用定位一致性自检：约束只从本次素材的官方定位动态派生，不绑定任何具体项目。"""
+    problems: list[str] = []
+    position = project_positioning or ""
+    subject_match = re.search(r"项目名称：([^\n]+)", position)
+    subject = (subject_match.group(1) if subject_match else "").strip()
+    # 官方定位首行可能带别名/副标题，取最前面的主名称
+    if subject:
+        subject = re.split(r"[（(—\-|:：/]", subject, maxsplit=1)[0].strip()
+    if len(subject) >= 2 and subject not in content:
+        problems.append(f"正文未点名文章对象「{subject}」，请在痛点或「它是什么」一节自然点名")
+    if re.search(r"benchmark|基准|性能对比|release notes|发布页", position, re.I) and re.search(
+        r"没有性能(?:对比|基准|数据)|无性能(?:对比|基准)|缺少性能(?:对比|基准)", content
+    ):
+        problems.append(
+            "官方材料提供性能/基准入口，禁止断言「没有性能对比/基准」，"
+            "应指向原始发布页或按素材实际口径陈述"
+        )
+    return problems
 
 
 async def _run_quick_take_rewrite(
@@ -944,6 +969,17 @@ async def _run_quick_take_rewrite(
     for item in key_fact_items:
         if item.evidence_id not in evidence_ids:
             evidence_ids.append(item.evidence_id)
+    # 重写视野保底纳入源码验证证据，避免证据清单被 README 声明占满
+    source_verified_in_scope = sum(
+        1 for item in store.items if item.evidence_id in evidence_ids and is_source_verified(item)
+    )
+    if source_verified_in_scope < 4:
+        for item in rank_store(store, limit=24, min_source_verified=4):
+            if is_source_verified(item) and item.evidence_id not in evidence_ids:
+                evidence_ids.append(item.evidence_id)
+                source_verified_in_scope += 1
+                if source_verified_in_scope >= 4:
+                    break
     positioning_items = [
         item
         for item in store.items
@@ -981,7 +1017,7 @@ async def _run_quick_take_rewrite(
     cleaned, zh_chars, headings = "", 0, []
     payload: dict[str, Any] = {}
     correction = ""
-    for _attempt in range(3):
+    for attempt in range(5):
         variables["length_correction"] = correction
         try:
             payload, _ = await runtime.complete_json("gen_quick_take_rewrite", variables)
@@ -1008,30 +1044,34 @@ async def _run_quick_take_rewrite(
             problems.append("出现了素材里没有的数字：" + "、".join(invented[:8]))
         problems.extend(_quick_take_style_problems(cleaned))
         if project_positioning:
-            if not re.search(r"Rust|rust", cleaned):
-                problems.append("正文没有出现官方定位里的 Rust 原生实现描述，必须按项目官方定位说明它是什么")
-            if "Benchmark" in project_positioning or "benchmark" in project_positioning:
-                if re.search(r"没有性能(?:对比|基准)|无性能(?:对比|基准)|缺少性能(?:对比|基准)", cleaned):
-                    problems.append(
-                        "项目官方材料提供 Benchmark 入口，禁止写「没有性能对比/基准」，"
-                        "只能给出官方定位或说明数字在发布页"
-                    )
+            problems.extend(_quick_take_positioning_problems(project_positioning, cleaned))
         candidate_title = str(payload.get("title") or "").strip()
         if re.search(r"(没有|无).*(数据|基准)|还值得.*吗", candidate_title):
             problems.append("标题是审计式问句（没有数据/还值得吗），请改成点出读者痛点或收益的陈述句")
         if re.match(r"^(我的判断|判断|结论|总结|复盘)\s*[：:]", candidate_title):
             problems.append("标题不要以「我的判断/结论」这类栏目词开头，直接写吸引人的主题")
-        if (
-            ("Visual Studio Code" in project_positioning or "VS Code" in project_positioning)
-            and "VS Code" not in candidate_title
-        ):
-            problems.append(
-                "标题必须提到读者熟悉的 VS Code，并说明 RSCode 和它的关系"
-                "（如「基于 Rust 重写的 VS Code 值得试用吗」）"
+        if profile.max_source_qualifiers:
+            qualifier_count = len(
+                re.findall(
+                    r"项目方(?:声称|文档)|项目\s*README\s*(?:还提到|提到|介绍|显示|写着)|"
+                    r"README\s*(?:还提到|里写着|里提到)|源码显示|从源码看|源码里能看到|【推断】",
+                    cleaned,
+                )
             )
+            if qualifier_count > profile.max_source_qualifiers:
+                problems.append(
+                    f"来源限定出现 {qualifier_count} 次，{profile.label}要求不超过 "
+                    f"{profile.max_source_qualifiers} 次（首次与文末各一次为宜）"
+                )
         if not problems:
             break
         correction = "上一版存在以下问题，请修正后整篇重写：" + "；".join(problems) + "。"
+        if attempt >= 2:
+            correction += (
+                "这是最后一次整篇重写机会：必须输出 4-7 个不重复的 ## 小节，"
+                "正文只写素材中真实存在的事实与命令，不再使用审计腔词或机械来源限定，"
+                "禁止退回逐段修补或输出多层级 ### 罗列。"
+            )
     else:
         return None
     if _quick_take_invented_numbers(
@@ -1159,6 +1199,9 @@ class EditorialRevisionStage(Stage):
             )
         if quick_report is not None:
             return quick_report
+        fallback_notes: list[str] = []
+        if resolve_writing_profile(config).key == "quick_take":
+            fallback_notes.append("轻量推荐整篇重写未满足形态契约，已回退到局部编辑修订")
         task_results: list[EditTaskResult] = []
         all_changes: list[RevisionChange] = []
         all_violations: list[RevisionFactViolation] = []
@@ -1614,12 +1657,22 @@ class EditorialRevisionStage(Stage):
             author_profile=inputs.author_profile,
             target_audience=config.target_audience or brief.target_reader,
         )
+        if fallback_notes:
+            profile = resolve_writing_profile(config)
+            fallback_checks = profile_checks(
+                current_content,
+                profile,
+                enforce_length=resolve_word_policy(config).enforced,
+            )
+            for check in fallback_checks:
+                if check["key"] in {"sections", "source_qualifiers", "scaffolding"}:
+                    fallback_notes.append(f"回退产物形态未达标：{check['message']}")
         return RevisionReport(
             content=current_content,
             title=current_title,
             changes=all_changes,
             word_count=count_words(current_content),
-            notes=report_notes[:30],
+            notes=(report_notes + fallback_notes)[:30],
             fact_ledger=ledger,
             task_results=task_results,
             failed_changes=all_violations,

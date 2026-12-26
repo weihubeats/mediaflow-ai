@@ -176,6 +176,7 @@ describe("SettingsPage 热点采集 UI 优化", () => {
   it("以卡片组织来源与调度，支持 RSS/Reddit 配置并保存完整载荷", async () => {
     const calls = stubFetch({ trending: baseTrending() });
     renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "热点采集" }));
 
     expect(await screen.findByText("定时采集运行中 · 每 3 小时")).toBeInTheDocument();
     expect(screen.getByText("已启用 3 个来源")).toBeInTheDocument();
@@ -256,6 +257,7 @@ describe("SettingsPage 热点采集 UI 优化", () => {
       }),
     });
     renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "热点采集" }));
 
     expect(await screen.findByText(/1 个来源缺少配置/)).toBeInTheDocument();
     expect(screen.getByText("Token 已配置")).toBeInTheDocument();
@@ -269,7 +271,7 @@ describe("SettingsPage 热点采集 UI 优化", () => {
     const xQueryInput = (await screen.findByLabelText("搜索查询")) as HTMLInputElement;
     expect(xQueryInput.value).toBe("(AI OR opensource) -is:retweet");
     expect(screen.getAllByText("缺少 Bearer Token").length).toBeGreaterThan(0);
-    const tokenLink = screen.getByRole("link", { name: /前往下方 X \/ Twitter 设置填写 Token/ });
+    const tokenLink = screen.getByRole("link", { name: /前往 X \/ Twitter 设置填写 Token/ });
     expect(tokenLink).toHaveAttribute("href", "#settings-twitter");
 
     fireEvent.click(screen.getByRole("button", { name: "AI agent" }));

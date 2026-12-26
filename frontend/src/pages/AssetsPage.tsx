@@ -25,7 +25,7 @@ export function AssetsPage() {
   const [url, setUrl] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("");
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("manual");
   const [projectFilter, setProjectFilter] = useState("");
 
   const assets = useQuery({
@@ -81,7 +81,7 @@ export function AssetsPage() {
         <div>
           <h1 className="text-xl font-bold">图片资产</h1>
           <p className="mt-0.5 text-xs text-muted">
-            {visible.length} / {assets.data?.total ?? 0} 张 · 悬停放大查看原图，支持下载 · 自动采集按项目分目录，主动下载独立存放，同图自动去重复用
+            当前分类 {visible.length} 张 / 共 {assets.data?.total ?? 0} 张 · 悬停放大查看原图，点击固定 · 自动采集按项目分目录，主动下载独立存放，同图自动去重复用
           </p>
         </div>
       </div>
@@ -209,7 +209,14 @@ export function AssetsPage() {
           ))}
         </div>
       ) : (
-        <EmptyState title="素材库为空" hint="粘贴图片 URL 下载，或在文章编辑器里插入" />
+        <EmptyState
+          title={categoryFilter === "auto" ? "暂无自动采集图片" : "暂无主动下载图片"}
+          hint={
+            categoryFilter === "auto"
+              ? "生成文章时自动采集的图片会按项目归档在这里"
+              : "粘贴图片 URL 下载，或在文章编辑器里插入"
+          }
+        />
       )}
 
       <ConfirmDialog

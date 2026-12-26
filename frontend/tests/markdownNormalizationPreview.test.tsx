@@ -191,4 +191,27 @@ describe("Markdown 规范化预览面板", () => {
     );
     expect(screen.getByTestId("markdown-heading-outline")).toHaveTextContent("H3错误标题");
   });
+
+  it("编辑器内质量检查默认收起，展开后才显示明细", () => {
+    const result = buildResult();
+    renderWithClient(
+      <ArticleRendererPreview
+        markdown={ORIGINAL}
+        title="排版验收"
+        platform="wechat"
+        result={result}
+        testId="editor-quality-preview"
+        qualityDefaultOpen={false}
+      />,
+    );
+
+    expect(screen.getByTestId("editor-quality-preview-iframe")).toBeTruthy();
+    const panel = screen.getByTestId("markdown-quality-panel");
+    expect(panel).toHaveAttribute("data-open", "false");
+    expect(screen.queryByTestId("markdown-heading-outline")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /质量检查/ }));
+    expect(panel).toHaveAttribute("data-open", "true");
+    expect(screen.getByTestId("markdown-heading-outline")).toHaveTextContent("H3错误标题");
+  });
 });

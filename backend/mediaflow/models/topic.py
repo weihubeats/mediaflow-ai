@@ -20,6 +20,7 @@ class TrendingTopic(Base, UUIDPkMixin, TimestampMixin):
     url_hash: Mapped[str] = mapped_column(String(64), index=True)
     metric: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 来源原始热度
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_zh: Mapped[str | None] = mapped_column(Text, nullable=True)  # 采集后 AI 中文简介/翻译
     bookmarked: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     category: Mapped[str] = mapped_column(String(32), default="other", index=True)
     language: Mapped[str] = mapped_column(String(16), default="")

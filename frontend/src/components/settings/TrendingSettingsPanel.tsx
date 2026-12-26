@@ -500,6 +500,7 @@ interface TrendingSettingsPanelProps {
   saved: TrendingSettings;
   sources: SourceInfo[];
   twitterToken: string;
+  githubToken: string;
   rssText: string;
   customRssText: string;
   onChange: (patch: Partial<TrendingSettings>) => void;
@@ -515,6 +516,7 @@ export function TrendingSettingsPanel({
   saved,
   sources,
   twitterToken,
+  githubToken,
   rssText,
   customRssText,
   onChange,
@@ -852,6 +854,36 @@ export function TrendingSettingsPanel({
       </p>
 
       {/* 来源详细配置 */}
+      {activeSources.has("github") && (
+        <div
+          className={cn(
+            "mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-[12px]",
+            githubToken.trim()
+              ? "border-success/25 bg-success-bg/40"
+              : "border-warning/30 bg-warning-bg/40",
+          )}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            {githubToken.trim() ? (
+              <CheckCircle2 size={14} className="shrink-0 text-success" />
+            ) : (
+              <AlertTriangle size={14} className="shrink-0 text-warning" />
+            )}
+            <span>
+              {githubToken.trim()
+                ? "GitHub Token 已配置，API 限额提升至 5,000 次/小时"
+                : "GitHub 采集未配置 Token：匿名 API 仅 60 次/小时，批量采集容易触发限流"}
+            </span>
+          </div>
+          <a
+            href="#settings-github"
+            className="shrink-0 text-[11px] font-medium text-primary hover:underline"
+          >
+            {githubToken.trim() ? "管理 GitHub Token" : "前往配置 GitHub Token →"}
+          </a>
+        </div>
+      )}
+
       {showConfigArea && (
         <div className="mb-4">
           <div className="mb-2 text-[12px] font-medium text-foreground">来源详细配置</div>
@@ -1030,7 +1062,7 @@ export function TrendingSettingsPanel({
                               href="#settings-twitter"
                               className="mt-1 inline-block text-[11px] text-primary hover:underline"
                             >
-                              前往下方 X / Twitter 设置填写 Token
+                              前往 X / Twitter 设置填写 Token
                             </a>
                           </div>
                         </div>

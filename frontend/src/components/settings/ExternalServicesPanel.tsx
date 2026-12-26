@@ -208,7 +208,10 @@ export function ExternalServicesPanel({
 
   useEffect(() => {
     const syncFromHash = () => {
-      if (window.location.hash === "#settings-twitter") setActive("twitter");
+      const hash = window.location.hash;
+      if (hash === "#settings-github") setActive("github");
+      else if (hash === "#settings-reader") setActive("reader");
+      else if (hash === "#settings-twitter") setActive("twitter");
     };
     syncFromHash();
     window.addEventListener("hashchange", syncFromHash);

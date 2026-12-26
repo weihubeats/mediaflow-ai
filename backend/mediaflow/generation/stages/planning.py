@@ -978,7 +978,9 @@ class AnglePlanningStage(Stage):
                 "word_guidance": resolve_word_policy(config).guidance(),
                 "platform": config.platform,
                 "research_findings": render_research_findings(report),
-                "evidence_digest": render_evidence_digest(store, limit=24),
+                "evidence_digest": render_evidence_digest(
+                    store, limit=24, min_source_verified=4
+                ),
             },
         )
         angle = str(payload.get("angle") or "").strip()

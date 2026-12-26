@@ -53,7 +53,7 @@ export function RenderDocumentFrame({
         >
           {!expanded && (
             <div className="flex shrink-0 items-center justify-center bg-slate-900 py-1 text-[10px] font-medium text-white/80">
-              公众号阅读效果预览 · 375px 窄屏
+              公众号 · 375px
             </div>
           )}
           <iframe
@@ -78,10 +78,6 @@ export function RenderDocumentFrame({
         className,
       )}
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-slate-50 px-3 py-1 text-[10.5px] text-slate-500">
-        <span className="font-medium text-slate-600">{title ?? "文章预览"}</span>
-        <span>桌面阅读预览</span>
-      </div>
       <iframe
         data-testid={`${testId}-iframe`}
         title={title ?? "文章预览"}
@@ -117,6 +113,8 @@ export interface ArticleRendererPreviewProps {
   result?: RenderPreviewResult | null;
   /** 是否展示 Markdown 源码/公众号效果/校验与规范化 Diff 面板 */
   showQualityPanel?: boolean;
+  /** 质量面板初始是否展开：编辑器内默认收起，把高度让给文章预览 */
+  qualityDefaultOpen?: boolean;
 }
 
 /**
@@ -142,6 +140,7 @@ export function ArticleRendererPreview({
   testId = "render-preview",
   result,
   showQualityPanel = true,
+  qualityDefaultOpen = true,
 }: ArticleRendererPreviewProps) {
   const query = useRenderPreview({
     markdown,
@@ -173,19 +172,6 @@ export function ArticleRendererPreview({
       aria-busy={isUpdating}
       className={cn("flex min-h-0 flex-col", fill && "h-full flex-1", className)}
     >
-      {data && (
-        <div
-          data-testid={`${testId}-meta`}
-          className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-border bg-white px-3 py-1 text-[10.5px] text-slate-500"
-        >
-          <span className="font-medium text-slate-700">{data.capabilities?.label ?? platform}</span>
-          <span>主题：{data.theme}</span>
-          <span>
-            输出：{data.capabilities?.html_mode ?? "document"} · {data.format}
-          </span>
-          {data.theme_source ? <span>来源：{data.theme_source}</span> : null}
-        </div>
-      )}
       {degradations.length > 0 && (
         <div
           data-testid={`${testId}-degradations`}
@@ -231,7 +217,8 @@ export function ArticleRendererPreview({
       ) : null}
       {data && showQualityPanel && (
         <MarkdownQualityPanel
-          className="m-3 shrink-0"
+          className="mx-3 mb-3 flex max-h-[44%] min-h-0 shrink-0 flex-col"
+          defaultOpen={qualityDefaultOpen}
           markdown={data.markdown_original ?? markdown}
           renderMarkdown={data.markdown}
           title={title || data.title}

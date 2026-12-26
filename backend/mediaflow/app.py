@@ -177,6 +177,7 @@ class Container:
         )
 
         # 注册 handler 并注入依赖定位器
+        import mediaflow.briefs.service  # noqa: F401
         import mediaflow.generation.service  # noqa: F401
         import mediaflow.services.ai_service  # noqa: F401
         import mediaflow.services.asset_service  # noqa: F401

@@ -115,6 +115,12 @@ PROMPT_TEMPLATE_META: dict[str, dict[str, Any]] = {
         "name": "热点分析",
         "description": "区分热点原始事实与模型推断，生成选题方向。",
     },
+    "gen_trending_summary_zh": {
+        "stage_key": "assist",
+        "stage_label": "写作辅助",
+        "name": "热点中文简介",
+        "description": "把采集到的热点标题与来源简介翻译/归纳为中文简介，不编造素材之外的细节。",
+    },
 }
 
 PROMPT_VARIABLE_META: dict[str, dict[str, Any]] = {

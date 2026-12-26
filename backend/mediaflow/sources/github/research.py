@@ -1118,6 +1118,19 @@ def _build_findings(
     return findings
 
 
+_AUXILIARY_DIR_RE = re.compile(
+    r"(?:^|/)(?:tests?|examples?|samples?|docs?|scripts?|fixtures?|benchmarks?|experimental|experiments)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_core_source_path(path: str, module: dict[str, Any] | None = None) -> bool:
+    """通用判定：位于浅层源码目录、非测试/示例/文档/脚本的模块视为核心实现。"""
+    if not path or (module or {}).get("is_test"):
+        return False
+    return path.count("/") <= 3 and not _AUXILIARY_DIR_RE.search(path)
+
+
 def select_research_modules(
     modules: list[dict[str, Any]],
     topic_text: str = "",
@@ -1130,10 +1143,11 @@ def select_research_modules(
         return []
     topic_tokens = _tokens(topic_text or "")
     if not topic_tokens:
-        # 没有选题信息：只选结构最丰富的少量核心模块，而不是全仓展开
+        # 没有选题信息：优先核心源码目录，再按结构丰富度选少量模块，而不是全仓展开
         ranked = sorted(
             candidates,
             key=lambda item: (
+                not _is_core_source_path(str(item.get("path") or ""), item),
                 bool(item.get("is_test")),
                 -int(item.get("symbol_count") or 0),
                 item.get("path") or "",
@@ -1141,7 +1155,7 @@ def select_research_modules(
         )
         selected = ranked[: max(1, min(limit, 4))]
         return [
-            {**module, "selection_score": 0.0, "selection_reason": "未指定选题，选择结构最丰富的核心模块"}
+            {**module, "selection_score": 0.0, "selection_reason": "未指定选题，选择核心源码中结构最丰富的模块"}
             for module in selected
         ]
     scored: list[tuple[float, str, dict[str, Any], list[str]]] = []
@@ -1166,6 +1180,11 @@ def select_research_modules(
             reasons.append("符号匹配选题：" + "、".join(symbol_hits[:3]))
         if overlap:
             reasons.append("模块内容与选题共享关键词：" + "、".join(sorted(overlap)[:4]))
+        if _is_core_source_path(path, module):
+            score += 1.0
+            reasons.append("核心源码目录")
+        elif _AUXILIARY_DIR_RE.search(path):
+            score -= 0.5
         if module.get("benchmarks"):
             score += 0.8
         if module.get("is_test"):
@@ -1180,6 +1199,12 @@ def select_research_modules(
         return select_research_modules(candidates, "", limit=limit)
     scored.sort(key=lambda item: (-item[0], -int(item[2].get("symbol_count") or 0), item[1]))
     selected = scored[: max(1, limit)]
+    # 避免选题关键词只命中示例/文档目录，导致核心实现完全缺席
+    if not any(_is_core_source_path(str(item[2].get("path") or ""), item[2]) for item in selected):
+        for entry in scored:
+            if _is_core_source_path(str(entry[2].get("path") or ""), entry[2]):
+                selected[-1] = entry
+                break
     return [
         {
             **module,

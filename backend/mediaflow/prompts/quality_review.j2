@@ -119,10 +119,10 @@ Claim 要求：
 - 为文章中每条重要结论建立 Claim（最多 {{ quality_review_profile.max_claims if quality_review_profile and quality_review_profile.max_claims else 15 }} 条）：
 - claim_type 只能是：DIRECT_FACT（可定位的直接事实）、MEASURED_RESULT（有原始出处的实测结果）、SOURCE_CLAIM（项目作者/README/文档自述）、INFERENCE（AI 推断）、OPINION（作者观点）、UNKNOWN（素材不足）、CONFLICT（证据冲突）
 - 把「README 写着支持 X」「作者声称提升 X%」标为 SOURCE_CLAIM，不要标成 DIRECT_FACT
-- 把「使用 Rust 因此快 40%」「协议允许所以产品支持」这类归因/能力推断标为 INFERENCE，并写 uncertainty_note
-- 性能归因、资源消耗、数值推导：没有 Benchmark 原始出处或未写明计算过程与原始数据来源时一律标为 INFERENCE；不能仅凭 crate 拆分/模块注释推导并行初始化或性能提升，不能仅凭 Preview/实验性 API 推导具体内存节省比例；技术常识只能作背景解释，不得当作本项目实测结果
+- 把「采用某技术/语言因此快 X%」「协议允许所以产品已支持」这类归因/能力推断标为 INFERENCE，并写 uncertainty_note
+- 性能归因、资源消耗、数值推导：没有 Benchmark 原始出处或未写明计算过程与原始数据来源时一律标为 INFERENCE；不能仅凭代码拆分/模块注释推导性能提升，不能仅凭实验性 API 推导具体资源节省比例；技术常识只能作背景解释，不得当作本项目实测结果
 - 六类可读性映射（系统内部仍用上面 7 类）：VERIFIED_FACT=有可靠证据的 DIRECT_FACT；SOURCE_CLAIM=项目/作者自述；MEASURED_RESULT=有测量口径的实测；INFERENCE=推断；OPINION=作者观点；UNKNOWN=无法确认。允许写推断与观点，但必须让四种信息可区分，禁止把后四类伪装成 VERIFIED_FACT
-- 以下情形即使模型标为事实/实测，系统也会确定性降级为 INFERENCE：把 WebAssembly 沙箱/隔离写成「安全保证/让用户放心」；把 README/技术方案写成「成熟产品/生产可用/经过实际验证」；从复现入口推导「同类开源项目不多见」；无证据时把机制名解释成具体实现（如「暖缓存=第二次打开」）
+- 以下情形即使模型标为事实/实测，系统也会确定性降级为 INFERENCE：把沙箱/隔离机制写成「安全保证/让用户放心」；把 README/技术方案写成「成熟产品/生产可用/经过实际验证」；从复现入口推导「同类开源项目不多见」；无证据时把机制名解释成具体效果
 - 上文【跨文章类型公共技术事实规则】与 9 类 technical_claim_type 对所有文章类型同样适用；深度分析/源码解读从严只体现在 Claim 数量与源码路径要求，不放宽技术事实边界。
 - evidence_ids 填关联的事实清单 fact_id（没有就空数组）；source_ids/source_paths 只在有真实来源时填写，不得编造 id 或文件路径
 - excerpt 必须是文章中逐字存在的原文片段（系统会定位校验）

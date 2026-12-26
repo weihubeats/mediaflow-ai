@@ -1,16 +1,63 @@
-import { Download, Maximize2, Minimize2, X } from "lucide-react";
+import { Download, Maximize2, Minimize2, Pin, PinOff, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/Button";
 import { downloadImageFile } from "@/lib/download";
 
-interface PreviewBox {
+const HEADER_HEIGHT = 44;
+const FOOTER_HEIGHT = 28;
+const VIEWPORT_MARGIN = 20;
+
+interface PreviewSize {
+  width: number;
+  stageHeight: number;
   left: number;
   top: number;
-  width: number;
-  maxHeight: number;
 }
+
+function computePreviewSize(
+  viewportWidth: number,
+  viewportHeight: number,
+  ratio: number | null,
+  actualSize: boolean,
+  natural: { width: number; height: number } | null,
+): PreviewSize {
+  const maxStageWidth = Math.max(240, viewportWidth - VIEWPORT_MARGIN * 2);
+  const maxStageHeight = Math.max(
+    180,
+    viewportHeight - VIEWPORT_MARGIN * 2 - HEADER_HEIGHT - FOOTER_HEIGHT,
+  );
+
+  let stageWidth: number;
+  let stageHeight: number;
+
+  if (actualSize && natural) {
+    stageWidth = Math.min(maxStageWidth, natural.width);
+    stageHeight = Math.min(maxStageHeight, natural.height);
+  } else {
+    const safeRatio = ratio && ratio > 0 ? ratio : 1;
+    stageWidth = Math.min(maxStageWidth, maxStageHeight * safeRatio);
+    stageHeight = stageWidth / safeRatio;
+    if (stageHeight > maxStageHeight) {
+      stageHeight = maxStageHeight;
+      stageWidth = stageHeight * safeRatio;
+    }
+  }
+
+  stageWidth = Math.max(160, Math.round(stageWidth));
+  stageHeight = Math.max(120, Math.round(stageHeight));
+  const totalHeight = stageHeight + HEADER_HEIGHT + FOOTER_HEIGHT;
+
+  return {
+    width: stageWidth,
+    stageHeight,
+    left: Math.max(VIEWPORT_MARGIN, Math.round((viewportWidth - stageWidth) / 2)),
+    top: Math.max(VIEWPORT_MARGIN, Math.round((viewportHeight - totalHeight) / 2)),
+  };
+}
+
+const darkToolbarButton = "text-slate-200 hover:bg-white/10 hover:text-white";
 
 export function ImageDownloadButton({
   src,
@@ -48,7 +95,7 @@ export function ImageDownloadButton({
   );
 }
 
-/** 鼠标悬停即放大查看原图（1:1 / 适应窗口切换），支持直接下载原图。 */
+/** 悬停即按原图比例居中放大查看；点击缩略图可固定，支持 1:1 / 适应窗口与下载原图。 */
 export function HoverImagePreview({
   src,
   alt = "",
@@ -56,6 +103,7 @@ export function HoverImagePreview({
   width,
   height,
   downloadable = true,
+  pinOnClick = true,
   onDownloadError,
   className,
   children,
@@ -66,15 +114,18 @@ export function HoverImagePreview({
   width?: number | null;
   height?: number | null;
   downloadable?: boolean;
+  pinOnClick?: boolean;
   onDownloadError?: (message: string) => void;
   className?: string;
   children: React.ReactNode;
 }) {
-  const triggerRef = useRef<HTMLDivElement>(null);
   const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [box, setBox] = useState<PreviewBox | null>(null);
+  const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
   const [actualSize, setActualSize] = useState(false);
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  const [viewport, setViewport] = useState({ width: 1024, height: 768 });
 
   const clearTimers = useCallback(() => {
     if (openTimer.current) clearTimeout(openTimer.current);
@@ -83,111 +134,181 @@ export function HoverImagePreview({
     closeTimer.current = null;
   }, []);
 
-  const close = useCallback(() => {
+  const closeNow = useCallback(() => {
     clearTimers();
-    closeTimer.current = setTimeout(() => setBox(null), 140);
+    setPinned(false);
+    setOpen(false);
+    setActualSize(false);
   }, [clearTimers]);
 
-  const open = useCallback(() => {
-    if (!src || typeof window === "undefined") return;
+  const scheduleClose = useCallback(
+    (delayMs: number) => {
+      if (pinned) return;
+      clearTimers();
+      closeTimer.current = setTimeout(() => {
+        setOpen(false);
+        setActualSize(false);
+      }, delayMs);
+    },
+    [pinned, clearTimers],
+  );
+
+  const openHover = useCallback(() => {
+    if (!src || pinned || typeof window === "undefined") return;
     clearTimers();
-    // 短暂防抖：快速划过网格时不闪弹；停留即实时放大
+    // 短暂防抖：快速划过网格时不闪弹；停留即放大
     openTimer.current = setTimeout(() => {
-      const rect = triggerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const widthPx = Math.min(vw - 32, Math.max(480, Math.min(960, rect.width * 3.5)));
-      let left = rect.right + 12;
-      if (left + widthPx > vw - 16) left = rect.left - widthPx - 12;
-      if (left < 16) left = Math.max(16, (vw - widthPx) / 2);
-      const top = Math.max(16, Math.min(vh - 160, rect.top - 36));
-      setBox({ left, top, width: widthPx, maxHeight: Math.max(220, vh - top - 16) });
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
+      setOpen(true);
     }, 100);
-  }, [src, clearTimers]);
+  }, [src, pinned, clearTimers]);
+
+  useEffect(() => {
+    if (width && height) setNatural({ width, height });
+    else setNatural(null);
+  }, [src, width, height]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeNow();
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, closeNow]);
 
   useEffect(() => clearTimers, [clearTimers]);
-  useEffect(() => {
-    if (!box) setActualSize(false);
-  }, [box]);
+
+  const ratio = natural && natural.height > 0 ? natural.width / natural.height : null;
+  const size = computePreviewSize(viewport.width, viewport.height, ratio, actualSize, natural);
+  const dimensionText = natural ? `${natural.width}×${natural.height}` : "";
+  const titleText = [filename || alt || "原图预览", dimensionText].filter(Boolean).join(" · ");
 
   return (
     <div
-      ref={triggerRef}
       data-testid="hover-image-trigger"
       className={className}
-      onMouseEnter={open}
-      onMouseLeave={close}
+      onMouseEnter={openHover}
+      onMouseLeave={() => scheduleClose(320)}
+      onClick={(event) => {
+        if (!src || !pinOnClick) return;
+        event.stopPropagation();
+        clearTimers();
+        if (pinned) {
+          closeNow();
+        } else {
+          setViewport({ width: window.innerWidth, height: window.innerHeight });
+          setPinned(true);
+          setOpen(true);
+        }
+      }}
+      title={pinOnClick ? "悬停预览原图，点击固定" : undefined}
     >
       {children}
-      {box &&
+      {open &&
         typeof document !== "undefined" &&
         createPortal(
-          <div
-            role="dialog"
-            aria-label="原图预览"
-            data-testid="hover-image-preview"
-            style={{
-              left: box.left,
-              top: box.top,
-              width: box.width,
-              maxHeight: box.maxHeight,
-            }}
-            className="fixed z-[100] flex flex-col overflow-hidden rounded-lg border border-border bg-white shadow-2xl"
-            onMouseEnter={clearTimers}
-            onMouseLeave={close}
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-border px-2.5 py-1.5">
-              <span className="truncate text-[11px] text-muted" title={filename || alt}>
-                {filename || alt || "原图预览"}
-                {width && height ? ` · ${width}×${height}` : ""}
-              </span>
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  title={actualSize ? "适应窗口" : "按 1:1 原图尺寸查看"}
-                  onClick={() => setActualSize((prev) => !prev)}
-                >
-                  {actualSize ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                  <span className="text-[11px]">{actualSize ? "适应" : "1:1"}</span>
-                </Button>
-                {downloadable && (
-                  <ImageDownloadButton
-                    src={src}
-                    filename={filename}
-                    onError={onDownloadError}
-                    compact
-                  />
-                )}
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  aria-label="关闭预览"
-                  onClick={() => setBox(null)}
-                >
-                  <X size={13} />
-                </Button>
-              </div>
-            </div>
+          <div className="fixed inset-0 z-[100]" onClick={(event) => event.stopPropagation()}>
             <div
               className={
-                actualSize
-                  ? "overflow-auto bg-muted-bg"
-                  : "flex items-center justify-center overflow-hidden bg-muted-bg"
+                pinned
+                  ? "absolute inset-0 bg-slate-950/55 backdrop-blur-[2px]"
+                  : "pointer-events-none absolute inset-0 bg-slate-950/35 backdrop-blur-[1px]"
               }
+              onClick={closeNow}
+            />
+            <div
+              role="dialog"
+              aria-label="原图预览"
+              data-testid="hover-image-preview"
+              style={{ left: size.left, top: size.top, width: size.width }}
+              className="absolute flex flex-col overflow-hidden rounded-xl border border-white/15 bg-neutral-900 text-white shadow-[0_24px_80px_rgba(2,6,23,0.45)]"
+              onMouseEnter={clearTimers}
+              onMouseLeave={() => scheduleClose(160)}
             >
-              <img
-                src={src}
-                alt={alt || filename || "原图预览"}
-                data-testid="hover-image-preview-img"
-                style={actualSize ? { maxWidth: "none", maxHeight: "none" } : undefined}
+              <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-white/10 px-3">
+                <span className="truncate text-[12px] text-slate-100" title={titleText}>
+                  {titleText}
+                </span>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className={darkToolbarButton}
+                    title={actualSize ? "适应窗口" : "按 1:1 原图尺寸查看"}
+                    onClick={() => setActualSize((prev) => !prev)}
+                  >
+                    {actualSize ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                    <span className="text-[11px]">{actualSize ? "适应" : "1:1"}</span>
+                  </Button>
+                  {downloadable && (
+                    <ImageDownloadButton
+                      src={src}
+                      filename={filename}
+                      onError={onDownloadError}
+                      compact
+                      className={darkToolbarButton}
+                    />
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className={darkToolbarButton}
+                    title={pinned ? "取消固定" : "固定预览"}
+                    aria-label={pinned ? "取消固定" : "固定预览"}
+                    onClick={() => setPinned((prev) => !prev)}
+                  >
+                    {pinned ? <PinOff size={13} /> : <Pin size={13} />}
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className={`${darkToolbarButton} h-7 w-7`}
+                    aria-label="关闭预览"
+                    onClick={closeNow}
+                  >
+                    <X size={13} />
+                  </Button>
+                </div>
+              </div>
+              <div
+                style={{ height: size.stageHeight }}
                 className={
                   actualSize
-                    ? "block"
-                    : "max-h-[calc(100vh-180px)] max-w-full object-contain"
+                    ? "overflow-auto bg-[#0d1017]"
+                    : "flex items-center justify-center overflow-hidden bg-[#0d1017]"
                 }
-              />
+              >
+                <img
+                  src={src}
+                  alt={alt || filename || "原图预览"}
+                  data-testid="hover-image-preview-img"
+                  onLoad={(event) => {
+                    const img = event.currentTarget;
+                    if (img.naturalWidth && img.naturalHeight) {
+                      setNatural({ width: img.naturalWidth, height: img.naturalHeight });
+                    }
+                  }}
+                  style={
+                    actualSize
+                      ? { maxWidth: "none", maxHeight: "none" }
+                      : { maxWidth: "100%", maxHeight: "100%" }
+                  }
+                  className={actualSize ? "block" : "object-contain"}
+                />
+              </div>
+              <div className="flex h-7 shrink-0 items-center justify-center border-t border-white/10 bg-neutral-900 text-[10px] text-slate-400">
+                {pinned
+                  ? "已固定 · 点击空白处或按 Esc 关闭"
+                  : pinOnClick
+                    ? "点击图片可固定预览 · Esc 关闭"
+                    : "悬停预览 · Esc 关闭"}
+              </div>
             </div>
           </div>,
           document.body,

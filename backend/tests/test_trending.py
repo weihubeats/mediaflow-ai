@@ -843,3 +843,55 @@ async def test_explore_collects_single_topic_without_generating_article(client, 
     updated = (await client.get("/api/v1/trending?source=explore_src")).json()["items"][0]
     assert updated["source_metadata"]["explored_source_id"] == created.json()["id"]
     assert (await client.get("/api/v1/generation/jobs")).json()["total"] == 0
+
+
+async def test_collect_generates_chinese_summary(client):
+    task = await wait_task(
+        client, (await client.post("/api/v1/trending/collect", json={"source": "demo"})).json()["id"]
+    )
+    assert task["status"] == "SUCCESS", task.get("last_error")
+    assert task["result"]["summary_zh"]["updated"] == 8
+    items = (await client.get("/api/v1/trending?source=demo")).json()["items"]
+    assert all(item["summary_zh"] and "中文简介" in item["summary_zh"] for item in items)
+    assert all(item["title"] for item in items)
+
+
+async def test_summarize_endpoint_backfills_existing_topics(client, monkeypatch):
+    from mediaflow.services import trending_service as tmod
+
+    async def _no_auto(self, topic_ids=None, **kwargs):  # noqa: ANN001, ARG002
+        return {"processed": 0, "updated": 0, "failed": 0}
+
+    monkeypatch.setattr(tmod.TrendingService, "summarize_zh", _no_auto)
+    task = await wait_task(
+        client, (await client.post("/api/v1/trending/collect", json={"source": "demo"})).json()["id"]
+    )
+    assert task["status"] == "SUCCESS"
+    before = (await client.get("/api/v1/trending?source=demo")).json()["items"]
+    assert all(item["summary_zh"] is None for item in before)
+
+    monkeypatch.undo()
+    resp = await client.post("/api/v1/trending/summarize", json={"topic_ids": [before[0]["id"]]})
+    assert resp.status_code == 200
+    done = await wait_task(client, resp.json()["id"])
+    assert done["status"] == "SUCCESS", done.get("last_error")
+    assert done["result"]["updated"] == 1
+    after = (await client.get("/api/v1/trending?source=demo")).json()["items"]
+    assert next(item for item in after if item["id"] == before[0]["id"])["summary_zh"]
+    assert sum(bool(item["summary_zh"]) for item in after) == 1
+
+
+async def test_chinese_summary_failure_does_not_fail_collect(client, monkeypatch):
+    from mediaflow.services import trending_service as tmod
+
+    async def _boom(self, topic_ids=None, **kwargs):  # noqa: ANN001, ARG002
+        raise RuntimeError("model down")
+
+    monkeypatch.setattr(tmod.TrendingService, "summarize_zh", _boom)
+    task = await wait_task(
+        client, (await client.post("/api/v1/trending/collect", json={"source": "demo"})).json()["id"]
+    )
+    assert task["status"] == "SUCCESS"
+    assert task["result"]["results"][0]["inserted"] == 8
+    assert task["result"]["summary_zh"]["updated"] == 0
+    assert (await client.get("/api/v1/trending?source=demo")).json()["items"][0]["summary_zh"] is None

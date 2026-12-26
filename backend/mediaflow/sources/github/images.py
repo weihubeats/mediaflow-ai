@@ -292,7 +292,7 @@ def classify_image_role(
         return ImageRole.HERO, 0.8
     if isinstance(width, int) and isinstance(height, int) and width >= 1000 and height <= 480 and width / max(height, 1) >= 3:
         # 宽幅图只有在项目介绍语境下才视为主视觉，避免把性能长图误判为 HERO
-        if section_role == "PROJECT_OVERVIEW" or _hit(heading, ("openidea", "overview", "项目")):
+        if section_role == "PROJECT_OVERVIEW" or _hit(heading, ("overview", "项目", "简介")):
             return ImageRole.HERO, 0.7
 
     # 章节正文上下文（图片本身缺少描述时的次级信号）

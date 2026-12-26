@@ -7,6 +7,7 @@ import {
   EyeOff,
   Flame,
   FolderOpen,
+  Languages,
   Loader2,
   Radar,
   RefreshCw,
@@ -86,6 +87,8 @@ function collectSummary(task: TaskItem): string {
   }
   if (task.result?.source_id) return `已采集素材 ${task.result.source_id}`;
   if (task.result?.content_chars !== undefined) return `原文 ${task.result.content_chars} 字`;
+  const zh = task.result?.summary_zh as { updated?: number } | undefined;
+  if (zh?.updated) return `中文简介 +${zh.updated}`;
   return task.last_error || task.progress_message || "查看详情";
 }
 
@@ -100,6 +103,7 @@ export function TrendingPage() {
   const [logsOpen, setLogsOpen] = useState(false);
   const [collectingSource, setCollectingSource] = useState<string | null>(null);
   const [exploringTopicId, setExploringTopicId] = useState<string | null>(null);
+  const [summarizingTopicId, setSummarizingTopicId] = useState<string | null>(null);
   const [enablingSource, setEnablingSource] = useState<string | null>(null);
   const [analysisTopic, setAnalysisTopic] = useState<TopicItem | null>(null);
   const [categoryTopic, setCategoryTopic] = useState<TopicItem | null>(null);
@@ -225,6 +229,32 @@ export function TrendingPage() {
       pushToast({ tone: "danger", title: "提交失败", description: (error as ApiError).message }),
   });
 
+  const summarizeMutation = useMutation({
+    mutationFn: (topicIds?: string[]) => api.summarizeTrending(topicIds),
+    onSuccess: async (task, topicIds) => {
+      setLogTaskId(task.id);
+      setSummarizingTopicId(topicIds?.length === 1 ? topicIds[0] : null);
+      try {
+        const finished = await api.waitTask(task.id, { timeoutMs: 180_000, intervalMs: 1000 });
+        refresh();
+        const updated = Number(finished.result?.updated ?? 0);
+        const failed = Number(finished.result?.failed ?? 0);
+        pushToast({
+          tone: finished.status === "SUCCESS" ? "success" : "danger",
+          title: finished.status === "SUCCESS" ? "中文简介已更新" : "中文简介生成失败",
+          description:
+            finished.status === "SUCCESS"
+              ? `更新 ${updated} 条${failed ? `，${failed} 条失败` : ""}`
+              : finished.last_error ?? finished.status,
+        });
+      } finally {
+        setSummarizingTopicId(null);
+      }
+    },
+    onError: (error) =>
+      pushToast({ tone: "danger", title: "提交失败", description: (error as ApiError).message }),
+  });
+
   const statusMutation = useMutation({
     mutationFn: (input: { topic: TopicItem; status: string; category?: string }) =>
       api.setTrendingStatus(input.topic.id, input.status, input.category),
@@ -298,16 +328,28 @@ export function TrendingPage() {
         <div>
           <h1 className="text-xl font-bold">热点探索</h1>
           <p className="mt-0.5 text-xs text-muted">
-            采集社区热点，区分来源事实和 AI 推断。每条热点可单独采集原文进素材中心。
+            采集社区热点并自动翻译/归纳为中文简介，区分来源事实和 AI 推断。每条热点可单独采集原文进素材中心。
           </p>
         </div>
-        <Button
-          onClick={() => collectMutation.mutate(undefined)}
-          disabled={collectMutation.isPending}
-        >
-          <RefreshCw size={14} className={collectMutation.isPending ? "animate-spin" : undefined} />
-          {collectMutation.isPending ? "采集中…" : "刷新全部来源"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {Boolean(topics.data?.items.length) && (
+            <Button
+              variant="outline"
+              onClick={() => summarizeMutation.mutate(undefined)}
+              disabled={Boolean(summarizingTopicId)}
+              title="为还没有中文简介的热点批量生成 AI 中文简介"
+            >
+              <Languages size={14} /> 补全中文简介
+            </Button>
+          )}
+          <Button
+            onClick={() => collectMutation.mutate(undefined)}
+            disabled={collectMutation.isPending}
+          >
+            <RefreshCw size={14} className={collectMutation.isPending ? "animate-spin" : undefined} />
+            {collectMutation.isPending ? "采集中…" : "刷新全部来源"}
+          </Button>
+        </div>
       </div>
 
       {collectingSource && (
@@ -469,13 +511,29 @@ export function TrendingPage() {
                   >
                     {topic.title}
                   </a>
-                  <p className="text-xs leading-5 text-muted">
-                    {topic.ai_summary
-                      ? `AI 摘要（推断）：${topic.ai_summary}`
-                      : topic.summary
-                        ? `来源摘要：${topic.summary}`
-                        : "还没有摘要。可以先做 AI 分析，分析不会改写来源标题。"}
-                  </p>
+                  {topic.summary_zh ? (
+                    <div className="space-y-1">
+                      <p className="text-xs leading-5 text-foreground">
+                        <span className="mr-1.5 inline-flex items-center rounded bg-info-bg px-1.5 py-0.5 align-middle text-[10px] font-medium text-info">
+                          AI 中文简介
+                        </span>
+                        {topic.summary_zh}
+                      </p>
+                      {topic.summary && topic.summary !== topic.summary_zh && (
+                        <p className="line-clamp-2 text-[11px] leading-4 text-muted">
+                          来源原文：{topic.summary}
+                        </p>
+                      )}
+                    </div>
+                  ) : topic.ai_summary ? (
+                    <p className="text-xs leading-5 text-muted">AI 摘要（推断）：{topic.ai_summary}</p>
+                  ) : topic.summary ? (
+                    <p className="text-xs leading-5 text-muted">来源摘要：{topic.summary}</p>
+                  ) : (
+                    <p className="text-xs leading-5 text-muted">
+                      暂无来源摘要，可生成 AI 中文简介或做 AI 分析。
+                    </p>
+                  )}
                   {angle && (
                     <p className="text-xs text-foreground">
                       推荐创作角度：{angle.name}
@@ -504,6 +562,22 @@ export function TrendingPage() {
                     >
                       <WandSparkles size={13} /> 一键生成文章
                     </Button>
+                    {!topic.summary_zh && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => summarizeMutation.mutate([topic.id])}
+                        disabled={summarizingTopicId === topic.id}
+                        title="把来源简介 AI 翻译/归纳为中文简介，不改写来源标题"
+                      >
+                        {summarizingTopicId === topic.id ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <Languages size={13} />
+                        )}
+                        {summarizingTopicId === topic.id ? "生成中…" : "AI 中文简介"}
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="outline"

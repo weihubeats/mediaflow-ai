@@ -988,8 +988,13 @@ def refine_source_qualification(
     store: EvidenceStore | None = None,
     *,
     claims: list[ClaimAttributionRecord] | None = None,
+    allow_inserts: bool = True,
 ) -> SourceQualificationResult:
-    """执行分层来源限定、表格归属与重复 caveat 清理；不改变任何数字/核心事实。"""
+    """执行分层来源限定、表格归属与重复 caveat 清理；不改变任何数字/核心事实。
+
+    allow_inserts=False 时只做删减与机械表达替换，绝不向正文新注入来源限定前缀，
+    供来源限定已有严格上限的文章形态使用（避免把假设场景误标成官方声明）。
+    """
     original = (content or "").replace("\r\n", "\n")
     blocks = split_blocks(original)
     output: list[str] = []
@@ -1047,7 +1052,7 @@ def refine_source_qualification(
         if _is_table_block(block):
             table_official = _has_official_claim(block, store)
             table_source = _has_source_claim(block, store)
-            if table_official or table_source:
+            if allow_inserts and (table_official or table_source):
                 preferred_qualifier, table_phrase, table_sentence = _preferred_official_phrase(
                     store, block
                 )
@@ -1164,7 +1169,8 @@ def refine_source_qualification(
             or _USER_EXPERIENCE_MARK_RE.search(block)
         )
         if (
-            block_official
+            allow_inserts
+            and block_official
             and block_index != first_body_block
             and not section_official_introduced
             and not has_any_qualifier
@@ -1187,7 +1193,8 @@ def refine_source_qualification(
                 section_official_introduced = True
                 section_last_attribution = ATTRIBUTION_OFFICIAL
         elif (
-            block_source
+            allow_inserts
+            and block_source
             and block_index != first_body_block
             and section_last_attribution != ATTRIBUTION_SOURCE_VERIFIED
             and not _SOURCE_VERIFIED_MARK_RE.search(block)
@@ -1210,7 +1217,7 @@ def refine_source_qualification(
             source_prefix_inserts += 1
             block = prefixed
             section_last_attribution = ATTRIBUTION_SOURCE_VERIFIED
-        elif block_third and not _THIRD_PARTY_MARK_RE.search(block):
+        elif allow_inserts and block_third and not _THIRD_PARTY_MARK_RE.search(block):
             prefixed = _add_qualifier_prefix(block, "据第三方来源")
             changes.append(
                 {
@@ -1224,7 +1231,7 @@ def refine_source_qualification(
             inserted_qualifiers.append("据第三方来源")
             block = prefixed
             section_last_attribution = ATTRIBUTION_THIRD_PARTY
-        elif block_user and not _USER_EXPERIENCE_MARK_RE.search(block):
+        elif allow_inserts and block_user and not _USER_EXPERIENCE_MARK_RE.search(block):
             prefixed = _add_qualifier_prefix(block, "根据实际体验")
             changes.append(
                 {

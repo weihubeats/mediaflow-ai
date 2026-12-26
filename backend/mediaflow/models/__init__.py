@@ -1,3 +1,4 @@
+from mediaflow.briefs import models as _brief_models  # noqa: F401,E402
 from mediaflow.generation import models as _generation_models  # noqa: F401,E402
 from mediaflow.models.article import (
     ARTICLE_LEGACY_STATUSES,
@@ -90,6 +91,7 @@ from mediaflow.models.task import (
 from mediaflow.models.topic import TrendingTopic
 
 __all__ = [
+    "BriefRecord",
     "ARTICLE_LEGACY_STATUSES",
     "ARTICLE_STATUSES",
     "ARTICLE_STATUS_ARCHIVED",
