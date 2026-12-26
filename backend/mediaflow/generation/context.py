@@ -157,23 +157,61 @@ class StageInputView:
         return self._artifacts
 
     def snapshot(self) -> dict[str, Any]:
-        """用于持久化 stage input 摘要（保持 JSON 可序列化）。"""
+        """用于持久化 stage input 摘要（保持 JSON 可序列化且不含原始源码正文）。"""
         out: dict[str, Any] = {}
         for key, value in self._artifacts.items():
-            if hasattr(value, "model_dump"):
+            if key == "source_collection" and hasattr(value, "bundles"):
+                out[key] = {
+                    "manifest": [item.model_dump(mode="json") for item in getattr(value, "manifest", [])],
+                    "bundles": [
+                        {
+                            "source_id": bundle.source_id,
+                            "title": bundle.title,
+                            "url": bundle.url,
+                            "source_type": bundle.source_type,
+                            "description": bundle.description,
+                            "repository": bundle.repository,
+                            "file_count": len(bundle.files),
+                            "files": [
+                                {
+                                    "path": f.path,
+                                    "category": f.category,
+                                    "role": f.role,
+                                    "module": f.module,
+                                    "language": f.language,
+                                }
+                                for f in bundle.files[:80]
+                            ],
+                        }
+                        for bundle in value.bundles
+                    ],
+                }
+            elif hasattr(value, "model_dump"):
                 out[key] = value.model_dump(mode="json")
             else:
                 out[key] = value
         return out
 
 
-def build_input_view(state: PipelineState, reads: tuple[str, ...]) -> StageInputView:
-    """按阶段声明的 reads 提取产物并深拷贝，缺失即明确报错。"""
+def build_input_view(
+    state: PipelineState,
+    reads: tuple[str, ...],
+    optional_reads: tuple[str, ...] = (),
+) -> StageInputView:
+    """按阶段声明的 reads 提取产物并深拷贝，缺失即明确报错；optional_reads 存在时增强。"""
     picked: dict[str, Any] = {}
     for field in reads:
         value = getattr(state, field, None)
         if value is None:
             raise ValidationError(f"阶段缺少必需输入产物：{field}")
+        if hasattr(value, "model_copy"):
+            picked[field] = value.model_copy(deep=True)
+        else:
+            picked[field] = deepcopy(value)
+    for field in optional_reads:
+        value = getattr(state, field, None)
+        if value is None:
+            continue
         if hasattr(value, "model_copy"):
             picked[field] = value.model_copy(deep=True)
         else:

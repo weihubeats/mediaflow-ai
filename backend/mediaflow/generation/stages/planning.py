@@ -73,10 +73,10 @@ from mediaflow.research import (
     ARTICLE_TYPE_RESEARCH_AREAS,
     build_research_citations,
     build_research_gaps,
-    build_research_tasks,
+    build_research_plan,
+    render_research_context,
     render_research_gaps,
     render_research_tasks,
-    select_research_modules,
     strategy_for_article_type,
     undeclared_source_paths,
 )
@@ -636,10 +636,23 @@ def _normalize_finding(
     )
 
 
+def _merge_task_coverage(gaps: list[Any], plan_gaps: list[Any], *, limit: int = 32) -> list[Any]:
+    """把任务覆盖审计缺口并入研究缺口，保留既有缺口 ID 不冲突。"""
+    merged = list(gaps)
+    seen = {gap.gap_id for gap in merged}
+    for gap in plan_gaps:
+        if gap.gap_id not in seen:
+            merged.append(gap)
+            seen.add(gap.gap_id)
+    return merged[:limit]
+
+
 class ResearchAnalysisStage(Stage):
     key = "research_analysis"
     label = "素材研究"
     reads = ("task_config", "evidence_store")
+    # 旧持久化产物可能没有 source_collection：存在时用于增强研究上下文，缺失时自动降级
+    optional_reads = ("source_collection",)
     writes = "research_report"
     output_model = ResearchReport
     quality_conditions = (
@@ -662,25 +675,22 @@ class ResearchAnalysisStage(Stage):
         claims = assess_readme_claims(store)
 
         strategy = strategy_for_article_type(config.article_type.value)
-        topic_text = " ".join(
-            part
-            for part in (
-                config.content_goal,
-                config.target_audience,
-                config.custom_instruction,
-                definition.label,
-            )
-            if part
-        )
-        selected_modules = select_research_modules(
-            store, strategy, topic_text=topic_text
-        )
-        tasks = build_research_tasks(
+        # 研究上下文 + 具体问题 + 模块评分 + 覆盖审计：均由现有素材确定性派生
+        plan = build_research_plan(
             store,
             strategy,
-            topic_text=topic_text,
-            selected_modules=selected_modules,
+            collection=inputs.get("source_collection"),
+            config=config,
         )
+        selected_modules = plan.selected_modules
+        tasks = plan.tasks
+        context_text = render_research_context(plan.context)
+        task_coverage_notes = [
+            f"研究任务 [{task.task_id}] {task.area} 覆盖状态={task.coverage_status or 'unknown'}："
+            + "；".join(task.unresolved_questions)
+            for task in tasks
+            if task.coverage_status in ("partial", "missing")
+        ]
         citations = build_research_citations(store)
         strategy_fields: dict[str, Any] = {
             "strategy_mode": strategy.mode,
@@ -702,6 +712,7 @@ class ResearchAnalysisStage(Stage):
                 status=status,
                 status_reasons=status_reasons,
             )
+            gaps = _merge_task_coverage(gaps, plan.gaps)
             unknowns = list(status_reasons) + [gap.question for gap in gaps[:6]]
             return ResearchReport(
                 status=status,
@@ -741,6 +752,7 @@ class ResearchAnalysisStage(Stage):
                 status=status,
                 status_reasons=status_reasons,
             )
+            gaps = _merge_task_coverage(gaps, plan.gaps)
             for gap in gaps[:6]:
                 unknowns.append(f"研究缺口：{gap.question}")
             return ResearchReport(
@@ -769,6 +781,7 @@ class ResearchAnalysisStage(Stage):
             status=status,
             status_reasons=status_reasons,
         )
+        provisional_gaps = _merge_task_coverage(provisional_gaps, plan.gaps)
         provisional_report = ResearchReport(
             gaps=provisional_gaps,
             not_to_publish=provisional_not_publish,
@@ -791,7 +804,16 @@ class ResearchAnalysisStage(Stage):
                     f"源码模块预算上限：{strategy.module_budget} 个模块（只是上限，"
                     "不要求每种文章类型采集相同数量，也不要求采满）"
                 ),
-                "research_tasks_text": render_research_tasks(tasks),
+                "research_tasks_text": (
+                    (f"仓库研究上下文：\n{context_text}\n\n" if context_text else "")
+                    + "本次具体研究任务（由项目内容与创作目标驱动）：\n"
+                    + render_research_tasks(tasks)
+                    + (
+                        "\n任务覆盖审计：\n" + "\n".join(f"- {note}" for note in task_coverage_notes)
+                        if task_coverage_notes
+                        else ""
+                    )
+                ),
                 "research_gaps_text": render_research_gaps(provisional_report),
                 "coverage_text": (
                     f"来源 {store.coverage.source_count} 个；证据 {store.coverage.evidence_count} 条；"
@@ -852,6 +874,7 @@ class ResearchAnalysisStage(Stage):
             status=status,
             status_reasons=status_reasons,
         )
+        gaps = _merge_task_coverage(gaps, plan.gaps)
         unknowns_raw = payload.get("unknowns")
         unknowns: list[str] = []
         if isinstance(unknowns_raw, list):
@@ -873,6 +896,8 @@ class ResearchAnalysisStage(Stage):
             unknowns.append("部分官方声明未在采样源码中找到对应实现线索，只能标注为项目方说法")
         for gap in gaps[:6]:
             unknowns.append(f"研究缺口：{gap.question}")
+        for note in task_coverage_notes[:4]:
+            unknowns.append(f"研究任务覆盖检查：{note}")
         return ResearchReport(
             status=status,
             status_reasons=status_reasons,

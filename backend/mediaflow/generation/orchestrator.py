@@ -171,7 +171,9 @@ class GenerationOrchestrator:
         check_cancel: Callable[[], None] | None,
     ) -> str:
         try:
-            view = build_input_view(state, stage.reads)
+            view = build_input_view(
+                state, stage.reads, getattr(stage, "optional_reads", ())
+            )
         except MediaflowError as exc:
             await self._record_stage_failure(
                 job_id, stage, 1, "missing_input", exc.message, None, category="input"

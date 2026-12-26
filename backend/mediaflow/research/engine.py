@@ -130,8 +130,26 @@ def select_research_modules(
     strategy: ResearchStrategy,
     *,
     topic_text: str = "",
+    context: Any = None,
+    questions: list[Any] | None = None,
+    collection: Any = None,
+    config: Any = None,
 ) -> list[str]:
-    """按类型预算与选题相关性选择模块；预算只是上限，不要求采满。"""
+    """按类型预算与选题相关性选择模块；提供研究问题/上下文时改用问题驱动评分。"""
+    if context is not None or questions is not None:
+        from mediaflow.research.planning import (
+            ModuleIndex,
+            build_repository_context,
+            derive_research_questions,
+            select_modules_for_questions,
+        )
+
+        resolved_context = context or build_repository_context(
+            store, collection=collection, config=config
+        )
+        resolved_questions = questions or derive_research_questions(resolved_context, strategy)
+        index = ModuleIndex(resolved_context, store)
+        return select_modules_for_questions(index, resolved_questions, strategy)
     candidates = _module_candidates(store)
     if not candidates:
         return []
@@ -230,29 +248,53 @@ def build_research_tasks(
     article_type: Any = None,
     topic_text: str = "",
     selected_modules: list[str] | None = None,
+    context: Any = None,
+    questions: list[Any] | None = None,
+    collection: Any = None,
+    config: Any = None,
 ) -> list[ResearchTask]:
     """把文章类型策略落成可执行研究任务（带候选模块与候选证据）。"""
     resolved = strategy or strategy_for_article_type(article_type or "project_recommendation")
+    if context is not None or questions is not None:
+        from mediaflow.research.planning import build_research_plan
+
+        return build_research_plan(
+            store,
+            resolved,
+            context=context,
+            questions=questions,
+            collection=collection,
+            config=config,
+        ).tasks
     modules = selected_modules
     if modules is None:
         modules = select_research_modules(store, resolved, topic_text=topic_text)
     module_paths, module_ids = _candidate_paths_for_tasks(store, resolved, modules)
     tasks: list[ResearchTask] = []
     for index, template in enumerate(resolved.tasks, start=1):
+        required_types = (
+            ["official_claim"]
+            if template.evidence_policy == "documentation"
+            else ["source_implementation", "test_evidence"]
+        )
         tasks.append(
             ResearchTask(
                 task_id=f"task-{index}",
                 area=template.area,
                 area_label=template.area_label,
                 question=template.question,
+                research_question=template.question,
                 why_it_matters=template.why_it_matters,
                 evidence_policy=template.evidence_policy,
                 required_evidence=REQUIRED_EVIDENCE_BY_POLICY.get(
                     template.evidence_policy, REQUIRED_EVIDENCE_BY_POLICY["mixed"]
                 ),
+                required_evidence_types=required_types,
                 candidate_modules=module_paths.get(template.area, []),
+                candidate_files=module_paths.get(template.area, []),
                 candidate_evidence_ids=module_ids.get(template.area, []),
                 subquestions=list(template.subquestions),
+                expected_findings=list(template.subquestions),
                 status="pending",
             )
         )
@@ -262,16 +304,25 @@ def build_research_tasks(
 def render_research_tasks(tasks: list[ResearchTask] | tuple[ResearchTask, ...]) -> str:
     lines: list[str] = []
     for task in tasks:
+        question = task.research_question or task.question
         lines.append(
-            f"- [{task.task_id}] {task.area}（{task.area_label}）[{task.evidence_policy}] {task.question}"
+            f"- [{task.task_id}] {task.area}（{task.area_label}）[{task.evidence_policy}] {question}"
         )
         if task.subquestions:
             lines.append(f"  子问题：{'；'.join(task.subquestions)}")
         if task.candidate_modules:
             lines.append(f"  候选模块：{'、'.join(task.candidate_modules)}")
+        if task.candidate_files:
+            lines.append(f"  候选文件：{'、'.join(task.candidate_files)}")
         if task.candidate_evidence_ids:
             lines.append(f"  候选证据：{'、'.join(task.candidate_evidence_ids)}")
-        lines.append(f"  所需证据：{task.required_evidence}")
+        if task.required_evidence_types:
+            lines.append(f"  所需证据类型：{'、'.join(task.required_evidence_types)}")
+        if task.expected_findings:
+            lines.append(f"  预期发现：{'；'.join(task.expected_findings)}")
+        if task.unresolved_questions:
+            lines.append("  【证据缺口，禁止补写事实】" + "；".join(task.unresolved_questions))
+        lines.append(f"  证据要求：{task.required_evidence}")
     return "\n".join(lines) or "（当前没有研究任务）"
 
 

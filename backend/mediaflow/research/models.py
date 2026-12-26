@@ -21,6 +21,13 @@ class ResearchTask(BaseModel):
     candidate_evidence_ids: list[str] = Field(default_factory=list)
     subquestions: list[str] = Field(default_factory=list)
     status: str = "pending"
+    # 项目内容驱动的研究规划字段（全部带默认值，兼容旧持久化产物）
+    research_question: str = ""
+    candidate_files: list[str] = Field(default_factory=list)
+    required_evidence_types: list[str] = Field(default_factory=list)
+    expected_findings: list[str] = Field(default_factory=list)
+    unresolved_questions: list[str] = Field(default_factory=list)
+    coverage_status: str = ""  # covered | partial | missing
 
 
 class ResearchGap(BaseModel):
