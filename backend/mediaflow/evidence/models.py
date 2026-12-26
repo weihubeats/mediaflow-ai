@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from enum import StrEnum
 from typing import Any
 
@@ -102,6 +103,9 @@ class EvidenceItem(BaseModel):
     coverage_scope: str = ""
     updated_at: str = ""
     public_citation_allowed: bool = True
+    # 证据版本元数据：旧证据自动补齐，不要求重新采集
+    file_sha: str = ""
+    evidence_version: str = ""
 
     @field_validator("line_range", mode="before")
     @classmethod
@@ -159,6 +163,28 @@ class EvidenceItem(BaseModel):
             EvidenceType.UNKNOWN,
         ):
             object.__setattr__(self, "public_citation_allowed", False)
+        if not self.file_sha and self.file_path and self.content:
+            object.__setattr__(
+                self,
+                "file_sha",
+                hashlib.sha256(self.content.encode("utf-8")).hexdigest()[:16],
+            )
+        if not self.evidence_version:
+            basis = "|".join(
+                (
+                    self.commit_sha,
+                    self.source_url,
+                    self.file_path,
+                    self.file_sha,
+                    self.collected_at,
+                    self.content[:2000],
+                )
+            )
+            object.__setattr__(
+                self,
+                "evidence_version",
+                "ev1-" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12],
+            )
         return self
 
     def _default_coverage_scope(self) -> str:

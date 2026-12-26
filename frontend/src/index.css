@@ -301,126 +301,44 @@ body {
   color: #047857;
 }
 
-/* 「小奏技术」公众号品牌版式：与发布中心 brand 主题保持一致的视觉识别 */
+/* 「小奏技术」公众号品牌版式：技术杂志风 + 极简编辑排版，与后端 brand 主题同源 */
 .md-preview.mf-branded {
-  --mf-brand-accent: #1d4ed8;
-  --mf-brand-tint: #eff6ff;
-  --mf-brand-line: #dbeafe;
+  --mf-brand-accent: #d95f2b;
+  --mf-brand-tint: #f8f7f4;
+  --mf-brand-line: #e7e5e1;
   color: #333333;
   font-size: 15px;
-  line-height: 1.9;
-  letter-spacing: 0.4px;
+  line-height: 1.85;
+  letter-spacing: 0.3px;
 }
 .md-preview.mf-branded > p {
   margin: 0.9em 0;
-  text-align: justify;
+  text-align: left;
 }
 .md-preview.mf-branded h2.mf-brand-section {
-  position: relative;
-  margin: 2rem 0 1rem;
-  padding: 0 0 0.65rem;
-  border-bottom: 1px solid var(--mf-brand-line);
-  color: #0f172a;
+  color: #14161a;
   font-size: 1.18em;
   font-weight: 700;
   line-height: 1.5;
-}
-.md-preview.mf-branded h2.mf-brand-section::before {
-  content: attr(data-brand-index);
-  display: inline-block;
-  margin-right: 10px;
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: var(--mf-brand-accent);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 700;
-  line-height: 1;
-  vertical-align: 2px;
-}
-.md-preview.mf-branded h2.mf-brand-section::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  bottom: -1px;
-  width: 44px;
-  height: 2px;
-  background: var(--mf-brand-accent);
+  overflow-wrap: anywhere;
 }
 .md-preview.mf-branded h3.mf-brand-sub {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: #0f172a;
+  color: #14161a;
   font-size: 1.05em;
   font-weight: 700;
 }
-.md-preview.mf-branded h3.mf-brand-sub::before {
-  content: "";
-  display: inline-block;
-  width: 4px;
-  height: 15px;
-  border-radius: 2px;
-  background: var(--mf-brand-accent);
-}
-.md-preview.mf-branded blockquote.mf-brand-author {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  margin: 0 0 0.75rem;
-  padding: 12px 14px;
-  border-left: 4px solid var(--mf-brand-accent);
-  border-radius: 6px;
-  background: var(--mf-brand-tint);
-  color: #334155;
-  font-size: 13.5px;
-}
-.md-preview.mf-branded blockquote.mf-brand-author::before {
-  content: "奏";
-  display: inline-flex;
-  flex: none;
-  width: 34px;
-  height: 34px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  background: var(--mf-brand-accent);
-  color: #ffffff;
-  font-size: 15px;
-  font-weight: 700;
-}
-.md-preview.mf-branded blockquote.mf-brand-author p {
-  margin: 0;
-  color: inherit;
-  font-size: inherit;
-  line-height: 1.7;
-}
-.md-preview.mf-branded .mf-brand-divider {
-  margin: 1.2rem 0 1rem;
-  color: var(--mf-brand-accent);
-  font-size: 12px;
-  letter-spacing: 6px;
-  text-align: center;
-  opacity: 0.55;
-}
 .md-preview.mf-branded .mf-brand-ending {
-  margin: 2rem 0 0.25rem;
-  padding: 16px;
-  border: 1px solid var(--mf-brand-line);
-  border-radius: 8px;
-  background: var(--mf-brand-tint);
-  text-align: center;
+  color: #6b7280;
+  font-size: 13px;
+  line-height: 1.8;
 }
 .md-preview.mf-branded .mf-brand-ending-title {
   margin: 0 0 6px;
-  color: var(--mf-brand-accent);
-  font-size: 15px;
+  color: #14161a;
+  font-size: 14px;
   font-weight: 700;
-  letter-spacing: 1px;
 }
 .md-preview.mf-branded .mf-brand-ending-hint {
   margin: 0;
-  color: #64748b;
-  font-size: 13px;
-  line-height: 1.8;
+  color: #6b7280;
 }

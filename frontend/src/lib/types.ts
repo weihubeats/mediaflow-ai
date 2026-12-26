@@ -621,6 +621,8 @@ export interface ThemeTokenSpec {
   step?: number;
   default?: string;
   allow_transparent?: boolean;
+  advanced?: boolean;
+  max_len?: number;
   options?: ThemeTokenOption[];
   presets?: ThemeTokenPreset[];
 }

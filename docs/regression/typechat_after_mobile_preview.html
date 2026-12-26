@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TypeChat：用类型约束把自然语言变成可校验的程序输入</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#faf9f7;}
+body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;-webkit-font-smoothing:antialiased;}
+.mf-canvas{width:100%;max-width:680px;margin:0 auto;padding:26px 22px 40px;
+background:#ffffff;min-height:100vh;}
+.mf-title{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:22px;font-weight:700;line-height:1.4;
+color:#14161a;margin:0 0 20px;text-align:center;}
+.mf-plain{white-space:pre-wrap;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
+font-size:15px;line-height:1.9;color:#333333;margin:0;}
+
+.mf-title{padding:0 0 14px;margin:0 0 34px;border-bottom:1px solid #e7e5e1;font-size:23px;letter-spacing:0.3px;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{font-weight:700;line-height:1.4;margin:1.3em 0 .6em}
+.mf-wp h1{font-size:1.7em;border-bottom:1px solid #e5e7eb;padding-bottom:.3em}
+.mf-wp h2{font-size:1.35em}
+.mf-wp h3{font-size:1.15em}
+.mf-wp p{margin:.85em 0}
+.mf-wp a{text-decoration:underline;word-break:break-all}
+.mf-wp blockquote{margin:1.1em 0;padding:.6em 1em;border-left:4px solid #93c5fd;background:#f8fafc;color:#475569}
+.mf-wp pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto;font-size:13px}
+.mf-wp code{font-family:Menlo,Consolas,monospace;background:#f1f5f9;padding:.15em .35em;border-radius:4px}
+.mf-wp pre code{background:transparent;color:inherit;padding:0}
+.mf-wp img{max-width:100%;height:auto;display:block;margin:1em auto}
+.mf-wp ul,.mf-wp ol{padding-left:1.7em;margin:.8em 0}
+.mf-wp table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.94em}
+.mf-wp th,.mf-wp td{border:1px solid #e5e7eb;padding:8px 10px;text-align:left}
+.mf-wp th{background:#f8fafc}
+.mf-wp .mf-block{margin:1.2em 0;box-sizing:border-box;}
+.mf-wp .mf-block-title{font-weight:700;margin:0 0 .5em;}
+.mf-wp .mf-block-body>:first-child{margin-top:0;}
+.mf-wp .mf-block-body>:last-child{margin-bottom:0;}
+.mf-wp .mf-block-important{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+.mf-wp .mf-block-important>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+.mf-wp .mf-block-opinion{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+.mf-wp .mf-block-opinion>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+.mf-wp .mf-block-info{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+.mf-wp .mf-block-info>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+.mf-wp .mf-block-warning{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+.mf-wp .mf-block-warning>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+.mf-wp .mf-block-takeaway{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+.mf-wp .mf-block-takeaway>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+body{background:#faf9f7;}
+article{max-width:680px;background:#ffffff;border-radius:2px;
+box-shadow:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;
+line-height:1.85;letter-spacing:0.3px;color:#333333;}
+h1{font-size:23px;}
+h1,h2,h3,h4{color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
+font-weight:700;}
+h2{font-size:19px;margin:34px 0 14px;border:0;padding:0;}
+h3{font-size:17px;}
+p,li{color:#333333;font-size:16px;line-height:1.85;
+letter-spacing:0.3px;text-align:left;}
+p{margin:16px 0;}
+blockquote{border-left:2px solid #d95f2b;
+background:#f8f7f4;color:#5c5f66;font-size:15px;}
+a{color:#b8501f;}
+code{background:#f6f5f2;color:#2f343b;border-radius:2px;
+font-size:13px;}
+pre{background:#f6f5f2;color:#333333;border-radius:2px;
+border:none;
+font-size:13px;}
+pre code{background:transparent;color:inherit;}
+hr{border-top:1px solid #e7e5e1;}
+th{background:#f8f7f4;color:#14161a;border-color:#e7e5e1;}
+td{border-color:#e7e5e1;}
+img{border-radius:2px;box-shadow:none;max-width:100%;height:auto;}
+figcaption,.mf-muted{color:#6b7280;}
+article p{margin:18px 0;}
+article h2{margin:36px 0 14px;}
+article ul{padding-left:24px;}
+article ol{padding-left:24px;}
+article{--mf-layout-emphasis:scenario;}
+.mf-canvas{background:#ffffff;}
+.mf-wp h1,.mf-wp h2,.mf-wp h3,.mf-wp h4{color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-weight:700;}
+.mf-wp h1{font-size:24px;}
+.mf-wp h2{font-size:19px;}
+.mf-wp h3{font-size:17px;}
+.mf-wp p,.mf-wp li{color:#333333;font-size:16px;line-height:1.85;}
+.mf-wp blockquote{border-left-color:#d95f2b;background:#f8f7f4;color:#5c5f66;}
+.mf-wp a{color:#b8501f;}
+.mf-wp code{background:#f6f5f2;color:#2f343b;border-radius:2px;}
+.mf-wp pre{background:#f6f5f2;color:#2f343b;border-radius:2px;}
+aside.mf-block{margin:18px 0;box-sizing:border-box;overflow:hidden;}
+aside.mf-block .mf-block-title{font-weight:700;}
+aside.mf-block .mf-block-body>:first-child{margin-top:0;}
+aside.mf-block .mf-block-body>:last-child{margin-bottom:0;}
+aside.mf-block .mf-block-body p{color:inherit;}
+aside.mf-block-important{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+aside.mf-block-important>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+aside.mf-block-important>.mf-block-body{color:#333333;font-size:16px;line-height:1.85;}
+aside.mf-block-opinion{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+aside.mf-block-opinion>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+aside.mf-block-opinion>.mf-block-body{color:#333333;font-size:16px;line-height:1.85;}
+aside.mf-block-info{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+aside.mf-block-info>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+aside.mf-block-info>.mf-block-body{color:#333333;font-size:16px;line-height:1.85;}
+aside.mf-block-warning{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+aside.mf-block-warning>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+aside.mf-block-warning>.mf-block-body{color:#333333;font-size:16px;line-height:1.85;}
+aside.mf-block-takeaway{margin:18px 0;padding:12px 16px;background:#faf8f4;border-left:2px solid #e7e5e1;border-radius:2px;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:16px;line-height:1.85;letter-spacing:0.3px;box-sizing:border-box;}
+aside.mf-block-takeaway>.mf-block-title{margin:0 0 8px;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;font-size:17px;font-weight:700;line-height:1.4;letter-spacing:0.3px;}
+aside.mf-block-takeaway>.mf-block-body{color:#333333;font-size:16px;line-height:1.85;}
+@media (max-width: 420px){
+.mf-canvas{padding:18px 14px 28px;}
+article h1,article h2,article h3{overflow-wrap:anywhere;word-break:break-word;}
+article pre,article blockquote,article table{max-width:100%;box-sizing:border-box;}
+article pre{overflow-x:auto;-webkit-overflow-scrolling:touch;}
+article img{max-width:100%;height:auto;}
+article table{display:block;overflow-x:auto;}
+article figcaption{font-size:12px;}
+}
+</style>
+</head>
+<body class="mf-theme-brand mf-platform-wechat">
+<div class="mf-canvas"><h1 class="mf-title">TypeChat：用类型约束把自然语言变成可校验的程序输入</h1><section id="mediaflow-wechat-content" style="font-size:16px;line-height:1.85;color:#333333;letter-spacing:0.3px;word-break:break-word;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;"><h2 data-mf-brand="section" style="font-size:19px;font-weight:700;line-height:1.5;color:#14161a;margin:36px 0 14px;padding:0;border-left:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;border-bottom:none;">它解决什么问题</h2>
+<p style="font-size:16px;line-height:1.85;margin:18px 0;color:#333333;letter-spacing:0.3px;text-align:left;">TypeChat 面向的是自然语言到程序输入的断层：模型返回自由文本，业务代码却需要可校验的数据结构。<br>
+它的做法是把期望的输出形状交给类型系统描述，不必靠正则反复修补模型回复。</p>
+<h2 data-mf-brand="section" style="font-size:19px;font-weight:700;line-height:1.5;color:#14161a;margin:36px 0 14px;padding:0;border-left:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;border-bottom:none;">类型定义如何形成约束</h2>
+<p style="font-size:16px;line-height:1.85;margin:18px 0;color:#333333;letter-spacing:0.3px;text-align:left;">按项目 README 的说法，开发者先定义目标类型，再把用户输入与类型一起交给模型。<br>
+类型同时说明字段名，并限定枚举与嵌套关系，使生成结果能直接进入后续校验。<br>
+源码 <code>src/typechat.ts</code> 中的 <code>createTypeChat</code> 对应这条约束入口，响应校验则在后续展开。</p>
+<h2 data-mf-brand="section" style="font-size:19px;font-weight:700;line-height:1.5;color:#14161a;margin:36px 0 14px;padding:0;border-left:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;border-bottom:none;">响应校验与失败修复</h2>
+<p style="font-size:16px;line-height:1.85;margin:18px 0;color:#333333;letter-spacing:0.3px;text-align:left;">源码 <code>src/validator.ts</code> 的 <code>validateJson</code> 在响应不符合目标类型时返回可阅读的错误信息，<br>
+修复流程把该错误反馈给模型再重试。这条路径把「格式不对」从偶发故障变成可恢复流程，<br>
+但只适用于证据覆盖的采样文件范围，不能外推成整个项目的能力。</p>
+<h2 data-mf-brand="section" style="font-size:19px;font-weight:700;line-height:1.5;color:#14161a;margin:36px 0 14px;padding:0;border-left:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;border-bottom:none;">性能表现</h2>
+<p style="font-size:16px;line-height:1.85;margin:18px 0;color:#333333;letter-spacing:0.3px;text-align:left;">目前无法确认 TypeChat 的性能结论：本次采集只包含 README 与部分源码，<br>
+没有独立 benchmark、测试环境或吞吐/延迟实测数据，因此不给出数字或快慢判断。</p>
+<h2 data-mf-brand="section" style="font-size:19px;font-weight:700;line-height:1.5;color:#14161a;margin:36px 0 14px;padding:0;border-left:none;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;border-bottom:none;">是否值得使用</h2>
+<p style="font-size:16px;line-height:1.85;margin:18px 0;color:#333333;letter-spacing:0.3px;text-align:left;">如果项目本身已经有清晰的类型边界，TypeChat 能减少手写解析与容错代码；<br>
+若输出结构本就松散，引入类型定义的成本未必划算。这个判断基于上述源码与文档证据，属于作者推断，<br>
+也不属于独立实测结论。</p>
+<h2 data-mf-brand="references" style="margin:34px 0 14px;padding:12px 0 0;border-top:1px solid #e7e5e1;color:#6b7280;font-size:17px;font-weight:700;line-height:1.5;">参考来源</h2>
+<ul style="margin:16px 0;padding-left:24px;color:#333333;"><li style="font-size:16px;line-height:1.85;margin:8px 0;color:#333333;letter-spacing:0.3px;text-align:left;"><a href="https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/README.md" target="_blank" rel="noopener noreferrer" style="color:#b8501f;word-break:break-all;">TypeChat · README.md</a></li><li style="font-size:16px;line-height:1.85;margin:8px 0;color:#333333;letter-spacing:0.3px;text-align:left;"><a href="https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/src/typechat.ts#L1-L12" target="_blank" rel="noopener noreferrer" style="color:#b8501f;word-break:break-all;">TypeChat · src/typechat.ts</a></li><li style="font-size:16px;line-height:1.85;margin:8px 0;color:#333333;letter-spacing:0.3px;text-align:left;"><a href="https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/src/validator.ts#L1-L14" target="_blank" rel="noopener noreferrer" style="color:#b8501f;word-break:break-all;">TypeChat · src/validator.ts</a></li><li style="font-size:16px;line-height:1.85;margin:8px 0;color:#333333;letter-spacing:0.3px;text-align:left;"><a href="https://learn.microsoft.com/en-us/typechat/" target="_blank" rel="noopener noreferrer" style="color:#b8501f;word-break:break-all;">TypeChat 官方文档</a></li></ul></section></div>
+</body>
+</html>

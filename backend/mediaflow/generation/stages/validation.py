@@ -15,12 +15,17 @@ from mediaflow.generation.editorial_engine import (
     render_claim_attributions_text,
     render_expression_guidance,
 )
+from mediaflow.generation.evidence_references import (
+    build_reference_section,
+    validate_citations,
+)
 from mediaflow.generation.fact_ledger import (
     _token_overlap,
     apply_fact_protected_revision,
     join_blocks,
     split_blocks,
 )
+from mediaflow.generation.information_allocation import build_information_allocation
 from mediaflow.generation.profiles import (
     render_article_type_guidance,
     render_platform_profile_text,
@@ -52,6 +57,7 @@ from mediaflow.generation.text import (
     render_evidence_list,
 )
 from mediaflow.generation.titles import resolve_title_candidate
+from mediaflow.generation.whole_article_review import build_whole_article_review
 from mediaflow.generation.word_policy import resolve_word_policy
 from mediaflow.generation.writing_profiles import (
     profile_checks,
@@ -86,7 +92,6 @@ from mediaflow.quality.engine import (
     remove_internal_ids,
     summarize_status,
 )
-from mediaflow.research import attach_reference_section
 
 analyze_structure = analyze_structure_quality
 
@@ -1703,7 +1708,7 @@ class FinalQualityGateStage(Stage):
         for fresh in final_actionability_check.issues:
             add_fresh_issue(fresh)
 
-        # 4）参考来源：按大纲实际引用的证据追加真实可公开引用 URL
+        # 4）参考来源：按正文实际命中证据整理并去重，用户手写参考来源不覆盖
         reference_ids: list[str] = []
         if outline is not None and outline.sections:
             for section in outline.sections:
@@ -1711,15 +1716,71 @@ class FinalQualityGateStage(Stage):
                     if evidence_id not in reference_ids:
                         reference_ids.append(evidence_id)
         if reference_ids:
-            content_with_references = attach_reference_section(
+            content_with_references = build_reference_section(
                 content,
                 store,
-                evidence_ids=reference_ids,
-                policy=config.reference_policy,
+                policy=config.reference_policy or "auto",
+                declared_evidence_ids=reference_ids,
                 limit=12 if (config.reference_policy or "auto") == "detailed" else 4,
             )
             if content_with_references != content:
                 content = normalize_markdown(content_with_references).normalized
+
+        # 4b）全文级重组审查：信息增量、重复论证、句式骨架、衔接与结尾质量
+        whole_review = None
+        if outline is not None and outline.sections:
+            allocation = build_information_allocation(outline, brief)
+            whole_review = build_whole_article_review(
+                content,
+                outline,
+                brief,
+                allocation=allocation,
+                duplicate_report=build_duplicate_viewpoint_report(content),
+            )
+            review_issues = [
+                QualityIssue(
+                    category="editorial",
+                    code=f"whole_article_{item['code']}",
+                    severity="blocker" if item["severity"] == "blocker" else "warning",
+                    location="全文",
+                    message=item["message"],
+                    fix_suggestion=(
+                        "从全文组织角度调整：合并重复论证、删除空洞总结、改写模板化段落骨架"
+                        + (
+                            "，并按重排建议调整章节顺序"
+                            if whole_review.reorder_suggestion
+                            else ""
+                        )
+                    ),
+                    revision_status="open",
+                )
+                for item in whole_review.issues
+                if item["severity"] in {"blocker", "warning"}
+            ]
+            if review_issues:
+                all_issues = assign_issue_ids(dedupe_issues([*all_issues, *review_issues]))
+
+        # 4c）发布前引用完整性检查：正文事实 → Evidence → 来源，含版本对齐
+        citation_validation = validate_citations(
+            content,
+            store,
+            declared_evidence_ids=reference_ids,
+        )
+        citation_blockers = [
+            QualityIssue(
+                category="factual",
+                code="citation_empty_url",
+                severity="blocker",
+                location="参考来源",
+                message=item["message"],
+                fix_suggestion="删除空链接或补全真实可访问的来源 URL",
+                revision_status="open",
+            )
+            for item in citation_validation.issues
+            if item["severity"] == "blocker"
+        ]
+        if citation_blockers:
+            all_issues = assign_issue_ids(dedupe_issues([*all_issues, *citation_blockers]))
 
         # 5）任务与 Issue 终态：每问题最多 2 次；无法自动修复标记 manual_required，不静默忽略 BLOCKER
         all_issues = [normalize_gate_issue(issue) for issue in all_issues]
@@ -2049,6 +2110,8 @@ class FinalQualityGateStage(Stage):
             duplicate_report=final_duplicates,
             duplicate_viewpoints=final_duplicates,
             expression_evaluation=final_expression,
+            whole_article_review=whole_review.to_dict() if whole_review else None,
+            citation_validation=citation_validation.to_dict(),
         )
 
 def _fact_ledger_text(revision: RevisionReport) -> str:

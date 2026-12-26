@@ -36,6 +36,11 @@ from mediaflow.generation.fact_ledger import (
     apply_fact_protected_revision,
     build_fact_ledger,
 )
+from mediaflow.generation.information_allocation import (
+    build_information_allocation,
+    check_section_information_increment,
+    render_increment_reminder,
+)
 from mediaflow.generation.paragraph_patch import index_paragraphs
 from mediaflow.generation.planning_engine import (
     build_section_increment_report,
@@ -195,6 +200,26 @@ def _section_context(
         lines.append("本章必须避免：" + "；".join(section.must_avoid))
     if section.previous_section_dependency:
         lines.append(f"前文依赖：{section.previous_section_dependency}")
+    if section.research_depth:
+        lines.append(f"本章研究深度：{section.research_depth}")
+    if section.evidence_coverage and section.evidence_coverage != "sufficient":
+        lines.append(
+            f"本章证据完整度：{section.evidence_coverage}；结论策略：{section.conclusion_policy or 'hedge'}；"
+            f"必需证据类型：{', '.join(section.required_evidence_types) or '未限定'}"
+        )
+        if section.conclusion_policy == "cannot_confirm":
+            lines.append(
+                "写作强约束：禁止写出未经证据支持的内部实现、调用流程或性能结论；"
+                "证据不足处可明确写「目前无法确认」"
+            )
+        elif section.conclusion_policy == "attribute_claim":
+            lines.append(
+                "写作强约束：只能表述为「项目方/README 声称」，不得扩写成已验证实现"
+            )
+        elif section.conclusion_policy == "hedge":
+            lines.append("写作强约束：判断须显式标注为作者推断，只基于已匹配证据")
+        if section.unresolved_questions:
+            lines.append("未解决研究问题：" + "；".join(section.unresolved_questions[:3]))
     if brief.known_facts:
         lines.append("已知事实：" + "；".join(brief.known_facts[:4]))
     if brief.project_claims:
@@ -388,6 +413,9 @@ class ArticleDraftingStage(Stage):
             config.article_type.value, config.platform
         )
         key_facts_text = render_key_facts(store, limit=6, chars=160)
+        allocation = build_information_allocation(outline, brief)
+        written_contents: dict[str, str] = {}
+        increment_findings: list[dict[str, object]] = []
         for index, outline_section in enumerate(outline.sections):
             word_budget = word_policy.section_budget(
                 _section_word_budget(
@@ -401,6 +429,7 @@ class ArticleDraftingStage(Stage):
                 outline.sections[index + 1] if index + 1 < total_sections else None
             )
             section_evidence_ids = list(outline_section.evidence_ids)
+            section_id = outline_section.section_id or outline_section.id
             writing_goal = (
                 outline_section.writing_direction
                 or f"完成 {outline_section.section_role} 章节的写作目标：{outline_section.key_message}"
@@ -460,6 +489,13 @@ class ArticleDraftingStage(Stage):
                     "evidence_ids_text": "、".join(section_evidence_ids) or "（无可用证据 ID）",
                     "word_budget": word_budget,
                     "section_context": _section_context(brief, outline_section),
+                    "information_allocation_text": allocation.render(),
+                    "section_information_allocation_text": allocation.render_for_section(
+                        section_id
+                    ),
+                    "section_increment_reminder": render_increment_reminder(
+                        increment_findings
+                    ),
                     "previous_section": _section_relation(previous_section, "前一"),
                     "next_section": _section_relation(next_section, "后一"),
                     "section_outline": outline_section.model_dump(mode="json"),
@@ -494,6 +530,15 @@ class ArticleDraftingStage(Stage):
                     "invalid_draft",
                     f"章节 {outline_section.id}（{outline_section.section_title}）正文为空",
                 )
+            finding = check_section_information_increment(
+                outline_section,
+                content,
+                allocation=allocation,
+                previous_contents=written_contents,
+                later_sections=outline.sections[index + 1 :],
+            )
+            increment_findings.append(finding)
+            written_contents[section_id] = content.strip()
             sections.append(
                 DraftSection(
                     id=outline_section.id,
@@ -547,6 +592,8 @@ class ArticleDraftingStage(Stage):
             claim_attributions=claim_report.claims,
             claim_attribution_report=claim_report,
             increment_report=increment_report,
+            information_allocation=allocation.to_dict(),
+            information_increment_findings=increment_findings,
         )
 
 

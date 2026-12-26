@@ -115,7 +115,7 @@ def _number_unit_supported(number: str, unit: str, corpus: str) -> tuple[bool, b
 def _measured_claim(sentence: str) -> bool:
     """判断句子是否把官方材料写成独立实测；排除“尚未经过独立实测”和“项目方 Benchmark 公布”。"""
     for match in _MEASURED_RE.finditer(sentence):
-        context = sentence[max(0, match.start() - 18) : min(len(sentence), match.end() + 8)]
+        context = sentence[max(0, match.start() - 42) : min(len(sentence), match.end() + 8)]
         if re.search(
             r"(项目方|官方|README|readme).{0,24}(benchmark|基准|测试|公布|声称)",
             context,
@@ -123,8 +123,8 @@ def _measured_claim(sentence: str) -> bool:
         ):
             continue
         if re.search(
-            r"(尚未|未经|未经过|没有经过|并未|并非|不是|未做|未进行).{0,10}"
-            r"(实测|亲测|测试|跑分|benchmark)",
+            r"(尚未|未经|未经过|没有|没有经过|并未|并非|不是|不属于|未做|未进行|无法确认|不给出).{0,32}"
+            r"(独立)?(实测|亲测|测试|跑分|benchmark)",
             context,
             re.IGNORECASE,
         ):

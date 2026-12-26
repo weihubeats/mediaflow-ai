@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TypeChat 六阶段优化改造前后对比</title>
+<style>
+body{margin:0;background:#faf9f7;color:#333;font:15px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+header{background:#14161a;color:#fff;padding:28px 32px}
+header h1{margin:0 0 8px;font-size:24px} header p{margin:0;color:#d6d3ce}
+main{max-width:1440px;margin:0 auto;padding:24px 32px 64px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+section{background:#fff;border:1px solid #e7e5e1;padding:20px 22px;margin-bottom:24px}
+h2{margin:0 0 14px;font-size:18px;color:#14161a;border-left:3px solid #d95f2b;padding-left:10px}
+h3{margin:18px 0 8px;font-size:15px;color:#14161a}
+pre.md{background:#f6f5f2;padding:14px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{border:1px solid #e7e5e1;padding:8px 10px;text-align:left}
+th{background:#f8f7f4;color:#14161a}
+.bad{color:#b8501f;font-weight:600} .good{color:#2f6b45;font-weight:600}
+.phone{width:390px;max-width:100%;margin:0 auto;border:6px solid #26282c;border-radius:18px;overflow:hidden;background:#faf9f7}
+.phone iframe{border:0;width:100%;height:720px;display:block}
+.tag{display:inline-block;background:#f8f7f4;border:1px solid #e7e5e1;padding:2px 8px;margin:2px;font-size:12px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+</style></head><body>
+<header><h1>TypeChat 六阶段优化 · 真实文章与渲染对比</h1>
+<p>同一篇文章 · GitHub 采集证据 a1b2c3d · 小奏技术品牌主题 · 离线可复现</p></header>
+<main>
+<section><h2>核心指标对比</h2><table>
+<tr><th>指标</th><th>改造前</th><th>改造后</th></tr>
+<tr><td>事实规则问题数</td><td>5</td><td class="good">0</td></tr>
+<tr><td>重复观点数</td><td>7</td><td class="good">0</td></tr>
+<tr><td>固定句式密度（/千字）</td><td>41.1</td><td class="good">0.0</td></tr>
+<tr><td>空洞总结段</td><td>1</td><td class="good">0</td></tr>
+<tr><td>全文审查问题</td><td>2</td><td class="good">0</td></tr>
+<tr><td>性能章节结论策略</td><td class="bad">虚构实测数字</td><td class="good">cannot_confirm（目前无法确认）</td></tr>
+<tr><td>正文证据可追溯</td><td class="bad">否</td><td class="good">4 条证据 / 4 条追踪</td></tr>
+<tr><td>参考来源完整性</td><td class="bad">仅仓库主页</td><td class="good">4 条去重来源，含源码路径</td></tr>
+</table></section>
+
+<section><h2>一、文章正文对比</h2><div class="grid">
+<div><h3>改造前（模板化 / 虚构数据）</h3><pre class='md'>## 它是什么
+
+首先，TypeChat 是一个很有价值的项目。其次，它把自然语言变成结构化输出。最后，这意味着开发者可以更高效地工作。
+
+首先，TypeChat 是一个很有价值的项目。其次，它降低了使用大模型的门槛。最后，这意味着开发者可以更高效地工作。
+
+## 核心实现
+
+首先，TypeChat 的核心是类型约束。其次，类型定义会形成提示词。最后，这意味着开发者可以更高效地工作。
+
+项目内部通过复杂的多阶段调度与分布式缓存完成响应修复，性能比传统方案快 10 倍，内存占用仅 169 MB。
+
+## 性能分析
+
+根据我们的实测，TypeChat 的吞吐比传统方案高 3 倍，延迟低于 20 ms。
+
+## 是否值得使用
+
+首先，它值得尝试。其次，它适合大多数场景。最后，总而言之，这是一个值得关注的重要方向，未来意义重大。
+
+## 参考来源
+
+- [TypeChat](https://github.com/microsoft/TypeChat)
+</pre></div>
+<div><h3>改造后（信息分配 / 证据边界）</h3><pre class='md'>## 它解决什么问题
+
+TypeChat 面向的是自然语言到程序输入的断层：模型返回自由文本，业务代码却需要可校验的数据结构。
+它的做法是把期望的输出形状交给类型系统描述，不必靠正则反复修补模型回复。
+
+## 类型定义如何形成约束
+
+按项目 README 的说法，开发者先定义目标类型，再把用户输入与类型一起交给模型。
+类型同时说明字段名，并限定枚举与嵌套关系，使生成结果能直接进入后续校验。
+源码 `src/typechat.ts` 中的 `createTypeChat` 对应这条约束入口，响应校验则在后续展开。
+
+## 响应校验与失败修复
+
+源码 `src/validator.ts` 的 `validateJson` 在响应不符合目标类型时返回可阅读的错误信息，
+修复流程把该错误反馈给模型再重试。这条路径把「格式不对」从偶发故障变成可恢复流程，
+但只适用于证据覆盖的采样文件范围，不能外推成整个项目的能力。
+
+## 性能表现
+
+目前无法确认 TypeChat 的性能结论：本次采集只包含 README 与部分源码，
+没有独立 benchmark、测试环境或吞吐/延迟实测数据，因此不给出数字或快慢判断。
+
+## 是否值得使用
+
+如果项目本身已经有清晰的类型边界，TypeChat 能减少手写解析与容错代码；
+若输出结构本就松散，引入类型定义的成本未必划算。这个判断基于上述源码与文档证据，属于作者推断，
+也不属于独立实测结论。
+
+## 参考来源
+
+- [TypeChat · README.md](https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/README.md)
+- [TypeChat · src/typechat.ts](https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/src/typechat.ts#L1-L12)
+- [TypeChat · src/validator.ts](https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/src/validator.ts#L1-L14)
+- [TypeChat 官方文档](https://learn.microsoft.com/en-us/typechat/)
+</pre></div>
+</div></section>
+
+<section><h2>二、微信公众号渲染对比（同一品牌主题）</h2><div class="grid">
+<div><h3>改造前：蓝色作者卡 + 编号底线 + 三个菱形 + 固定关注卡</h3><iframe src='typechat_before_wechat.html' style='width:100%;height:560px;border:1px solid #e5e7eb;border-radius:2px;background:#fff'></iframe></div>
+<div><h3>改造后：Token 驱动 · 暖橙强调 · 极简编辑排版</h3><iframe src='typechat_after_wechat.html' style='width:100%;height:560px;border:1px solid #e5e7eb;border-radius:2px;background:#fff'></iframe></div>
+</div></section>
+
+<section><h2>三、390px 手机端公众号预览</h2>
+<p>预览文档直接消费平台 HTML，与最终复制/发布的 HTML 同源；包含长标题折行、代码横滚、表格与参考来源区分。</p>
+<div class="phone"><iframe src='typechat_after_mobile_preview.html' style='width:100%;height:720px;border:1px solid #e5e7eb;border-radius:2px;background:#fff'></iframe></div>
+</section>
+
+<section><h2>四、章节证据门禁与信息增量</h2><table>
+<tr><th>章节</th><th>证据覆盖</th><th>结论策略</th><th>信息增量检查</th></tr>
+<tr><td>它解决什么问题</td><td>sufficient</td><td>attribute_claim</td><td>通过</td></tr><tr><td>类型定义如何形成约束</td><td>partial</td><td>assert_fact</td><td>通过</td></tr><tr><td>响应校验与失败修复</td><td>sufficient</td><td>assert_fact</td><td>通过</td></tr><tr><td>性能表现</td><td>missing</td><td>cannot_confirm</td><td>通过</td></tr><tr><td>是否值得使用</td><td>partial</td><td>hedge</td><td>通过</td></tr>
+</table>
+<h3>关键品牌 Token</h3>
+<span class='tag'>body_font_size: 16px</span><span class='tag'>body_line_height: 1.85</span><span class='tag'>text_color: #333333</span><span class='tag'>heading_color: #14161a</span><span class='tag'>link_color: #b8501f</span><span class='tag'>brand_heading_style: plain</span><span class='tag'>brand_author_style: off</span><span class='tag'>brand_divider_style: space</span><span class='tag'>brand_ending_style: none</span>
+</section>
+</main></body></html>

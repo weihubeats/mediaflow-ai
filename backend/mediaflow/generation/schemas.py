@@ -479,6 +479,14 @@ class OutlineSection(Artifact):
     writing_direction: str = ""
     estimated_words: int = 300
     expected_word_budget: int = 0
+    # 章节研究需求与证据完整度门禁（全部带默认值，兼容旧大纲产物）
+    research_question: str = ""
+    required_evidence_types: list[str] = Field(default_factory=list)
+    required_source_paths: list[str] = Field(default_factory=list)
+    evidence_coverage: str = ""
+    research_depth: str = ""
+    conclusion_policy: str = ""
+    unresolved_questions: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _sync_section_editorial_plan(self) -> OutlineSection:
@@ -486,6 +494,10 @@ class OutlineSection(Artifact):
             object.__setattr__(self, "id", self.section_id)
         if not self.section_id and self.id:
             object.__setattr__(self, "section_id", self.id)
+        if not self.research_question and self.reader_question:
+            object.__setattr__(self, "research_question", self.reader_question)
+        if not self.reader_question and self.research_question:
+            object.__setattr__(self, "reader_question", self.research_question)
         if not self.key_message and self.core_message:
             object.__setattr__(self, "key_message", self.core_message)
         if not self.core_message and self.key_message:
@@ -510,6 +522,7 @@ class ArticleOutline(Artifact):
     sections: list[OutlineSection] = Field(default_factory=list)
     total_target_words: int = 1500
     progression_report: OutlineProgressionReport | None = None
+    evidence_gate_report: dict[str, object] | None = None
 
 
 # ---- 标题领域模型（title_planning / title_finalization 共用） ----
@@ -629,6 +642,9 @@ class DraftSections(Artifact):
     claim_attributions: list[ClaimAttributionRecord] = Field(default_factory=list)
     claim_attribution_report: ClaimAttributionReport | None = None
     increment_report: SectionIncrementReport | None = None
+    # 全文信息分配与逐章增量检查（可选，兼容旧产物）
+    information_allocation: dict[str, object] | None = None
+    information_increment_findings: list[dict[str, object]] = Field(default_factory=list)
 
     @property
     def local_revision_tasks(self) -> list[SectionRevisionTask]:
@@ -987,6 +1003,9 @@ class QualityReport(Artifact):
     duplicate_report: DuplicateViewpointReport | None = None
     duplicate_viewpoints: DuplicateViewpointReport | None = None
     expression_evaluation: ExpressionStyleEvaluation | None = None
+    # 全文重组审查与证据引用完整性报告（可选，兼容旧质量报告）
+    whole_article_review: dict[str, object] | None = None
+    citation_validation: dict[str, object] | None = None
 
 
 class FinalArticle(Artifact):

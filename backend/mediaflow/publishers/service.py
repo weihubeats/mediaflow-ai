@@ -395,6 +395,7 @@ class PublishService:
                 title=article.title,
                 theme=theme,
                 image_context=image_ctx,
+                article_type=str(article.article_type or ""),
             ).to_dict()
             html_mode = rendered["capabilities"]["html_mode"]
             content = rendered["text"] if html_mode == "plain_text" else rendered["platform_html"]

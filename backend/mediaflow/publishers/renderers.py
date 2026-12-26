@@ -188,6 +188,7 @@ class ArticleRenderer:
         theme: Theme | str = DEFAULT_THEME,
         image_map: dict[str, str] | None = None,
         image_context: ImageValidationContext | None = None,
+        article_type: str = "",
     ) -> str:
         data = format_for_platform(
             self.format_key,
@@ -196,6 +197,7 @@ class ArticleRenderer:
             image_map=image_map,
             theme=theme,
             image_context=image_context,
+            article_type=article_type,
         )
         return str(data.get("html") or "")
 
@@ -208,6 +210,7 @@ class ArticleRenderer:
         image_map: dict[str, str] | None = None,
         author_brand: dict[str, Any] | None = None,
         image_context: ImageValidationContext | None = None,
+        article_type: str = "",
     ) -> RenderResult:
         resolved = self._resolve_theme(theme, author_brand)
         data = format_for_platform(
@@ -217,6 +220,7 @@ class ArticleRenderer:
             image_map=image_map,
             theme=resolved,
             image_context=image_context,
+            article_type=article_type,
         )
         html = str(data.get("html") or "")
         text = str(data.get("text") or ("" if html else data.get("content") or ""))
@@ -287,6 +291,7 @@ class GenericRenderer(ArticleRenderer):
         image_map: dict[str, str] | None = None,
         author_brand: dict[str, Any] | None = None,
         image_context: ImageValidationContext | None = None,
+        article_type: str = "",
     ) -> RenderResult:
         resolved = self._resolve_theme(theme, author_brand)
         data = format_for_platform(
@@ -296,10 +301,13 @@ class GenericRenderer(ArticleRenderer):
             image_map=image_map,
             theme=resolved,
             image_context=image_context,
+            article_type=article_type,
         )
         normalized_markdown = str(data.get("normalized_markdown") or markdown)
         render_markdown = str(data.get("render_markdown") or normalized_markdown)
-        html = render_standalone_html(title, render_markdown, image_map=image_map, theme=resolved)
+        html = render_standalone_html(
+            title, render_markdown, image_map=image_map, theme=resolved, article_type=article_type
+        )
         images, links = _collect_assets(render_markdown, image_map)
         text = render_plain_text(title, render_markdown)
         return RenderResult(

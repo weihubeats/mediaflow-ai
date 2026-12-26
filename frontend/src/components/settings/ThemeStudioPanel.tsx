@@ -222,6 +222,21 @@ function TokenEditor({
       </label>
     );
   }
+  if (spec.type === "text") {
+    return (
+      <label className="block">
+        {label}
+        <Input
+          aria-label={spec.label}
+          disabled={disabled}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={spec.default || "留空则不自动插入"}
+          maxLength={spec.max_len ?? 120}
+        />
+      </label>
+    );
+  }
   if (spec.type === "enum") {
     return (
       <label className="block">
@@ -308,6 +323,7 @@ export function ThemeStudioPanel() {
   );
   const [scopeTarget, setScopeTarget] = useState("wechat");
   const [scopeTheme, setScopeTheme] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const themesQuery = useQuery({
     queryKey: ["themes"],
@@ -491,12 +507,13 @@ export function ThemeStudioPanel() {
   const tokensByGroup = useMemo(() => {
     const map = new Map<string, ThemeTokenSpec[]>();
     for (const token of spec?.tokens ?? []) {
+      if (token.advanced && !showAdvanced) continue;
       const list = map.get(token.group) ?? [];
       list.push(token);
       map.set(token.group, list);
     }
     return map;
-  }, [spec]);
+  }, [spec, showAdvanced]);
 
   const assignments = data?.assignments;
   const themeLabel = (key: string) =>
@@ -710,6 +727,15 @@ export function ThemeStudioPanel() {
                   />
                 </label>
               </div>
+
+              <label className="flex items-center gap-1.5 text-[11px] text-muted">
+                <Checkbox
+                  aria-label="显示高级品牌选项"
+                  checked={showAdvanced}
+                  onChange={(e) => setShowAdvanced(e.target.checked)}
+                />
+                显示高级品牌选项（提示块/代码块风格、关注引导文案）
+              </label>
 
               <div className="space-y-3">
                 {groups.map((group) => {

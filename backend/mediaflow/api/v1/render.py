@@ -149,6 +149,7 @@ async def preview(request: Request, body: dict) -> dict:
         image_map=image_map_values,
         author_brand=merged_brand,
         image_context=image_context,
+        article_type=article_type,
     )
     if await request.is_disconnected():
         return {}

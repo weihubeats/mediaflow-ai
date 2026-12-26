@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -271,6 +272,7 @@ class EvidenceEngine:
             if not file.usable:
                 # 预算为 0 / 抓取失败 / 空内容绝不进入证据集合
                 continue
+            file_sha = hashlib.sha256(file.content.encode("utf-8")).hexdigest()[:16]
             if file.category == "doc":
                 claims = (
                     extract_readme(file.content, limit=30).claims
@@ -295,6 +297,7 @@ class EvidenceEngine:
                         source_url=bundle.url,
                         file_path=file.path,
                         commit_sha=bundle.commit_sha,
+                        file_sha=file_sha,
                         content=text,
                         claim=f"项目文档声称：{text}",
                         evidence_type=EvidenceType.OFFICIAL_CLAIM,
@@ -352,6 +355,7 @@ class EvidenceEngine:
                         source_url=bundle.url,
                         file_path=file.path,
                         commit_sha=bundle.commit_sha,
+                        file_sha=file_sha,
                         content=content,
                         claim=_symbol_claim(file.path, symbol, evidence_type),
                         evidence_type=evidence_type,

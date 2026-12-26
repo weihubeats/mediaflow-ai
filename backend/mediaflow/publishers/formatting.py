@@ -18,6 +18,10 @@ from mediaflow.markdown.normalizer import (
     REFERENCE_HEADINGS,
     normalize_markdown,
 )
+from mediaflow.publishers.layouts import (
+    layout_declarations,
+    layout_doc_css,
+)
 from mediaflow.publishers.markdown_validation import (
     ImageValidationContext,
     analyze_markdown,
@@ -30,8 +34,10 @@ from mediaflow.publishers.themes import (
     Theme,
     block_doc_css,
     block_style,
+    merge_inline_style,
     resolve_theme,
     theme_doc_css,
+    theme_inline_styles,
     theme_snapshot,
     themed_styles,
     wp_block_css,
@@ -65,9 +71,10 @@ class Block:
     rows: list[list[str]] = field(default_factory=list)
     variant: str = ""  # 结构化块类型：important/opinion/info/warning/takeaway
     children: list[Block] = field(default_factory=list)
-    # 公众号品牌版式的展示角色与章节序号（纯渲染装饰，不改写正文文本）
+    # 公众号品牌版式的结构化展示角色与元数据（纯渲染装饰，不改写正文文本）
     brand_role: str = ""
     brand_index: int = 0
+    brand_meta: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -326,7 +333,8 @@ def _image_src(url: str, image_map: dict[str, str] | None) -> str:
 
 
 def inline_html(text: str, *, image_map: dict[str, str] | None = None,
-                links_new_tab: bool = True, image_style: str = "") -> str:
+                links_new_tab: bool = True, image_style: str = "",
+                link_style: str = "") -> str:
     """转义文本并渲染行内 Markdown：粗体/斜体/删除线/行内码/链接/图片。"""
     tokens, put = _token_store()
 
@@ -349,7 +357,8 @@ def inline_html(text: str, *, image_map: dict[str, str] | None = None,
         if not is_safe_url(url):
             return put(rendered_label)
         extra = ' target="_blank" rel="noopener noreferrer"' if links_new_tab else ""
-        return put(f'<a href="{html_lib.escape(url, quote=True)}"{extra}>{rendered_label}</a>')
+        style = f' style="{link_style}"' if link_style else ""
+        return put(f'<a href="{html_lib.escape(url, quote=True)}"{extra}{style}>{rendered_label}</a>')
 
     text = _LINK_INLINE_RE.sub(_link, text)
 
@@ -534,6 +543,7 @@ def render_blocks_html(
     image_map: dict[str, str] | None = None,
     heading_offset: int = 0,
     theme: Theme | str = DEFAULT_THEME,
+    article_type: str = "",
 ) -> str:
     inline_mode = mode in _INLINE_STYLE_MODES
     wechat = mode == "wechat"
@@ -541,11 +551,12 @@ def render_blocks_html(
     base_styles, pre_code_style = _INLINE_STYLE_MODES.get(
         mode, (_WECHAT_STYLES, _WECHAT_PRE_CODE_STYLE)
     )
-    styles = themed_styles(base_styles, mode, theme) if inline_mode else base_styles
     t = resolve_theme(theme)
+    styles = themed_styles(base_styles, mode, t) if inline_mode else base_styles
+    if inline_mode:
+        for tag, declarations in layout_declarations(t, article_type).items():
+            styles[tag] = merge_inline_style(styles.get(tag, ""), declarations)
     brand_layout = t.brand_layout
-    brand_label = t.brand_label
-    brand_mark = t.brand_mark
     parts: list[str] = []
 
     def styled(tag: str, attrs_extra: str = "") -> str:
@@ -562,8 +573,16 @@ def render_blocks_html(
             image_map=image_map,
             heading_offset=heading_offset,
             theme=theme,
+            article_type=article_type,
         )
 
+    link_style = (
+        f"color:{t.link_color};word-break:break-all;"
+        if inline_mode and (t.key != "default" or t.is_custom)
+        else ""
+    )
+    ref_color = t.muted_color if t.key != "default" else "#6b7280"
+    ref_size = t.quote_font_size if t.key != "default" else "14px"
     reference_mode = False
     for block in blocks:
         if brand_layout and block.brand_role:
@@ -571,9 +590,8 @@ def render_blocks_html(
                 block,
                 mode=mode,
                 styles=styles,
-                brand_label=brand_label,
-                brand_mark=brand_mark,
-                accent=t.accent,
+                theme=t,
+                article_type=article_type,
             )
             if rendered:
                 parts.append(rendered)
@@ -588,6 +606,7 @@ def render_blocks_html(
                 block.text,
                 image_map=image_map,
                 image_style=styles["img"] if inline_mode else "",
+                link_style=link_style,
             )
             parts.append(f"<{tag}{styled(tag)}>{inner}</{tag}>")
         elif block.kind == "paragraph":
@@ -595,6 +614,7 @@ def render_blocks_html(
                 block.text,
                 image_map=image_map,
                 image_style=styles["img"] if inline_mode else "",
+                link_style=link_style,
             )
             parts.append(f"<p{styled('p')}>{inner}</p>")
         elif block.kind == "code":
@@ -616,15 +636,16 @@ def render_blocks_html(
                     image_map=image_map,
                     heading_offset=heading_offset,
                     theme=theme,
+                    article_type=article_type,
                 )
             else:
-                inner_html = inline_html(block.text, image_map=image_map)
+                inner_html = inline_html(block.text, image_map=image_map, link_style=link_style)
             parts.append(f"<blockquote{styled('blockquote')}>{inner_html}</blockquote>")
         elif block.kind == "list":
             tag = "ol" if block.ordered else "ul"
             ref_attr = ' data-mf-ref="1"' if reference_mode else ""
             ref_extra = (
-                "font-size:14px;line-height:1.75;color:#6b7280;margin:6px 0;"
+                f"font-size:{ref_size};line-height:1.75;color:{ref_color};margin:6px 0;"
                 if reference_mode
                 else ""
             )
@@ -634,6 +655,7 @@ def render_blocks_html(
                     item,
                     image_map=image_map,
                     image_style=styles["img"] if inline_mode else "",
+                    link_style=link_style,
                 )
                 items_html.append(f"<li{styled('li', ref_extra)}>{inner}</li>")
             parts.append(
@@ -679,7 +701,7 @@ def render_blocks_html(
             children = block.children or parse_markdown(block.text).blocks
             inner_html = render_children(children)
             if inline_mode:
-                style = block_style(theme, variant)
+                style = block_style(theme, variant, article_type=article_type)
                 container_style = "".join(
                     f"{key}:{value};" for key, value in style["container"].items() if value
                 )
@@ -739,41 +761,107 @@ def render_blocks_html(
     return "\n".join(parts)
 
 
-_BRAND_AUTHOR_MARKERS = ("大家好，这里是", "点个赞和关注", "欢迎关注", "这里是**")
+_REFERENCE_HEADING_TEXT = "参考来源"
+
+
+def _brand_text_present(blocks: list[Block], text: str) -> bool:
+    """正文已出现与品牌配置完全一致的开场文字时，不重复插入。"""
+    normalized = re.sub(r"\s+", "", text or "")
+    if not normalized:
+        return False
+    for block in blocks:
+        if block.kind in ("paragraph", "quote") and normalized in re.sub(
+            r"\s+", "", block.text or ""
+        ):
+            return True
+    return False
 
 
 def decorate_brand_blocks(
-    blocks: list[Block], *, brand_label: str = "小奏技术"
+    blocks: list[Block], *, theme: Theme
 ) -> list[Block]:
-    """为品牌版式添加纯展示性结构：章节编号、作者名片栏、品牌分隔线与文末关注卡。
+    """按主题 Token 生成结构化品牌块。
 
-    不改动任何正文文本、事实、图片或链接；只在块级别附加展示角色，
-    使得预览 HTML 与公众号导出 HTML 共用同一份装饰结果。
+    设计约束：
+    - 品牌块只由结构化配置（theme.brand_*）控制，绝不依赖正文自然语言匹配；
+    - 不修改、不覆盖任何正文段落、事实、图片、链接或参考来源；
+    - 结尾块位于参考来源之前，保证参考来源始终是文章末尾且不被覆盖。
     """
+    t = resolve_theme(theme)
+    if not t.brand_layout:
+        return list(blocks)
     decorated: list[Block] = []
     section_no = 0
-    author_seen = False
-    for block in blocks:
+    reference_index: int | None = None
+
+    for index, block in enumerate(blocks):
         if block.kind == "heading" and block.level == 2:
-            section_no += 1
-            decorated.append(
-                replace(block, brand_role="section_heading", brand_index=section_no)
-            )
+            is_reference = block.text.strip().rstrip("：:") == _REFERENCE_HEADING_TEXT
+            if is_reference and reference_index is None:
+                reference_index = index
+                decorated.append(replace(block, brand_role="references_heading"))
+                continue
+            if not is_reference:
+                section_no += 1
+                decorated.append(
+                    replace(
+                        block,
+                        brand_role="section_heading",
+                        brand_index=section_no,
+                        brand_meta={"style": t.brand_heading_style},
+                    )
+                )
+                continue
         elif block.kind == "heading" and block.level == 3:
             decorated.append(replace(block, brand_role="sub_heading"))
-        elif (
-            not author_seen
-            and block.kind == "quote"
-            and any(marker in block.text for marker in _BRAND_AUTHOR_MARKERS)
-        ):
-            author_seen = True
-            decorated.append(replace(block, brand_role="author_bar"))
-            decorated.append(Block(kind="hr", brand_role="brand_divider"))
+            continue
+        decorated.append(block)
+
+    # 1) 作者开场：仅由显式配置控制，且不与正文已有内容重复
+    author_intro: Block | None = None
+    if t.brand_author_style != "off" and t.brand_author_text:
+        if not _brand_text_present(blocks, t.brand_author_text):
+            author_intro = Block(
+                kind="paragraph",
+                brand_role="author_intro",
+                text=t.brand_author_text,
+                brand_meta={"style": t.brand_author_style},
+            )
+    if author_intro is not None:
+        decorated.insert(0, author_intro)
+
+    # 2) 分隔符：默认留白（无额外节点）；仅在显式选择细线/品牌标记时插入一次
+    if t.brand_divider_style in ("hairline", "mark"):
+        divider = Block(
+            kind="hr",
+            brand_role="brand_divider",
+            brand_meta={"style": t.brand_divider_style},
+        )
+        insert_at = 1 if author_intro is not None else 0
+        decorated.insert(insert_at, divider)
+
+    # 3) 文末区域：未开启时不自动插入；参考来源始终保留在最后
+    if t.brand_ending_style != "none":
+        ending = Block(
+            kind="paragraph",
+            brand_role="ending",
+            text=t.brand_ending_text or t.brand_follow_text,
+            brand_meta={"style": t.brand_ending_style},
+        )
+        # 参考来源 heading 在 decorated 中的位置（作者开场/分隔符已插入，需重新定位）
+        ref_pos = next(
+            (i for i, b in enumerate(decorated) if b.brand_role == "references_heading"),
+            None,
+        )
+        if ref_pos is not None:
+            decorated.insert(ref_pos, ending)
         else:
-            decorated.append(block)
-    if decorated and decorated[-1].brand_role != "ending_card":
-        decorated.append(Block(kind="paragraph", brand_role="ending_card", text=brand_label))
+            decorated.append(ending)
     return decorated
+
+
+def _style_string(declarations: dict[str, str]) -> str:
+    return "".join(f"{prop}:{value};" for prop, value in declarations.items())
 
 
 def _render_brand_block(
@@ -781,82 +869,168 @@ def _render_brand_block(
     *,
     mode: str,
     styles: dict[str, str],
-    brand_label: str,
-    brand_mark: str,
-    accent: str,
+    theme: Theme,
+    article_type: str = "",
 ) -> str:
-    """把品牌展示块渲染为公众号内联样式（通用预览文档同源，保证所见即所得）。"""
+    """把结构化品牌块渲染为内联样式：预览文档与公众号 HTML 使用完全相同的声明。"""
+    t = resolve_theme(theme)
     role = block.brand_role
+    meta = block.brand_meta
+    token_styles = theme_inline_styles(t, _WECHAT_STYLES, mode)
+    layout_overrides = layout_declarations(t, article_type)
+    for tag in ("h2", "h3", "p"):
+        if tag in layout_overrides:
+            token_styles[tag] = merge_inline_style(
+                token_styles.get(tag, ""), layout_overrides[tag]
+            )
+    label = html_lib.escape(t.brand_label or "小奏技术")
+
     if role == "section_heading":
         inner = inline_html(block.text)
+        heading_style = meta.get("style", t.brand_heading_style)
+        prefix = ""
+        if heading_style == "numbered":
+            prefix = (
+                f'<span style="color:{t.accent};font-size:{t.quote_font_size};'
+                f'font-weight:{t.heading_weight};margin-right:8px;">'
+                f"{block.brand_index:02d}</span>"
+            )
         return (
-            '<section data-mf-brand="section" style="margin:34px 0 16px;padding:0;">'
-            f'<span style="display:inline-block;background:{accent};color:#ffffff;font-size:13px;'
-            'font-weight:700;line-height:1;padding:5px 8px;border-radius:4px;margin-right:10px;'
-            f'vertical-align:2px;">{block.brand_index:02d}</span>'
-            f'<span style="font-size:19px;font-weight:700;color:#0f172a;line-height:1.5;">{inner}</span>'
-            '<div style="height:1px;background:#dbeafe;margin:12px 0 0;"></div>'
-            f'<div style="height:2px;width:44px;background:{accent};margin:-2px 0 0;"></div>'
-            "</section>"
+            f'<h2 data-mf-brand="section" style="{token_styles["h2"]}">'
+            f"{prefix}{inner}</h2>"
         )
     if role == "sub_heading":
         inner = inline_html(block.text)
         return (
-            f'<h3{_inline_style("h3", styles=styles)}>'
-            f'<span style="display:inline-block;width:4px;height:16px;background:{accent};'
-            f'border-radius:2px;margin-right:8px;vertical-align:-2px;"></span>{inner}</h3>'
+            f'<h3 data-mf-brand="sub" style="{token_styles["h3"]}">'
+            f"{inner}</h3>"
         )
-    if role == "author_bar":
-        inner_md: ParsedMarkdown | None = block.items[0] if block.items else None
-        # 作者栏内部不套用正文的默认 p 边距/颜色，继承名片栏自身样式
-        inner_html = (
-            render_blocks_html(inner_md.blocks, mode="document")
-            if isinstance(inner_md, ParsedMarkdown)
-            else inline_html(block.text)
-        )
+    if role == "references_heading":
+        inner = inline_html(block.text)
+        ref_style = {
+            "margin": f"{t.heading_spacing} 0 14px",
+            "padding": "12px 0 0",
+            "border-top": f"1px solid {t.border_color}",
+            "color": t.muted_color,
+            "font-size": t.h3_size,
+            "font-weight": t.heading_weight,
+            "line-height": "1.5",
+        }
+        return f'<h2 data-mf-brand="references" style="{_style_string(ref_style)}">{inner}</h2>'
+    if role == "author_intro":
+        safe_text = html_lib.escape(block.text)
+        if meta.get("style") == "emphasis":
+            inner_style = {
+                "margin": f"{t.paragraph_spacing} 0",
+                "padding": "10px 0 10px 12px",
+                "border-left": f"2px solid {t.accent}",
+                "background": t.quote_bg,
+                "color": t.text_color,
+                "font-size": t.quote_font_size,
+                "line-height": t.line_height,
+            }
+            return (
+                '<section data-mf-brand="author" '
+                f'style="{_style_string(inner_style)}">'
+                f'<p style="margin:0;color:inherit;font-size:inherit;line-height:inherit;">'
+                f"{safe_text}</p></section>"
+            )
+        inner_style = {
+            "margin": f"{t.paragraph_spacing} 0",
+            "color": t.muted_color,
+            "font-size": t.quote_font_size,
+            "line-height": t.line_height,
+            "text-align": t.align,
+        }
         return (
-            '<section data-mf-brand="author" style="margin:0 0 12px;padding:12px 14px;'
-            f'background:#eff6ff;border-left:4px solid {accent};border-radius:6px;overflow:hidden;">'
-            '<div style="display:flex;align-items:center;">'
-            f'<span style="display:inline-block;flex:none;width:34px;height:34px;line-height:34px;'
-            f'text-align:center;border-radius:50%;background:{accent};color:#ffffff;'
-            f'font-size:15px;font-weight:700;margin-right:11px;">'
-            f"{html_lib.escape(brand_mark or brand_label[:1])}</span>"
-            '<div style="flex:1;font-size:14px;line-height:1.7;color:#334155;">'
-            f"{inner_html}</div></div></section>"
+            f'<p data-mf-brand="author" style="{_style_string(inner_style)}">'
+            f"{safe_text}</p>"
         )
     if role == "brand_divider":
+        if meta.get("style") == "mark":
+            return (
+                '<section data-mf-brand="divider" style="text-align:center;'
+                f'margin:{t.heading_spacing} 0;">'
+                f'<span style="display:inline-block;width:24px;height:2px;background:{t.accent};'
+                'font-size:0;line-height:0;"></span></section>'
+            )
         return (
-            '<section data-mf-brand="divider" style="text-align:center;margin:22px 0 18px;'
-            f'color:{accent};font-size:12px;letter-spacing:6px;opacity:.55;">◆ ◆ ◆</section>'
+            '<section data-mf-brand="divider" '
+            f'style="margin:{t.heading_spacing} 0;border-top:1px solid {t.border_color};'
+            'font-size:0;line-height:0;">&nbsp;</section>'
         )
-    if role == "ending_card":
-        safe_label = html_lib.escape(brand_label or "小奏技术")
+    if role == "ending":
+        ending_style = meta.get("style", t.brand_ending_style)
+        # 用户配置的结尾文字优先，其次关注引导，最后按风格给极简默认文案
+        custom_text = block.text.strip()
+        if custom_text:
+            body_text = html_lib.escape(custom_text)
+        elif ending_style == "signature":
+            body_text = label
+        elif ending_style == "follow":
+            body_text = "觉得文章有用，欢迎点赞、在看与关注"
+        else:
+            body_text = html_lib.escape(t.brand_follow_text or "觉得文章有用，欢迎点赞、在看与关注")
+        if ending_style == "card":
+            container = {
+                "margin": f"{t.heading_spacing} 0 0",
+                "padding": "14px 16px",
+                "background": t.quote_bg,
+                "border": f"1px solid {t.border_color}",
+                "border-radius": t.code_border_radius,
+            }
+            title = {
+                "margin": "0 0 6px",
+                "color": t.heading_color,
+                "font-size": t.quote_font_size,
+                "font-weight": t.heading_weight,
+            }
+            body = {
+                "margin": "0",
+                "color": t.muted_color,
+                "font-size": t.quote_font_size,
+                "line-height": t.line_height,
+            }
+            return (
+                f'<section data-mf-brand="ending" style="{_style_string(container)}">'
+                f'<p style="{_style_string(title)}">{label}</p>'
+                f'<p style="{_style_string(body)}">{body_text}</p></section>'
+            )
+        container = {
+            "margin": f"{t.heading_spacing} 0 0",
+            "padding": "12px 0 0",
+            "border-top": f"1px solid {t.border_color}",
+            "font-size": t.quote_font_size,
+            "line-height": t.line_height,
+        }
+        if ending_style == "follow":
+            inner = (
+                f'<span style="color:{t.accent};font-weight:{t.heading_weight};">{label}</span>'
+                f'<span style="color:{t.muted_color};"> · {body_text}</span>'
+            )
+        else:
+            inner = f'<span style="color:{t.muted_color};">{label} · {body_text}</span>'
         return (
-            '<section data-mf-brand="ending" style="margin:34px 0 6px;padding:18px 16px;'
-            'background:#eff6ff;border:1px solid #dbeafe;border-radius:8px;text-align:center;">'
-            f'<p style="margin:0 0 6px;font-size:15px;font-weight:700;color:{accent};'
-            f'letter-spacing:1px;">{safe_label}</p>'
-            '<p style="margin:0;font-size:13px;line-height:1.8;color:#64748b;">'
-            "觉得文章有用，欢迎点赞、在看与关注<br>持续分享工具实测与效率工作流</p>"
-            f'<div style="height:2px;width:40px;background:{accent};margin:12px auto 0;"></div>'
-            "</section>"
+            f'<section data-mf-brand="ending" style="{_style_string(container)}">'
+            f"{inner}</section>"
         )
     return ""
 
 
 def render_wechat_html(
-    markdown: str, *, image_map: dict[str, str] | None = None, theme: Theme | str = DEFAULT_THEME
+    markdown: str,
+    *,
+    image_map: dict[str, str] | None = None,
+    theme: Theme | str = DEFAULT_THEME,
+    article_type: str = "",
 ) -> str:
     parsed = parse_markdown(markdown)
     t = resolve_theme(theme)
-    blocks = (
-        decorate_brand_blocks(parsed.blocks, brand_label=t.brand_label)
-        if t.brand_layout
-        else parsed.blocks
+    blocks = decorate_brand_blocks(parsed.blocks, theme=t)
+    inner = render_blocks_html(
+        blocks, mode="wechat", image_map=image_map, theme=t, article_type=article_type
     )
-    inner = render_blocks_html(blocks, mode="wechat", image_map=image_map, theme=theme)
-    styles = themed_styles(_WECHAT_STYLES, "wechat", theme)
+    styles = themed_styles(_WECHAT_STYLES, "wechat", t)
     return (
         f'<section id="mediaflow-wechat-content"'
         f"{_inline_style('section', styles=styles)}>{inner}</section>"
@@ -864,10 +1038,16 @@ def render_wechat_html(
 
 
 def render_zhihu_html(
-    markdown: str, *, image_map: dict[str, str] | None = None, theme: Theme | str = DEFAULT_THEME
+    markdown: str,
+    *,
+    image_map: dict[str, str] | None = None,
+    theme: Theme | str = DEFAULT_THEME,
+    article_type: str = "",
 ) -> str:
     parsed = parse_markdown(markdown)
-    inner = render_blocks_html(parsed.blocks, mode="zhihu", image_map=image_map, theme=theme)
+    inner = render_blocks_html(
+        parsed.blocks, mode="zhihu", image_map=image_map, theme=theme, article_type=article_type
+    )
     styles = themed_styles(_ZHIHU_STYLES, "zhihu", theme)
     return (
         f'<section id="mediaflow-zhihu-content"'
@@ -876,11 +1056,17 @@ def render_zhihu_html(
 
 
 def render_wordpress_html(
-    markdown: str, *, image_map: dict[str, str] | None = None, theme: Theme | str = DEFAULT_THEME
+    markdown: str,
+    *,
+    image_map: dict[str, str] | None = None,
+    theme: Theme | str = DEFAULT_THEME,
+    article_type: str = "",
 ) -> str:
     parsed = parse_markdown(markdown)
     theme_key = resolve_theme(theme).key
-    body = render_blocks_html(parsed.blocks, mode="wordpress", image_map=image_map)
+    body = render_blocks_html(
+        parsed.blocks, mode="wordpress", image_map=image_map, article_type=article_type
+    )
     return f'<div class="mf-wp mf-theme-{theme_key}">{body}</div>'
 
 
@@ -890,20 +1076,21 @@ def render_standalone_html(
     *,
     image_map: dict[str, str] | None = None,
     theme: Theme | str = DEFAULT_THEME,
+    article_type: str = "",
 ) -> str:
     parsed = parse_markdown(markdown)
     t = resolve_theme(theme)
     theme_key = t.key
-    blocks = (
-        decorate_brand_blocks(parsed.blocks, brand_label=t.brand_label)
-        if t.brand_layout
-        else parsed.blocks
+    blocks = decorate_brand_blocks(parsed.blocks, theme=t)
+    body = render_blocks_html(
+        blocks, mode="document", image_map=image_map, theme=t, article_type=article_type
     )
-    body = render_blocks_html(blocks, mode="document", image_map=image_map, theme=t)
     safe_title = html_lib.escape(title or "未命名文章")
-    extra_css = theme_doc_css(theme)
+    extra_css = "\n".join(
+        part for part in (theme_doc_css(t), layout_doc_css(t, article_type), _MOBILE_READING_CSS) if part
+    )
     theme_css = f"<style>\n{extra_css}\n</style>\n" if extra_css else ""
-    block_css = block_doc_css(theme)
+    block_css = block_doc_css(t, article_type=article_type)
     return (
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
@@ -915,6 +1102,19 @@ def render_standalone_html(
     )
 
 
+_MOBILE_READING_CSS = """
+@media (max-width: 420px){
+.mf-canvas{padding:18px 14px 28px;}
+article h1,article h2,article h3{overflow-wrap:anywhere;word-break:break-word;}
+article pre,article blockquote,article table{max-width:100%;box-sizing:border-box;}
+article pre{overflow-x:auto;-webkit-overflow-scrolling:touch;}
+article img{max-width:100%;height:auto;}
+article table{display:block;overflow-x:auto;}
+article figcaption{font-size:12px;}
+}
+""".strip()
+
+
 def render_preview_document(
     title: str,
     platform: str,
@@ -922,6 +1122,7 @@ def render_preview_document(
     *,
     theme: Theme | str = DEFAULT_THEME,
     text: str = "",
+    article_type: str = "",
 ) -> str:
     """编辑器/发布中心共用的预览文档：iframe srcDoc 直接加载，样式不外泄。
 
@@ -953,9 +1154,11 @@ def render_preview_document(
 """.strip()
     wp_css = wp_css + "\n" + wp_block_css(t)
     custom_theme_css = ""
-    if t.is_custom:
-        extra_doc = theme_doc_css(t)
-        extra_blocks = block_doc_css(t)
+    if t.is_custom or t.brand_layout:
+        extra_doc = "\n".join(
+            part for part in (theme_doc_css(t), layout_doc_css(t, article_type)) if part
+        )
+        extra_blocks = block_doc_css(t, article_type=article_type)
         custom_theme_css = (
             f"\n{extra_doc}\n"
             f".mf-canvas{{background:{t.canvas_bg};}}\n"
@@ -975,10 +1178,9 @@ def render_preview_document(
     brand_title_css = ""
     if t.brand_layout:
         brand_title_css = (
-            f"\n.mf-title{{padding:0 0 14px;margin:0 0 24px;border-bottom:1px solid #dbeafe;"
-            f"font-size:23px;letter-spacing:.5px;}}\n"
-            f".mf-title::after{{content:'';display:block;width:48px;height:3px;"
-            f"background:{t.accent};margin:12px auto -15px;}}\n"
+            f"\n.mf-title{{padding:0 0 14px;margin:0 0 {t.heading_spacing};"
+            f"border-bottom:1px solid {t.border_color};"
+            f"font-size:{t.article_title_size};letter-spacing:{t.letter_spacing};}}\n"
         )
     css = f"""
 *{{box-sizing:border-box}}
@@ -991,6 +1193,7 @@ color:{t.heading_color};margin:0 0 20px;text-align:center;}}
 .mf-plain{{white-space:pre-wrap;word-break:break-word;font-family:{t.font_family};
 font-size:15px;line-height:1.9;color:{t.text_color};margin:0;}}
 {brand_title_css}{wp_css}{custom_theme_css}
+{_MOBILE_READING_CSS}
 """.strip()
     return (
         "<!DOCTYPE html>\n"
@@ -1266,6 +1469,7 @@ def format_for_platform(
     theme: Theme | str = DEFAULT_THEME,
     image_context: ImageValidationContext | None = None,
     analysis: dict[str, Any] | None = None,
+    article_type: str = "",
 ) -> dict[str, Any]:
     """按平台约束转换标题与正文，返回统一预览结构。
 
@@ -1320,7 +1524,9 @@ def format_for_platform(
         return _with_markdown_report(result, analysis)
 
     if platform == "wechat":
-        html = render_wechat_html(render_markdown, image_map=html_image_map, theme=theme_obj)
+        html = render_wechat_html(
+            render_markdown, image_map=html_image_map, theme=theme_obj, article_type=article_type
+        )
         text = render_plain_text(title, render_markdown)
         text_len = len(text)
         title_max = 64
@@ -1339,7 +1545,9 @@ def format_for_platform(
             "title": title.strip(),
             "content": html,
             "html": html,
-            "preview_html": render_preview_document(title, "wechat", html, theme=theme_obj),
+            "preview_html": render_preview_document(
+                title, "wechat", html, theme=theme_obj, article_type=article_type
+            ),
             "theme": theme_key,
             "theme_snapshot": theme_snapshot(theme_obj),
             "text": text,
@@ -1354,7 +1562,9 @@ def format_for_platform(
         }, analysis)
 
     if platform == "wordpress":
-        html = render_wordpress_html(render_markdown, image_map=html_image_map, theme=theme_obj)
+        html = render_wordpress_html(
+            render_markdown, image_map=html_image_map, theme=theme_obj, article_type=article_type
+        )
         text_len = len(normalized_markdown)
         content_max = 100000
         if len(title) > 200:
@@ -1370,7 +1580,9 @@ def format_for_platform(
             "title": title.strip(),
             "content": html,
             "html": html,
-            "preview_html": render_preview_document(title, "wordpress", html, theme=theme_obj),
+            "preview_html": render_preview_document(
+                title, "wordpress", html, theme=theme_obj, article_type=article_type
+            ),
             "theme": theme_key,
             "theme_snapshot": theme_snapshot(theme_obj),
             "text": render_plain_text(title, render_markdown),
@@ -1442,10 +1654,12 @@ def format_for_platform(
         }
         html = ""
         if platform == "zhihu":
-            html = render_zhihu_html(render_markdown, image_map=html_image_map, theme=theme_obj)
+            html = render_zhihu_html(
+                render_markdown, image_map=html_image_map, theme=theme_obj, article_type=article_type
+            )
             result["html"] = html
         result["preview_html"] = render_preview_document(
-            title, platform, html, theme=theme_obj, text=text
+            title, platform, html, theme=theme_obj, text=text, article_type=article_type
         )
         return _with_markdown_report(result, analysis)
 

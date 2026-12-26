@@ -52,10 +52,26 @@ class Theme:
     callout_title_color: str = "#1f2937"
     is_custom: bool = False
     base_theme: str = ""
-    # 公众号品牌版式：编号章节标题 / 作者名片栏 / 品牌分隔线 / 文末关注卡
+    # 公众号品牌版式：由结构化品牌块 + 主题 Token 控制（兼容旧快照字段）
     brand_layout: bool = False
     brand_label: str = "小奏技术"
     brand_mark: str = "奏"
+    # 基础视觉 Token（内置主题保持历史默认值，输出不变）
+    border_color: str = "#e5e7eb"
+    article_title_size: str = "22px"
+    heading_spacing: str = "32px"
+    quote_font_size: str = "15px"
+    code_font_size: str = "13px"
+    # 品牌元素 Token：默认全部关闭/中性，仅 brand 主题显式启用
+    brand_heading_style: str = "plain"  # plain | hairline | accent_rule | numbered
+    brand_author_style: str = "off"  # off | plain | emphasis
+    brand_divider_style: str = "none"  # none | space | hairline | mark
+    brand_ending_style: str = "none"  # none | signature | follow | card
+    brand_callout_style: str = "quiet"  # quiet | accent | tinted
+    brand_code_style: str = "subtle"  # subtle | framed
+    brand_author_text: str = ""
+    brand_ending_text: str = ""
+    brand_follow_text: str = ""
 
 
 _SYSTEM_FONT = (
@@ -187,30 +203,50 @@ THEMES: dict[str, Theme] = {
     "brand": Theme(
         key="brand",
         label="小奏技术 · 公众号",
-        description="专属品牌版式：编号章节标题、作者名片栏、品牌分隔线与文末关注卡",
+        description="技术杂志风 + 极简编辑排版：暖橙强调、充足留白、克制品牌装饰",
         font_family=_SYSTEM_FONT,
         heading_font=_SYSTEM_FONT,
         text_color="#333333",
-        heading_color="#0f172a",
-        accent="#1d4ed8",
-        link_color="#1d4ed8",
-        quote_bg="#eff6ff",
-        quote_color="#334155",
-        code_bg="#f1f5f9",
-        code_color="#be123c",
-        line_height="1.9",
-        letter_spacing="0.5px",
-        align="justify",
-        radius="8px",
+        heading_color="#14161a",
+        accent="#d95f2b",
+        link_color="#b8501f",
+        quote_bg="#f8f7f4",
+        quote_color="#5c5f66",
+        code_bg="#f6f5f2",
+        code_color="#2f343b",
+        line_height="1.85",
+        letter_spacing="0.3px",
+        align="left",
+        radius="2px",
         shadow="none",
-        page_bg="#f3f6fb",
+        page_bg="#faf9f7",
         canvas_bg="#ffffff",
-        max_width="720px",
-        heading_style="bar",
-        quote_border_color="#1d4ed8",
+        max_width="680px",
+        heading_style="plain",
+        muted_color="#6b7280",
+        h1_size="24px",
+        h2_size="19px",
+        h3_size="17px",
+        heading_weight="700",
+        quote_border_color="#d95f2b",
+        code_border_radius="2px",
+        callout_background="#faf8f4",
+        callout_border_color="#d95f2b",
+        callout_title_color="#14161a",
+        border_color="#e7e5e1",
+        article_title_size="23px",
+        heading_spacing="34px",
+        quote_font_size="15px",
+        code_font_size="13px",
         brand_layout=True,
         brand_label="小奏技术",
         brand_mark="奏",
+        brand_heading_style="plain",
+        brand_author_style="off",
+        brand_divider_style="space",
+        brand_ending_style="none",
+        brand_callout_style="quiet",
+        brand_code_style="subtle",
     ),
 }
 
@@ -228,11 +264,13 @@ class ThemeTokenError(ValueError):
 
 THEME_TOKEN_GROUPS: tuple[dict[str, str], ...] = (
     {"key": "base", "label": "基础排版"},
-    {"key": "colors", "label": "颜色"},
-    {"key": "headings", "label": "标题"},
+    {"key": "colors", "label": "品牌颜色"},
+    {"key": "headings", "label": "标题与章节"},
     {"key": "quote", "label": "引用"},
     {"key": "code", "label": "代码"},
     {"key": "callout", "label": "提示块"},
+    {"key": "brand", "label": "品牌元素"},
+    {"key": "brand_text", "label": "作者与结尾"},
 )
 
 # 安全字体栈预设：只允许白名单预设或经过逐项校验的字体栈（必须以通用字体结尾）。
@@ -534,6 +572,159 @@ THEME_TOKEN_SPECS: tuple[dict[str, object], ...] = (
         "allow_transparent": False,
         "default": "#1f2937",
     },
+    {
+        "key": "border_color",
+        "label": "细线边框",
+        "group": "colors",
+        "type": "color",
+        "allow_transparent": False,
+        "default": "#e5e7eb",
+    },
+    {
+        "key": "article_title_size",
+        "label": "文章标题字号",
+        "group": "headings",
+        "type": "size",
+        "unit": "px",
+        "min": 18,
+        "max": 36,
+        "step": 1,
+        "default": "22px",
+    },
+    {
+        "key": "heading_spacing",
+        "label": "章节上方留白",
+        "group": "headings",
+        "type": "size",
+        "unit": "px",
+        "min": 12,
+        "max": 64,
+        "step": 2,
+        "default": "32px",
+    },
+    {
+        "key": "quote_font_size",
+        "label": "引用字号",
+        "group": "quote",
+        "type": "size",
+        "unit": "px",
+        "min": 12,
+        "max": 20,
+        "step": 1,
+        "default": "15px",
+    },
+    {
+        "key": "code_font_size",
+        "label": "代码字号",
+        "group": "code",
+        "type": "size",
+        "unit": "px",
+        "min": 11,
+        "max": 18,
+        "step": 1,
+        "default": "13px",
+    },
+    {
+        "key": "brand_heading_style",
+        "label": "章节标题风格",
+        "group": "brand",
+        "type": "enum",
+        "options": [
+            {"value": "plain", "label": "纯标题（默认）"},
+            {"value": "hairline", "label": "细底线"},
+            {"value": "accent_rule", "label": "短强调线"},
+            {"value": "numbered", "label": "轻量编号"},
+        ],
+        "default": "plain",
+    },
+    {
+        "key": "brand_author_style",
+        "label": "作者开场",
+        "group": "brand",
+        "type": "enum",
+        "options": [
+            {"value": "off", "label": "关闭"},
+            {"value": "plain", "label": "纯文字"},
+            {"value": "emphasis", "label": "轻量强调"},
+        ],
+        "default": "off",
+    },
+    {
+        "key": "brand_divider_style",
+        "label": "分隔符",
+        "group": "brand",
+        "type": "enum",
+        "options": [
+            {"value": "none", "label": "留白（默认）"},
+            {"value": "space", "label": "加宽留白"},
+            {"value": "hairline", "label": "细线"},
+            {"value": "mark", "label": "极简品牌标记"},
+        ],
+        "default": "none",
+    },
+    {
+        "key": "brand_ending_style",
+        "label": "文末区域",
+        "group": "brand",
+        "type": "enum",
+        "options": [
+            {"value": "none", "label": "不自动插入"},
+            {"value": "signature", "label": "作者署名"},
+            {"value": "follow", "label": "关注引导"},
+            {"value": "card", "label": "轻量关注卡"},
+        ],
+        "default": "none",
+    },
+    {
+        "key": "brand_callout_style",
+        "label": "重点块风格",
+        "group": "brand",
+        "type": "enum",
+        "options": [
+            {"value": "quiet", "label": "浅底细线"},
+            {"value": "accent", "label": "强调色左线"},
+            {"value": "tinted", "label": "品牌浅底"},
+        ],
+        "default": "quiet",
+        "advanced": True,
+    },
+    {
+        "key": "brand_code_style",
+        "label": "代码块风格",
+        "group": "brand",
+        "type": "enum",
+        "options": [
+            {"value": "subtle", "label": "轻底色"},
+            {"value": "framed", "label": "细边框"},
+        ],
+        "default": "subtle",
+        "advanced": True,
+    },
+    {
+        "key": "brand_author_text",
+        "label": "作者开场文字",
+        "group": "brand_text",
+        "type": "text",
+        "max_len": 120,
+        "default": "",
+    },
+    {
+        "key": "brand_ending_text",
+        "label": "文末自定义文字",
+        "group": "brand_text",
+        "type": "text",
+        "max_len": 120,
+        "default": "",
+    },
+    {
+        "key": "brand_follow_text",
+        "label": "关注引导文字",
+        "group": "brand_text",
+        "type": "text",
+        "max_len": 120,
+        "default": "",
+        "advanced": True,
+    },
 )
 THEME_TOKEN_ORDER: tuple[str, ...] = tuple(str(spec["key"]) for spec in THEME_TOKEN_SPECS)
 THEME_TOKEN_SPEC_MAP: dict[str, dict[str, object]] = {
@@ -616,6 +807,20 @@ def _normalize_enum(key: str, raw: object, options: list[dict[str, str]]) -> str
     allowed = {str(item["value"]) for item in options}
     if value not in allowed:
         raise ThemeTokenError(f"{key} 必须是 {'/'.join(sorted(allowed))} 之一")
+    return value
+
+
+def _normalize_text(key: str, raw: object, max_len: int) -> str:
+    """品牌文案 Token：纯文本、有长度上限，拒绝 HTML/CSS 片段与控制字符。"""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ThemeTokenError(f"{key} 必须是纯文本")
+    value = raw.strip()
+    if len(value) > max_len:
+        raise ThemeTokenError(f"{key} 最多 {max_len} 个字符")
+    if re.search(r"[<>{}\x00-\x1f\x7f]", value):
+        raise ThemeTokenError(f"{key} 不能包含 < > {{ }} 或控制字符")
     return value
 
 
@@ -705,6 +910,8 @@ def _clean_one_token(key: str, raw: object, spec: dict[str, object]) -> str:
     if token_type == "enum":
         options = spec.get("options")
         return _normalize_enum(key, raw, options if isinstance(options, list) else [])
+    if token_type == "text":
+        return _normalize_text(key, raw, int(spec.get("max_len", 120)))
     if token_type == "font":
         return _normalize_font(raw)
     raise ThemeTokenError(f"未知 Token 类型: {token_type}")
@@ -781,6 +988,20 @@ def theme_to_tokens(theme: Theme) -> dict[str, str]:
         "callout_background": theme.callout_background,
         "callout_border_color": theme.callout_border_color,
         "callout_title_color": theme.callout_title_color,
+        "border_color": theme.border_color,
+        "article_title_size": theme.article_title_size,
+        "heading_spacing": theme.heading_spacing,
+        "quote_font_size": theme.quote_font_size,
+        "code_font_size": theme.code_font_size,
+        "brand_heading_style": theme.brand_heading_style,
+        "brand_author_style": theme.brand_author_style,
+        "brand_divider_style": theme.brand_divider_style,
+        "brand_ending_style": theme.brand_ending_style,
+        "brand_callout_style": theme.brand_callout_style,
+        "brand_code_style": theme.brand_code_style,
+        "brand_author_text": theme.brand_author_text,
+        "brand_ending_text": theme.brand_ending_text,
+        "brand_follow_text": theme.brand_follow_text,
     }
     # 内置主题个别字段历史上可能超出当前范围（例如 transparent/自定义尺寸），逐项容错
     out: dict[str, str] = {}
@@ -848,6 +1069,20 @@ def custom_theme_from_tokens(
         callout_background=clean["callout_background"],
         callout_border_color=clean["callout_border_color"],
         callout_title_color=clean["callout_title_color"],
+        border_color=clean["border_color"],
+        article_title_size=clean["article_title_size"],
+        heading_spacing=clean["heading_spacing"],
+        quote_font_size=clean["quote_font_size"],
+        code_font_size=clean["code_font_size"],
+        brand_heading_style=clean["brand_heading_style"],
+        brand_author_style=clean["brand_author_style"],
+        brand_divider_style=clean["brand_divider_style"],
+        brand_ending_style=clean["brand_ending_style"],
+        brand_callout_style=clean["brand_callout_style"],
+        brand_code_style=clean["brand_code_style"],
+        brand_author_text=clean["brand_author_text"],
+        brand_ending_text=clean["brand_ending_text"],
+        brand_follow_text=clean["brand_follow_text"],
         is_custom=True,
         base_theme=base.key,
         brand_layout=base.brand_layout,
@@ -890,12 +1125,15 @@ def theme_from_snapshot(snapshot: object) -> Theme | None:
             )
         except ThemeTokenError:
             return None
-        # 内置主题快照保持内置身份，避免重复包一层自定义样式
-        if key in THEMES:
-            return THEMES[key]
+        builtin = THEMES.get(key)
         return replace(
             theme,
-            brand_layout=bool(snapshot.get("brand_layout", theme.brand_layout)),
+            brand_layout=bool(
+                snapshot.get(
+                    "brand_layout",
+                    builtin.brand_layout if builtin else theme.brand_layout,
+                )
+            ),
             brand_label=str(snapshot.get("brand_label") or theme.brand_label),
             brand_mark=str(snapshot.get("brand_mark") or theme.brand_mark),
         )
@@ -969,7 +1207,7 @@ def _merge_style(style: str, declarations: dict[str, str]) -> str:
 def _custom_inline_styles(
     theme: Theme, base: dict[str, str], platform: str
 ) -> dict[str, str]:
-    """自定义主题的平台内联样式：只由已验证 Token 生成声明，不拼接任意 CSS。"""
+    """自定义主题与 brand 主题的平台内联样式：只由已验证 Token 生成声明，不拼接任意 CSS。"""
     styles = dict(base)
     section = {
         "font-family": theme.font_family,
@@ -989,7 +1227,11 @@ def _custom_inline_styles(
         if tag == "p":
             extra["margin"] = f"{theme.paragraph_spacing} 0"
         styles[tag] = _merge_style(base.get(tag, ""), extra)
-    styles["td"] = _merge_style(base.get("td", ""), {"color": theme.text_color})
+    for tag in ("ul", "ol"):
+        styles[tag] = _merge_style(base.get(tag, ""), {"color": theme.text_color})
+    styles["td"] = _merge_style(
+        base.get("td", ""), {"color": theme.text_color, "border-color": theme.border_color}
+    )
     styles["section"] = _merge_style(base.get("section", ""), section)
     for tag in ("h1", "h2", "h3", "h4"):
         heading_extra = {
@@ -1001,31 +1243,49 @@ def _custom_inline_styles(
             heading_extra["font-size"] = theme.h1_size
         elif tag == "h2":
             heading_extra["font-size"] = theme.h2_size
+            heading_extra["margin"] = f"{theme.heading_spacing} 0 14px"
         elif tag == "h3":
             heading_extra["font-size"] = theme.h3_size
         else:
             heading_extra["font-size"] = theme.h3_size
         styles[tag] = _merge_style(base.get(tag, ""), heading_extra)
 
+    # 品牌主题优先使用 brand_heading_style（纯标题/细底线/短强调线/轻量编号），
+    # 其余自定义主题沿用通用 heading_decoration。
+    decoration = theme.brand_heading_style if theme.brand_layout else theme.heading_style
     h2_extra: dict[str, str]
-    if theme.heading_style == "underline":
+    if decoration == "underline":
         h2_extra = {
             "border-left": "none",
             "border-bottom": f"1px solid {theme.accent}",
             "padding": "0 0 6px 0",
         }
-    elif theme.heading_style == "plain":
-        h2_extra = {"border-left": "none", "padding": "0"}
-    else:
-        h2_extra = {"border-left": f"4px solid {theme.accent}", "padding": "2px 0 2px 12px"}
+    elif decoration == "hairline":
+        h2_extra = {
+            "border-left": "none",
+            "border-bottom": f"1px solid {theme.border_color}",
+            "padding": "0 0 8px 0",
+        }
+    elif decoration == "accent_rule":
+        h2_extra = {
+            "border-left": "none",
+            "border-bottom": f"2px solid {theme.accent}",
+            "padding": "0 0 8px 0",
+        }
+    elif decoration == "plain":
+        h2_extra = {"border-left": "none", "border-bottom": "none", "padding": "0"}
+    else:  # bar / numbered
+        h2_extra = {"border-left": "none", "border-bottom": "none", "padding": "0"}
     styles["h2"] = _merge_style(styles["h2"], h2_extra)
 
     styles["blockquote"] = _merge_style(
         base.get("blockquote", ""),
         {
-            "border-left-color": theme.quote_border_color or theme.accent,
+            "border-left": f"2px solid {theme.quote_border_color or theme.accent}",
             "background": theme.quote_bg,
             "color": theme.quote_color,
+            "font-size": theme.quote_font_size,
+            "border-radius": "0",
         },
     )
     styles["a"] = _merge_style(base.get("a", ""), {"color": theme.link_color})
@@ -1035,26 +1295,66 @@ def _custom_inline_styles(
             "background": theme.code_bg,
             "color": theme.code_color,
             "border-radius": theme.code_border_radius,
+            "font-size": theme.code_font_size,
         },
     )
-    styles["pre"] = _merge_style(
-        base.get("pre", ""),
-        {"background": theme.code_bg, "color": theme.code_color, "border-radius": theme.code_border_radius},
+    pre_extra: dict[str, str] = {
+        "background": theme.code_bg,
+        "color": theme.text_color,
+        "border-radius": theme.code_border_radius,
+        "border": (
+            f"1px solid {theme.border_color}"
+            if theme.brand_code_style == "framed"
+            else "none"
+        ),
+        "font-size": theme.code_font_size,
+        "overflow-x": "auto",
+        "white-space": "pre",
+    }
+    styles["pre"] = _merge_style(base.get("pre", ""), pre_extra)
+    styles["hr"] = _merge_style(
+        base.get("hr", ""), {"border-top": f"1px solid {theme.border_color}"}
     )
-    styles["hr"] = _merge_style(base.get("hr", ""), {"border-top-color": theme.accent})
     styles["img"] = _merge_style(
-        base.get("img", ""), {"border-radius": theme.radius, "box-shadow": theme.shadow}
+        base.get("img", ""),
+        {
+            "max-width": "100%",
+            "height": "auto",
+            "border-radius": theme.radius,
+            "box-shadow": theme.shadow,
+        },
     )
     styles["th"] = _merge_style(
-        base.get("th", ""), {"background": theme.quote_bg, "color": theme.heading_color}
+        base.get("th", ""),
+        {
+            "background": theme.quote_bg,
+            "color": theme.heading_color,
+            "border-color": theme.border_color,
+        },
+    )
+    styles["table"] = _merge_style(
+        base.get("table", ""), {"border-color": theme.border_color}
+    )
+    styles["figcaption"] = _merge_style(
+        base.get("figcaption", ""), {"color": theme.muted_color}
     )
     return styles
+
+
+merge_inline_style = _merge_style
+
+
+def theme_inline_styles(
+    theme: Theme | str | None, base: dict[str, str] | None = None, platform: str = "wechat"
+) -> dict[str, str]:
+    """品牌/自定义主题的内联样式声明（供品牌块渲染与平台样式共用同一来源）。"""
+    return _custom_inline_styles(resolve_theme(theme), base or {}, platform)
 
 
 def themed_styles(base: dict[str, str], platform: str, theme_key: str | Theme | None) -> dict[str, str]:
     """按主题覆盖平台内联样式；default 主题原样返回（历史输出零变化）。"""
     theme = resolve_theme(theme_key)
-    if theme.is_custom:
+    if theme.is_custom or theme.brand_layout:
         return _custom_inline_styles(theme, base, platform)
     if theme.key == DEFAULT_THEME:
         return base
@@ -1120,34 +1420,42 @@ def themed_styles(base: dict[str, str], platform: str, theme_key: str | Theme | 
 def theme_doc_css(theme_key: str | Theme | None) -> str:
     """通用文档/预览页的主题 CSS（追加在基础 CSS 之后，后者覆盖前者）。"""
     theme = resolve_theme(theme_key)
-    if theme.is_custom:
+    if theme.is_custom or theme.brand_layout:
+        decoration = theme.brand_heading_style if theme.brand_layout else theme.heading_style
         h2_decoration = {
             "bar": f"border-left:4px solid {theme.accent};padding:2px 0 2px 12px;",
             "underline": f"border-left:0;border-bottom:1px solid {theme.accent};padding:0 0 .3em 0;",
+            "hairline": f"border:0;border-bottom:1px solid {theme.border_color};padding:0 0 .4em 0;",
+            "accent_rule": f"border:0;border-bottom:2px solid {theme.accent};padding:0 0 .4em 0;",
+            "numbered": "border:0;padding:0;",
             "plain": "border:0;padding:0;",
-        }[theme.heading_style]
+        }.get(decoration, "border:0;padding:0;")
         return f"""
 body{{background:{theme.page_bg};}}
 article{{max-width:{theme.max_width};background:{theme.canvas_bg};border-radius:{theme.radius};
 box-shadow:{theme.shadow};font-family:{theme.font_family};font-size:{theme.body_font_size};
 line-height:{theme.line_height};letter-spacing:{theme.letter_spacing};color:{theme.text_color};}}
+h1{{font-size:{theme.article_title_size};}}
 h1,h2,h3,h4{{color:{theme.heading_color};font-family:{theme.heading_font};
 font-weight:{theme.heading_weight};}}
-h1{{font-size:{theme.h1_size};}}
-h2{{font-size:{theme.h2_size};{h2_decoration}}}
+h2{{font-size:{theme.h2_size};margin:{theme.heading_spacing} 0 14px;{h2_decoration}}}
 h3{{font-size:{theme.h3_size};}}
 p,li{{color:{theme.text_color};font-size:{theme.body_font_size};line-height:{theme.line_height};
 letter-spacing:{theme.letter_spacing};text-align:{theme.align};}}
 p{{margin:{theme.paragraph_spacing} 0;}}
-blockquote{{border-left-color:{theme.quote_border_color or theme.accent};
-background:{theme.quote_bg};color:{theme.quote_color};}}
+blockquote{{border-left:2px solid {theme.quote_border_color or theme.accent};
+background:{theme.quote_bg};color:{theme.quote_color};font-size:{theme.quote_font_size};}}
 a{{color:{theme.link_color};}}
-code{{background:{theme.code_bg};color:{theme.code_color};border-radius:{theme.code_border_radius};}}
-pre{{background:{theme.code_bg};color:{theme.code_color};border-radius:{theme.code_border_radius};}}
+code{{background:{theme.code_bg};color:{theme.code_color};border-radius:{theme.code_border_radius};
+font-size:{theme.code_font_size};}}
+pre{{background:{theme.code_bg};color:{theme.text_color};border-radius:{theme.code_border_radius};
+border:{'1px solid ' + theme.border_color if theme.brand_code_style == 'framed' else 'none'};
+font-size:{theme.code_font_size};}}
 pre code{{background:transparent;color:inherit;}}
-hr{{border-top-color:{theme.accent};}}
-th{{background:{theme.quote_bg};color:{theme.heading_color};}}
-img{{border-radius:{theme.radius};box-shadow:{theme.shadow};}}
+hr{{border-top:1px solid {theme.border_color};}}
+th{{background:{theme.quote_bg};color:{theme.heading_color};border-color:{theme.border_color};}}
+td{{border-color:{theme.border_color};}}
+img{{border-radius:{theme.radius};box-shadow:{theme.shadow};max-width:100%;height:auto;}}
 figcaption,.mf-muted{{color:{theme.muted_color};}}
 """.strip()
     if theme.key == DEFAULT_THEME:
@@ -1276,13 +1584,15 @@ _THEME_BLOCK_PROFILES: dict[str, dict[str, str]] = {
 }
 
 
-def block_style(theme_key: str | Theme | None, variant: str) -> dict[str, dict[str, str]]:
+def block_style(
+    theme_key: str | Theme | None, variant: str, *, article_type: str = ""
+) -> dict[str, dict[str, str]]:
     """返回主题+变体对应的结构化块样式声明（container / title / body）。"""
     theme = resolve_theme(theme_key)
     variant_key = variant if variant in _VARIANT_COLORS else "info"
     colors = _VARIANT_COLORS[variant_key]
-    if theme.is_custom:
-        return _custom_block_style(theme)
+    if theme.is_custom or theme.brand_layout:
+        return _custom_block_style(theme, article_type=article_type)
     profile = _THEME_BLOCK_PROFILES.get(theme.key, _THEME_BLOCK_PROFILES["default"])
     bg_mode = profile["bg_mode"]
     if bg_mode == "canvas":
@@ -1330,13 +1640,35 @@ def block_style(theme_key: str | Theme | None, variant: str) -> dict[str, dict[s
     return {"container": container, "title": title, "body": body}
 
 
-def _custom_block_style(theme: Theme) -> dict[str, dict[str, str]]:
-    """自定义主题的结构化块样式：使用 callout_* token，忽略内置主题的变体语义色。"""
+def _custom_block_style(
+    theme: Theme, *, article_type: str = ""
+) -> dict[str, dict[str, str]]:
+    """自定义主题与 brand 主题的结构化块样式：由 block/callout/brand_callout_style Token 控制。"""
+    from mediaflow.publishers.layouts import resolve_layout
+
+    layout = resolve_layout(article_type)
+    style_name = (
+        layout.callout_style
+        if layout.callout_style != "theme"
+        else (theme.brand_callout_style if theme.brand_layout else "accent")
+    )
+    if style_name == "quiet":
+        background = theme.callout_background
+        border = f"2px solid {theme.border_color}"
+        title_color = theme.heading_color
+    elif style_name == "tinted":
+        background = theme.quote_bg
+        border = f"3px solid {theme.callout_border_color}"
+        title_color = theme.callout_title_color
+    else:
+        background = theme.callout_background
+        border = f"3px solid {theme.callout_border_color}"
+        title_color = theme.callout_title_color
     container: dict[str, str] = {
         "margin": "18px 0",
         "padding": "12px 16px",
-        "background": theme.callout_background,
-        "border-left": f"4px solid {theme.callout_border_color}",
+        "background": background,
+        "border-left": border,
         "border-radius": theme.code_border_radius,
         "color": theme.text_color,
         "font-family": theme.font_family,
@@ -1347,7 +1679,7 @@ def _custom_block_style(theme: Theme) -> dict[str, dict[str, str]]:
     }
     title: dict[str, str] = {
         "margin": "0 0 8px",
-        "color": theme.callout_title_color,
+        "color": title_color,
         "font-family": theme.heading_font,
         "font-size": theme.h3_size,
         "font-weight": theme.heading_weight,
@@ -1362,8 +1694,8 @@ def _custom_block_style(theme: Theme) -> dict[str, dict[str, str]]:
     return {"container": container, "title": title, "body": body}
 
 
-def block_doc_css(theme_key: str | Theme | None) -> str:
-    """通用 HTML 文档的结构化块独立 CSS（按主题与变体生成）。"""
+def block_doc_css(theme_key: str | Theme | None, *, article_type: str = "") -> str:
+    """通用 HTML 文档的结构化块独立 CSS（按主题、变体与文章类型生成）。"""
     rules = [
         "aside.mf-block{margin:18px 0;box-sizing:border-box;overflow:hidden;}",
         "aside.mf-block .mf-block-title{font-weight:700;}",
@@ -1372,7 +1704,7 @@ def block_doc_css(theme_key: str | Theme | None) -> str:
         "aside.mf-block .mf-block-body p{color:inherit;}",
     ]
     for variant in BLOCK_VARIANTS:
-        style = block_style(theme_key, variant)
+        style = block_style(theme_key, variant, article_type=article_type)
         container = "".join(f"{k}:{v};" for k, v in style["container"].items())
         title = "".join(f"{k}:{v};" for k, v in style["title"].items())
         body = "".join(f"{k}:{v};" for k, v in style["body"].items())

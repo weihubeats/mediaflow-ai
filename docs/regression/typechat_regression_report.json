@@ -1,0 +1,382 @@
+{
+  "article": "TypeChat：用类型约束把自然语言变成可校验的程序输入",
+  "repository": "https://github.com/microsoft/TypeChat",
+  "commit_sha": "a1b2c3d4e5f6",
+  "brand_tokens": {
+    "font_family": "-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif",
+    "body_font_size": "16px",
+    "body_line_height": "1.85",
+    "paragraph_spacing": "16px",
+    "content_width": "680px",
+    "page_background": "#faf9f7",
+    "content_background": "#ffffff",
+    "text_color": "#333333",
+    "muted_color": "#6b7280",
+    "heading_color": "#14161a",
+    "accent_color": "#d95f2b",
+    "link_color": "#b8501f",
+    "h1_size": "24px",
+    "h2_size": "19px",
+    "h3_size": "17px",
+    "heading_weight": "700",
+    "heading_decoration": "plain",
+    "quote_background": "#f8f7f4",
+    "quote_text_color": "#5c5f66",
+    "quote_border_color": "#d95f2b",
+    "code_background": "#f6f5f2",
+    "code_text_color": "#2f343b",
+    "code_border_radius": "2px",
+    "callout_background": "#faf8f4",
+    "callout_border_color": "#d95f2b",
+    "callout_title_color": "#14161a",
+    "border_color": "#e7e5e1",
+    "article_title_size": "23px",
+    "heading_spacing": "34px",
+    "quote_font_size": "15px",
+    "code_font_size": "13px",
+    "brand_heading_style": "plain",
+    "brand_author_style": "off",
+    "brand_divider_style": "space",
+    "brand_ending_style": "none",
+    "brand_callout_style": "quiet",
+    "brand_code_style": "subtle",
+    "brand_author_text": "",
+    "brand_ending_text": "",
+    "brand_follow_text": ""
+  },
+  "evidence_coverage": {
+    "evidence_count": 4,
+    "source_paths": [
+      "README.md",
+      "src/typechat.ts",
+      "src/validator.ts"
+    ],
+    "section_evidence_gate": {
+      "sec-1": {
+        "section_id": "sec-1",
+        "section_title": "它解决什么问题",
+        "research_question": "自然语言输出难以直接接入程序",
+        "required_evidence_types": [
+          "official_claim"
+        ],
+        "required_source_paths": [],
+        "evidence_ids": [
+          "ev-readme"
+        ],
+        "matched_evidence_ids": [
+          "ev-readme"
+        ],
+        "evidence_coverage": "sufficient",
+        "research_depth": "documentation",
+        "conclusion_policy": "attribute_claim",
+        "unresolved_questions": [],
+        "missing_requirements": [],
+        "notes": []
+      },
+      "sec-2": {
+        "section_id": "sec-2",
+        "section_title": "类型定义如何形成约束",
+        "research_question": "类型定义与 createTypeChat 组成约束入口",
+        "required_evidence_types": [
+          "official_claim"
+        ],
+        "required_source_paths": [],
+        "evidence_ids": [
+          "ev-typechat"
+        ],
+        "matched_evidence_ids": [
+          "ev-typechat"
+        ],
+        "evidence_coverage": "partial",
+        "research_depth": "documentation",
+        "conclusion_policy": "assert_fact",
+        "unresolved_questions": [
+          "类型定义与 createTypeChat 组成约束入口：需要 official_claim 支撑"
+        ],
+        "missing_requirements": [
+          "缺少必需证据类型：official_claim"
+        ],
+        "notes": [
+          "仅对已匹配证据范围内的内容下结论，超出部分须标注为项目方说法或推断"
+        ]
+      },
+      "sec-3": {
+        "section_id": "sec-3",
+        "section_title": "响应校验与失败修复",
+        "research_question": "validateJson 返回错误并进入修复流程",
+        "required_evidence_types": [
+          "source_implementation"
+        ],
+        "required_source_paths": [],
+        "evidence_ids": [
+          "ev-validator"
+        ],
+        "matched_evidence_ids": [
+          "ev-validator"
+        ],
+        "evidence_coverage": "sufficient",
+        "research_depth": "implementation",
+        "conclusion_policy": "assert_fact",
+        "unresolved_questions": [],
+        "missing_requirements": [],
+        "notes": []
+      },
+      "sec-4": {
+        "section_id": "sec-4",
+        "section_title": "性能表现",
+        "research_question": "性能与吞吐表现如何",
+        "required_evidence_types": [
+          "benchmark_evidence"
+        ],
+        "required_source_paths": [],
+        "evidence_ids": [],
+        "matched_evidence_ids": [],
+        "evidence_coverage": "missing",
+        "research_depth": "benchmark",
+        "conclusion_policy": "cannot_confirm",
+        "unresolved_questions": [
+          "性能与吞吐表现如何：当前无可用证据",
+          "性能与吞吐表现如何：需要 benchmark_evidence 支撑"
+        ],
+        "missing_requirements": [
+          "未关联任何有效证据",
+          "缺少必需证据类型：benchmark_evidence"
+        ],
+        "notes": [
+          "证据不足，禁止写出确定性内部实现/性能结论；可写「目前无法确认」"
+        ]
+      },
+      "sec-5": {
+        "section_id": "sec-5",
+        "section_title": "是否值得使用",
+        "research_question": "已有类型边界的项目更值得尝试",
+        "required_evidence_types": [
+          "official_claim",
+          "source_implementation"
+        ],
+        "required_source_paths": [],
+        "evidence_ids": [
+          "ev-doc"
+        ],
+        "matched_evidence_ids": [
+          "ev-doc"
+        ],
+        "evidence_coverage": "partial",
+        "research_depth": "judgment",
+        "conclusion_policy": "hedge",
+        "unresolved_questions": [
+          "已有类型边界的项目更值得尝试：需要 source_implementation 支撑"
+        ],
+        "missing_requirements": [
+          "缺少必需证据类型：source_implementation"
+        ],
+        "notes": [
+          "仅对已匹配证据范围内的内容下结论，超出部分须标注为项目方说法或推断"
+        ]
+      }
+    },
+    "performance_section_policy": "cannot_confirm"
+  },
+  "factual_check": {
+    "before_issues": 5,
+    "after_issues": 0,
+    "before_codes": [
+      "unverified_number",
+      "unverified_number",
+      "unverified_number",
+      "unverified_number",
+      "official_claim_as_measured"
+    ],
+    "after_codes": []
+  },
+  "whole_article": {
+    "before_fixed_phrase_density": 41.1,
+    "after_fixed_phrase_density": 0.0,
+    "before_hollow_summaries": 1,
+    "after_hollow_summaries": 0,
+    "before_duplicate_viewpoints": 7,
+    "after_duplicate_viewpoints": 0,
+    "before_review_issues": 2,
+    "after_review_issues": 0,
+    "section_increment_passed": 5
+  },
+  "citations": {
+    "passed": true,
+    "checks": {
+      "body_facts_traceable": true,
+      "no_empty_url": true,
+      "no_duplicate_url": true,
+      "used_evidence_cited": true,
+      "no_unused_references": true,
+      "source_paths_valid": true,
+      "evidence_valid": true,
+      "unverified_not_disguised": true,
+      "evidence_version_aligned": true
+    },
+    "metrics": {
+      "body_evidence_count": 4,
+      "reference_url_count": 4,
+      "duplicate_url_count": 0,
+      "empty_url_count": 0,
+      "missing_reference_count": 0,
+      "unused_reference_count": 0,
+      "invalid_path_count": 0,
+      "stale_evidence_count": 0
+    },
+    "issues": [],
+    "trace_report": {
+      "traces": [
+        {
+          "evidence_id": "ev-readme",
+          "source_url": "https://github.com/microsoft/TypeChat",
+          "citation_url": "https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/README.md",
+          "source_type": "github",
+          "file_path": "README.md",
+          "commit_sha": "a1b2c3d4e5f6",
+          "file_sha": "9f1a2b3c4d5e6f70",
+          "collected_at": "2026-12-25T10:00:00Z",
+          "evidence_version": "ev1-05bf98c01d69",
+          "evidence_type": "official_claim",
+          "verification_status": "unverified",
+          "public_citation_allowed": true,
+          "matched_snippets": [
+            "TypeChat 面向的是自然语言到程序输入的断层：模型返回自由文本，业务代码却需要可校验的数据结构。",
+            "类型同时说明字段名，并限定枚举与嵌套关系，使生成结果能直接进入后续校验。",
+            "ts` 的 `validateJson` 在响应不符合目标类型时返回可阅读的错误信息，\n修复流程把该错误反馈给模型再重试。"
+          ],
+          "sections": [
+            "它解决什么问题",
+            "类型定义如何形成约束",
+            "响应校验与失败修复"
+          ]
+        },
+        {
+          "evidence_id": "ev-typechat",
+          "source_url": "https://github.com/microsoft/TypeChat",
+          "citation_url": "https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/src/typechat.ts#L1-L12",
+          "source_type": "github",
+          "file_path": "src/typechat.ts",
+          "commit_sha": "a1b2c3d4e5f6",
+          "file_sha": "11aa22bb33cc44dd",
+          "collected_at": "2026-12-25T10:00:00Z",
+          "evidence_version": "ev1-60776d7ea1b0",
+          "evidence_type": "source_implementation",
+          "verification_status": "verified",
+          "public_citation_allowed": true,
+          "matched_snippets": [
+            "ts` 中的 `createTypeChat` 对应这条约束入口，响应校验则在后续展开。"
+          ],
+          "sections": [
+            "类型定义如何形成约束"
+          ]
+        },
+        {
+          "evidence_id": "ev-validator",
+          "source_url": "https://github.com/microsoft/TypeChat",
+          "citation_url": "https://github.com/microsoft/TypeChat/blob/a1b2c3d4e5f6/src/validator.ts#L1-L14",
+          "source_type": "github",
+          "file_path": "src/validator.ts",
+          "commit_sha": "a1b2c3d4e5f6",
+          "file_sha": "55ee66ff77889900",
+          "collected_at": "2026-12-25T10:00:00Z",
+          "evidence_version": "ev1-f875f06a36c5",
+          "evidence_type": "source_implementation",
+          "verification_status": "verified",
+          "public_citation_allowed": true,
+          "matched_snippets": [
+            "TypeChat 面向的是自然语言到程序输入的断层：模型返回自由文本，业务代码却需要可校验的数据结构。",
+            "ts` 的 `validateJson` 在响应不符合目标类型时返回可阅读的错误信息，\n修复流程把该错误反馈给模型再重试。"
+          ],
+          "sections": [
+            "它解决什么问题",
+            "响应校验与失败修复"
+          ]
+        },
+        {
+          "evidence_id": "ev-doc",
+          "source_url": "https://learn.microsoft.com/en-us/typechat/",
+          "citation_url": "https://learn.microsoft.com/en-us/typechat/",
+          "source_type": "doc",
+          "file_path": "",
+          "commit_sha": "",
+          "file_sha": "",
+          "collected_at": "2026-12-25T10:00:00Z",
+          "evidence_version": "ev1-1e100589c2cd",
+          "evidence_type": "official_claim",
+          "verification_status": "unverified",
+          "public_citation_allowed": true,
+          "matched_snippets": [
+            "TypeChat 面向的是自然语言到程序输入的断层：模型返回自由文本，业务代码却需要可校验的数据结构。",
+            "它的做法是把期望的输出形状交给类型系统描述，不必靠正则反复修补模型回复。",
+            "按项目 README 的说法，开发者先定义目标类型，再把用户输入与类型一起交给模型。"
+          ],
+          "sections": [
+            "它解决什么问题",
+            "类型定义如何形成约束",
+            "响应校验与失败修复"
+          ]
+        }
+      ],
+      "declared_unused": [],
+      "used_evidence_ids": [
+        "ev-doc",
+        "ev-typechat",
+        "ev-readme",
+        "ev-validator"
+      ]
+    },
+    "version_index": {
+      "ev-readme": {
+        "evidence_id": "ev-readme",
+        "repository": "https://github.com/microsoft/TypeChat",
+        "commit_sha": "a1b2c3d4e5f6",
+        "file_path": "README.md",
+        "file_sha": "9f1a2b3c4d5e6f70",
+        "collected_at": "2026-12-25T10:00:00Z",
+        "evidence_version": "ev1-05bf98c01d69",
+        "source_url": "https://github.com/microsoft/TypeChat",
+        "source_type": "github"
+      },
+      "ev-typechat": {
+        "evidence_id": "ev-typechat",
+        "repository": "https://github.com/microsoft/TypeChat",
+        "commit_sha": "a1b2c3d4e5f6",
+        "file_path": "src/typechat.ts",
+        "file_sha": "11aa22bb33cc44dd",
+        "collected_at": "2026-12-25T10:00:00Z",
+        "evidence_version": "ev1-60776d7ea1b0",
+        "source_url": "https://github.com/microsoft/TypeChat",
+        "source_type": "github"
+      },
+      "ev-validator": {
+        "evidence_id": "ev-validator",
+        "repository": "https://github.com/microsoft/TypeChat",
+        "commit_sha": "a1b2c3d4e5f6",
+        "file_path": "src/validator.ts",
+        "file_sha": "55ee66ff77889900",
+        "collected_at": "2026-12-25T10:00:00Z",
+        "evidence_version": "ev1-f875f06a36c5",
+        "source_url": "https://github.com/microsoft/TypeChat",
+        "source_type": "github"
+      },
+      "ev-doc": {
+        "evidence_id": "ev-doc",
+        "repository": "https://learn.microsoft.com/en-us/typechat/",
+        "commit_sha": "",
+        "file_path": "",
+        "file_sha": "",
+        "collected_at": "2026-12-25T10:00:00Z",
+        "evidence_version": "ev1-1e100589c2cd",
+        "source_url": "https://learn.microsoft.com/en-us/typechat/",
+        "source_type": "doc"
+      }
+    }
+  },
+  "mobile_render_checks": {
+    "has_mobile_media_query": true,
+    "code_scrolls_horizontally": true,
+    "preview_uses_platform_html": true,
+    "wechat_inline_css": true,
+    "no_blue_author_card": true
+  }
+}

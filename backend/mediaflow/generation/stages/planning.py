@@ -1510,6 +1510,12 @@ class OutlineGenerationStage(Stage):
             known_evidence_ids=known_ids,
             normalize_budget=policy.enforced,
         )
+        from mediaflow.generation.section_evidence_gate import (
+            annotate_outline_evidence_requirements,
+        )
+
+        outline, gate = annotate_outline_evidence_requirements(outline, store, report)
+        outline = outline.model_copy(update={"evidence_gate_report": gate.to_dict()})
         validate_outline_structure(outline, config.article_type)
         return outline
 
